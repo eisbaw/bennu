@@ -1,6 +1,6 @@
 # PRD: Remus-style continuous checkpoint failover for QEMU
 
-Status: draft. Open decisions in [Open decisions](#open-decisions) are unresolved.
+Status: draft. See [Decisions](#decisions) and [Open decisions](#open-decisions).
 Origin: design discussion (ChatGPT share `6b1dba82-ea1c-83ed-b751-3146656ef816`), reviewed 2026-12-12.
 
 ## Problem
@@ -157,8 +157,10 @@ each of these fails a test:
 - Full-state comparison: restore any retained checkpoint in a separate QEMU and
   compare all RAM, CPU/device state and logical disk against an independent
   capture at the same boundary.
-- QEMU record/replay (TCG): replay from a known start to the same ordered event
-  boundary and compare. Useful for finding missed writes.
+- QEMU record/replay (TCG, test-only): run the same guest scenario under TCG with
+  the checkpoint path, replay from a known start to the same ordered event
+  boundary and compare. Useful for finding missed writes in device paths shared
+  with KVM.
 
 **Fault injection points.** Every record boundary in transfer; mid-apply on the
 standby; around write completion, flush, publication, ACK and packet release.
@@ -186,35 +188,52 @@ returning after promotion.
 - **Split-brain on replication-only partition.** A witness vote alone is not
   enough if an isolated old primary can still send packets.
 - **Unbounded output buffering** under overload. Needs backpressure on the guest.
-- **ACK durability semantics unstated.** Decide whether ACK means "survives
-  primary loss" or "survives simultaneous power loss of both hosts" (standby must
-  persist before ACK).
+- **ACK durability is primary-loss only.** Simultaneous power loss of both hosts
+  can lose acknowledged state. Users of the system must be told this.
 - **Standby side effects.** Timers, I/O callbacks or a connected NIC on the paused
   standby can diverge or clobber state.
-- **TCG throughput.** If TCG is chosen, guest execution is much slower than KVM;
-  measure separately from takeover latency.
+- **KVM dirty logging misses some writers.** Device writes through mapped buffers
+  and processor-side dirty state (dirty ring needs a vCPU exit to flush) must be
+  covered at the cut, or the checkpoint silently loses pages. The full-RAM
+  comparison oracle exists to catch this.
 - **Slow sender** raises reply latency, not correctness risk. Squashing helps a
   lagging archive, not a reply already promised to a client.
 
+## Decisions
+
+1. **KVM on the primary; TCG only in tests.** Stages 1–2 need dirty tracking plus
+   copy at the cut, which KVM dirty logging provides at near-native speed. TCG was
+   proposed to intercept every guest store for first-write preservation, which is
+   deferred to stage 3. TCG record/replay stays as a test oracle. If stage 3 is
+   ever needed, its capture engine on KVM is userfaultfd write-protect.
+2. **ACK means "survives primary loss".** The standby ACKs once the checkpoint is
+   published in its memory. Simultaneous power loss of both hosts can lose
+   acknowledged state, as in Remus. Persisting before ACK is out of scope for v1.
+3. **Guest: x86-64 on `q35`.** QEMU revision and CPU model are pinned when work
+   starts.
+4. **Cut policy is a setting.** Both "fixed interval, skip if sender busy" and
+   "cut when the previous batch is ACKed, with a minimum gap" are implemented in
+   stage 2. The default is chosen from measured packet hold time and pause
+   frequency on the reference workload.
+
 ## Open decisions
 
-1. **KVM or TCG.** TCG was proposed so every guest store could be intercepted for
-   first-write preservation. The staged design (stages 1–2) only needs dirty
-   tracking + copy at the cut, which KVM dirty logging provides. TCG's remaining
-   advantages are determinism and record/replay as an oracle. Leaning: KVM for the
-   primary, TCG replay only in tests. Unresolved.
-2. **Build on existing QEMU pieces or new code.** Candidates: COLO checkpoint loop
-   and RAM cache (`migration/colo.c`), `filter-buffer` netfilter (output gate),
-   `replication` block driver, block-layer dirty bitmaps, background snapshot
-   (`bg_migration_thread`). Needs a spike: how close does "COLO with the secondary
-   kept paused" get?
-3. **Fencing mechanism** and its measured latency on the intended hardware.
-4. **ACK durability semantics** (see pitfalls).
-5. **Pinned versions**: QEMU revision, guest architecture, machine type, CPU model.
-6. **Cut policy**: fixed interval, or "whenever the sender is free".
+1. **Build on existing QEMU pieces or new code.** Decided by spike (milestone 0).
+   Candidates: COLO checkpoint loop and RAM cache (`migration/colo.c`),
+   `filter-buffer` netfilter (output gate), `replication` block driver,
+   block-layer dirty bitmaps, background snapshot (`bg_migration_thread`).
+   Question: how close does "COLO with the secondary kept paused" get?
+2. **Fencing mechanism.** Undecided; measured first on the real hardware
+   (milestone 0). Candidates: switch-port / SDN cut, BMC power-off, lease-based
+   self-fencing.
 
 ## Milestones
 
+0. **Spikes.** (a) Run COLO with the secondary kept paused, plus `filter-buffer`
+   and the `replication` driver; write down what works, what is missing and what
+   COLO assumes that conflicts with a passive standby. (b) Measure each fencing
+   candidate's latency on the intended hardware. Results close open decisions 1
+   and 2.
 1. **Local capture and restore.** Seal checkpoints repeatedly; restore any
    retained one in a second QEMU; guest counter, checksum, timer continue from the
    same boundary. With stage 2: hold a follower at `C₀`, apply `D₀₂`, compare with
