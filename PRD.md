@@ -167,6 +167,68 @@ standby; around write completion, flush, publication, ACK and packet release.
 Partition scenarios: replication only, witness loss, delayed ACKs, old primary
 returning after promotion.
 
+## Development and test workflow
+
+### Source layout
+
+- **QEMU fork as a git submodule** of this repo, on a project branch off a pinned
+  upstream release. The flake builds QEMU from the submodule, so the commit
+  recorded in this repo is the QEMU that gets tested.
+- This repo holds everything else: flake, Justfile, supervisor/witness, test
+  harness, rig scripts, guest image definition.
+- QEMU changes are kept as a clean, rebasable commit series on the fork branch,
+  so they can be reviewed and, if ever wanted, sent upstream.
+
+### Two rigs
+
+- **Local rig (default, gates commits).** One Linux machine with KVM. Primary,
+  standby, witness and client each run in their own network namespace, joined
+  by veth pairs. Replication, client and witness links are separate so each can
+  be cut on its own; `tc netem` adds delay and loss. "Pull the power" is
+  `SIGKILL` of the primary QEMU and its namespace's links going down. Built
+  entirely from the flake; needs no extra hardware.
+- **Physical lab (milestones, nightly).** Two data hosts with remote power
+  control, a witness and a client host. The only place where fencing latency,
+  real network takeover and real power loss are measured. The local rig cannot
+  prove the sub-second target; the lab can.
+
+### Test layers
+
+| Layer | Scope | Runs | Recipe |
+|---|---|---|---|
+| Unit | Bitmap, batch framing, delta apply, lineage/term rules | Every commit | `just test` |
+| Single-host integration | Seal, restore in a second QEMU, full-state comparison; planted-bug checks for DMA bypass | Every commit | `just test` |
+| Simulated failover | Local rig: reference workload, SIGKILL and link-cut scenarios, crash-point sweep | Every commit (blocks) | `just e2e` |
+| Lab | Physical power pull, fencing, network takeover, latency distributions | Nightly / per milestone | `just lab-*` |
+| Replay oracle | TCG record/replay comparison of device paths | Nightly | `just replay-check` |
+
+Recipe names are indicative; the Justfile is the authority once it exists.
+
+### Fault injection
+
+- **Named crash points** compiled into the patched QEMU (e.g. after receiving
+  record N, mid-apply, before/after publish, before/after ACK, during packet
+  release). Disabled by default; enabled per run through QMP or an environment
+  variable. A test names a crash point and a count, not a timing guess.
+- Network faults come from namespace link control and `tc`, scripted by the
+  harness, never by hand.
+- Every run is driven by a **seed** that fixes workload, crash point and link
+  schedule. The same seed must reproduce the same failure on the local rig.
+
+### Failure artifacts
+
+A failing run saves, in one directory: seed, crash point, QEMU commit, checkpoint
+IDs and terms on each side, the client's acknowledged-transaction log, and a RAM
+/ device / disk diff against the oracle. Anyone (human or Ralph loop) must be
+able to reproduce and debug from that directory alone.
+
+### Commit gate
+
+`just e2e` (unit, integration and simulated failover) must pass before every
+commit. Lab results gate milestones, not commits. Acceptance tests live in a
+separate directory and are changed in their own commits, so a fix cannot quietly
+weaken the test that caught the bug.
+
 ## Metrics (collected from day one)
 
 - Pause duration at the cut, and pause time per dirty MiB.
@@ -196,6 +258,13 @@ returning after promotion.
   and processor-side dirty state (dirty ring needs a vCPU exit to flush) must be
   covered at the cut, or the checkpoint silently loses pages. The full-RAM
   comparison oracle exists to catch this.
+- **Flakes and submodules.** Flakes ignore submodule contents unless told
+  otherwise (`inputs.self.submodules = true` in newer Nix, or `?submodules=1`
+  on the flake ref). Forgetting this builds an empty or stale QEMU tree. The
+  build must fail loudly if the submodule is missing or dirty.
+- **Local rig is not the lab.** Namespaces on one kernel share a clock and never
+  lose power for real; passing `just e2e` says nothing about fencing latency or
+  real takeover time.
 - **Slow sender** raises reply latency, not correctness risk. Squashing helps a
   lagging archive, not a reply already promised to a client.
 
@@ -216,7 +285,11 @@ returning after promotion.
    every host and the test rig run identical bits. Common commands (build,
    lint, test, e2e, rig setup) are Justfile recipes run inside the flake's dev
    shell.
-5. **Cut policy is a setting.** Both "fixed interval, skip if sender busy" and
+5. **QEMU lives in a git submodule** (a fork branch). See
+   [Development and test workflow](#development-and-test-workflow).
+6. **Commits are gated by the single-host namespace rig** (`just e2e`); the
+   physical lab gates milestones and runs nightly.
+7. **Cut policy is a setting.** Both "fixed interval, skip if sender busy" and
    "cut when the previous batch is ACKed, with a minimum gap" are implemented in
    stage 2. The default is chosen from measured packet hold time and pause
    frequency on the reference workload.
