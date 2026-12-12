@@ -4,18 +4,19 @@ title: Measure sync bandwidth across checkpoint cut policies
 status: To Do
 assignee: []
 created_date: '2026-12-12T22:53:16Z'
+updated_date: '2026-12-12T23:31:12Z'
 labels:
   - spike
   - wave-1
 dependencies:
-  - TASK-0019
+  - TASK-0022
 ordinal: 20000
 ---
 
 ## Description
 
 <!-- SECTION:DESCRIPTION:BEGIN -->
-Once the PoC(s) exist, measure replication bandwidth (bytes/s and bytes per committed checkpoint) and the cost to replies (packet hold time) under different cut policies: (a) periodic, fixed interval; (b) when it makes sense, e.g. sender free or dirty volume over a threshold; (c) when the guest is idle; (d) only when the guest is about to make an external observation (output pending) - no external output means no client can have seen state, so no commit is needed. Workloads: idle guest, the transaction workload, and a RAM-heavy writer. Thresholds and expectations recorded in hyp before measuring.
+PoC-D. On PoC-C, measure replication bandwidth (bytes/s and bytes per committed checkpoint), checkpoints/s, primary pause and packet hold time under cut policies: (a) periodic; (b) when it makes sense (previous batch ACKed, or dirty volume over a threshold, with minimum gap); (c) on guest idle; (d) on external observation: the gate triggers a cut when output is pending; no output means no commit needed. Every output path must go through the gate for (d) to be correct. Workloads: idle, transactions, RAM-heavy writer. Thresholds and expectations recorded in hyp before measuring.
 <!-- SECTION:DESCRIPTION:END -->
 
 ## Acceptance Criteria
