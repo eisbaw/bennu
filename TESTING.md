@@ -9,11 +9,13 @@ passing and how each check is shown to bite.
 The one end-to-end check that means "it works":
 
 > A client holds one TCP connection to the guest and issues numbered
-> transactions; the guest `fsync`s each before replying. The primary is killed
+> transactions; the guest stores each before replying (in RAM for the
+> RAM-only PoCs; `fsync` once disks are in scope). The primary is killed
 > (local rig: `SIGKILL` + link-down; lab: power pull) at an event-triggered
 > point. The **same connection** gets its next successful reply from the
 > promoted standby, and **every transaction ID the client saw acknowledged** is
-> present in the **promoted node's** data.
+> present in the **promoted node's** data, as reported by querying the
+> promoted guest.
 
 Pass/fail is decided by the client's own log plus rig evidence, never by
 anything QEMU reports. Latency (failure → next reply) is recorded on every run;
@@ -37,11 +39,12 @@ The checker returns one of three verdicts:
 
 ### Avoiding false passes
 
-- Each run uses a fresh disk image, and transaction IDs carry a per-run nonce, so
+- Each run boots fresh guests, and transaction IDs carry a per-run nonce, so
   leftovers from an earlier run cannot satisfy the checker.
-- The checker reads the promoted node's disk by the path in the rig manifest.
-  It never reads a killed primary's disk: after SIGKILL the host page cache
-  keeps writes a real power loss would lose.
+- The checker queries the promoted node (identified by the rig manifest) for
+  the IDs it holds, never the killed primary. Once disks are in scope: never
+  read a killed primary's disk, since after SIGKILL the host page cache keeps
+  writes a real power loss would lose.
 - Only the local rig shares one clock between client and rig log; lab timing
   needs one capture point or synchronised clocks.
 
@@ -50,7 +53,7 @@ The checker returns one of three verdicts:
 | Good | Bad (a test must fail) |
 |---|---|
 | Every client-acknowledged transaction survives failover. | Any acknowledged ID missing on the promoted node. |
-| Restored checkpoint equals an independent capture at the same boundary: all RAM, CPU/device state, logical disk. | Any byte differs, even if the guest boots and serves. |
+| Restored checkpoint equals an independent capture at the same boundary: all RAM and CPU/device state (plus logical disk once disks are in scope). | Any byte differs, even if the guest boots and serves. |
 | After a crash at any named crash point, the standby activates a whole generation (old or new). | Standby refuses to start, or starts with mixed state. |
 | At most one node emits guest traffic at any time. | Switch capture sees guest packets from both. |
 | A failing run reproduces from its saved artifacts. | Same seed gives a different verdict or failure class. |
@@ -90,15 +93,14 @@ a non-zero exit. Otherwise a crashed harness or a rig that never came up would
   with a reason, and a fixture shows that a field not on the list still fails.
 - **Oracle independence:** RAM is captured through a path other than QEMU's
   RAM-save code (host-side read of a file/memfd memory backend, or
-  `dump-guest-memory`), and disk through `qemu-img compare`, so a bug in the
+  `dump-guest-memory`) (disk later via `qemu-img compare`), so a bug in the
   migration path cannot hide itself. Device state only reachable via vmstate
   is a named blind spot, backed by guest-visible checks (RAM checksum,
   counters, timer continuity).
 - **Emitter detector:** a planted two-emitter run is flagged by the switch
   capture.
-- **Guest server:** a reply-before-fsync variant, or a flush error injected
-  with `blkdebug`, must not lead to an acknowledged-but-lost ID being reported
-  as PASS.
+- **Guest server / PoC:** a variant that replies before the standby has ACKed
+  the checkpoint holding the transaction must give FAIL naming the lost ID.
 - **Rig:** an unprotected failover (no standby) yields FAIL with reason "no
   promoted node" after K acks (negative control). A stock QEMU live migration
   from the primary to the standby namespace during the workload yields

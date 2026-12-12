@@ -4,14 +4,15 @@ title: 'Spike: measure fencing latency on the lab'
 status: To Do
 assignee: []
 created_date: '2026-12-12T22:35:29Z'
-updated_date: '2026-12-12T22:42:09Z'
+updated_date: '2026-12-12T23:21:07Z'
 labels:
   - spike
-  - wave-1
   - needs-human
+  - deferred
 dependencies:
   - TASK-0002
   - TASK-0011
+  - TASK-0019
 ordinal: 12000
 ---
 
@@ -27,3 +28,9 @@ Milestone 0b, closes PRD open decision 2. Hypothesis: at least one fencing candi
 - [ ] #2 Latency distribution per candidate over the stated number of trials; raw data committed
 - [ ] #3 PRD open decision 2 updated with the chosen mechanism, or with why the target is unreachable, or marked deferred because no lab exists
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Deferred by owner: starts only after TASK-0019 passes locally. PRD Decision 10.
+<!-- SECTION:NOTES:END -->

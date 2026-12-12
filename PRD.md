@@ -42,6 +42,13 @@ detection and fencing.
 - More than one protected standby. Best-effort archive followers are a later
   addition.
 - Zero pause. Brief pauses at the cut are accepted and measured.
+- **Disks in the PoCs.** PoC guests are RAM-only: immutable initramfs root, no
+  block devices, all state in RAM + device state. Disk replication (and the
+  disk parts of the design, pitfalls and stage table) returns after the RAM-only
+  PoCs work.
+- Adopting prior art as the direction. The project follows this PRD's design;
+  COLO, micro-checkpointing, Kemari etc. are mined for mechanisms and traps only
+  (see `docs/prior-art.md`).
 
 ## Core principle
 
@@ -142,9 +149,10 @@ witness, an independent client host, and the ability to partition individual
 links (replication only, client only, witness only).
 
 **Reference workload.** Client holds one TCP connection and issues numbered
-transactions; the guest `fsync`s each one before replying. After failover:
+transactions; the guest stores each one before replying (in RAM for the
+RAM-only PoCs; `fsync` to disk once disks are back in scope). After failover:
 the connection resumes and every acknowledged transaction ID exists in the
-promoted guest's data.
+promoted guest's data, as reported by querying the promoted guest.
 
 **The rig must catch planted bugs.** Before trusting a green result, show that
 each of these fails a test:
@@ -326,10 +334,11 @@ weaken the test that caught the bug; `just lint` rejects a commit that mixes
    acknowledged state, as in Remus. Persisting before ACK is out of scope for v1.
 3. **Guest: x86-64 on `q35`.** A versioned machine type (`pc-q35-X.Y`, not the
    `q35` alias), a named `-cpu` model (not `host`), `-nodefaults` with an
-   explicit device list, and a fixed virtio-blk cache mode; all pinned in
-   TASK-0003/0004. Guest is a small kernel + static init, RAM kept small
-   (128–256 MiB) since checkpoint cost scales with it. The workload writes an
-   append-only raw record log (no filesystem) with `O_DIRECT` + `fsync`.
+   explicit device list (virtio-net, serial; no block devices in the PoCs); all
+   pinned in TASK-0003/0004. Guest is a small kernel + static init on an
+   immutable initramfs, RAM kept small (128–256 MiB) since checkpoint cost
+   scales with it. The workload keeps acknowledged records in RAM and answers
+   an ID query.
 4. **Tooling: Nix flakes and a Justfile.** `flake.nix` / `flake.lock` pin
    nixpkgs, the patched QEMU build, the guest image and all test tooling, so
    every host and the test rig run identical bits. Common commands (build,
@@ -343,29 +352,40 @@ weaken the test that caught the bug; `just lint` rejects a commit that mixes
    client, acceptance checker, rig driver and oracle tooling. Exception: QEMU's
    own `scripts/analyze-migration.py` is reused for parsing the migration
    stream rather than rewritten.
-8. **Cut policy is a setting.** Both "fixed interval, skip if sender busy" and
-   "cut when the previous batch is ACKed, with a minimum gap" are implemented in
-   stage 2. The default is chosen from measured packet hold time and pause
-   frequency on the reference workload.
+8. **Cut policy is a setting**, compared by measurement (TASK-0020):
+   - *periodic*: fixed interval, skip if the sender is busy;
+   - *when it makes sense*: previous batch ACKed, or dirty volume over a
+     threshold, with a minimum gap;
+   - *on idle*: when the guest is idle;
+   - *on external observation*: only when output is about to leave the guest.
+     If nothing has been observed externally, no client depends on the state,
+     so no commit is needed (Kemari used this trigger). Every output path
+     counts (network now; disk and serial later), or correctness breaks
+     silently.
+   The default is chosen from measured bandwidth, packet hold time and pause
+   frequency.
+9. **Prior art is input, not direction** (see Non-goals).
+10. **Lab hardware waits** until two local QEMUs fail over correctly on the
+    namespace rig (TASK-0019). Fencing latency and the lab are deferred until
+    then.
 
 ## Open decisions
 
-1. **Build on existing QEMU pieces or new code.** Decided by spike (milestone 0).
-   Candidates: COLO checkpoint loop and RAM cache (`migration/colo.c`),
-   `filter-buffer` netfilter (output gate), `replication` block driver,
-   block-layer dirty bitmaps, background snapshot (`bg_migration_thread`).
-   Question: how close does "COLO with the secondary kept paused" get?
-2. **Fencing mechanism.** Undecided; measured first on the real hardware
-   (milestone 0). Candidates: switch-port / SDN cut, BMC power-off, lease-based
-   self-fencing.
+1. **Which existing QEMU pieces the PRD design reuses** (code borrowed into our
+   fork, not COLO adopted). Candidates from `docs/prior-art.md`: COLO's cut
+   order and receiver staging (`colo_cache`, buffered device blob), `NetQueue`
+   and the netfilter attach point for our own epoch-tagged gate, `sch_plug` +
+   IFB as a PoC gate/oracle, migration's dirty sync. Decided by spikes and the
+   PoC.
+2. **Fencing mechanism.** Deferred until local failover works (Decision 10).
+   Candidates: switch-port / SDN cut, BMC power-off, lease-based self-fencing.
 
 ## Milestones
 
-0. **Spikes.** (a) Run COLO with the secondary kept paused, plus `filter-buffer`
-   and the `replication` driver; write down what works, what is missing and what
-   COLO assumes that conflicts with a passive standby. (b) Measure each fencing
-   candidate's latency on the intended hardware. Results close open decisions 1
-   and 2.
+0. **Spikes and PoC (local only).** Which COLO/migration mechanisms the design
+   can borrow; cost of full checkpoints; dirty-logging coverage; then a rough
+   RAM-only PoC of checkpoint failover between two local QEMUs, and bandwidth
+   per cut policy. Fencing latency on real hardware follows only after this.
 1. **Local capture and restore.** Seal checkpoints repeatedly; restore any
    retained one in a second QEMU; guest counter, checksum, timer continue from the
    same boundary. With stage 2: hold a follower at `C₀`, apply `D₀₂`, compare with

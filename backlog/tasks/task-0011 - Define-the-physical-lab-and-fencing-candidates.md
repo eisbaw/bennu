@@ -4,11 +4,11 @@ title: Define the physical lab and fencing candidates
 status: To Do
 assignee: []
 created_date: '2026-12-12T22:35:29Z'
-updated_date: '2026-12-12T22:42:08Z'
+updated_date: '2026-12-12T23:21:07Z'
 labels:
   - research
   - needs-human
-  - wave-1
+  - deferred
 dependencies: []
 ordinal: 11000
 ---
@@ -25,3 +25,9 @@ Milestone 0b needs hardware that is not yet defined. List what the lab needs (tw
 - [ ] #2 Fencing candidates listed with the mechanism enforcing single authority for traffic and for storage
 - [ ] #3 Owner has confirmed the inventory, or confirmed that no lab is available yet
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Deferred by owner (2026-12-12): lab hardware waits until two local QEMUs fail over correctly on the namespace rig (TASK-0019). PRD Decision 10.
+<!-- SECTION:NOTES:END -->

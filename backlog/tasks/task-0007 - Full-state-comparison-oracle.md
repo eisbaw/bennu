@@ -4,7 +4,7 @@ title: Full-state comparison oracle
 status: To Do
 assignee: []
 created_date: '2026-12-12T22:35:04Z'
-updated_date: '2026-12-12T22:41:49Z'
+updated_date: '2026-12-12T22:54:04Z'
 labels:
   - infra
   - wave-1
@@ -17,7 +17,7 @@ ordinal: 7000
 ## Description
 
 <!-- SECTION:DESCRIPTION:BEGIN -->
-PRD oracle 1 / invariant 5; TESTING.md 'Oracle independence'. Capture RAM through a path independent of QEMU's RAM-save code (host-side read of a file/memfd memory backend, or dump-guest-memory); device state via the migration stream parsed with QEMU's scripts/analyze-migration.py; disk via qemu-img compare. Compare two captures and report every difference with its location. Ignore-list (kvmclock/TSC and similar) lives in acceptance/ with a reason per entry.
+PRD oracle 1 / invariant 5; TESTING.md 'Oracle independence'. PoCs are RAM-only, so the state is RAM + CPU/device state. Capture RAM through a path independent of QEMU's RAM-save code (host-side read of a file/memfd memory backend, or dump-guest-memory); device state via the migration stream parsed with QEMU's scripts/analyze-migration.py. Compare two captures and report every difference with its location. Ignore-list (kvmclock/TSC and similar) lives in acceptance/ with a reason per entry. Disk comparison is out of scope until disks are back in scope.
 <!-- SECTION:DESCRIPTION:END -->
 
 ## Acceptance Criteria

@@ -4,6 +4,7 @@ title: 'Journey: positive control via stock live migration'
 status: To Do
 assignee: []
 created_date: '2026-12-12T22:42:20Z'
+updated_date: '2026-12-12T22:54:05Z'
 labels:
   - journey
   - wave-1
@@ -20,7 +21,7 @@ TESTING.md 'Prove the check bites': the rig must be shown capable of a PASS befo
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 just e2e runs the scenario and asserts verdict PASS on the same connection with all acknowledged IDs present on the standby's disk
+- [ ] #1 just e2e runs the scenario and asserts verdict PASS on the same connection with all acknowledged IDs present in the standby guest (via the ID query)
 - [ ] #2 Switch capture shows replies after migration coming from the standby uplink
 - [ ] #3 Failure to relearn the MAC (announce-self disabled) is shown to produce FAIL, not PASS
 <!-- AC:END -->
