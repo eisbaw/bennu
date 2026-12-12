@@ -1,3 +1,3 @@
-gate: FAST(e2e=lint+test, no rig yet) | 2026-12-12T23:22:48Z | exit=0
-ran: nixfmt deadnix statix shellcheck cargo fmt/clippy/test (0 tests)
-skipped: rig e2e (not built), nix flake check (run by TASK-0001 implementer only)
+gate: implementer-reported (TASK-0001), not re-run by orchestrator on this sha
+reported: nix develop -c just e2e exit=0; nix flake check -L exit=0 (remus-lint, remus-test)
+bite demo reported: planted unit test -> e2e exit 101; planted SC2086 script -> exit 123
