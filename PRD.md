@@ -1,0 +1,240 @@
+# PRD: Remus-style continuous checkpoint failover for QEMU
+
+Status: draft. Open decisions in [Open decisions](#open-decisions) are unresolved.
+Origin: design discussion (ChatGPT share `6b1dba82-ea1c-83ed-b751-3146656ef816`), reviewed 2026-12-12.
+
+## Problem
+
+Remus (Cully et al., NSDI '08) gives transparent high availability by continuously
+checkpointing a running VM to a backup host and holding external output until the
+backup has the state that produced it. It is tied to Xen.
+
+We want the same property on plain QEMU, across several physical hosts, with
+sub-second failover. QEMU can be patched, so CPU state, RAM writes and device I/O
+are all observable from the host. No guest agent.
+
+## Goal and success metric
+
+**Metric:** time from physical failure of the primary host to the next successful
+reply on an *already-open* client connection.
+
+Not a QMP `cont` timestamp: that misses failure detection, fencing, network
+takeover and transport recovery.
+
+**Target:** p99 under one second on a declared workload, with every reply the client
+saw acknowledged still present after failover.
+
+Checkpoint frequency and takeover time are independent targets. Checkpoint
+frequency drives steady-state reply latency; takeover time is dominated by
+detection and fencing.
+
+## Non-goals (v1)
+
+- More than one vCPU.
+- VFIO, vhost, shared writable host directories, externally connected serial
+  devices. Each adds a memory writer or an output path that needs its own
+  checkpoint contract; add them one at a time later.
+- Replay-based standbys or replay-encoded deltas.
+- Content hashing on the guest write path.
+- Pipelining (more than one checkpoint in flight).
+- More than one protected standby. Best-effort archive followers are a later
+  addition.
+- Zero pause. Brief pauses at the cut are accepted and measured.
+
+## Core principle
+
+**The checkpoint is the unit of correctness.** What happens between two checkpoints
+does not need to be preserved, only the state at the cut. The primary can locally
+squash, skip or re-encode anything the standby has not yet acknowledged.
+
+Consequence: *remember what changed, read its value at the cut.* A dirty bitmap
+relative to the standby's last ACK replaces a journal. If the guest writes `P=A`,
+`Q=X`, `P=B`, the primary only remembers `{P, Q}` and copies `P=B, Q=X` at the cut.
+`P=A` never existed as a record, so there is nothing to compact.
+
+## Invariants
+
+Every design choice and test traces back to one of these.
+
+1. **Output commit.** No packet leaves the primary, and no disk write is
+   acknowledged to the guest in a way a client can observe, before a standby has
+   committed a checkpoint covering the state that produced it.
+2. **Consistent cut.** RAM, CPU, device and disk state in a checkpoint come from
+   one boundary.
+3. **Atomic publication.** A standby always holds one complete promotable
+   generation. Incoming data is staged separately and published all-or-nothing.
+   Crash at any point during receive or apply leaves either the old or the new
+   generation, never a mix.
+4. **Single authority.** At most one host can emit guest traffic or write
+   protected storage at any time. Enforced by fencing, not by heartbeat loss alone.
+5. **Squash equivalence.** `apply(C₀, D₀₂) == C₂`, compared over *all* RAM,
+   CPU/device state and logical disk, not only pages the tracker marked dirty
+   (that would hide exactly the missed-write bugs we care about).
+6. **Lineage.** Checkpoints are immutable, have one parent and carry a leadership
+   term. A standby reports its committed checkpoint ID on reconnect. A former
+   primary can never overwrite the promoted lineage; it rejoins from a verified
+   common ancestor or a new seed.
+
+## Design
+
+### Roles
+
+- **Primary**: runs the guest, seals checkpoints, sends them, gates output.
+- **Standby**: same machine and CPU model, instantiated and kept paused. vCPUs
+  stopped, NIC disconnected, timers and I/O callbacks inert. Holds the last
+  committed generation in memory, so promotion needs no boot and no fetch.
+- **Witness / supervisor**: external. Replica selection, promotion decisions,
+  fencing. Capture and device handling stay inside QEMU on the primary.
+
+### Staged implementation
+
+Each stage moves on only when its measurements say so.
+
+| Stage | Capture | Exit criterion to next stage |
+|---|---|---|
+| 1. Full checkpoint | Pause, capture whole machine against a matching private disk generation, resume. No dirty tracking. | End-to-end failover test passes. Bandwidth or pause time too high for target workload. |
+| 2. Cumulative dirty bitmap | Track dirty RAM pages and fixed-size disk blocks since last ACK. At the cut: park vCPUs, drain I/O, copy marked values + CPU/device state into one immutable batch, swap to a clean bitmap, resume. | Pause time per dirty MiB too high for target reply latency. |
+| 3. Concurrent capture | Copy dirty pages while the guest runs (first-write preservation). Only if stage 2 measurements demand it. | — |
+
+### Stage 2 protocol (one protected standby)
+
+| Event | Primary |
+|---|---|
+| Guest runs | Set a bit per modified RAM page or disk block. Repeated writes cost nothing extra. |
+| Sender ready | Park vCPUs, drain device I/O, sync dirty tracking, freeze bitmap. Copy marked values + CPU/device state into batch `E`. Close packet FIFO `E`. Switch to clean bitmap. Resume. |
+| Batch `E` in flight | Send asynchronously. New writes accumulate in the active bitmap. No new cut while the sender is busy. |
+| Standby ACKs `E` | Release packets through `E` in order. Retire the batch. |
+| Transfer interrupted | Keep the batch and retry. On reconnect the standby reports its committed ID. |
+
+Standby: stage batch against its named parent, verify parent/lengths/integrity,
+publish atomically, then ACK.
+
+Promotion: discard incomplete staging, acquire exclusive authority (fence),
+activate the committed disk and devices, connect the NIC, start vCPUs.
+
+Disk: private disk only, fixed-size blocks. A small overwrite may send a whole
+block; accepted for v1 in exchange for no extent-splitting logic.
+
+Network: egress queue in QEMU before TAP, ordered, tagged by epoch, bounded.
+When replication stalls, apply backpressure rather than grow without bound.
+
+### Deferred and rejected alternatives
+
+Kept so they are not re-proposed without new evidence.
+
+| Alternative | Status | Reason |
+|---|---|---|
+| First-write barrier (TCG soft-TLB or userfaultfd write-protect) with per-page ownership handoff between copier, vCPU and DMA | Deferred to stage 3 | Only needed to copy while the guest runs. Brings page races and DMA arbitration. |
+| Restoring in-flight disk reads across a cut (bounce buffers, rr §2.3.1 style) | Deferred to stage 3 | Stage 1–2 drain I/O at the cut instead. If revived, the used-ring update and interrupt must go through the same barrier as the payload. |
+| Replay segments (rr-style event log) as a delta encoding | Deferred; archive followers only | Can be far smaller than state deltas, but the standby must re-execute before takeover. Events can't be squashed by key the way state can. |
+| Per-store journal / git-style commit graph of writes | Rejected | The dirty bitmap gives the squashed result for free. The graph idea survives only as checkpoint lineage (invariant 6). |
+| Content hashing on the write path | Rejected | Use page indices and generations. Hash sealed batches in the sender if integrity or dedup is wanted. |
+| Byte-exact disk extents with zero/discard composition | Rejected for v1 | Fixed blocks are simpler. |
+
+## Test methodology
+
+Tests come before the implementation and are versioned separately from it.
+
+**Rig first.** Two physical data hosts with remote power control, a separate
+witness, an independent client host, and the ability to partition individual
+links (replication only, client only, witness only).
+
+**Reference workload.** Client holds one TCP connection and issues numbered
+transactions; the guest `fsync`s each one before replying. After failover:
+the connection resumes and every acknowledged transaction ID exists in the
+promoted guest's data.
+
+**The rig must catch planted bugs.** Before trusting a green result, show that
+each of these fails a test:
+
+| Planted bug | What must detect it |
+|---|---|
+| Reply released before standby commit | Cut at that point; promoted disk lacks the acknowledged transaction. |
+| DMA write bypasses dirty tracking | Restored RAM differs from a reference checkpoint even though the guest boots. |
+| Promotion on heartbeat loss without fencing | Partition only the replication link, keep both client paths up; test observes two hosts emitting. |
+
+**Oracles.**
+- Full-state comparison: restore any retained checkpoint in a separate QEMU and
+  compare all RAM, CPU/device state and logical disk against an independent
+  capture at the same boundary.
+- QEMU record/replay (TCG): replay from a known start to the same ordered event
+  boundary and compare. Useful for finding missed writes.
+
+**Fault injection points.** Every record boundary in transfer; mid-apply on the
+standby; around write completion, flush, publication, ACK and packet release.
+Partition scenarios: replication only, witness loss, delayed ACKs, old primary
+returning after promotion.
+
+## Metrics (collected from day one)
+
+- Pause duration at the cut, and pause time per dirty MiB.
+- I/O drain time, p99.
+- Packet hold time (steady-state reply latency added).
+- Bytes per committed checkpoint.
+- Failure-to-next-reply, distribution not just mean.
+- Fencing time on the real hardware, measured on its own.
+
+## Pitfalls
+
+- **Device DMA** writes guest RAM without a CPU store; it must be tracked or
+  drained at the cut. Undetected VFIO DMA has corrupted QEMU snapshots before.
+- **In-flight disk reads at the cut**: payload pages, virtqueue used ring and
+  pending interrupt must agree with the captured device state.
+- **Fencing slower than the budget.** If the only reliable fence is a BMC power
+  cycle taking seconds, sub-second failover is impossible regardless of capture
+  speed. Measure this first.
+- **Split-brain on replication-only partition.** A witness vote alone is not
+  enough if an isolated old primary can still send packets.
+- **Unbounded output buffering** under overload. Needs backpressure on the guest.
+- **ACK durability semantics unstated.** Decide whether ACK means "survives
+  primary loss" or "survives simultaneous power loss of both hosts" (standby must
+  persist before ACK).
+- **Standby side effects.** Timers, I/O callbacks or a connected NIC on the paused
+  standby can diverge or clobber state.
+- **TCG throughput.** If TCG is chosen, guest execution is much slower than KVM;
+  measure separately from takeover latency.
+- **Slow sender** raises reply latency, not correctness risk. Squashing helps a
+  lagging archive, not a reply already promised to a client.
+
+## Open decisions
+
+1. **KVM or TCG.** TCG was proposed so every guest store could be intercepted for
+   first-write preservation. The staged design (stages 1–2) only needs dirty
+   tracking + copy at the cut, which KVM dirty logging provides. TCG's remaining
+   advantages are determinism and record/replay as an oracle. Leaning: KVM for the
+   primary, TCG replay only in tests. Unresolved.
+2. **Build on existing QEMU pieces or new code.** Candidates: COLO checkpoint loop
+   and RAM cache (`migration/colo.c`), `filter-buffer` netfilter (output gate),
+   `replication` block driver, block-layer dirty bitmaps, background snapshot
+   (`bg_migration_thread`). Needs a spike: how close does "COLO with the secondary
+   kept paused" get?
+3. **Fencing mechanism** and its measured latency on the intended hardware.
+4. **ACK durability semantics** (see pitfalls).
+5. **Pinned versions**: QEMU revision, guest architecture, machine type, CPU model.
+6. **Cut policy**: fixed interval, or "whenever the sender is free".
+
+## Milestones
+
+1. **Local capture and restore.** Seal checkpoints repeatedly; restore any
+   retained one in a second QEMU; guest counter, checksum, timer continue from the
+   same boundary. With stage 2: hold a follower at `C₀`, apply `D₀₂`, compare with
+   an independent `C₂`.
+2. **Transactional paused receiver.** Full seed then framed incremental batches
+   over TCP. Kill the sender at every record boundary and mid-apply; standby
+   always activates a whole generation.
+3. **Two-host failover demo.** Reference workload; pull primary power; connection
+   resumes; no acknowledged transaction lost.
+4. **Partition-safe promotion.** Witness and enforced fencing; replication-only
+   partition with both hosts client-reachable; at most one host serves.
+5. **Repeatable sub-second failover** at p99 under the declared workload.
+6. **Later:** archive followers with independent cursors and composed deltas,
+   former-primary rejoin, additional devices, stage 3 if measurements demand it.
+
+## References
+
+- Cully et al., *Remus: High Availability via Asynchronous Virtual Machine
+  Replication*, NSDI 2008.
+- O'Callahan et al., *Engineering Record and Replay for Deployability* (rr),
+  arXiv:1705.05937.
+- QEMU: COLO, background snapshot, record/replay, `filter-buffer`, `replication`
+  block driver, KVM dirty logging / dirty ring documentation.
