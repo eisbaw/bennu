@@ -1,6 +1,8 @@
 # PRD: Remus-style continuous checkpoint failover for QEMU
 
 Status: draft. See [Decisions](#decisions) and [Open decisions](#open-decisions).
+Tentative-vs-Committed: **experimental** (backlog is planned one wave at a time).
+Testing and grounding: [TESTING.md](TESTING.md).
 Origin: design discussion (ChatGPT share `6b1dba82-ea1c-83ed-b751-3146656ef816`), reviewed 2026-12-12.
 
 ## Problem
@@ -221,6 +223,17 @@ A failing run saves, in one directory: seed, crash point, QEMU commit, checkpoin
 IDs and terms on each side, the client's acknowledged-transaction log, and a RAM
 / device / disk diff against the oracle. Anyone (human or Ralph loop) must be
 able to reproduce and debug from that directory alone.
+
+### Backlog vs `hyp`
+
+- **Backlog** (`backlog` CLI, `backlog/`) holds *tasks*: work with a clear
+  outcome and acceptance criteria.
+- **`hyp`** holds *tentative* material: hypotheses, unconfirmed observations,
+  suspected bugs and in-progress debugging notes. Spikes write their working
+  notes there.
+- A `hyp` entry becomes a backlog task only once it is confirmed and there is
+  concrete work to do. Don't create backlog tasks for "investigate why X
+  sometimes happens" while it is still a guess.
 
 ### Commit gate
 
