@@ -4,7 +4,7 @@ title: 'Journey: unprotected failover through the full rig'
 status: To Do
 assignee: []
 created_date: '2026-12-12T22:35:04Z'
-updated_date: '2026-12-12T22:41:50Z'
+updated_date: '2026-12-12T23:19:21Z'
 labels:
   - journey
   - wave-1
@@ -28,3 +28,9 @@ Negative control through the whole rig before any checkpoint code exists. Boot t
 - [ ] #3 Replaying from the artifact directory alone reproduces the same verdict and reason
 - [ ] #4 Friction found during the walk is filed (tasks or hyp entries)
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+forward-carried from TASK-0001: e2e currently is 'e2e: lint test' with no body; the rig journey goes in its body. The 10-minute budget comment in the Justfile is not enforced yet.
+<!-- SECTION:NOTES:END -->

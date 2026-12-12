@@ -4,7 +4,7 @@ title: QEMU submodule built by the flake
 status: To Do
 assignee: []
 created_date: '2026-12-12T22:35:03Z'
-updated_date: '2026-12-12T22:41:46Z'
+updated_date: '2026-12-12T23:19:20Z'
 labels:
   - infra
   - wave-1
@@ -27,3 +27,9 @@ PRD Decisions 3 and 5, 'Source layout'. Add QEMU as a git submodule on a project
 - [ ] #4 git -C qemu describe --dirty is exposed for run artifacts
 - [ ] #5 Pinned upstream revision, versioned machine type (pc-q35-X.Y) and named -cpu model recorded in PRD Decision 3
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+forward-carried from TASK-0001: flake pins nixpkgs nixos-26.11, exposes only x86_64-linux, and asserts Nix >= 2.27 (minNix) at eval. checks.lint/test use src = self; give the QEMU derivation its own cleanSource ./qemu as planned so edits elsewhere don't rebuild QEMU. Dev shell is a plain mkShell: add inputsFrom = [ qemu ] there.
+<!-- SECTION:NOTES:END -->
