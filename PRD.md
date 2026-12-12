@@ -211,7 +211,12 @@ returning after promotion.
    acknowledged state, as in Remus. Persisting before ACK is out of scope for v1.
 3. **Guest: x86-64 on `q35`.** QEMU revision and CPU model are pinned when work
    starts.
-4. **Cut policy is a setting.** Both "fixed interval, skip if sender busy" and
+4. **Tooling: Nix flakes and a Justfile.** `flake.nix` / `flake.lock` pin
+   nixpkgs, the patched QEMU build, the guest image and all test tooling, so
+   every host and the test rig run identical bits. Common commands (build,
+   lint, test, e2e, rig setup) are Justfile recipes run inside the flake's dev
+   shell.
+5. **Cut policy is a setting.** Both "fixed interval, skip if sender busy" and
    "cut when the previous batch is ACKed, with a minimum gap" are implemented in
    stage 2. The default is chosen from measured packet hold time and pause
    frequency on the reference workload.
