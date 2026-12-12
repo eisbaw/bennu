@@ -9,8 +9,11 @@ invariants, decisions, and the development and test workflow. Then read
 - **Backlog** (`backlog` CLI only, never edit `backlog/` files by hand; use
   `--plain` for view/list/board) is for *tasks*: concrete work with acceptance
   criteria.
-- **`hyp`** is for *tentative* material: hypotheses, unconfirmed findings,
-  suspected bugs, WIP debugging notes. Spike working notes go there.
+- **[`hyp`](https://github.com/eisbaw/hyp)** (`hyp/`) is for *tentative*
+  material: hypotheses, unconfirmed findings, suspected bugs, WIP debugging.
+  Record the hypothesis and its falsification criterion (`hyp falsify-if`)
+  before acting on it; assess only with linked evidence. Spike questions are
+  hyp hypotheses. Check `hyp status` when starting work.
 - Promote a `hyp` entry to a backlog task only when it is confirmed and
   actionable.
 

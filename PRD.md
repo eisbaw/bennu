@@ -228,9 +228,12 @@ able to reproduce and debug from that directory alone.
 
 - **Backlog** (`backlog` CLI, `backlog/`) holds *tasks*: work with a clear
   outcome and acceptance criteria.
-- **`hyp`** holds *tentative* material: hypotheses, unconfirmed observations,
-  suspected bugs and in-progress debugging notes. Spikes write their working
-  notes there.
+- **[`hyp`](https://github.com/eisbaw/hyp)** (records under `hyp/`) holds
+  *tentative* material: hypotheses, unconfirmed observations, suspected bugs and
+  in-progress debugging. Each hypothesis gets a falsification criterion before
+  work starts; judgments cite evidence. A spike's question is recorded as a
+  hypothesis; the spike's backlog task links to it and closes when the
+  hypothesis is assessed.
 - A `hyp` entry becomes a backlog task only once it is confirmed and there is
   concrete work to do. Don't create backlog tasks for "investigate why X
   sometimes happens" while it is still a guess.
