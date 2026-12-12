@@ -4,6 +4,7 @@ title: QEMU submodule built by the flake
 status: To Do
 assignee: []
 created_date: '2026-12-12T22:35:03Z'
+updated_date: '2026-12-12T22:41:46Z'
 labels:
   - infra
   - wave-1
@@ -15,12 +16,14 @@ ordinal: 3000
 ## Description
 
 <!-- SECTION:DESCRIPTION:BEGIN -->
-PRD Decision 5. Add QEMU as a git submodule on a project branch off a pinned upstream release; the flake builds the x86_64-softmmu QEMU from that exact commit. Where the fork is hosted is not decided: start with upstream as remote and a local branch; publishing a fork needs the owner's approval.
+PRD Decisions 3 and 5, 'Source layout'. Add QEMU as a git submodule on a project branch off a pinned upstream release. Write our own small Nix derivation (meson, ninja, glib, pixman, zlib, slirp; --target-list=x86_64-softmmu; docs/GUI off; features the spikes need: KVM, replication, COLO proxy). Pre-fetch meson subprojects (subprojects/*.wrap) with pinned Nix fetchers. src = lib.cleanSource ./qemu so non-QEMU edits don't rebuild QEMU. Add an incremental dev build (just qemu-build, out-of-tree in build/qemu, same configure flags, dev shell inputsFrom the derivation) and a QEMU_BIN contract all recipes use. Fork hosting is undecided: start from upstream with a local branch; publishing needs the owner's approval; lab gets the built closure via nix copy.
 <!-- SECTION:DESCRIPTION:END -->
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 nix build of QEMU uses the submodule commit; a trivial local QEMU change shows up in the built binary's output (e.g. version string)
-- [ ] #2 Build fails with a clear error if the submodule is missing or uninitialised (flakes-vs-submodules pitfall)
-- [ ] #3 Pinned upstream revision recorded in PRD Decision 3
+- [ ] #1 nix build .#qemu succeeds in the sandbox with no network
+- [ ] #2 A one-line local QEMU change appears in both builds (e.g. version string); the incremental build recompiles only affected files
+- [ ] #3 Uninitialised submodule fails with a clear message (flake eval assert and Justfile git submodule status check); actual Nix behaviour on dirty and untracked submodule files is verified and the PRD pitfall corrected if wrong
+- [ ] #4 git -C qemu describe --dirty is exposed for run artifacts
+- [ ] #5 Pinned upstream revision, versioned machine type (pc-q35-X.Y) and named -cpu model recorded in PRD Decision 3
 <!-- AC:END -->

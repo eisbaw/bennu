@@ -20,7 +20,8 @@ invariants, decisions, and the development and test workflow. Then read
 ## Workflow
 
 - Dev environment: `nix develop` (flake). Run Justfile recipes inside it.
-- `just e2e` must pass before every commit.
-- QEMU is a git submodule; the flake must build from the recorded submodule
-  commit (see PRD pitfalls on flakes and submodules).
-- Acceptance tests change only in their own commits.
+- `just e2e` (which runs lint and test first) must pass before every commit.
+- QEMU is a git submodule (see PRD pitfalls on flakes and submodules). Use
+  `just qemu-build` for incremental development builds.
+- Acceptance tests live in `acceptance/` and change only in their own commits.
+- Rust for all project code outside the QEMU patches.

@@ -4,6 +4,7 @@ title: Full-state comparison oracle
 status: To Do
 assignee: []
 created_date: '2026-12-12T22:35:04Z'
+updated_date: '2026-12-12T22:41:49Z'
 labels:
   - infra
   - wave-1
@@ -16,13 +17,14 @@ ordinal: 7000
 ## Description
 
 <!-- SECTION:DESCRIPTION:BEGIN -->
-PRD oracle 1 / invariant 5. Capture complete machine state from a QEMU (RAM, CPU/device state, logical disk) and compare two captures, reporting the location of every difference. Use existing QEMU mechanisms (migration to file, memory dump) to capture.
+PRD oracle 1 / invariant 5; TESTING.md 'Oracle independence'. Capture RAM through a path independent of QEMU's RAM-save code (host-side read of a file/memfd memory backend, or dump-guest-memory); device state via the migration stream parsed with QEMU's scripts/analyze-migration.py; disk via qemu-img compare. Compare two captures and report every difference with its location. Ignore-list (kvmclock/TSC and similar) lives in acceptance/ with a reason per entry.
 <!-- SECTION:DESCRIPTION:END -->
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
 - [ ] #1 Two captures of the same paused VM compare equal
-- [ ] #2 A single flipped RAM byte is reported with its guest address; a changed device field is reported by name
-- [ ] #3 Planted-difference fixtures run in just test
-- [ ] #4 Known blind spots (state the capture cannot see) listed in task notes
+- [ ] #2 A byte flipped in the live guest (gdbstub or guest helper) is reported with its guest address; a changed device field is reported by name
+- [ ] #3 Round trip: capture A, restore into a second paused QEMU, capture B; A equals B modulo the documented ignore-list
+- [ ] #4 A fixture shows a device-field difference not on the ignore-list still fails
+- [ ] #5 Blind spots (state not visible to any capture path) listed in acceptance/
 <!-- AC:END -->

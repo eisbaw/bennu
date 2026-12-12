@@ -10,64 +10,119 @@ The one end-to-end check that means "it works":
 
 > A client holds one TCP connection to the guest and issues numbered
 > transactions; the guest `fsync`s each before replying. The primary is killed
-> (local rig: `SIGKILL`; lab: power pull) at a seeded point. The **same
-> connection** gets its next successful reply from the promoted standby, and
-> **every transaction ID the client saw acknowledged** is present in the
-> promoted guest's data.
+> (local rig: `SIGKILL` + link-down; lab: power pull) at an event-triggered
+> point. The **same connection** gets its next successful reply from the
+> promoted standby, and **every transaction ID the client saw acknowledged** is
+> present in the **promoted node's** data.
 
-Pass/fail is decided by the client's own log, not by anything QEMU reports.
-Latency (failure → next reply) is recorded on every run; the sub-second target
-is judged only on lab runs.
+Pass/fail is decided by the client's own log plus rig evidence, never by
+anything QEMU reports. Latency (failure → next reply) is recorded on every run;
+the sub-second target is judged only on lab runs.
+
+### Verdicts
+
+The checker returns one of three verdicts:
+
+- **INVALID**: a precondition failed, so the run proves nothing. Preconditions:
+  the kill happened (primary PID gone, links down, per rig log); at least K
+  IDs were acknowledged before the kill; after the kill no packet left the
+  primary's node (switch capture).
+- **FAIL**: preconditions held and the system broke a rule: an acknowledged ID
+  is missing from the promoted node; the connection reset, closed or timed out
+  (the client never reconnects); no node was promoted; or a reply after the
+  kill came from the primary's node.
+- **PASS**: preconditions held, every acknowledged ID is present on the promoted
+  node, and the next reply arrived on the same connection via the standby's
+  uplink.
+
+### Avoiding false passes
+
+- Each run uses a fresh disk image, and transaction IDs carry a per-run nonce, so
+  leftovers from an earlier run cannot satisfy the checker.
+- The checker reads the promoted node's disk by the path in the rig manifest.
+  It never reads a killed primary's disk: after SIGKILL the host page cache
+  keeps writes a real power loss would lose.
+- Only the local rig shares one clock between client and rig log; lab timing
+  needs one capture point or synchronised clocks.
 
 ## Good vs bad, observable
 
 | Good | Bad (a test must fail) |
 |---|---|
-| Every client-acknowledged transaction survives failover. | Any acknowledged ID missing after promotion. |
+| Every client-acknowledged transaction survives failover. | Any acknowledged ID missing on the promoted node. |
 | Restored checkpoint equals an independent capture at the same boundary: all RAM, CPU/device state, logical disk. | Any byte differs, even if the guest boots and serves. |
 | After a crash at any named crash point, the standby activates a whole generation (old or new). | Standby refuses to start, or starts with mixed state. |
-| At most one host emits guest traffic at any time. | Client-side or switch-side capture sees packets from both. |
-| A failing run reproduces from its saved seed. | Same seed, different outcome (flaky test = bug in rig or system). |
+| At most one node emits guest traffic at any time. | Switch capture sees guest packets from both. |
+| A failing run reproduces from its saved artifacts. | Same seed gives a different verdict or failure class. |
 
 ## Negative feedback (gates)
 
 | Gate | Runs | Blocks |
 |---|---|---|
-| `just lint` | every commit | commit |
+| `just lint` (Nix, shell, Rust, QEMU `checkpatch.pl`, acceptance-commit rule) | every commit | commit |
 | `just test` (unit + single-host integration) | every commit | commit |
-| `just e2e` (local namespace rig, simulated failover) | every commit | commit |
+| `just e2e` (depends on lint and test; local namespace rig) | every commit | commit |
+| `nix flake check` (lint + unit only; no KVM in the sandbox) | every commit | commit |
 | Lab runs | nightly / milestone | milestone |
 
-Recipe names become authoritative once the Justfile exists.
+`just e2e` has a time budget, set when the Justfile is written and recorded
+there; exceeding it is a bug to fix, not a reason to drop checks.
+
+A green `just e2e` says nothing about fencing latency, real network takeover or
+real power loss. Only the lab measures those.
 
 ## Prove the check bites
 
-A check that has never failed has not been shown to work. Each oracle or
-gate is introduced together with a deliberately broken input it must reject:
+A check that has never failed has not been shown to work. Each oracle or gate
+comes with a deliberately broken input, and the test asserts the **specific
+reason** it fails (the missing ID, the differing address or field), never just
+a non-zero exit. Otherwise a crashed harness or a rig that never came up would
+"pass" a negative fixture.
 
-- Rig: a "system" that always loses the last acknowledged transaction must
-  fail the acceptance signal.
-- Full-state comparison: a single flipped byte in restored RAM, and a
-  differing device field, must each be reported with location.
-- Split-brain detector: two emitters during a replication-only partition must
-  be flagged.
-- Planted bugs from PRD "Test methodology" (early release, DMA bypass,
+- **Acceptance checker:** a fake that loses the last acknowledged ID gives
+  FAIL naming the ID. A fake that resets the connection gives FAIL naming
+  the reset. A no-op kill gives INVALID, and so does a run with zero acks
+  before the kill.
+- **Full-state oracle:** a byte flipped **in the live guest** is reported with
+  its guest address; a changed device field is reported by name. Capture,
+  restore into a second QEMU, recapture: the two must compare equal. Every
+  entry in the ignore-list (e.g. kvmclock/TSC noise) lives in `acceptance/`
+  with a reason, and a fixture shows that a field not on the list still fails.
+- **Oracle independence:** RAM is captured through a path other than QEMU's
+  RAM-save code (host-side read of a file/memfd memory backend, or
+  `dump-guest-memory`), and disk through `qemu-img compare`, so a bug in the
+  migration path cannot hide itself. Device state only reachable via vmstate
+  is a named blind spot, backed by guest-visible checks (RAM checksum,
+  counters, timer continuity).
+- **Emitter detector:** a planted two-emitter run is flagged by the switch
+  capture.
+- **Guest server:** a reply-before-fsync variant, or a flush error injected
+  with `blkdebug`, must not lead to an acknowledged-but-lost ID being reported
+  as PASS.
+- **Rig:** an unprotected failover (no standby) yields FAIL with reason "no
+  promoted node" after K acks (negative control). A stock QEMU live migration
+  from the primary to the standby namespace during the workload yields
+  PASS (positive control: proves network takeover and the PASS path without
+  any project code).
+- Later planted bugs from PRD "Test methodology" (early release, DMA bypass,
   unfenced promotion) are added as the corresponding code exists.
 
-Planted-bug fixtures are kept in the repo and run with the gate, so a later
+Planted-bug fixtures live in `acceptance/` and run with the gate, so a later
 change that blinds an oracle fails loudly.
+
+## Failure artifacts
+
+Every e2e run writes one directory: seed, schedule, QEMU commit and
+`describe --dirty`, guest image hash, kernel version, rig parameters, client
+log, rig log, switch captures and verdict. A recipe replays a run from that
+directory alone.
 
 ## Wave 1 scope
 
 Wave 1 builds infrastructure and runs spikes; it implements no checkpoint
-protocol. Its grounding is therefore about the rig and oracles themselves:
-
-- The local rig can start isolated nodes, cut each link independently and
-  kill a node, from a seed, reproducibly.
-- The client/acceptance harness detects a lost acknowledged transaction
-  (proven with a fake system that loses one).
-- Spikes end in a written finding with evidence (commands, logs, numbers),
-  not an opinion.
+protocol. Its grounding is about the rig and oracles themselves: the
+negative and positive controls above, and spikes that end in a hyp
+assessment with linked evidence and thresholds recorded before measuring.
 
 ## Lessons by wave
 

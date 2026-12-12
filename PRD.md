@@ -180,19 +180,33 @@ returning after promotion.
   harness, rig scripts, guest image definition.
 - QEMU changes are kept as a clean, rebasable commit series on the fork branch,
   so they can be reviewed and, if ever wanted, sent upstream.
+- Two QEMU builds from the same configure flags: an incremental out-of-tree
+  meson/ninja build for development (`just qemu-build`), and `nix build .#qemu`
+  for parity and lab deployment. Recipes pick the binary via `QEMU_BIN`.
+  QEMU's meson subprojects are not in the git tree and are pre-fetched by Nix
+  so the sandboxed build needs no network.
+- Lab hosts get QEMU as a built Nix closure (`nix copy`), not by cloning the
+  fork.
 
 ### Two rigs
 
-- **Local rig (default, gates commits).** One Linux machine with KVM. Primary,
-  standby, witness and client each run in their own network namespace, joined
-  by veth pairs. Replication, client and witness links are separate so each can
-  be cut on its own; `tc netem` adds delay and loss. "Pull the power" is
-  `SIGKILL` of the primary QEMU and its namespace's links going down. Built
-  entirely from the flake; needs no extra hardware.
+- **Local rig (default, gates commits).** One Linux machine with KVM. The whole
+  rig runs under one unprivileged holder process (`unshare -Urnm`, tmpfs on
+  `/run/netns`), so killing the holder tears everything down and concurrent
+  runs cannot collide. Primary, standby, witness and client have their own
+  network namespaces. Client traffic goes through a **switch namespace** with a
+  bridge, so the guest keeps one IP and MAC whether it runs on the primary or
+  the standby. Each link (replication, witness, primary uplink, standby uplink)
+  can be cut on its own at the switch; `tc netem` (on both veth ends) adds delay
+  and loss. Per-node packet capture on the switch shows which node emitted what.
+  "Pull the power" is `SIGKILL` of the primary QEMU plus an explicit link-down.
+  Built entirely from the flake; needs no extra hardware. Fails loudly if
+  `/dev/kvm` or user namespaces are unavailable; never skips and passes.
 - **Physical lab (milestones, nightly).** Two data hosts with remote power
   control, a witness and a client host. The only place where fencing latency,
   real network takeover and real power loss are measured. The local rig cannot
-  prove the sub-second target; the lab can.
+  prove the sub-second target; the lab can. Lab requirements live here; the
+  concrete inventory (hosts, BMC addresses) lives in `lab/`, not in the PRD.
 
 ### Test layers
 
@@ -214,8 +228,11 @@ Recipe names are indicative; the Justfile is the authority once it exists.
   variable. A test names a crash point and a count, not a timing guess.
 - Network faults come from namespace link control and `tc`, scripted by the
   harness, never by hand.
+- Faults are **event-triggered** (e.g. "kill after the k-th acknowledgement",
+  "cut link after record n"), never placed by wall-clock time.
 - Every run is driven by a **seed** that fixes workload, crash point and link
-  schedule. The same seed must reproduce the same failure on the local rig.
+  schedule. Seed → schedule is a pure, unit-tested function. Reproducible means
+  the same seed gives the same verdict and failure class on the local rig.
 
 ### Failure artifacts
 
@@ -240,10 +257,13 @@ able to reproduce and debug from that directory alone.
 
 ### Commit gate
 
-`just e2e` (unit, integration and simulated failover) must pass before every
-commit. Lab results gate milestones, not commits. Acceptance tests live in a
-separate directory and are changed in their own commits, so a fix cannot quietly
-weaken the test that caught the bug.
+`just e2e` depends on `just lint` and `just test` and adds simulated failover;
+it must pass before every commit, and runs outside the Nix sandbox (it needs
+`/dev/kvm` and namespaces). `nix flake check` covers lint and unit tests only.
+Lab results gate milestones, not commits. Acceptance tests live in
+`acceptance/` and are changed in their own commits, so a fix cannot quietly
+weaken the test that caught the bug; `just lint` rejects a commit that mixes
+`acceptance/` with other paths.
 
 ## Metrics (collected from day one)
 
@@ -275,9 +295,19 @@ weaken the test that caught the bug.
   covered at the cut, or the checkpoint silently loses pages. The full-RAM
   comparison oracle exists to catch this.
 - **Flakes and submodules.** Flakes ignore submodule contents unless told
-  otherwise (`inputs.self.submodules = true` in newer Nix, or `?submodules=1`
-  on the flake ref). Forgetting this builds an empty or stale QEMU tree. The
-  build must fail loudly if the submodule is missing or dirty.
+  otherwise (`inputs.self.submodules = true`, Nix 2.27+). When enabled on a
+  local checkout, Nix copies the submodule's *tracked working-tree files*,
+  dirty edits included, not the recorded commit, and silently drops untracked
+  files. The flake asserts the tree is present; the Justfile checks
+  `git submodule status` (uninitialised fails) and records
+  `git -C qemu describe --dirty` in run artifacts. (Unverified on our Nix
+  version; TASK-0003 confirms.)
+- **QEMU git tree vs tarball.** Meson subprojects (`subprojects/*.wrap`) are
+  fetched at configure time and are absent from a git checkout; the Nix
+  sandbox has no network. They must be pre-fetched.
+- **SIGKILL is not power loss for disk.** After a QEMU SIGKILL, writes in the
+  host page cache survive. The local rig never judges survival by reading a
+  killed primary's disk; only the promoted node's disk counts.
 - **Local rig is not the lab.** Namespaces on one kernel share a clock and never
   lose power for real; passing `just e2e` says nothing about fencing latency or
   real takeover time.
@@ -294,8 +324,12 @@ weaken the test that caught the bug.
 2. **ACK means "survives primary loss".** The standby ACKs once the checkpoint is
    published in its memory. Simultaneous power loss of both hosts can lose
    acknowledged state, as in Remus. Persisting before ACK is out of scope for v1.
-3. **Guest: x86-64 on `q35`.** QEMU revision and CPU model are pinned when work
-   starts.
+3. **Guest: x86-64 on `q35`.** A versioned machine type (`pc-q35-X.Y`, not the
+   `q35` alias), a named `-cpu` model (not `host`), `-nodefaults` with an
+   explicit device list, and a fixed virtio-blk cache mode; all pinned in
+   TASK-0003/0004. Guest is a small kernel + static init, RAM kept small
+   (128–256 MiB) since checkpoint cost scales with it. The workload writes an
+   append-only raw record log (no filesystem) with `O_DIRECT` + `fsync`.
 4. **Tooling: Nix flakes and a Justfile.** `flake.nix` / `flake.lock` pin
    nixpkgs, the patched QEMU build, the guest image and all test tooling, so
    every host and the test rig run identical bits. Common commands (build,
@@ -305,7 +339,11 @@ weaken the test that caught the bug.
    [Development and test workflow](#development-and-test-workflow).
 6. **Commits are gated by the single-host namespace rig** (`just e2e`); the
    physical lab gates milestones and runs nightly.
-7. **Cut policy is a setting.** Both "fixed interval, skip if sender busy" and
+7. **Rust for everything outside the QEMU patches**: guest transaction server,
+   client, acceptance checker, rig driver and oracle tooling. Exception: QEMU's
+   own `scripts/analyze-migration.py` is reused for parsing the migration
+   stream rather than rewritten.
+8. **Cut policy is a setting.** Both "fixed interval, skip if sender busy" and
    "cut when the previous batch is ACKed, with a minimum gap" are implemented in
    stage 2. The default is chosen from measured packet hold time and pause
    frequency on the reference workload.

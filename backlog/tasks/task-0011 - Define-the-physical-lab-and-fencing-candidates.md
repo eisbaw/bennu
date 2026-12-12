@@ -4,6 +4,7 @@ title: Define the physical lab and fencing candidates
 status: To Do
 assignee: []
 created_date: '2026-12-12T22:35:29Z'
+updated_date: '2026-12-12T22:42:08Z'
 labels:
   - research
   - needs-human
@@ -15,12 +16,12 @@ ordinal: 11000
 ## Description
 
 <!-- SECTION:DESCRIPTION:BEGIN -->
-Milestone 0b depends on hardware that is not yet defined. List what the lab needs (two data hosts with remote power control, witness, client host, controllable switch), what exists today, and the fencing options each allows (switch-port/SDN cut, BMC power-off, lease self-fencing). Needs the owner's input on available hardware.
+Milestone 0b needs hardware that is not yet defined. List what the lab needs (two data hosts with remote power control, witness, client host, controllable switch, support for the pinned -cpu model), what exists today, and the fencing options each allows (switch-port/SDN cut, BMC power-off, lease self-fencing). Needs the owner's input. 'No lab available' is a valid outcome.
 <!-- SECTION:DESCRIPTION:END -->
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 Lab inventory and gaps written in the PRD 'Two rigs' section
-- [ ] #2 Fencing candidates listed with the mechanism that enforces single authority for each
-- [ ] #3 Owner has confirmed the inventory
+- [ ] #1 Lab requirements in PRD 'Two rigs'; concrete inventory in lab/ (not the PRD)
+- [ ] #2 Fencing candidates listed with the mechanism enforcing single authority for traffic and for storage
+- [ ] #3 Owner has confirmed the inventory, or confirmed that no lab is available yet
 <!-- AC:END -->

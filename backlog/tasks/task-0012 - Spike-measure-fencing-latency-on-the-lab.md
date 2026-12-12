@@ -4,10 +4,13 @@ title: 'Spike: measure fencing latency on the lab'
 status: To Do
 assignee: []
 created_date: '2026-12-12T22:35:29Z'
+updated_date: '2026-12-12T22:42:09Z'
 labels:
   - spike
   - wave-1
+  - needs-human
 dependencies:
+  - TASK-0002
   - TASK-0011
 ordinal: 12000
 ---
@@ -15,12 +18,12 @@ ordinal: 12000
 ## Description
 
 <!-- SECTION:DESCRIPTION:BEGIN -->
-Milestone 0b, closes PRD open decision 2. Hypothesis: at least one fencing candidate enforces single authority in well under the one-second budget. Measure from 'decide to fence' to 'old primary can no longer emit' as observed by an independent capture, not by the fencing tool's own report.
+Milestone 0b, closes PRD open decision 2. Hypothesis: at least one fencing candidate stops the old primary from emitting traffic and writing protected storage well within the one-second budget. A continuous emitter runs on the old primary; latency is measured from 'decide to fence' to the last emitted packet seen by an independent capture on the same clock. Owner sign-off required before power-cycling real machines. Timebox: 3 days once hardware is available.
 <!-- SECTION:DESCRIPTION:END -->
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 Falsification criterion and budget recorded in hyp first
-- [ ] #2 Latency distribution per candidate measured on real hardware; raw data committed
-- [ ] #3 PRD open decision 2 updated with the chosen mechanism or with why the target is unreachable
+- [ ] #1 Falsification criterion, budget and number of trials committed in hyp before measuring
+- [ ] #2 Latency distribution per candidate over the stated number of trials; raw data committed
+- [ ] #3 PRD open decision 2 updated with the chosen mechanism, or with why the target is unreachable, or marked deferred because no lab exists
 <!-- AC:END -->
