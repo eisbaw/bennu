@@ -4,7 +4,7 @@ title: 'PoC-A: full-checkpoint failover with stock QEMU (stage 1)'
 status: To Do
 assignee: []
 created_date: '2026-12-12T22:53:16Z'
-updated_date: '2026-12-13T04:01:14Z'
+updated_date: '2026-12-13T04:50:50Z'
 labels:
   - poc
   - wave-1
@@ -33,4 +33,6 @@ Smallest end-to-end failover: PRD stage 1 with no QEMU patches, to prove gate + 
 
 <!-- SECTION:NOTES:BEGIN -->
 forward-carried from TASK-0006 (formats v2): rig.log v2 and query v2 (acceptance/FORMATS.md). The checker now needs: 'kill <primary> after-ack <seq>' with that ack in the client log at or before the kill; 'dead <primary>'; links cut before the kill; the query run after the client's end (its start stamp must be later than the end and the kill); 'emitted-after-kill' for EVERY manifest node, written after the query's done; a non-promoted standby emitting is FAIL unpromoted-node-emitted. Rig log lines are stamped when written; a captured frame's time goes in the first-reply-after-kill field. An ack at exactly the kill instant counts as before the kill.
+
+forward-carried from TASK-0004: the guest is RAM only, 128 MiB (qemu::RAM_MIB), kernel 6.18 tinyconfig with CONFIG_KVM_GUEST (kvmclock), so guest-side time hides pauses; time pauses from the host. Boot to listening takes about 0.3-0.5 s here, so 'start a fresh standby' is cheap compared with a migration. The planted-bug knob remus_forget_seq is a boot parameter: it cannot be planted on a migration target. Use the TESTING 'reply before ACK' planted bug in the supervisor, not the guest. The serial console goes to a file: an output path outside the gate, harmless only because the checker never reads it.
 <!-- SECTION:NOTES:END -->

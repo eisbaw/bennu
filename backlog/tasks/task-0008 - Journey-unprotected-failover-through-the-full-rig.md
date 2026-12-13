@@ -4,7 +4,7 @@ title: 'Journey: unprotected failover through the full rig'
 status: To Do
 assignee: []
 created_date: '2026-12-12T22:35:04Z'
-updated_date: '2026-12-13T04:01:13Z'
+updated_date: '2026-12-13T04:50:50Z'
 labels:
   - journey
   - wave-1
@@ -39,4 +39,6 @@ forward-carried from TASK-0006: unprotected run gives FAIL with reasons 'reply-t
 forward-carried from TASK-0005: the 'rehearsal' scenario in crates/remus-rig/src/scenarios.rs is this journey with a plain endpoint instead of QEMU (schedule, manifest, client, ack-triggered faults and kill, captures, Rig::log_capture_evidence, remus-harness check -> FAIL reply-timeout + no-promoted-node); swap Rig::place_guest's veth+serve for QEMU's tap and reuse the rest. With real QEMU remove the detach_guest call in Rig::kill_node (it exists only because the stand-in's kernel TCP stack outlives its process). Artifacts already land in one --out dir (commands.log, capture/*.pcap, capture/summary, schedule, manifest, rig.log, client.log, verdict); QEMU identity, guest image hash and kernel version are still missing. Rig::append refuses decreasing stamps, so first-reply-after-kill (frame time) can abort a run: TASK-0028.
 
 forward-carried from TASK-0006 (formats v2): rig.log v2 and query v2 (acceptance/FORMATS.md). The checker now needs: 'kill <primary> after-ack <seq>' with that ack in the client log at or before the kill; 'dead <primary>'; links cut before the kill; the query run after the client's end (its start stamp must be later than the end and the kill); 'emitted-after-kill' for EVERY manifest node, written after the query's done; a non-promoted standby emitting is FAIL unpromoted-node-emitted. Rig log lines are stamped when written; a captured frame's time goes in the first-reply-after-kill field. An ack at exactly the kill instant counts as before the kill.
+
+forward-carried from TASK-0004: boot the guest with Rig::boot_vm(node, ip, mac, None) (QEMU_BIN and REMUS_GUEST come from the Justfile; e2e accepts only the defaults). Rig::kill_node works for VMs: it cuts the links, skips the stand-in detach (the persistent tap stays, so anything QEMU sent before dying still counts in emitted-after-kill), then SIGKILLs and reaps QEMU. Rig::announce refuses VMs (QEMU announce-self needs QMP, not wired yet). A node cannot boot a second VM yet: vm-<node>/ and the persistent tap 'guest' already exist (see TASK-0018 note). The run dir already holds the failure-artifact pieces: vm-<node>/qemu.cmdline (replayable, resolved binary), console.log, qemu.stderr, and the qemu and guest identity files (hashes checked against the booted files). The guest scenario's transactions() is the client + query + ids pattern to reuse.
 <!-- SECTION:NOTES:END -->

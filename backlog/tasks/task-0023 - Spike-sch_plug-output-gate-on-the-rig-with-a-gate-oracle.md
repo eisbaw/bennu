@@ -4,7 +4,7 @@ title: 'Spike: sch_plug output gate on the rig, with a gate oracle'
 status: To Do
 assignee: []
 created_date: '2026-12-12T23:42:00Z'
-updated_date: '2026-12-13T01:52:41Z'
+updated_date: '2026-12-13T04:50:50Z'
 labels:
   - spike
   - wave-1
@@ -31,4 +31,6 @@ Smallest test of PRD invariant 1's mechanism, before any checkpoint code. Needs 
 
 <!-- SECTION:NOTES:BEGIN -->
 forward-carried from TASK-0005: Rig (crates/remus-rig/src/rig.rs) gives per-link switch captures (capture/<link>.pcap, -Q in, ns stamps, --immediate-mode) parsed by remus_rig::pcap; the rig's own cuts use clsact on the switch-side port, so put the plug qdisc on the node-side uplink (in the node ns, 'up' is a br0 port there) or as root on the switch side, not clsact. Run 'tc' via Rig::run(ns, argv); every command lands in commands.log.
+
+forward-carried from TASK-0004: a real guest VM is now available as the emitter behind the primary's bridge: Rig::boot_vm(PRIMARY, ...) puts QEMU on a persistent tap named 'guest' in br0. The guest is IPv4 only (no IPv6 RS/DAD/MLD), so after boot it is silent unless spoken to: drive traffic with remus-harness client. A stand-in namespace is still cheaper if the spike needs no guest semantics.
 <!-- SECTION:NOTES:END -->
