@@ -5,7 +5,7 @@ status: Done
 assignee:
   - '@claude'
 created_date: '2026-12-13T22:05:03Z'
-updated_date: '2026-12-13T23:10:56Z'
+updated_date: '2026-12-13T23:11:43Z'
 labels:
   - infra
   - wave-4
@@ -29,6 +29,12 @@ Owner: no harness overengineering. Keep it minimal: reuse the existing measureme
 
 <!-- SECTION:NOTES:BEGIN -->
 Landed: eval-<fused|unfused|periodic>-<txn|writer|kv> (production path without the plant, detector promotion, judged as poc-c-production, kill on ack 150, writes measure+candidate), bennu-rig eval-report (markdown table, ranges over runs), just eval-table N (heads the table with commit, qemu commit, loadavg before/after, CPUs). Table committed as eval/comparison.md (c1106a2): commit fe3f8db, load 5.3 -> 8.5 of 48 CPUs, 27 runs, 0 failed. Reading: fused vs unfused differ by ~0.6-1 ms pause p50 (4.2-4.7 vs 5.0-5.7 txn; 7.7 vs 8.3 writer) and nothing visible in hold, MB/s, txn/s or guest work; periodic halves txn/s (hold 39 ms vs 9-11) and ships less under txn/kv; kill -> next reply 219-248 ms everywhere, dominated by TCP RTO (periodic slightly later). Guest work rate: kv 1560-1645 puts/s of 2000 offered, writer ~81-82k of ~102k page writes/s, little difference between candidates at this scale. Periodic was trivially available (--policy periodic). Gate on merge ba8e9a0: e2e exit 0, 49 checks.
+
+Orchestrator pruning (2026-12-14), read from eval/comparison.md:
+(1) Unfused cut: dominated by fused (pause 0.6-1 ms worse, the same elsewhere). Dropped as a candidate; kept only as the cross-check/debug path.
+(2) Periodic policy: holds replies ~39 ms against ~10 ms and halves txn/s. It uses less bandwidth only because it serves fewer transactions. Dominated for the goals; dropped (already superseded by output-bg in decision 8).
+(3) Failover is ~220 ms for every candidate (the client's RTO floor). Only PoC-J (TASK-0081, after the fence TASK-0066) can move it.
+(4) The realistic kv writer changes ~136 B per dirty page (p50 57, p90 233) out of 4096, so a sub-page delta could cut kv bandwidth by roughly 10-30x (estimate). PoC-H is promising for the one cost nothing else reduces, the busy guest's hot set. Pulled back from wave 5 to wave 4.
 <!-- SECTION:NOTES:END -->
 
 ## Final Summary
