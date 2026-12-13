@@ -12,3 +12,10 @@
 # epoch leaving before the ack.
 gate PASS
 gate-early-release FAIL release-before-ack early-frame
+#
+# poc: the PoC-A supervisor drives the same gate, with a real checkpoint
+# stored by the standby as the ack; the run ends with the primary killed
+# (its last epoch held, never released). poc-early-release: planted,
+# epochs released before (without) their ack.
+poc PASS
+poc-early-release FAIL release-before-ack early-frame
