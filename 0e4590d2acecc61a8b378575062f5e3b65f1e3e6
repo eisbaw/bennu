@@ -1,0 +1,1 @@
+gate: FAST | 2026-12-13 | exit=0 (implementer-reported) e2e on merge: selftest 46 checks, 222 tests; NOTE: gates ran on dirty trees; nix develop on a CLEAN checkout fails to fetch qemu submodule (./qemu resolves against new GitLab origin)
