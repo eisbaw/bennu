@@ -1,1 +1,6 @@
 gate: LIGHT (implementer-reported) TASK-0018 | e2e exit=0 2m35s, 15 selftest checks; migration PASS 21/21, planted no-announce FAIL 18/18. QA+MPED review pending (client TCP_QUICKACK change).
+
+gate: DEEP review TASK-0018 | 2026-12-13 | QA re-ran at a877db6: e2e exit=0 4m19s, 126 tests, 15 checks
+QA soak: migration 24/24 PASS; migration-no-announce 179/200 expected (10 PASS + 11 AC2 aborts) => gate flake ~5-10%; under load migration 7/10 (2 client-idle-after-kill, 1 ack-before-reply-frame)
+mped-architect: GO with must-fix (forward-note correction done 31b3ec7; soak)
+outcome: NO-GO (flaky gate step); fix queued after TASK-0023
