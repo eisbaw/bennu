@@ -10,6 +10,7 @@ use std::time::Duration;
 use remus_harness::check::{Evidence, check};
 use remus_harness::client::{self, ClientConfig};
 use remus_harness::client_log::{ClientLog, EndReason};
+use remus_harness::ids;
 use remus_harness::manifest::Manifest;
 use remus_harness::query::{self, QueryOutcome, QueryResult};
 use remus_harness::rig_log::RigLog;
@@ -24,6 +25,12 @@ usage:
       exit 0 if every transaction was acknowledged, 1 otherwise
   remus-harness query --server ADDR --node NAME --out PATH [--timeout-ms 5000]
       exit 0 if the node answered, 1 otherwise (PATH is written either way)
+  remus-harness ids --client-log PATH --query PATH
+      exact comparison for a run without faults: the query lists exactly the
+      client-acknowledged IDs of the run's nonce; exit 0 equal, 1 differs
+      (one line per difference) or the query failed, 2 the evidence proves
+      nothing (unreadable, inconsistent client log, client not ended done,
+      no acks)
   remus-harness check --client-log PATH --manifest PATH --rig-log PATH [--query PATH]
       prints the verdict; exit 0 PASS, 1 FAIL, 2 INVALID
   remus-harness nonce
@@ -43,6 +50,7 @@ fn main() -> ExitCode {
         "client" => cmd_client(rest),
         "query" => cmd_query(rest),
         "check" => cmd_check(rest),
+        "ids" => cmd_ids(rest),
         "nonce" if rest.is_empty() => cmd_nonce(),
         "-h" | "--help" | "help" => {
             println!("{USAGE}");
@@ -228,4 +236,65 @@ fn cmd_nonce() -> Result<u8, CliError> {
     writeln!(out, "{}", text::fmt_nonce(u64::from_be_bytes(b)))
         .map_err(|e| CliError::Harness(e.to_string()))?;
     Ok(0)
+}
+
+fn cmd_ids(args: &[String]) -> Result<u8, CliError> {
+    const INVALID: u8 = 2;
+    let o = options(args, &["client-log", "query"])?;
+    let (cp, qp) = (required(&o, "client-log")?, required(&o, "query")?);
+    let parsed = (|| -> Result<(ClientLog, QueryResult), String> {
+        let read = |p: &str| fs::read_to_string(p).map_err(|e| format!("{p}: {e}"));
+        let client = ClientLog::parse(&read(cp)?, cp).map_err(|e| e.to_string())?;
+        let query = QueryResult::parse(&read(qp)?, qp).map_err(|e| e.to_string())?;
+        Ok((client, query))
+    })();
+    let (client, query) = match parsed {
+        Ok(p) => p,
+        Err(e) => {
+            println!("bad-evidence {e}");
+            return Ok(INVALID);
+        }
+    };
+    if let Some(v) = client.first_violation() {
+        println!("client-log-inconsistent {v}");
+        return Ok(INVALID);
+    }
+    // A run that did not end `done` had a fault; this check is for runs
+    // without one, so it proves nothing there.
+    match client.end() {
+        Some((_, EndReason::Done, _)) => {}
+        other => {
+            let how = other.map_or("no end line".to_string(), |e| {
+                format!("end {}", e.1.as_str())
+            });
+            println!("client-not-done the client log has {how}");
+            return Ok(INVALID);
+        }
+    }
+    // Zero acks would match an empty store: equal, and proves nothing.
+    if client.acks().next().is_none() {
+        println!("no-acks the client log acknowledges nothing");
+        return Ok(INVALID);
+    }
+    let records = match &query.outcome {
+        QueryOutcome::Records(rs) => rs,
+        QueryOutcome::Error(e) => {
+            println!("query-failed {e}");
+            return Ok(1);
+        }
+    };
+    let diffs = ids::compare(&client, records);
+    for d in &diffs {
+        println!("{}", d.line());
+    }
+    if diffs.is_empty() {
+        println!(
+            "ids-match {} {}",
+            text::fmt_nonce(client.header.nonce),
+            client.acks().count()
+        );
+        Ok(0)
+    } else {
+        Ok(1)
+    }
 }

@@ -8,6 +8,7 @@
 pub mod check;
 pub mod client;
 pub mod client_log;
+pub mod ids;
 pub mod manifest;
 pub mod query;
 pub mod rig_log;

@@ -22,7 +22,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 5] = ["links", "move", "capture", "rehearsal", "hold"];
+pub const NAMES: [&str; 6] = ["links", "move", "capture", "rehearsal", "hold", "guest"];
 
 pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
     match name {
@@ -31,6 +31,7 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
         "capture" => capture_attribution(out),
         "rehearsal" => rehearsal(out, seed),
         "hold" => hold(out),
+        "guest" => guest(out),
         _ => Err(format!(
             "unknown scenario '{name}' (known: {})",
             NAMES.join(", ")
@@ -585,4 +586,228 @@ fn cut_blocks_both_directions(seen: &[Seen], cut_t: u64, restore_t: u64) -> Resu
     })?;
     say("capture: the cut blocked both directions (no client ICMP, no guest TCP while cut)");
     Ok(())
+}
+
+/// Transactions per guest run: enough to show the path, cheap enough for
+/// the gate.
+const GUEST_TXNS: u64 = 50;
+
+/// One client run against the guest at `ip`, then its ID query and the
+/// exact comparison, all written to `dir`. Returns the nonce, the `ids`
+/// output and its exit code.
+fn transactions(
+    rig: &mut Rig,
+    harness: &Path,
+    dir: &Path,
+    ip: Ipv4Addr,
+    node: &str,
+) -> Result<(String, String, Option<i32>)> {
+    fs::create_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let p = |f: &str| dir.join(f).to_string_lossy().into_owned();
+    let exe = harness.to_string_lossy().into_owned();
+    let server = format!("{ip}:{}", topo::GUEST_PORT_TCP);
+    let nonce = text::fmt_nonce(fresh_nonce(harness)?);
+    let count = GUEST_TXNS.to_string();
+    let client = rig.spawn_logged(
+        CLIENT,
+        &[
+            &exe,
+            "client",
+            "--server",
+            &server,
+            "--nonce",
+            &nonce,
+            "--count",
+            &count,
+            "--log",
+            &p("client.log"),
+            "--interval-ms",
+            "0",
+        ],
+        &dir.join("client.stderr"),
+    )?;
+    let st = client
+        .wait_with_output()
+        .map_err(|e| format!("client wait: {e}"))?
+        .status;
+    ensure(st.success(), || {
+        format!(
+            "client against {node} ({server}) {st}: {}",
+            fs::read_to_string(dir.join("client.stderr")).unwrap_or_default()
+        )
+    })?;
+    rig.run(
+        CLIENT,
+        &[
+            &exe,
+            "query",
+            "--server",
+            &server,
+            "--node",
+            node,
+            "--out",
+            &p("query"),
+        ],
+    )?;
+    // A freshly booted guest holds only this run's records; `ids` ignores
+    // other nonces, so check that here.
+    let q = fs::read_to_string(dir.join("query")).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let foreign: Vec<&str> = q
+        .lines()
+        .filter(|l| l.starts_with("record ") && !l.starts_with(&format!("record {nonce} ")))
+        .collect();
+    ensure(foreign.is_empty(), || {
+        format!("fresh guest on {node} holds records of other runs: {foreign:?}")
+    })?;
+    let ids = Command::new(harness)
+        .args([
+            "ids",
+            "--client-log",
+            &p("client.log"),
+            "--query",
+            &p("query"),
+        ])
+        .output()
+        .map_err(|e| format!("remus-harness ids: {e}"))?;
+    let text = String::from_utf8_lossy(&ids.stdout).into_owned();
+    write_new(&dir.join("ids"), &text)?;
+    Ok((nonce, text, ids.status.code()))
+}
+
+/// What each guest run must give: `acceptance/guest.expected`, compiled
+/// in so the rig cannot run against a different expectation.
+const GUEST_EXPECTED: &str = include_str!("../../../acceptance/guest.expected");
+
+/// One line of `acceptance/guest.expected`.
+#[derive(Debug, PartialEq, Eq)]
+struct GuestCase {
+    run: String,
+    forget_seq: Option<u64>,
+    exit: i32,
+    /// With `<nonce>` and `<count>` still in it.
+    stdout: String,
+}
+
+fn guest_cases(text: &str) -> Result<Vec<GuestCase>> {
+    let mut cases = Vec::new();
+    for l in text
+        .lines()
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+    {
+        let bad = || format!("acceptance/guest.expected: bad line '{l}'");
+        let mut w = l.splitn(4, ' ');
+        let (run, forget, exit, stdout) = (w.next(), w.next(), w.next(), w.next());
+        let (Some(run), Some(forget), Some(exit), Some(stdout)) = (run, forget, exit, stdout)
+        else {
+            return Err(bad());
+        };
+        cases.push(GuestCase {
+            run: run.to_string(),
+            forget_seq: match forget {
+                "-" => None,
+                s => Some(s.parse().map_err(|_| bad())?),
+            },
+            exit: exit.parse().map_err(|_| bad())?,
+            stdout: stdout.to_string(),
+        });
+    }
+    // The rig runs one guest per node: an honest one, then a planted one.
+    match cases.as_slice() {
+        [h, p] if h.forget_seq.is_none() && p.forget_seq.is_some() => Ok(cases),
+        _ => Err(format!(
+            "acceptance/guest.expected: want an honest run, then a planted one; got {cases:?}"
+        )),
+    }
+}
+
+/// AC: the reference guest boots under KVM, serves transactions over
+/// virtio-net, and its ID query lists exactly the IDs acknowledged in the
+/// run. Biting: a guest planted to forget an acknowledged ID is caught,
+/// naming that ID. Expected results: `acceptance/guest.expected`.
+fn guest(out: &Path) -> Result<()> {
+    let cases = guest_cases(GUEST_EXPECTED)?;
+    let mut rig = Rig::build(out)?;
+    let harness = harness(&rig)?;
+    let placed = [
+        (PRIMARY, GUEST_IP, GUEST_MAC),
+        (STANDBY, OTHER_GUEST_IP, OTHER_GUEST_MAC),
+    ];
+    let mut boots = Vec::new();
+    for (c, (node, ip, mac)) in cases.iter().zip(placed) {
+        let d = rig.boot_vm(node, ip, mac, c.forget_seq)?;
+        boots.push(format!("{node} ({}) {} ms", c.run, d.as_millis()));
+    }
+    let boots = format!(
+        "boot to listening: {} ({} MiB RAM)",
+        boots.join(", "),
+        crate::qemu::RAM_MIB
+    );
+    rig.event(|t| RigEvent::Note {
+        t,
+        text: boots.clone(),
+    })?;
+    say(&format!("guest: {boots}"));
+
+    // The honest run must not carry the planted bug in any form.
+    let honest_vm = out.join(format!("vm-{PRIMARY}"));
+    let cmdline = fs::read_to_string(honest_vm.join("qemu.cmdline"))
+        .map_err(|e| format!("{}: {e}", honest_vm.display()))?;
+    let console = fs::read_to_string(honest_vm.join("console.log"))
+        .map_err(|e| format!("{}: {e}", honest_vm.display()))?;
+    ensure(
+        !cmdline.contains("remus_forget_seq") && !console.contains("PLANTED"),
+        || format!("honest guest on {PRIMARY} carries the planted bug:\n{cmdline}{console}"),
+    )?;
+
+    for (c, (node, ip, _)) in cases.iter().zip(placed) {
+        let (nonce, ids, code) = transactions(&mut rig, &harness, &out.join(&c.run), ip, node)?;
+        let want = c
+            .stdout
+            .replace("<nonce>", &nonce)
+            .replace("<count>", &GUEST_TXNS.to_string())
+            + "\n";
+        ensure(code == Some(c.exit) && ids == want, || {
+            format!(
+                "{} guest on {node}: want exit {} and '{want}', got {code:?}: {ids}",
+                c.run, c.exit
+            )
+        })?;
+        say(&format!("guest: {} run on {node}: {}", c.run, ids.trim()));
+    }
+
+    // The replies crossed each node's uplink from the VM's MAC: the
+    // traffic went through virtio-net and the tap, not around them.
+    let seen = rig.stop_captures()?;
+    for (node, _, mac) in placed {
+        let n = seen
+            .iter()
+            .filter(|s| s.node == node && s.headers.src_mac == mac)
+            .count();
+        ensure(n > 0, || {
+            format!("no frames from {} captured on {node}", topo::fmt_mac(mac))
+        })?;
+    }
+    say("guest: captures show both VMs' frames on their own node's uplink");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guest_expectations_parse() {
+        let cases = guest_cases(GUEST_EXPECTED).unwrap();
+        assert_eq!(cases[0].run, "honest");
+        assert_eq!(cases[1].forget_seq, Some(17));
+        assert!(cases[1].stdout.contains("<nonce>:17"));
+    }
+
+    #[test]
+    fn guest_expectations_must_be_honest_then_planted() {
+        assert!(guest_cases("planted 3 1 x\nhonest - 0 y\n").is_err());
+        assert!(guest_cases("honest - 0 y\n").is_err());
+        assert!(guest_cases("honest - 0\nplanted 3 1 x\n").is_err());
+        assert!(guest_cases("honest - zero y\nplanted 3 1 x\n").is_err());
+    }
 }

@@ -19,8 +19,17 @@ use std::process::Command;
 use crate::rig::Result;
 
 /// Tools the rig runs; all come from the flake's dev shell.
-pub const TOOLS: [&str; 9] = [
-    "unshare", "nsenter", "ip", "tc", "tcpdump", "sysctl", "ping", "arping", "kill",
+pub const TOOLS: [&str; 10] = [
+    "unshare",
+    "nsenter",
+    "ip",
+    "tc",
+    "tcpdump",
+    "sysctl",
+    "ping",
+    "arping",
+    "kill",
+    "sha256sum",
 ];
 
 const KVM_MAJOR: u64 = 10;

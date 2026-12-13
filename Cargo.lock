@@ -7,6 +7,13 @@ name = "acceptance-commit-rule"
 version = "0.1.0"
 
 [[package]]
+name = "remus-guest"
+version = "0.1.0"
+dependencies = [
+ "remus-wire",
+]
+
+[[package]]
 name = "remus-harness"
 version = "0.1.0"
 dependencies = [

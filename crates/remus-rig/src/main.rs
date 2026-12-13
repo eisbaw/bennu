@@ -17,7 +17,11 @@ usage:
   remus-rig selftest --out DIR [--seed N]
       every rig check (needs /dev/kvm and user namespaces); exit 0 if all pass
   remus-rig scenario NAME --out DIR [--seed N]
-      one scenario in its own holder; NAME: links, move, capture, rehearsal, hold
+      one scenario in its own holder; NAME: links, move, capture, rehearsal, hold,
+      guest (boots $REMUS_GUEST with $QEMU_BIN)
+  remus-rig qemu-smoke
+      start the pinned machine under KVM with $QEMU_BIN, check KVM is on and
+      there are no block devices, quit; exit 1 naming what failed
   remus-rig preflight
       check /dev/kvm, user namespaces and tools; exit 1 naming what is missing
   remus-rig schedule --seed N
@@ -36,6 +40,7 @@ fn main() -> ExitCode {
         "selftest" => cmd_selftest(rest),
         "scenario" => cmd_scenario(rest),
         "preflight" if rest.is_empty() => holder::preflight(),
+        "qemu-smoke" if rest.is_empty() => cmd_qemu_smoke(),
         "schedule" => cmd_schedule(rest),
         "serve" => cmd_serve(rest),
         "probe" => cmd_probe(rest),
@@ -196,4 +201,12 @@ fn cmd_probe(args: &[String]) -> Result<(), String> {
         }
         other => Err(format!("{server}: expected RECORDS, got {other:?}")),
     }
+}
+
+fn cmd_qemu_smoke() -> Result<(), String> {
+    let bin = remus_rig::vm::qemu_bin()?;
+    print!("{}", remus_rig::vm::qemu_identity(&bin)?);
+    let cmdline = remus_rig::vm::smoke(&bin)?;
+    print!("ok: KVM enabled, no block devices: {cmdline}");
+    Ok(())
 }

@@ -31,7 +31,9 @@ use remus_harness::text::now_ns;
 
 use crate::capture::{self, Seen};
 use crate::pcap;
+use crate::qemu;
 use crate::topology::{self as topo, GUEST_IF, GUEST_PORT, NODE_BRIDGE, PREFIX_LEN, Segment};
+use crate::vm;
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -40,10 +42,19 @@ const SETTLE: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(5);
 /// Pause before stopping the captures (see `stop_captures`).
 const CAPTURE_SETTLE: Duration = Duration::from_millis(100);
+/// From QEMU start to the guest server listening. A boot takes about a
+/// second; this only bounds a hung one.
+const BOOT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Console line prefix the guest prints once it listens (crates/remus-guest
+/// `READY`), followed by its address.
+const GUEST_READY: &str = "remus-guest: listening";
 
-struct Guest {
-    holder: String,
-    server: Child,
+/// What runs the guest on a node.
+enum Guest {
+    /// A network namespace running `remus-rig serve`, standing in for a VM.
+    StandIn { holder: String, server: Child },
+    /// QEMU running the reference guest on a tap in the node bridge.
+    Vm { qemu: Child },
 }
 
 struct Capture {
@@ -490,18 +501,22 @@ impl Rig {
             return Err(format!("guest on {node} did not start: {first}{err}"));
         }
         self.guests
-            .insert(node.to_string(), Guest { holder, server });
+            .insert(node.to_string(), Guest::StandIn { holder, server });
         Ok(())
     }
 
     /// Gratuitous ARP from the guest on `node`, so the switch relearns which
     /// port the guest's MAC is behind (QEMU's announce-self, later).
     pub fn announce(&mut self, node: &str) -> Result<()> {
-        let g = self
-            .guests
-            .get(node)
-            .ok_or_else(|| format!("announce: no guest on {node}"))?;
-        let holder = g.holder.clone();
+        let holder = match self.guests.get(node) {
+            Some(Guest::StandIn { holder, .. }) => holder.clone(),
+            Some(Guest::Vm { .. }) => {
+                return Err(format!(
+                    "announce: {node} runs a VM; its announce is QEMU's announce-self, not wired up yet"
+                ));
+            }
+            None => return Err(format!("announce: no guest on {node}")),
+        };
         let ip = guest_ip(&self.run(
             &holder,
             &["ip", "-o", "-4", "addr", "show", "dev", GUEST_IF],
@@ -519,8 +534,12 @@ impl Rig {
     /// namespace's kernel, which outlives the process and would keep
     /// sending FINs and retransmits that a killed QEMU never sends.
     fn detach_guest(&mut self, node: &str) -> Result<()> {
-        if !self.guests.contains_key(node) {
-            return Err(format!("no guest on {node}"));
+        match self.guests.get(node) {
+            None => return Err(format!("no guest on {node}")),
+            // A killed QEMU sends nothing more by itself; its tap stays, so
+            // anything it did send still counts in emitted-after-kill.
+            Some(Guest::Vm { .. }) => return Ok(()),
+            Some(Guest::StandIn { .. }) => {}
         }
         self.run(node, &["ip", "link", "del", "dev", GUEST_PORT])?;
         Ok(())
@@ -529,14 +548,21 @@ impl Rig {
     /// SIGKILL the detached guest's process, reap it, drop its namespace.
     /// Returns when the process was reaped.
     fn reap_guest(&mut self, node: &str) -> Result<u64> {
-        let mut g = self
-            .guests
-            .remove(node)
-            .ok_or_else(|| format!("no guest on {node}"))?;
-        kill_and_reap(&mut g.server, &format!("guest server on {node}"))?;
-        let dead_t = now_ns();
-        self.remove_namespace(&g.holder)?;
-        Ok(dead_t)
+        match self.guests.remove(node) {
+            None => Err(format!("no guest on {node}")),
+            Some(Guest::StandIn {
+                holder, mut server, ..
+            }) => {
+                kill_and_reap(&mut server, &format!("guest server on {node}"))?;
+                let dead_t = now_ns();
+                self.remove_namespace(&holder)?;
+                Ok(dead_t)
+            }
+            Some(Guest::Vm { mut qemu }) => {
+                kill_and_reap(&mut qemu, &format!("QEMU on {node}"))?;
+                Ok(now_ns())
+            }
+        }
     }
 
     /// Stop the guest on `node` (detach, SIGKILL). Returns when its process
@@ -544,6 +570,103 @@ impl Rig {
     pub fn remove_guest(&mut self, node: &str) -> Result<u64> {
         self.detach_guest(node)?;
         self.reap_guest(node)
+    }
+
+    /// Boot the reference guest under KVM on `node`: a tap in the node
+    /// bridge, then `$QEMU_BIN` with the command line from `qemu.rs`.
+    /// Writes `vm-<node>/` (qemu.cmdline, console.log, qemu.stderr) and,
+    /// once per run, the `qemu` and `guest` identity files. Returns when
+    /// the guest's server listens, with the time that took.
+    pub fn boot_vm(
+        &mut self,
+        node: &str,
+        ip: Ipv4Addr,
+        mac: [u8; 6],
+        forget_seq: Option<u64>,
+    ) -> Result<Duration> {
+        if self.guests.contains_key(node) {
+            return Err(format!("{node} already runs a guest"));
+        }
+        let bin = vm::qemu_bin()?;
+        let guest = vm::guest()?;
+        for (name, text) in [
+            ("qemu", vm::qemu_identity(&bin)?),
+            ("guest", guest.identity()?),
+        ] {
+            let p = self.out.join(name);
+            if !p.exists() {
+                write_new(&p, &text)?;
+            }
+        }
+        let dir = self.out.join(format!("vm-{node}"));
+        fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let console = dir.join("console.log");
+        let spec = qemu::Vm {
+            ip,
+            prefix: PREFIX_LEN,
+            port: topo::GUEST_PORT_TCP,
+            mac,
+            console: &console,
+            forget_seq,
+        };
+        // Resolved, so qemu.cmdline replays from any directory.
+        let bin = fs::canonicalize(&bin).map_err(|e| format!("{}: {e}", bin.display()))?;
+        let mut argv = vec![bin.to_string_lossy().into_owned()];
+        argv.extend(qemu::guest_args(&guest.image(), &spec)?);
+        write_new(&dir.join("qemu.cmdline"), &qemu::render(&argv))?;
+
+        // Persistent tap, so it exists (and sits in the bridge) before QEMU
+        // attaches to it; QEMU's death leaves it without carrier.
+        self.run(
+            node,
+            &["ip", "tuntap", "add", "dev", qemu::TAP, "mode", "tap"],
+        )?;
+        self.run(
+            node,
+            &["ip", "link", "set", "dev", qemu::TAP, "master", NODE_BRIDGE],
+        )?;
+        self.run(node, &["ip", "link", "set", "dev", qemu::TAP, "up"])?;
+
+        let log = dir.join("qemu.stderr");
+        let f = File::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
+        let f2 = f
+            .try_clone()
+            .map_err(|e| format!("{}: {e}", log.display()))?;
+        let args: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let t0 = Instant::now();
+        let qemu_child = self
+            .command(node, &args)?
+            .stdin(Stdio::null())
+            .stdout(f)
+            .stderr(f2)
+            .spawn()
+            .map_err(|e| format!("{node}: {}: {e}", argv[0]))?;
+        self.guests
+            .insert(node.to_string(), Guest::Vm { qemu: qemu_child });
+        let ready = format!("{GUEST_READY} {ip}:{}", topo::GUEST_PORT_TCP);
+        let deadline = t0 + BOOT_TIMEOUT;
+        loop {
+            let text = fs::read_to_string(&console).unwrap_or_default();
+            if text.lines().any(|l| l.trim_end() == ready) {
+                break;
+            }
+            let exited = match self.guests.get_mut(node) {
+                Some(Guest::Vm { qemu }) => qemu.try_wait().map_err(|e| e.to_string())?,
+                _ => unreachable!("inserted above"),
+            };
+            if exited.is_some() || Instant::now() > deadline {
+                let why = match exited {
+                    Some(st) => format!("QEMU exited {st}"),
+                    None => format!("no '{ready}' within {BOOT_TIMEOUT:?}"),
+                };
+                let err = fs::read_to_string(&log).unwrap_or_default();
+                return Err(format!(
+                    "VM on {node}: {why}\nqemu.stderr:\n{err}console.log:\n{text}"
+                ));
+            }
+            thread::sleep(POLL);
+        }
+        Ok(t0.elapsed())
     }
 
     /// "Pull the power": cut every link of `node`, detach its guest's NIC,
@@ -555,8 +678,7 @@ impl Rig {
         for l in topo::links_of(node) {
             self.cut(&l)?;
         }
-        // When the guest is real QEMU, drop this detach: the tap dies with
-        // QEMU, and emitted-after-kill must stay able to fire.
+        // A no-op for a VM (see detach_guest).
         self.detach_guest(node)?;
         let kill_t = self.event(|t| RigEvent::Kill {
             t,

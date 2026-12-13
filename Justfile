@@ -37,15 +37,63 @@ test:
     cargo test --workspace --locked
 
 # Time budget: 10 minutes. Exceeding it is a bug, not a reason to drop checks.
+# Rebuilds of the guest kernel (after a nix/guest/kernel.config change) and
+# of QEMU are outside the budget.
 # Needs /dev/kvm and user namespaces; fails (never skips) without them.
-# Commit gate: lint and test, then the local namespace rig
-e2e: lint test
+# Commit gate: lint and test, the QEMU being committed and the guest, then the rig
+e2e: lint test qemu-gitlink-check qemu-bin guest
+    @# The gate tests what is being committed: the dev build of qemu/ and .#guest.
+    @if [ "$QEMU_BIN" != "{{ default_qemu_bin }}" ] || [ "$REMUS_GUEST" != "{{ default_guest }}" ]; then \
+        echo "error: just e2e runs the default QEMU_BIN and REMUS_GUEST only (got '$QEMU_BIN', '$REMUS_GUEST'); use just guest-run for other builds" >&2; \
+        exit 1; \
+    fi
     cargo build --workspace --locked
     cargo run -q --locked -p remus-rig -- selftest --out "target/e2e/$(date +%Y%m%dT%H%M%S)-$$"
 
 # QEMU binary every recipe runs; defaults to the incremental dev build.
 # For parity runs: `just qemu-nix` and QEMU_BIN=result-qemu/bin/qemu-system-x86_64.
-export QEMU_BIN := env("QEMU_BIN", justfile_directory() / "build/qemu/qemu-system-x86_64")
+export QEMU_BIN := env("QEMU_BIN", default_qemu_bin)
+default_qemu_bin := justfile_directory() / "build/qemu/qemu-system-x86_64"
+
+# Guest image every VM boots; `just guest` builds it.
+export REMUS_GUEST := env("REMUS_GUEST", default_guest)
+default_guest := justfile_directory() / "result-guest"
+
+# Build QEMU_BIN if it is the default dev build (remus-rig validates whatever it is)
+qemu-bin:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ "$QEMU_BIN" = "{{ default_qemu_bin }}" ]; then just qemu-build; fi
+
+# Start the pinned machine under KVM with QEMU_BIN, check KVM and no block devices
+qemu-smoke: qemu-bin
+    cargo run -q --locked -p remus-rig -- qemu-smoke
+
+# Fail unless qemu/ is at the gitlink being committed and has no tracked edits
+qemu-gitlink-check: qemu-check
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # The index, not HEAD: the gate tests the QEMU this commit records.
+    staged=$(git rev-parse :qemu)
+    checked_out=$(git -C qemu rev-parse HEAD)
+    if [ "$checked_out" != "$staged" ]; then
+        echo "error: qemu/ is at $checked_out, the staged gitlink records $staged." >&2
+        echo "Stage the qemu/ commit (git add qemu) or check out the recorded one." >&2
+        exit 1
+    fi
+    if [ -n "$(git -C qemu status --porcelain --untracked-files=no)" ]; then
+        echo "error: qemu/ has uncommitted tracked changes; commit them in qemu/ first." >&2
+        exit 1
+    fi
+
+# Nix build of the RAM-only reference guest (kernel + initramfs), linked at result-guest
+guest:
+    nix build .#guest -o result-guest
+
+# Boot the reference guest under KVM in the rig, run transactions and the exact ID check
+guest-run: qemu-smoke guest
+    cargo build --workspace --locked
+    cargo run -q --locked -p remus-rig -- scenario guest --out "target/guest/$(date +%Y%m%dT%H%M%S)-$$"
 
 # Fail unless the qemu submodule is checked out
 qemu-check:
@@ -57,7 +105,7 @@ qemu-check:
         U*) echo "error: qemu/ submodule has merge conflicts: $status" >&2; exit 1 ;;
     esac
 
-# QEMU revision for run artifacts (untracked files are not reported)
+# Describe the qemu/ source tree, not the binary in use (run artifacts record that)
 qemu-describe: qemu-check
     @git -C qemu describe --dirty --always --abbrev=12
 

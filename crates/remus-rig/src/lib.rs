@@ -2,16 +2,19 @@
 //! client namespaces joined through a switch namespace, link cuts at the
 //! switch, per-link captures, kill, and seed -> schedule.
 //!
-//! Pure core: [`schedule`], [`topology`], [`pcap`], [`capture`],
-//! [`trigger`]. IO shell: [`holder`] (outside), [`rig`] and [`scenarios`]
+//! Pure core: [`schedule`], [`topology`], [`pcap`], [`capture`], [`qemu`],
+//! [`trigger`]. IO shell: [`holder`] (outside), [`vm`] (QEMU binary, guest
+//! image, KVM smoke), [`rig`] and [`scenarios`]
 //! (inside the holder), [`selftest`] (outside, drives the rest).
 
 pub mod capture;
 pub mod holder;
 pub mod pcap;
+pub mod qemu;
 pub mod rig;
 pub mod scenarios;
 pub mod schedule;
 pub mod selftest;
 pub mod topology;
 pub mod trigger;
+pub mod vm;

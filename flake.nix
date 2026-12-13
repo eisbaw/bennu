@@ -58,6 +58,19 @@
           "qemu/ submodule is not initialised: run `git -c protocol.file.allow=always submodule update --init qemu`";
         pkgs.callPackage ./nix/qemu.nix { qemuDir = ./qemu; };
 
+      # The RAM-only reference guest: kernel + initramfs with the static
+      # transaction server as init. Only the Rust workspace is its source.
+      guest = pkgs.callPackage ./nix/guest.nix {
+        workspaceSrc = lib.fileset.toSource {
+          root = ./.;
+          fileset = lib.fileset.unions [
+            ./Cargo.toml
+            ./Cargo.lock
+            ./crates
+          ];
+        };
+      };
+
       # Runs a Justfile recipe on the tracked sources inside the sandbox, so
       # `nix flake check` and the dev shell share one definition of each gate.
       justCheck =
@@ -96,7 +109,7 @@
       "remus needs Nix >= ${minNix}, found ${builtins.nixVersion}";
     {
       packages.${system} = {
-        inherit qemu;
+        inherit qemu guest;
       };
 
       devShells.${system}.default = pkgs.mkShell {

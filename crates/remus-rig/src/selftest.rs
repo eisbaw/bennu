@@ -97,6 +97,12 @@ fn expect_refusal(out: &std::process::Output, want: &str) -> Result<()> {
     Ok(())
 }
 
+/// The pinned machine starts under KVM with $QEMU_BIN, before any VM run.
+fn kvm_smoke() -> Result<()> {
+    let bin = crate::vm::qemu_bin()?;
+    crate::vm::smoke(&bin).map(drop)
+}
+
 /// One process as /proc shows it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Proc {
@@ -288,6 +294,7 @@ pub fn selftest(out: &Path, seed: u64) -> Result<()> {
     crate::rig::create_out_dir(out)?;
     let steps: Vec<Step> = vec![
         ("preflight", Box::new(crate::holder::preflight)),
+        ("KVM smoke", Box::new(kvm_smoke)),
         ("fails loudly without KVM", Box::new(no_kvm)),
         ("fails loudly without user namespaces", Box::new(no_userns)),
         ("two concurrent runs", Box::new(|| concurrent(out))),
@@ -296,6 +303,7 @@ pub fn selftest(out: &Path, seed: u64) -> Result<()> {
             "capture attribution",
             Box::new(|| scenario(out, "capture", seed)),
         ),
+        ("guest VM", Box::new(|| scenario(out, "guest", seed))),
         (
             "unprotected rehearsal",
             Box::new(|| scenario(out, "rehearsal", seed)),
