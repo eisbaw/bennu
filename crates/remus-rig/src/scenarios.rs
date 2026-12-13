@@ -457,7 +457,10 @@ fn capture_attribution(out: &Path) -> Result<()> {
     thread::sleep(CUT_GRACE);
     let through = probe_once(&mut rig, CHATTER_RUN.as_millis() as u64)?;
     ensure(!through, || "guest answered through a cut uplink".into())?;
-    let restore_t = rig.restore("primary-up")?;
+    // The cut window ends when the restore starts: `rig.restore` stamps
+    // link-up once tc returned, and the link carries traffic before that.
+    let restore_t = now_ns();
+    rig.restore("primary-up")?;
     let kill_t = rig.kill_node(PRIMARY, None)?;
     rig.place_guest(STANDBY, GUEST_IP, GUEST_MAC, true)?;
     rig.announce(STANDBY)?;
