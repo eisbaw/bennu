@@ -1,0 +1,4 @@
+gate: FAST | 2026-12-13 | exit=0 (implementer-reported, not re-run by orchestrator)
+ran: nix develop -c just e2e on branch tip (tree == merge 429ace5): selftest 21/21 incl poc + poc-early-release journeys; just lint exit 0 per branch commit + merge
+skipped: BROAD (none defined); no independent QA re-run (LIGHT tier)
+measured: poc 30/30 PASS, poc-early-release 10/10 FAIL missing-id (implementer)
