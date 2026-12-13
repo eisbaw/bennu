@@ -572,11 +572,9 @@ impl Rig {
         self.reap_guest(node)
     }
 
-    /// Boot the reference guest under KVM on `node`: a tap in the node
-    /// bridge, then `$QEMU_BIN` with the command line from `qemu.rs`.
-    /// Writes `vm-<node>/` (qemu.cmdline, console.log, qemu.stderr) and,
-    /// once per run, the `qemu` and `guest` identity files. Returns when
-    /// the guest's server listens, with the time that took.
+    /// Boot the reference guest under KVM on `node` ([`Rig::start_vm`]) and
+    /// return once its server listens ([`Rig::wait_listening`]), with the
+    /// time from QEMU's start that took.
     pub fn boot_vm(
         &mut self,
         node: &str,
@@ -584,6 +582,29 @@ impl Rig {
         mac: [u8; 6],
         forget_seq: Option<u64>,
     ) -> Result<Duration> {
+        let t0 = self.start_vm(node, ip, mac, forget_seq)?;
+        self.wait_listening(node, ip, t0)
+    }
+
+    fn vm_dir(&self, node: &str) -> PathBuf {
+        self.out.join(format!("vm-{node}"))
+    }
+
+    /// Start `$QEMU_BIN` with the command line from `qemu.rs` on a tap in
+    /// `node`'s bridge, without waiting for the guest. Writes `vm-<node>/`
+    /// (qemu.cmdline, console.log, qemu.stderr) and, once per run, the
+    /// `qemu` and `guest` identity files. Returns when QEMU was started.
+    ///
+    /// One VM per node, fresh boot only: a migration target (`-incoming`,
+    /// with QMP) would be a second start mode here, and a second VM on a
+    /// node needs its own vm dir and the tap reused.
+    fn start_vm(
+        &mut self,
+        node: &str,
+        ip: Ipv4Addr,
+        mac: [u8; 6],
+        forget_seq: Option<u64>,
+    ) -> Result<Instant> {
         if self.guests.contains_key(node) {
             return Err(format!("{node} already runs a guest"));
         }
@@ -598,7 +619,7 @@ impl Rig {
                 write_new(&p, &text)?;
             }
         }
-        let dir = self.out.join(format!("vm-{node}"));
+        let dir = self.vm_dir(node);
         fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let console = dir.join("console.log");
         let spec = qemu::Vm {
@@ -614,18 +635,7 @@ impl Rig {
         let mut argv = vec![bin.to_string_lossy().into_owned()];
         argv.extend(qemu::guest_args(&guest.image(), &spec)?);
         write_new(&dir.join("qemu.cmdline"), &qemu::render(&argv))?;
-
-        // Persistent tap, so it exists (and sits in the bridge) before QEMU
-        // attaches to it; QEMU's death leaves it without carrier.
-        self.run(
-            node,
-            &["ip", "tuntap", "add", "dev", qemu::TAP, "mode", "tap"],
-        )?;
-        self.run(
-            node,
-            &["ip", "link", "set", "dev", qemu::TAP, "master", NODE_BRIDGE],
-        )?;
-        self.run(node, &["ip", "link", "set", "dev", qemu::TAP, "up"])?;
+        self.add_tap(node)?;
 
         let log = dir.join("qemu.stderr");
         let f = File::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
@@ -643,16 +653,41 @@ impl Rig {
             .map_err(|e| format!("{node}: {}: {e}", argv[0]))?;
         self.guests
             .insert(node.to_string(), Guest::Vm { qemu: qemu_child });
+        Ok(t0)
+    }
+
+    /// Persistent tap in `node`'s bridge, so it exists (and sits in the
+    /// bridge) before QEMU attaches to it; QEMU's death leaves it without
+    /// carrier, and it stays.
+    fn add_tap(&mut self, node: &str) -> Result<()> {
+        self.run(
+            node,
+            &["ip", "tuntap", "add", "dev", qemu::TAP, "mode", "tap"],
+        )?;
+        self.run(
+            node,
+            &["ip", "link", "set", "dev", qemu::TAP, "master", NODE_BRIDGE],
+        )?;
+        self.run(node, &["ip", "link", "set", "dev", qemu::TAP, "up"])?;
+        Ok(())
+    }
+
+    /// Wait until the guest on `node` prints that its server listens on
+    /// `ip`; fail at once if QEMU exits, or after [`BOOT_TIMEOUT`] from
+    /// `t0`. Returns the time since `t0`.
+    fn wait_listening(&mut self, node: &str, ip: Ipv4Addr, t0: Instant) -> Result<Duration> {
+        let dir = self.vm_dir(node);
+        let (console, log) = (dir.join("console.log"), dir.join("qemu.stderr"));
         let ready = format!("{GUEST_READY} {ip}:{}", topo::GUEST_PORT_TCP);
         let deadline = t0 + BOOT_TIMEOUT;
         loop {
             let text = fs::read_to_string(&console).unwrap_or_default();
             if text.lines().any(|l| l.trim_end() == ready) {
-                break;
+                return Ok(t0.elapsed());
             }
             let exited = match self.guests.get_mut(node) {
                 Some(Guest::Vm { qemu }) => qemu.try_wait().map_err(|e| e.to_string())?,
-                _ => unreachable!("inserted above"),
+                _ => return Err(format!("wait_listening: no VM on {node}")),
             };
             if exited.is_some() || Instant::now() > deadline {
                 let why = match exited {
@@ -666,13 +701,13 @@ impl Rig {
             }
             thread::sleep(POLL);
         }
-        Ok(t0.elapsed())
     }
 
-    /// "Pull the power": cut every link of `node`, detach its guest's NIC,
-    /// then SIGKILL the guest (the stand-in for its QEMU) and wait until it
-    /// is gone. Cuts and detach come first so nothing the guest queued
-    /// reaches the switch after the kill. `after_ack` is the client ack that
+    /// "Pull the power": cut every link of `node`, detach a stand-in
+    /// guest's NIC (see `detach_guest`; a VM keeps its tap), then SIGKILL
+    /// the guest's process (QEMU or the stand-in's server) and wait until
+    /// it is reaped. Cuts come first so nothing the guest queued reaches
+    /// the switch after the kill. `after_ack` is the client ack that
     /// triggered the kill, if one did. Returns the kill's stamp.
     pub fn kill_node(&mut self, node: &str, after_ack: Option<u64>) -> Result<u64> {
         for l in topo::links_of(node) {

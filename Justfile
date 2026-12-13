@@ -38,7 +38,8 @@ test:
 
 # Time budget: 10 minutes. Exceeding it is a bug, not a reason to drop checks.
 # Rebuilds of the guest kernel (after a nix/guest/kernel.config change) and
-# of QEMU are outside the budget.
+# of QEMU are outside the budget. `timeout` enforces it on the rig run only
+# (its process group: the holders' --kill-child then ends every rig process).
 # Needs /dev/kvm and user namespaces; fails (never skips) without them.
 # Commit gate: lint and test, the QEMU being committed and the guest, then the rig
 e2e: lint test qemu-gitlink-check qemu-bin guest
@@ -48,7 +49,12 @@ e2e: lint test qemu-gitlink-check qemu-bin guest
         exit 1; \
     fi
     cargo build --workspace --locked
-    cargo run -q --locked -p remus-rig -- selftest --out "target/e2e/$(date +%Y%m%dT%H%M%S)-$$"
+    timeout --kill-after=10s 10m cargo run -q --locked -p remus-rig -- selftest --out "target/e2e/$(date +%Y%m%dT%H%M%S)-$$"
+
+# Re-judge a run from its artifact directory alone (e.g. target/e2e/<run>/unprotected);
+# exit 0 if the recorded verdict is reproduced byte for byte
+replay dir:
+    cargo run -q --locked -p remus-harness -- replay --run "{{ dir }}"
 
 # QEMU binary every recipe runs; defaults to the incremental dev build.
 # For parity runs: `just qemu-nix` and QEMU_BIN=result-qemu/bin/qemu-system-x86_64.

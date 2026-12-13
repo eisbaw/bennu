@@ -17,8 +17,9 @@ usage:
   remus-rig selftest --out DIR [--seed N]
       every rig check (needs /dev/kvm and user namespaces); exit 0 if all pass
   remus-rig scenario NAME --out DIR [--seed N]
-      one scenario in its own holder; NAME: links, move, capture, rehearsal, hold,
-      guest (boots $REMUS_GUEST with $QEMU_BIN)
+      one scenario in its own holder; NAME: links, move, capture, hold, and
+      with a VM ($REMUS_GUEST under $QEMU_BIN): guest, unprotected,
+      unprotected-noop-kill
   remus-rig qemu-smoke
       start the pinned machine under KVM with $QEMU_BIN, check KVM is on and
       there are no block devices, quit; exit 1 naming what failed

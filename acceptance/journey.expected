@@ -1,0 +1,15 @@
+# Expected verdict of each run of the unprotected journey: the negative
+# control of TESTING.md "Prove the check bites" (Rig), through the whole
+# rig with the real guest under KVM and no standby
+# (crates/remus-rig/src/scenarios.rs, in `just e2e`).
+# Format: <scenario> <verdict> <reason code>...
+# The reason codes are the verdict's reasons in order, without details.
+#
+# unprotected: the primary is killed on the K-th ack (links cut, then
+# SIGKILL). Nothing takes over, so the client times out and no node is
+# promoted.
+# unprotected-noop-kill: planted rig bug, the kill is logged but not done.
+# The primary keeps serving and the capture sees it: the run proves
+# nothing, so INVALID, never FAIL or PASS.
+unprotected FAIL reply-timeout no-promoted-node
+unprotected-noop-kill INVALID primary-emitted-after-kill
