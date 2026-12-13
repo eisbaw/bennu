@@ -406,9 +406,382 @@ pub fn policy_report(dirs: &[&Path]) -> Result<String> {
     Ok(format!("{lines}\n{}", policy_table(&runs)))
 }
 
+/// One silence run (`poc::silence`) reduced: what was cut
+/// while the guest was silent, and what the first reply after it paid.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SilenceRun {
+    pub policy: String,
+    pub writer: String,
+    /// Configured silence.
+    pub silence_ms: u64,
+    /// Measured: the client's ack before the silence to its release.
+    pub silent_s: f64,
+    /// Cuts that started inside the silence, per trigger word.
+    pub silent_cuts: Vec<(String, u64)>,
+    pub silent_bytes: u64,
+    /// Pages QEMU reported dirty per background batch in the silence, p50.
+    pub bg_pages_p50: Option<f64>,
+    /// The first cut after the silence (the reply's): its trigger, the
+    /// pages QEMU reported dirty, bytes, pause, cut to release, and the
+    /// time since the cut before it.
+    pub reply_trigger: String,
+    pub reply_pages: u64,
+    pub reply_bytes: u64,
+    pub reply_pause_ms: f64,
+    pub reply_cut_to_release_ms: f64,
+    pub reply_gap_ms: f64,
+    /// Tap to switch of the first guest frame emitted after the silence.
+    pub first_hold_ms: Option<f64>,
+    /// The client's send to ack of the first transaction after it.
+    pub first_rtt_ms: f64,
+    /// Before the silence: hold p50 of the frames, RTT p50 (first
+    /// transaction left out: it carries the connection's start).
+    pub steady_hold_p50_ms: Option<f64>,
+    pub steady_rtt_p50_ms: Option<f64>,
+}
+
+impl SilenceRun {
+    pub fn silent_mb_per_s(&self) -> f64 {
+        self.silent_bytes as f64 / 1e6 / self.silent_s
+    }
+    /// The reply batch's dirty pages over the time since the cut before
+    /// it: the dirty rate the guest actually had, in pages/s.
+    pub fn measured_rate(&self) -> f64 {
+        self.reply_pages as f64 / (self.reply_gap_ms / 1e3)
+    }
+}
+
+/// `send` and `ack` stamps per sequence number of a client log.
+fn client_rtts(client_log: &str) -> Vec<(u64, f64)> {
+    let mut sends: Vec<(u64, u64)> = Vec::new();
+    let mut out = Vec::new();
+    for l in client_log.lines() {
+        let mut f = l.split(' ');
+        let (Some(t), Some(kind), Some(seq)) = (f.next(), f.next(), f.next()) else {
+            continue;
+        };
+        let (Ok(t), Ok(seq)) = (t.parse::<u64>(), seq.parse::<u64>()) else {
+            continue;
+        };
+        match kind {
+            "send" => sends.push((seq, t)),
+            "ack" => {
+                if let Some(&(_, s)) = sends.iter().find(|(q, _)| *q == seq) {
+                    out.push((seq, ms(s, t)));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Reduce one silence run. Pure.
+pub fn silence_run(
+    measure: &str,
+    sup_log: &str,
+    gate_log: &str,
+    frames: &str,
+    client_log: &str,
+) -> Result<SilenceRun> {
+    let get = |k: &str| {
+        measure
+            .lines()
+            .find_map(|l| l.strip_prefix(k)?.strip_prefix(' '))
+            .ok_or_else(|| format!("measure: no '{k}' (not a silence run?)"))
+    };
+    let num =
+        |k: &str| -> Result<u64> { get(k)?.parse().map_err(|e| format!("measure: {k}: {e}")) };
+    let (w_start, q_start, q_end) = (
+        num("window-start-t")?,
+        num("silence-start-t")?,
+        num("silence-end-t")?,
+    );
+    let after = num("silence-after-ack")?;
+    if q_end <= q_start {
+        return Err(format!("measure: empty silence {q_start}..{q_end}"));
+    }
+    let records: Vec<EpochRecord> = sup_log
+        .lines()
+        .filter(|l| l.starts_with("epoch "))
+        .map(EpochRecord::parse)
+        .collect::<Result<_>>()?;
+    let silent: Vec<&EpochRecord> = records
+        .iter()
+        .filter(|r| r.stop_t > q_start && r.stop_t < q_end)
+        .collect();
+    let mut silent_cuts: Vec<(String, u64)> = Vec::new();
+    for r in &silent {
+        let w = r.trigger.clone().unwrap_or_else(|| "none".into());
+        match silent_cuts.iter_mut().find(|(t, _)| *t == w) {
+            Some((_, n)) => *n += 1,
+            None => silent_cuts.push((w, 1)),
+        }
+    }
+    let i = records
+        .iter()
+        .position(|r| r.stop_t >= q_end)
+        .ok_or("supervisor.log: no cut after the silence")?;
+    let (reply, prev) = (
+        &records[i],
+        i.checked_sub(1)
+            .map(|j| &records[j])
+            .ok_or("supervisor.log: no cut before the reply's")?,
+    );
+    let log = GateLog::parse(gate_log, "gate.log").map_err(|e| e.to_string())?;
+    let frames = Frames::parse(frames, "frames").map_err(|e| e.to_string())?;
+    let (paired, _) = oracle::pair(&oracle::timeline(&log)?, &frames)?;
+    let first_hold_ms = paired
+        .iter()
+        .filter(|p| p.emit.t >= q_end)
+        .min_by_key(|p| p.emit.t)
+        .and_then(|p| p.switch_t.map(|s| ms(p.emit.t, s)));
+    let steady_holds: Vec<f64> = paired
+        .iter()
+        .filter(|p| p.emit.t >= w_start && p.emit.t < q_start)
+        .filter_map(|p| p.switch_t.map(|s| ms(p.emit.t, s)))
+        .collect();
+    let rtts = client_rtts(client_log);
+    let first_rtt_ms = rtts
+        .iter()
+        .find(|(q, _)| *q == after + 1)
+        .map(|(_, v)| *v)
+        .ok_or_else(|| format!("client.log: no send and ack of {}", after + 1))?;
+    Ok(SilenceRun {
+        policy: get("policy")?.to_string(),
+        writer: get("writer")?.to_string(),
+        silence_ms: num("silence-ms")?,
+        silent_s: (q_end - q_start) as f64 / 1e9,
+        silent_cuts,
+        silent_bytes: silent.iter().map(|r| r.bytes).sum(),
+        bg_pages_p50: p50(silent
+            .iter()
+            .filter(|r| r.trigger.as_deref() == Some("background"))
+            .filter_map(|r| r.dirty)
+            .map(|d| d as f64)
+            .collect()),
+        reply_trigger: reply.trigger.clone().unwrap_or_else(|| "none".into()),
+        reply_pages: reply
+            .dirty
+            .ok_or("supervisor.log: the reply's cut has no dirty count (not x-remus-cut?)")?,
+        reply_bytes: reply.bytes,
+        reply_pause_ms: reply.pause_ns() as f64 / 1e6,
+        reply_cut_to_release_ms: ms(reply.stop_t, reply.released_t),
+        reply_gap_ms: ms(prev.stop_t, reply.stop_t),
+        first_hold_ms,
+        first_rtt_ms,
+        steady_hold_p50_ms: p50(steady_holds),
+        steady_rtt_p50_ms: p50(rtts
+            .iter()
+            .filter(|(q, _)| *q >= 2 && *q <= after)
+            .map(|(_, v)| *v)
+            .collect()),
+    })
+}
+
+/// The silence table: one row per (policy, writer, silence) cell with
+/// the range over its runs. Pure.
+pub fn silence_table(runs: &[SilenceRun]) -> String {
+    let mut cells: Vec<(&str, &str, u64)> = Vec::new();
+    for r in runs {
+        let k = (r.policy.as_str(), r.writer.as_str(), r.silence_ms);
+        if !cells.contains(&k) {
+            cells.push(k);
+        }
+    }
+    cells.sort();
+    let mut out = String::from(
+        "# Ranges are min..max over the runs of a cell (one value: within 5%).\n\
+         # silent: cuts started inside the silence (per trigger) and their MB/s.\n\
+         # reply batch: the first cut after the silence; rate = its dirty pages / time since the cut before.\n\
+         # first hold: tap -> switch of the first guest frame after the silence; RTT: client send -> ack.\n\
+         policy | writer | T s | runs | silent cuts | silent MB/s | bg batch pages | reply trigger | reply pages | rate pages/s | reply MB | reply pause ms | reply cut-to-release ms | first hold ms | first RTT ms | steady hold p50 ms | steady RTT p50 ms\n",
+    );
+    for (p, w, t) in cells {
+        let rs: Vec<&SilenceRun> = runs
+            .iter()
+            .filter(|r| (r.policy.as_str(), r.writer.as_str(), r.silence_ms) == (p, w, t))
+            .collect();
+        let mut cuts: Vec<String> = Vec::new();
+        for r in &rs {
+            let c: Vec<String> = r
+                .silent_cuts
+                .iter()
+                .map(|(t, n)| format!("{t} {n}"))
+                .collect();
+            let c = if c.is_empty() {
+                "0".into()
+            } else {
+                c.join("+")
+            };
+            if !cuts.contains(&c) {
+                cuts.push(c);
+            }
+        }
+        let mut trig: Vec<&str> = Vec::new();
+        for r in &rs {
+            if !trig.contains(&r.reply_trigger.as_str()) {
+                trig.push(&r.reply_trigger);
+            }
+        }
+        let _ = writeln!(
+            out,
+            "{p} | {w} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {}",
+            t as f64 / 1e3,
+            rs.len(),
+            cuts.join(", "),
+            range(rs.iter().map(|r| r.silent_mb_per_s())),
+            range(rs.iter().filter_map(|r| r.bg_pages_p50)),
+            trig.join(", "),
+            range(rs.iter().map(|r| r.reply_pages as f64)),
+            range(rs.iter().map(|r| r.measured_rate())),
+            range(rs.iter().map(|r| r.reply_bytes as f64 / 1e6)),
+            range(rs.iter().map(|r| r.reply_pause_ms)),
+            range(rs.iter().map(|r| r.reply_cut_to_release_ms)),
+            range(rs.iter().filter_map(|r| r.first_hold_ms)),
+            range(rs.iter().map(|r| r.first_rtt_ms)),
+            range(rs.iter().filter_map(|r| r.steady_hold_p50_ms)),
+            range(rs.iter().filter_map(|r| r.steady_rtt_p50_ms)),
+        );
+    }
+    out
+}
+
+/// `remus-rig silence-report DIR...`: per-run lines, then the table.
+pub fn silence_report(dirs: &[&Path]) -> Result<String> {
+    let mut runs = Vec::new();
+    let mut lines = String::new();
+    for d in dirs {
+        let read = |f: &str| {
+            fs::read_to_string(d.join(f)).map_err(|e| format!("{}/{f}: {e}", d.display()))
+        };
+        let r = silence_run(
+            &read("measure")?,
+            &read("supervisor.log")?,
+            &read("gate.log")?,
+            &read("frames")?,
+            &read("client.log")?,
+        )
+        .map_err(|e| format!("{}: {e}", d.display()))?;
+        let _ = writeln!(
+            lines,
+            "{}: {} {} {:.1} s: silent cuts {:?} {:.3} MB/s; reply {} {} pages ({:.0} pages/s) pause {:.1} ms; first hold {:?} ms, RTT {:.1} ms",
+            d.display(),
+            r.policy,
+            r.writer,
+            r.silent_s,
+            r.silent_cuts,
+            r.silent_mb_per_s(),
+            r.reply_trigger,
+            r.reply_pages,
+            r.measured_rate(),
+            r.reply_pause_ms,
+            r.first_hold_ms.map(|v| (v * 10.0).round() / 10.0),
+            r.first_rtt_ms,
+        );
+        runs.push(r);
+    }
+    Ok(format!("{lines}\n{}", silence_table(&runs)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The silence splits the run: cuts inside it count as silent, the
+    /// first cut after it is the reply's (gap from the cut before it), the
+    /// first frame after it gives the first hold, and the client's
+    /// transaction after the hold ack gives the first RTT.
+    #[test]
+    fn silence_run_splits_at_the_silence() {
+        let ms = 1_000_000u64;
+        let rec = |e: u64, stop: u64, trigger: &str, dirty: u64| EpochRecord {
+            epoch: e,
+            stop_t: stop,
+            stopped_t: stop + ms,
+            blocked_t: stop + ms,
+            cont_t: stop + 5 * ms,
+            resumed_t: stop + 6 * ms,
+            bytes: dirty * 4096,
+            released_t: stop + 40 * ms,
+            dirty: Some(dirty),
+            trigger: Some(trigger.into()),
+            ..EpochRecord::default()
+        };
+        let sup = format!(
+            "remus-supervisor-log 1\n{}{}{}{}{}",
+            rec(1, 100 * ms, "seed", 10).line(),
+            rec(2, 900 * ms, "output", 20).line(),
+            rec(3, 2000 * ms, "background", 1600).line(),
+            rec(4, 3000 * ms, "background", 1400).line(),
+            rec(5, 3500 * ms, "output", 800).line()
+        );
+        let mut gate = String::from(
+            "remus-gate-log 1\nclock realtime\nnode primary\nlimit 4194304\n1 install\n",
+        );
+        for (e, t) in [(1, 100), (2, 900), (3, 2000), (4, 3000), (5, 3500)] {
+            let t = t * ms;
+            gate.push_str(&format!(
+                "{} stop {e}\n{} block {e}\n{} cont {e}\n{} ack {e}\n{} release {e}\n",
+                t,
+                t + ms,
+                t + 5 * ms,
+                t + 39 * ms,
+                t + 40 * ms
+            ));
+        }
+        let frames = format!(
+            "remus-gate-frames 1\nclock realtime\n{} emit 00000000000000aa tcp\n{} switch 00000000000000aa tcp\n\
+             {} emit 00000000000000bb tcp\n{} switch 00000000000000bb tcp\n",
+            899 * ms,
+            941 * ms,
+            3499 * ms,
+            3541 * ms
+        );
+        let measure = format!(
+            "remus-measure 1\npolicy output-bg\nworkload silence\ngate queue\nwindow-start-t {}\nwindow-end-t {}\n\
+             acks 3\nsilence-start-t {}\nsilence-end-t {}\nsilence-ms 2500\nwriter walk\ntransactions 3\nsilence-after-ack 2\n",
+            500 * ms,
+            3600 * ms,
+            950 * ms,
+            3450 * ms
+        );
+        let client = format!(
+            "remus-client-log 2\n1 connect\n{} send 1 00000000\n{} ack 1 00000000\n{} send 2 00000000\n{} ack 2 00000000\n\
+             {} send 3 00000000\n{} ack 3 00000000\n{} end done\n",
+            600 * ms,
+            700 * ms,
+            880 * ms,
+            945 * ms,
+            3460 * ms,
+            3545 * ms,
+            3546 * ms
+        );
+        let r = silence_run(&measure, &sup, &gate, &frames, &client).unwrap();
+        assert_eq!(r.silent_cuts, vec![("background".to_string(), 2)], "{r:?}");
+        assert_eq!(r.silent_bytes, 3000 * 4096);
+        assert_eq!(r.bg_pages_p50, Some(1600.0));
+        assert_eq!(
+            (r.reply_trigger.as_str(), r.reply_pages, r.reply_gap_ms),
+            ("output", 800, 500.0)
+        );
+        assert!((r.measured_rate() - 1600.0).abs() < 1e-9);
+        assert_eq!(r.reply_cut_to_release_ms, 40.0);
+        assert_eq!(r.first_hold_ms, Some(42.0));
+        assert_eq!(r.first_rtt_ms, 85.0);
+        assert_eq!(r.steady_hold_p50_ms, Some(42.0));
+        assert_eq!(r.steady_rtt_p50_ms, Some(65.0));
+        assert!((r.silent_s - 2.5).abs() < 1e-9);
+        let t = silence_table(&[r.clone(), r]);
+        assert!(
+            t.contains(
+                "output-bg | walk | 2.5 | 2 | background 2 | 4.915 | 1600.000 | output | 800.000"
+            ),
+            "{t}"
+        );
+        let plain = measure.replace("silence-start-t", "x");
+        assert!(silence_run(&plain, &sup, &gate, &frames, &client).is_err());
+    }
 
     #[test]
     fn table_has_order_statistics() {

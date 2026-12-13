@@ -220,6 +220,33 @@ poc-policies n="3" first="1": qemu-bin guest
     echo "runs in $dir; $bad failed"
     [ "$bad" -eq 0 ]
 
+# First reply after a silence: silence-<plain|bg>-<none|walk|set>-<T>s
+# for each T (seconds) in TS and seeds FIRST..FIRST+N-1, cells interleaved per
+# seed so host load spreads over all of them; prints remus-rig silence-report
+# and keeps it with the runs
+poc-silence n="3" first="1" ts="1 4 16": qemu-bin guest
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build --workspace --locked
+    dir="target/poc-silence/$(date +%Y%m%dT%H%M%S)-$$"
+    mkdir -p "$dir"
+    bad=0
+    for seed in $(seq {{ first }} $(({{ first }} + {{ n }} - 1))); do
+        for t in {{ ts }}; do
+            for s in silence-{plain,bg}-{none,walk,set}-"${t}s"; do
+                if ! target/debug/remus-rig scenario "$s" --out "$dir/$s-$seed" --seed "$seed" >"$dir/$s-$seed.log" 2>&1; then
+                    bad=$((bad + 1))
+                    echo "$s seed $seed failed, see $dir/$s-$seed.log" >&2
+                fi
+            done
+        done
+    done
+    runs=$(for d in "$dir"/*/; do [ -f "$d/measure" ] && echo "$d"; done)
+    # shellcheck disable=SC2086
+    target/debug/remus-rig silence-report $runs | tee "$dir/report"
+    echo "runs in $dir; $bad failed"
+    [ "$bad" -eq 0 ]
+
 # Crash-point sweep (acceptance/crashpoint.expected): every crash-* scenario for
 # seeds FIRST..FIRST+N-1, one run at a time; prints each run's summary line
 # (point, expected and activated generation, outcome) and checker verdict

@@ -22,7 +22,8 @@ usage:
       unprotected-noop-kill, migration, migration-no-announce, gate,
       gate-early-release; and gate-kernel (output gate, sch_plug); the PoC
       journeys (poc, poc-a2-*, poc-c-*, poc-d-*), and cut-policy measurement
-      runs measure-<periodic|sense|idle|output>-<idle|txn|writer>[-tc]
+      runs measure-<periodic|sense|idle|output>-<idle|txn|writer>[-tc], and the
+      first reply after a silence, silence-<plain|bg>-<none|walk|set>-<T>s[-early-release]
   remus-rig qemu-smoke
       start the pinned machine under KVM with $QEMU_BIN, check KVM is on and
       there are no block devices, quit; exit 1 naming what failed
@@ -35,6 +36,9 @@ usage:
   remus-rig policy-report DIR...
       PoC-D cut policies: bytes/s, bytes per checkpoint, checkpoints/s, hold,
       pause per policy and workload over measure-<policy>-<workload> run dirs
+  remus-rig silence-report DIR...
+      first reply after a silence: cuts and MB/s while silent, the reply's batch,
+      first-reply hold and RTT per policy, writer and silence over silence-* run dirs
   remus-rig ram-diff A B [--limit N]
       full-state oracle, RAM: every differing page of two RAM images by
       guest physical address (q35, RAM below 4 GiB); exit 1 if any differ
@@ -48,7 +52,8 @@ internal (run by the rig inside its namespaces):
   remus-rig emit --from IP --to ADDR --tag T --count N [--bytes 64]
   remus-rig supervise --vm-dir DIR --gate-log FILE --standby ADDR
       --file FILE --log FILE [--ram FILE [--capture delta|cut|cut-checked]]
-      [--policy periodic|sense|idle|output(default)] [--period-ms N] [--min-gap-ms N]
+      [--policy periodic|sense|idle|output(default)|output-bg] [--period-ms N] [--min-gap-ms N]
+      [--background-ms N]
       [--gate queue|netlink|tc] [--epochs N --reference FILE]
       [--plant early-release|drop-page|stall-mid-ship|clear-dirty-bit|blind-trigger
                |fail-after-clear|dev-field|release-ahead] [--victim GPA] [--keep-dev DIR]
@@ -81,6 +86,7 @@ fn main() -> ExitCode {
         "receive" => cmd_receive(rest),
         "poc-report" => cmd_poc_report(rest),
         "policy-report" => cmd_policy_report(rest),
+        "silence-report" => cmd_silence_report(rest),
         "ram-diff" => cmd_ram_diff(rest),
         "dev-diff" => cmd_dev_diff(rest),
         "__inner" => cmd_inner(rest),
@@ -154,7 +160,10 @@ fn cmd_selftest(args: &[String]) -> Result<(), String> {
 /// Preflight, create the output directory, then become the holder.
 fn cmd_scenario(args: &[String]) -> Result<(), String> {
     let (name, rest) = args.split_first().ok_or("scenario: missing NAME")?;
-    if !scenarios::NAMES.contains(&name.as_str()) && remus_rig::poc::parse_measure(name).is_err() {
+    if !scenarios::NAMES.contains(&name.as_str())
+        && remus_rig::poc::parse_measure(name).is_err()
+        && remus_rig::poc::parse_silence(name).is_err()
+    {
         return Err(format!(
             "unknown scenario '{name}' (known: {})",
             scenarios::NAMES.join(", ")
@@ -305,6 +314,7 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
             "capture",
             "policy",
             "min-gap-ms",
+            "background-ms",
             "gate",
             "victim",
             "keep-dev",
@@ -326,6 +336,7 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
             .map_or(remus_rig::policy::DEFAULT, String::as_str),
         ms("period-ms")?,
         ms("min-gap-ms")?,
+        ms("background-ms")?,
     )?;
     let gate = match o.get("gate") {
         Some(g) => remus_rig::supervisor::GateKind::parse(g)?,
@@ -456,6 +467,16 @@ fn cmd_policy_report(args: &[String]) -> Result<(), String> {
     }
     let dirs: Vec<&Path> = args.iter().map(Path::new).collect();
     print!("{}", remus_rig::poc_report::policy_report(&dirs)?);
+    Ok(())
+}
+
+/// First reply after a silence (see `poc_report::silence_report`).
+fn cmd_silence_report(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err("silence-report: give one or more silence- run directories".into());
+    }
+    let dirs: Vec<&Path> = args.iter().map(Path::new).collect();
+    print!("{}", remus_rig::poc_report::silence_report(&dirs)?);
     Ok(())
 }
 

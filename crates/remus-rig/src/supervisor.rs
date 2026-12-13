@@ -37,7 +37,8 @@
 //! One epoch in flight: the next cut waits for the release, and periodic
 //! ticks that pass meanwhile are skipped (`checkpoint::next_tick`). When
 //! to cut is the `--policy` (`policy.rs`, PRD decision 8): periodic,
-//! sense, idle or output (the default); every policy but periodic cuts
+//! sense, idle, output (the default) or output-bg (output plus background
+//! cuts while nothing is held); every policy but periodic cuts
 //! the seed at once.
 //!
 //! The gate (`--gate`, [`default_gate`] per capture mode):
@@ -834,7 +835,9 @@ fn wait_for_output_event(
             // Held, but inside min_gap: wake when it has passed.
             policy::POLL
         } else {
-            next_watch.saturating_duration_since(Instant::now())
+            let watch = next_watch.saturating_duration_since(Instant::now());
+            // output-bg: wake in time for the background cut.
+            policy::background_due(p, last_cut.elapsed()).map_or(watch, |d| watch.min(d))
         };
         match gate.held_event(wait)? {
             Some(e) if e == gate.filling() => seen |= !blind(),

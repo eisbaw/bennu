@@ -499,6 +499,17 @@ weaken the test that caught the bug; `just lint` rejects a commit that mixes
    while the guest is silent, 1.2–1.4x periodic's bandwidth under a RAM-heavy
    writer, about one cut per transaction. Periodic stays a setting; see the
    rejected table for the other two.
+   **Default since TASK-0049: output-bg**, output plus a background cut
+   1 s after the last cut while nothing is held (hyp H-307f6072, by a
+   rule registered before measuring). Under plain output the first reply
+   after a silence pays the whole dirty set at once: 442 ms p50 after
+   16 s of a writer that walks 32 MiB (8388 pages), flat for a fixed
+   working set (H-b774ded2). output-bg cuts that to 175 ms and ships
+   about the dirty rate while silent (0.23–0.35 MB/s for an idle guest,
+   4.5 MB/s for the 4 MiB set). It costs up to one in-flight background
+   batch on the first reply when the dirty set does not grow (fixed set,
+   T=4 s: 134 vs 62 ms p50). Plain output stays a setting; runs that need
+   no cut while the guest is quiet (crash points) pin it.
 9. **Prior art is input, not direction** (see Non-goals).
 10. **Lab hardware waits** until two local QEMUs fail over correctly on the
     namespace rig. Met in wave 1 for the acceptance journey (PoC-A to D).
@@ -572,8 +583,9 @@ bite. Kill to next reply is about 0.25 s, set by the client's retransmit floor.
   whole expected generation (`just crash-sweep`); the gate runs
   after-commit and the planted promote-without-redo. Not swept: a kill
   between a failed `x-remus-cut` and its retry, and kills on the standby.
-- The cost of the first output after a long silence (the dirty set it pays
-  for at once) is unmeasured (hyp G-4be7da3c).
+- The cost of the first output after a long silence is measured and
+  bounded by background cuts (TASK-0049, decision 8); one background
+  interval (1 s) measured, and it is not adaptive (TASK-0064).
 - `checkpatch.pl` runs in `just lint` (TASK-0053) but does not judge the missing Signed-off-by, which is the owner's to add.
 - The output gate is in QEMU (PoC-E, decision 14) for the fork's cut;
   it is unbounded (TASK-0061), and its release costs a QMP round trip

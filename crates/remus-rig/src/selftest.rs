@@ -99,7 +99,7 @@ fn expect_refusal(out: &std::process::Output, want: &str) -> Result<()> {
 
 /// Every journey scenario of the selftest: each is re-judged by
 /// [`replay_journeys`].
-const JOURNEYS: [&str; 16] = [
+const JOURNEYS: [&str; 17] = [
     "unprotected",
     "unprotected-noop-kill",
     "migration",
@@ -114,6 +114,7 @@ const JOURNEYS: [&str; 16] = [
     "poc-c-ack-before-publication",
     "poc-d-output",
     "poc-d-output-blind-trigger",
+    "poc-d-output-bg-quiet",
     "poc-e-release-ahead",
     "crash-after-commit",
 ];
@@ -463,6 +464,14 @@ pub fn selftest(out: &Path, seed: u64) -> Result<()> {
         (
             "PoC-D, planted output trigger blind to the gate: stalled epoch reported",
             Box::new(|| scenario(out, "poc-d-output-blind-trigger", seed)),
+        ),
+        (
+            "PoC-D, output-bg: a background batch cut while the guest is quiet is promoted",
+            Box::new(|| scenario(out, "poc-d-output-bg-quiet", seed)),
+        ),
+        (
+            "PoC-D, output-bg, planted background batch releasing output: early frames",
+            Box::new(|| scenario(out, "silence-bg-none-2s-release-ahead", seed)),
         ),
         (
             "PoC-E, planted queue that holds nothing: early frames at the switch",

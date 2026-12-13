@@ -6,7 +6,8 @@
 # Format: <scenario> <point> <generation> <outcome>
 #
 # How every run reaches its point: the client holds after ack K (the guest
-# is then quiet, and under the output policy a quiet guest is never cut);
+# is then quiet, and under the output policy, pinned for these runs, a
+# quiet guest is never cut; the default output-bg would cut it);
 # the rig arms the point's hook in the supervisor or the receiver, then
 # releases the client. Its transaction K+1 leaves a reply in the gate,
 # which triggers cut E (the queue's X_REMUS_OUTPUT_HELD event for the

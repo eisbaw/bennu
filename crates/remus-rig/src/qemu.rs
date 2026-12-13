@@ -60,14 +60,17 @@ pub struct Knobs {
     pub marker: bool,
 }
 
-/// A guest thread that writes one byte into each of `pages` pages of its
-/// own buffer every `period_ms`: a dirty working set of `pages` pages,
-/// rewritten far faster than any cut, so a batch holds it whole and
-/// squash shows as bytes per checkpoint that do not grow with the gap.
+/// A guest thread that writes one byte into each of the next `pages`
+/// pages of a `span`-page buffer every `period_ms`, wrapping at its end.
+/// `span == pages`: a fixed dirty working set rewritten far faster than
+/// any cut, so a batch holds it whole and squash shows as bytes per
+/// checkpoint that do not grow with the gap. `span > pages`: the set
+/// dirtied since the last cut grows with the gap, up to `span`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Writer {
     pub pages: u32,
     pub period_ms: u32,
+    pub span: u32,
 }
 
 /// Where guest RAM lives.
@@ -140,6 +143,9 @@ pub fn kernel_cmdline(vm: &Vm) -> String {
     }
     if let Some(w) = vm.writer {
         s.push_str(&format!(" remus_writer={}:{}", w.pages, w.period_ms));
+        if w.span != w.pages {
+            s.push_str(&format!(":{}", w.span));
+        }
     }
     if vm.marker {
         s.push_str(" remus_marker=1");
@@ -414,10 +420,17 @@ mod tests {
         v.writer = Some(Writer {
             pages: 1024,
             period_ms: 10,
+            span: 1024,
         });
         assert!(kernel_cmdline(&v).ends_with(" remus_forget_seq=5 remus_writer=1024:10"));
         v.marker = true;
         assert!(kernel_cmdline(&v).ends_with(" remus_writer=1024:10 remus_marker=1"));
+        v.writer = Some(Writer {
+            pages: 16,
+            period_ms: 10,
+            span: 8192,
+        });
+        assert!(kernel_cmdline(&v).ends_with(" remus_writer=16:10:8192 remus_marker=1"));
     }
 
     #[test]
