@@ -26,10 +26,10 @@ test:
 e2e: lint test
 
 # QEMU binary every recipe runs; defaults to the incremental dev build.
-# Point it at `nix build .#qemu` output for parity runs.
+# For parity runs: `just qemu-nix` and QEMU_BIN=result-qemu/bin/qemu-system-x86_64.
 export QEMU_BIN := env("QEMU_BIN", justfile_directory() / "build/qemu/qemu-system-x86_64")
 
-# Fail unless the qemu submodule is checked out; note an unrecorded commit
+# Fail unless the qemu submodule is checked out
 qemu-check:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -37,7 +37,6 @@ qemu-check:
     case "$status" in
         -*) echo "error: qemu/ submodule not initialised: run 'git submodule update --init qemu'" >&2; exit 1 ;;
         U*) echo "error: qemu/ submodule has merge conflicts: $status" >&2; exit 1 ;;
-        +*) echo "note: qemu/ HEAD differs from the commit recorded here; builds use the qemu/ working tree: $status" >&2 ;;
     esac
 
 # QEMU revision for run artifacts (untracked files are not reported)
@@ -63,3 +62,19 @@ qemu-build: qemu-check
         echo "$QEMU_CONFIGURE_FLAGS" > "$build/.configure-flags"
     fi
     ninja -C "$build" qemu-system-x86_64
+
+# Nix build of the qemu commit recorded in HEAD, linked at result-qemu
+qemu-nix: qemu-check
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # Nix builds qemu/'s working tree when this repo is dirty, else the
+    # commit recorded in HEAD (PRD pitfalls). Requiring them to be equal
+    # makes both cases build the same source.
+    recorded=$(git rev-parse HEAD:qemu)
+    if [ "$(git -C qemu rev-parse HEAD)" != "$recorded" ] \
+        || [ -n "$(git -C qemu status --porcelain --untracked-files=no)" ]; then
+        echo "error: qemu/ differs from the commit recorded in HEAD ($recorded)." >&2
+        echo "Commit in qemu/, then commit the qemu gitlink here, before a Nix build." >&2
+        exit 1
+    fi
+    nix build .#qemu -o result-qemu

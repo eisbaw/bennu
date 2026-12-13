@@ -190,7 +190,8 @@ returning after promotion.
   so they can be reviewed and, if ever wanted, sent upstream.
 - Two QEMU builds from the same configure flags: an incremental out-of-tree
   meson/ninja build for development (`just qemu-build`), and `nix build .#qemu`
-  for parity and lab deployment. Recipes pick the binary via `QEMU_BIN`.
+  (`just qemu-nix`, recorded commit only) for parity and lab deployment.
+  Recipes pick the binary via `QEMU_BIN`, defaulting to the dev build.
   QEMU's meson subprojects are not in the git tree and are pre-fetched by Nix
   so the sandboxed build needs no network. The derivation is `nix/qemu.nix`;
   its configure flags and subprojects reach `just qemu-build` through the dev
@@ -311,23 +312,28 @@ weaken the test that caught the bug; `just lint` rejects a commit that mixes
   comparison oracle exists to catch this.
 - **Flakes and submodules.** Flakes ignore submodule contents unless told
   otherwise (`inputs.self.submodules = true`, Nix 2.27+). Verified on Nix
-  2.34.8; what Nix builds depends on whether *this* repo is dirty:
-  - Dirty: Nix copies `qemu/`'s working tree, not the recorded commit.
+  2.34.8; which QEMU source `nix build .#qemu` sees depends on whether a
+  tracked file *outside* `qemu/` is dirty (Nix's status check skips the
+  submodule, so `qemu/` edits, a moved `qemu/` HEAD or a staged gitlink do
+  not count):
+  - Something outside `qemu/` dirty: Nix copies `qemu/`'s working tree.
     Dirty edits and staged new files are included; untracked and gitignored
-    files are silently dropped; a moved `qemu/` HEAD (`+` in
-    `git submodule status`) is built as is. An uninitialised `qemu/` fails
-    with "Failed to fetch git repository …/qemu".
-  - Clean: Nix fetches the recorded commit from the `.gitmodules` URL and
-    ignores `qemu/`'s checkout. The URL is therefore relative (`./qemu`):
-    upstream does not have the `remus` branch. A clean `qemu/` gives the
-    same source either way.
+    files are silently dropped; a moved HEAD is built as is. An
+    uninitialised `qemu/` fails with "Failed to fetch git repository
+    …/qemu".
+  - Otherwise: Nix fetches the commit recorded in HEAD from the
+    `.gitmodules` URL and silently ignores `qemu/`'s checkout, including
+    uncommitted edits. The URL is relative (`./qemu`) because upstream does
+    not have the `remus` branch.
   - Nix recurses into nested submodules and fails on any that is not checked
     out, so the `remus` branch drops QEMU's `roms/*` and `libvirt-ci`
     gitlinks.
-  The flake asserts `qemu/` is populated (reachable via `path:` flake refs);
-  `just qemu-check` fails on an uninitialised submodule, and
-  `just qemu-describe` gives `git -C qemu describe --dirty` for run
-  artifacts. Neither build should depend on untracked files.
+  Hence `just qemu-nix` refuses unless `qemu/` is clean and at the commit
+  recorded in HEAD, where both cases build the same source; uncommitted
+  QEMU work goes through `just qemu-build`. The flake asserts `qemu/` is
+  populated (reachable via `path:` flake refs), `just qemu-check` fails on
+  an uninitialised submodule, and `just qemu-describe` gives
+  `git -C qemu describe --dirty` for run artifacts.
 - **QEMU git tree vs tarball.** Meson subprojects (`subprojects/*.wrap`) are
   fetched at configure time and are absent from a git checkout; the Nix
   sandbox has no network. They must be pre-fetched.
