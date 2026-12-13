@@ -1,10 +1,11 @@
 ---
 id: TASK-0018
 title: 'Journey: positive control via stock live migration'
-status: To Do
-assignee: []
+status: Done
+assignee:
+  - '@claude'
 created_date: '2026-12-12T22:42:20Z'
-updated_date: '2026-12-13T05:31:49Z'
+updated_date: '2026-12-13T06:29:00Z'
 labels:
   - journey
   - wave-1
@@ -21,10 +22,22 @@ TESTING.md 'Prove the check bites': the rig must be shown capable of a PASS befo
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 just e2e runs the scenario and asserts verdict PASS on the same connection with all acknowledged IDs present in the standby guest (via the ID query)
-- [ ] #2 Switch capture shows replies after migration coming from the standby uplink
-- [ ] #3 Failure to relearn the MAC (announce-self disabled) is shown to produce FAIL, not PASS
+- [x] #1 just e2e runs the scenario and asserts verdict PASS on the same connection with all acknowledged IDs present in the standby guest (via the ID query)
+- [x] #2 Switch capture shows replies after migration coming from the standby uplink
+- [x] #3 Failure to relearn the MAC (announce-self disabled) is shown to produce FAIL, not PASS
 <!-- AC:END -->
+
+## Implementation Plan
+
+<!-- SECTION:PLAN:BEGIN -->
+1. qmp.rs: minimal QMP client (pure reply/field helpers + thin unix-socket IO), relative socket path with QEMU cwd = vm dir (sun_path).
+2. qemu.rs: -qmp and Start::{Boot,Incoming} (-incoming defer); pure test: primary/standby argv identical except -incoming.
+3. rig.rs: start_vm(start mode), qmp per VM with transcript, no wait_listening for incoming.
+4. scenarios.rs: migration journey: boot primary, incoming standby, client; on ack K start stock migration over repl, wait for completion + destination running, then kill primary (K counted from start, after-ack K). promoted standby after the kill, query, captures, checker. Record query-migrate stats in 'migration' artifact. AC2 capture assertion.
+5. Planted migration-no-announce (announce-rounds=0 on destination): measure what really happens; expected verdict from evidence. Report honestly if it cannot bite.
+6. journey.expected (acceptance-only commit, --no-ff branch), selftest steps + replay list, gaps requires query for promoted runs.
+7. hyp evidence on bridge flush claim; forward notes to 0019/0024.
+<!-- SECTION:PLAN:END -->
 
 ## Implementation Notes
 
@@ -38,6 +51,22 @@ forward-carried from TASK-0006 (formats v2): rig.log v2 and query v2 (acceptance
 forward-carried from TASK-0004: needed before migration: (1) guest VMs have no QMP yet; add -qmp unix:<vm-dir>/qmp.sock,server=on,wait=off in qemu::guest_args (opt_path refuses commas; mind the 108-byte sun_path limit with deep target/ paths). (2) Rig::boot_vm only does a fresh boot and waits for the guest's console ready line, which an -incoming target never prints; split it into start (Boot | Incoming(uri)) and wait-ready. (3) Primary and standby argv must be identical except console path, QMP path and -incoming; add a pure test. The guest IP and MAC come from the kernel command line and QEMU's -device mac=, and boot parameters only take effect on a fresh boot (a migration target runs the source's RAM). (4) The persistent tap 'guest' outlives QEMU: a second VM on the same node needs the tap reused or deleted in reap_guest, and a per-instance vm dir.
 
 forward-carried from TASK-0008: (1) Template: scenarios::unprotected (schedule, params, manifest, client, ack-trigger loop, kill, stop_captures, log_capture_evidence, then 'remus-harness check --run <out>' and journey_mismatch against a line in acceptance/journey.expected; a 'migration PASS' line parses: PASS with no codes). Add the new scenario name to scenarios::NAMES and to selftest::replay_journeys' list. (2) Order for a PASS run: client ends, then 'remus-harness query --node <promoted> --out <out>/query', then stop_captures + log_capture_evidence (capture lines must be stamped after the query's done). judge_run includes 'query' iff the file exists. Log 'promoted <standby>'. (3) Seam in rig.rs: boot_vm = start_vm + wait_listening (add_tap separate). An -incoming target is a second start mode in start_vm (qemu::guest_args gets -incoming and -qmp unix:<vm-dir>/qmp.sock; mind sun_path 108 bytes) and must not call wait_listening (a target never prints the ready line). vm_dir(node) and qemu::TAP are per node: a second VM on one node needs its own dir and the tap reused, and two VMs at once on a node would clash on the tap name. (4) artifacts::gaps does not require 'query'; add it for PASS runs. (5) Schedule now leaves 100..130 transactions after the kill ack (about 1 s at 10 ms) so a slow kill still lands while the client sends (QA saw 0.57 s trigger latency under load; TASK-0037). In a PASS run all of them go to the standby, so the run takes about 1 s more. (6) params records remus-commit and the qemu file the binary's sha256.
+
+Implemented (branch task-0018-migration, merged --no-ff as c516974: acceptance 8a7d4ac, code 6e4911f). Gate: nix develop -c just e2e exit 0, selftest 15 checks, 2m35s wall under host load average ~65.
+
+Kill vs migration (decision): the kill stays "on the K-th ack": K counts from the run start and comes from the seed schedule, the rig logs 'kill primary after-ack K', and ack K comes before the kill. But the kill waits for the switchover: on ack K the rig issues QMP migrate on the primary, polls query-migrate until 'completed', then query-status on the target until 'running', and only then runs kill_node. The standby therefore serves from the switchover, a few ms before the kill. 'promoted standby' is logged right after the kill (rig log v2 forbids it earlier); a note line and the 'migration' artifact give the switchover time (target-running-t, migrate-t). Rejected: migrating at ack M and killing at K = M + window. K must be in the manifest before the client starts, and in the planted run the acks stop at the switchover, so the kill would never trigger.
+
+AC3, how it was made to bite: with the stock client (delayed ACKs piggybacked on the next TXN), announce-rounds 0 did NOT reliably give FAIL. 7/9 seeds PASSed: the guest retransmitted its last reply (its ACK was in the TXN lost to the stopped source) 191-212 ms after resume, which relearned the MAC at the switch. 2/9 FAILed only because that retransmit came about 900 ms late, after the client's third retransmit. Fix: the client sets TCP_QUICKACK after every reply (one setsockopt via extern "C"; std has no binding, the workspace has no libc crate), so the guest holds no unacked data between transactions. Result: planted FAIL reply-timeout query-failed in 18/18, standby silent (no frame at all); honest PASS 12/12 with the same client. hyp H-b87cb530 (supported, A-0901ec03); residual race H-ea44b12a (untested; about 1% estimated, 0/18 seen).
+
+AC2: scenarios::migration asserts via capture::takeover that, from the migrate command on, the standby sent RARP before its first reply and that no other node replied to the client after the standby's first frame. The gate run had 112 replies via standby-up, 0 via others, 2 RARP before the first reply.
+
+PoC-review comment: the rig cuts with tc drops, so the primary's switch port stays up and the bridge keeps the MAC; the planted variant therefore tests what the comment wanted (guest gone, port alive). The bridge-flush-on-link-down claim (E-e340496e) was not exercised (the rig never takes a port down); observation E-f014c913.
+
+Gotchas: (1) A full-size capture of the ~1 Gbit/s migration stream on primary-repl dropped frames (the selftest correctly failed). Captures now use -s 256 -B 8192, which also shrinks repl pcaps from 22 MB to small. (2) The target resumes about 1 ms before the rig sees 'running', so the takeover window starts at the migrate command, not at running. (3) QEMU runs with cwd = vm-<node>/: qmp.sock and console.log are relative, so argv is identical across nodes and runs and sun_path cannot overflow. The rig connects via /proc/self/fd/<dirfd>/qmp.sock. (4) QEMU v11.1.4 sends announce-self in process_incoming_migration_bh even when the target stays paused (code reading); that matters for PoC-A.
+
+Baseline (stock migration, 128 MiB guest, default parameters: max-bandwidth 128 MiB/s, downtime-limit 300 ms, 21 honest runs): QEMU downtime 4-60 ms (mostly 4-12), total 133-227 ms, about 22.4 MB transferred of 134.75 MB RAM. Gate run: downtime 24 ms, total 186 ms, 22408055 bytes, failover latency 35 ms. Each run's 'migration' artifact has these numbers plus the raw query-migrate / migrate-parameters replies.
+
+Limitations: the takeover counters and the 'migration' artifact are rig evidence, not checker input (formats untouched). The 'migration' artifact is not in artifacts::fields (scenario-specific). No independent review subagents were run by the implementer.
 <!-- SECTION:NOTES:END -->
 
 ## Comments
@@ -51,3 +80,9 @@ PoC review, unverified: AC 3 may not bite as written. If stopping the primary ta
 
 ---
 <!-- COMMENTS:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Stock live migration is the rig's positive control: scenario 'migration' (PASS on the same connection, every acked ID in the standby's query) and the planted 'migration-no-announce' (announce-rounds 0, primary's switch port up: FAIL reply-timeout query-failed), both in just e2e and in the replay list. The kill waits for the switchover and stays 'after-ack K'. QMP client and -incoming defer through start_vm/start_incoming; argv identical except -incoming. The client now ACKs each reply at once (TCP_QUICKACK); without that, the guest's own TCP retransmit relearned the switch and masked the missing announce (7/9 PASS). Baseline per run in the 'migration' artifact: downtime about 4-12 ms (up to 60 under load), total 133-227 ms, 22.4 MB.
+<!-- SECTION:FINAL_SUMMARY:END -->
