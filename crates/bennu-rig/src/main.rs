@@ -369,7 +369,7 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
         .get("epochs")
         .map(|s| s.parse().map_err(|e| format!("--epochs {s}: {e}")))
         .transpose()?;
-    bennu_rig::supervisor::run(&bennu_rig::supervisor::Config {
+    let run = bennu_rig::supervisor::run(&bennu_rig::supervisor::Config {
         vm_dir: absolute(&required(&o, "vm-dir")?)?,
         gate_log: absolute(&required(&o, "gate-log")?)?,
         standby: addr(&required(&o, "standby")?)?,
@@ -393,7 +393,16 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
             (Some(a), Some(p)) if !p.is_zero() => Some((addr(a)?, p)),
             _ => return Err("--heartbeat ADDR and --heartbeat-ms N (N > 0) go together".into()),
         },
-    })
+    });
+    match run {
+        // Every monitor the supervisor holds is the primary's QEMU: one
+        // closing is the primary's end (the rig killed it), not an error.
+        Err(e) if bennu_rig::qmp::is_closed(&e) => {
+            eprintln!("bennu-rig supervise: the primary ended: {e}");
+            Ok(())
+        }
+        r => r,
+    }
 }
 
 /// PoC-A receiver (see `receiver.rs`).

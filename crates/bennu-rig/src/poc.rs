@@ -100,7 +100,7 @@ const RECEIVER_PORT: u16 = 4445;
 /// Failure detection (hyp H-34384181, registered before
 /// measuring): the supervisor's heartbeat period and the detector's
 /// timeout, both below the client's 200 ms RTO floor, and the liveness
-/// bound on kill -> promoted (the standby's first RARP) that each
+/// bound on last heartbeat -> promoted (the standby's first RARP) that each
 /// detection journey asserts.
 pub const HEARTBEAT_MS: u64 = 10;
 pub const DETECT_TIMEOUT_MS: u64 = 50;
@@ -264,7 +264,7 @@ pub enum Mode {
     /// PoC-C, failure detection: the supervisor sends heartbeats, the
     /// receiver's detector promotes the standby on their loss. The rig only
     /// pulls the power ([`Rig::kill_node_frozen`]) and derives `promoted`
-    /// from the standby's first RARP in the capture; kill -> promoted must
+    /// from the standby's first RARP in the capture; last heartbeat -> promoted must
     /// stay within [`PROMOTED_BOUND_MS`].
     Detect,
     /// Planted, as [`Mode::Detect`]: once the client has ack K-2 the rig
@@ -721,16 +721,26 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
     }
     if mode == Mode::Detect {
         // Liveness (hyp H-34384181): the checker alone would pass a slow
-        // detector up to the client's reply timeout.
-        let ms = p.promoted.saturating_sub(kill_t) / 1_000_000;
+        // detector up to the client's reply timeout. Timed from the
+        // standby's last heartbeat, the last sign of life it could see:
+        // from the kill stamp it would include the rig's own link cut,
+        // a spawned `tc` that lands 5 to 140 ms late on a loaded host.
+        let last = detection
+            .as_ref()
+            .ok_or("detection run without a detection report")?
+            .recv_t;
+        let ms = p.promoted.saturating_sub(last) / 1_000_000;
         ensure(p.promoted >= kill_t && ms <= PROMOTED_BOUND_MS, || {
             format!(
-                "kill at {kill_t} -> promoted (RARP) at {}: {ms} ms, bound {PROMOTED_BOUND_MS} ms",
+                "last heartbeat at {last} -> promoted (RARP) at {}: {ms} ms, bound \
+                 {PROMOTED_BOUND_MS} ms (kill at {kill_t})",
                 p.promoted
             )
         })?;
         say(&format!(
-            "{scenario}: kill -> promoted (RARP) {ms} ms, within {PROMOTED_BOUND_MS} ms"
+            "{scenario}: last heartbeat -> promoted (RARP) {ms} ms, within {PROMOTED_BOUND_MS} ms; \
+             kill -> promoted {} ms",
+            p.promoted.saturating_sub(kill_t) / 1_000_000
         ));
     }
     if mode == Mode::EarlyDetector {

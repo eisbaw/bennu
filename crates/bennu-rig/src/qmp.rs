@@ -35,6 +35,14 @@ pub const GATE_SOCKET: &str = "gate.sock";
 /// Bounds one command's reply. Migration commands return at once (the
 /// migration runs in the background), so this only catches a hung QEMU.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+/// The error text when QEMU's end of a monitor went away: EOF, or a reset
+/// when QEMU was killed with bytes unread (the same event, raced).
+pub const CLOSED: &str = "QMP closed the connection";
+
+/// Whether `err` says QEMU closed a monitor ([`CLOSED`]). Pure.
+pub fn is_closed(err: &str) -> bool {
+    err.contains(CLOSED)
+}
 
 /// What one line from QMP is.
 #[derive(Debug, PartialEq, Eq)]
@@ -213,8 +221,11 @@ impl Qmp {
                 self.log("<-", &l);
                 Ok(Some(l))
             }
-            Ok(_) => Err(format!("{}: QMP closed the connection", self.what)),
+            Ok(_) => Err(format!("{}: {CLOSED}", self.what)),
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Ok(None),
+            Err(e) if e.kind() == ErrorKind::ConnectionReset => {
+                Err(format!("{}: {CLOSED} ({e})", self.what))
+            }
             Err(e) => Err(format!("{}: QMP read: {e}", self.what)),
         }
     }
@@ -269,6 +280,30 @@ impl Qmp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A QEMU killed with our command unread resets the socket instead of
+    /// closing it: both must read as [`CLOSED`].
+    #[test]
+    fn a_reset_and_an_eof_both_read_as_closed() {
+        for unread in [false, true] {
+            let (ours, qemu) = UnixStream::pair().unwrap();
+            let mut q = Qmp {
+                reader: BufReader::new(ours.try_clone().unwrap()),
+                writer: ours,
+                transcript: File::create("/dev/null").unwrap(),
+                what: "gate QMP".into(),
+                partial: Vec::new(),
+                events: None,
+            };
+            if unread {
+                q.writer.write_all(b"{}\n").unwrap();
+            }
+            drop(qemu);
+            let e = q.read_line_within(Duration::from_secs(1)).unwrap_err();
+            assert!(is_closed(&e), "{e}");
+            assert_eq!(e.contains("reset"), unread, "{e}");
+        }
+    }
 
     #[test]
     fn hmp_text_undoes_escapes() {
