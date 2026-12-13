@@ -1,0 +1,8 @@
+remus-rig: gate-kernel: plug held ARP + IPv4 until release; release 1 let out ["arp", "a 1", "a 2", "a 3"], release 2 ["b 1", "b 2", "arp"]
+remus-rig: gate-kernel: second block before release: release let out 3 packet(s) ["p 1", "p 2", "p 3"] (tc sent 3), backlog 5; release_indefinite let out ["p 4", "p 5", "q 1", "q 2", "q 3"]
+remus-rig: gate-kernel: limit 4000 B, 10 datagrams of 1000 B payload: queued 3 (3126 B), dropped 7
+remus-rig: gate-kernel: driver failed loudly: gate on primary: sch_plug dropped 7 frame(s) at its limit: guest output lost (Stats { sent_pkts: 3, dropped: 7, backlog_bytes: 0, backlog_pkts: 0 })
+remus-rig: scenario gate-kernel: ok
+exit=0
+
+[exited with code 0]

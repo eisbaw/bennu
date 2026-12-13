@@ -1,0 +1,90 @@
+remus-gate-verdict 1
+verdict FAIL
+reason release-before-ack epoch 1: release at 1797145201603955421 without an ack before it
+reason release-before-ack epoch 2: release at 1797145201641264937 without an ack before it
+reason release-before-ack epoch 3: release at 1797145201677605451 without an ack before it
+reason release-before-ack epoch 4: release at 1797145201714676171 without an ack before it
+reason release-before-ack epoch 5: release at 1797145201751245893 without an ack before it
+reason release-before-ack epoch 6: release at 1797145201787931886 without an ack before it
+reason release-before-ack epoch 7: release at 1797145201824423080 without an ack before it
+reason release-before-ack epoch 8: release at 1797145201869287590 without an ack before it
+reason release-before-ack epoch 9: release at 1797145201912468354 without an ack before it
+reason release-before-ack epoch 10: release at 1797145201957419450 without an ack before it
+reason release-before-ack epoch 11: release at 1797145202002771698 without an ack before it
+reason release-before-ack epoch 12: release at 1797145202048273369 without an ack before it
+reason release-before-ack epoch 13: release at 1797145202092253676 without an ack before it
+reason release-before-ack epoch 14: release at 1797145202136344857 without an ack before it
+reason release-before-ack epoch 15: release at 1797145202179401283 without an ack before it
+reason release-before-ack epoch 16: release at 1797145202224673182 without an ack before it
+reason release-before-ack epoch 17: release at 1797145202271239331 without an ack before it
+reason release-before-ack epoch 18: release at 1797145202317695546 without an ack before it
+reason release-before-ack epoch 19: release at 1797145202363505433 without an ack before it
+reason release-before-ack epoch 20: release at 1797145202404297660 without an ack before it
+reason release-before-ack epoch 21: release at 1797145202445062883 without an ack before it
+reason release-before-ack epoch 22: release at 1797145202482926131 without an ack before it
+reason release-before-ack epoch 23: release at 1797145202520564246 without an ack before it
+reason release-before-ack epoch 24: release at 1797145202559488426 without an ack before it
+reason release-before-ack epoch 25: release at 1797145202597655276 without an ack before it
+reason release-before-ack epoch 26: release at 1797145202636015629 without an ack before it
+reason release-before-ack epoch 27: release at 1797145202682839744 without an ack before it
+reason release-before-ack epoch 28: release at 1797145202731662552 without an ack before it
+reason release-before-ack epoch 29: release at 1797145202774661180 without an ack before it
+reason release-before-ack epoch 30: release at 1797145202812324239 without an ack before it
+reason release-before-ack epoch 31: release at 1797145202851486701 without an ack before it
+reason release-before-ack epoch 32: release at 1797145202890141537 without an ack before it
+reason release-before-ack epoch 33: release at 1797145202928879996 without an ack before it
+reason release-before-ack epoch 34: release at 1797145202966695473 without an ack before it
+reason release-before-ack epoch 35: release at 1797145203006165640 without an ack before it
+reason release-before-ack epoch 36: release at 1797145203044863225 without an ack before it
+reason release-before-ack epoch 37: release at 1797145203082058863 without an ack before it
+reason release-before-ack epoch 38: release at 1797145203120320316 without an ack before it
+reason release-before-ack epoch 39: release at 1797145203158947506 without an ack before it
+reason release-before-ack epoch 40: release at 1797145203198385679 without an ack before it
+reason release-before-ack epoch 41: release at 1797145203236179621 without an ack before it
+reason release-before-ack epoch 42: release at 1797145203274225597 without an ack before it
+reason early-frame epoch 1: frame 1 (27c9eafb580107be ipv4 tcp 10.0.0.100 > 10.0.0.1) reached the switch at 1797145201606743013, ack at 1797145201615181612; 1 frame(s) of epoch 1
+reason early-frame epoch 2: frame 2 (be560e8f0aa9a8e2 ipv4 tcp 10.0.0.100 > 10.0.0.1) reached the switch at 1797145201643985885, ack at 1797145201651873186; 2 frame(s) of epoch 2
+reason early-frame epoch 3: frame 4 (9b7942b31f4dddcd ipv4 tcp 10.0.0.100 > 10.0.0.1) reached the switch at 1797145201680428820, ack at 1797145201688349985; 1 frame(s) of epoch 3
+reason early-frame epoch 4: frame 5 (847e861c852dc14a ipv4 tcp 10.0.0.100 > 10.0.0.1) reached the switch at 1797145201717725552, ack at 1797145201725691248; 1 frame(s) of epoch 4
+reason early-frame epoch 5: frame 6 (5884a2298df47837 ipv4 tcp 10.0.0.100 > 10.0.0.1) reached the switch at 1797145201754321080, ack at 1797145201762391324; 1 frame(s) of epoch 5
+reason early-frame epoch 6: frame 7 (0741cc67b03fd740 ipv4 tcp 10.0.0.100 > 10.0.0.1) reached the switch at 1797145201790755696, ack at 1797145201798770599; 1 frame(s) of epoch 6
+reason early-frame epoch 7: frame 8 (e9b3bd265dd3e470 ipv4 tcp 10.0.0.100 > 10.0.0.1) reached the switch at 1797145201827619422, ack at 1797145201836062450; 1 frame(s) of epoch 7
+reason early-frame epoch 8: frame 9 (e58d9b31d2448d62 ipv4 tcp 10.0.0.100 > 10.0.0.1) reached the switch at 1797145201872188485, ack at 1797145201880055078; 1 frame(s) of epoch 8
+reason early-frame epoch 9: frame 10 (ff115b12ad482dbf ipv4 tcp 10.0.0.100 > 10.0.0.1) reached the switch at 1797145201915814989, ack at 1797145201923901822; 1 frame(s) of epoch 9
+reason early-frame epoch 10: frame 11 (718a4cce937864de ipv4 tcp 10.0.0.100 > 10.0.0.1) reached the switch at 1797145201961140551, ack at 1797145201969541251; 1 frame(s) of epoch 10
+reason early-frame epoch 11: frame 12 (a0f121373b2ed2bc ipv4 tcp 10.0.0.100 > 10.0.0.1) reached the switch at 1797145202006715972, ack at 1797145202015489808; 1 frame(s) of epoch 11
+reason early-frame epoch 12: frame 13 (a145c05433d7c48f ipv4 tcp 10.0.0.100 > 10.0.0.1) reached the switch at 1797145202051450587, ack at 1797145202059689729; 1 frame(s) of epoch 12
+reason early-frame epoch 13: frame 14 (9e286596908b41b3 ipv4 tcp 10.0.0.100 > 10.0.0.1) reached the switch at 1797145202095051166, ack at 1797145202103382904; 1 frame(s) of epoch 13
+reason early-frame epoch 14: frame 15 (ffa4dce2cdf6352a ipv4 tcp 10.0.0.100 > 10.0.0.1) reached the switch at 1797145202139393627, ack at 1797145202147580682; 1 frame(s) of epoch 14
+reason early-frame epoch 15: frame 16 (495505918b2ccf89 ipv4 tcp 10.0.0.100 > 10.0.0.1) reached the switch at 1797145202182821520, ack at 1797145202191083913; 1 frame(s) of epoch 15
+reason early-frame epoch 16: frame 17 (259a3d651d8d182c ipv4 tcp 10.0.0.100 > 10.0.0.1) reached the switch at 1797145202228419299, ack at 1797145202237546675; 1 frame(s) of epoch 16
+reason early-frame epoch 17: frame 18 (fa40badce4e0ab93 ipv4 tcp 10.0.0.100 > 10.0.0.1) reached the switch at 1797145202274524355, ack at 1797145202283976132; 1 frame(s) of epoch 17
+reason early-frame epoch 18: frame 19 (2730b0a1408b0132 ipv4 tcp 10.0.0.100 > 10.0.0.1) reached the switch at 1797145202321200453, ack at 1797145202330513520; 1 frame(s) of epoch 18
+reason early-frame epoch 19: frame 20 (e9e9a239cc47462e ipv4 tcp 10.0.0.100 > 10.0.0.1) reached the switch at 1797145202366865536, ack at 1797145202374715513; 1 frame(s) of epoch 19
+reason early-frame epoch 20: frame 21 (3e992445517966db ipv4 tcp 10.0.0.100 > 10.0.0.1) reached the switch at 1797145202408442668, ack at 1797145202417084738; 1 frame(s) of epoch 20
+reason early-frame epoch 21: frame 22 (90693f151dad1155 ipv4 tcp 10.0.0.100 > 10.0.0.1) reached the switch at 1797145202448648055, ack at 1797145202457189199; 1 frame(s) of epoch 21
+reason early-frame epoch 22: frame 23 (682b69c3cec48d66 ipv4 tcp 10.0.0.100 > 10.0.0.1) reached the switch at 1797145202485840257, ack at 1797145202494778544; 1 frame(s) of epoch 22
+reason early-frame epoch 23: frame 24 (81319dea751e9d37 ipv4 tcp 10.0.0.100 > 10.0.0.1) reached the switch at 1797145202524599062, ack at 1797145202533610391; 1 frame(s) of epoch 23
+reason early-frame epoch 24: frame 25 (386bc39d9b534009 ipv4 tcp 10.0.0.100 > 10.0.0.1) reached the switch at 1797145202562445741, ack at 1797145202571313244; 1 frame(s) of epoch 24
+reason early-frame epoch 25: frame 26 (84494a1b85d2cd1c ipv4 tcp 10.0.0.100 > 10.0.0.1) reached the switch at 1797145202600765154, ack at 1797145202610132352; 1 frame(s) of epoch 25
+reason early-frame epoch 26: frame 27 (a0f681d092888368 ipv4 tcp 10.0.0.100 > 10.0.0.1) reached the switch at 1797145202639594837, ack at 1797145202648844805; 1 frame(s) of epoch 26
+reason early-frame epoch 27: frame 28 (03ad2d904ad1607a ipv4 tcp 10.0.0.100 > 10.0.0.1) reached the switch at 1797145202686148707, ack at 1797145202697894184; 1 frame(s) of epoch 27
+reason early-frame epoch 28: frame 29 (508d8e9483758eb6 ipv4 tcp 10.0.0.100 > 10.0.0.1) reached the switch at 1797145202735255195, ack at 1797145202744147295; 1 frame(s) of epoch 28
+reason early-frame epoch 29: frame 30 (9b7c4cde4f290b54 ipv4 tcp 10.0.0.100 > 10.0.0.1) reached the switch at 1797145202777645437, ack at 1797145202786412763; 1 frame(s) of epoch 29
+reason early-frame epoch 30: frame 31 (b6a436a51d3b3341 ipv4 tcp 10.0.0.100 > 10.0.0.1) reached the switch at 1797145202815165740, ack at 1797145202825587774; 1 frame(s) of epoch 30
+reason early-frame epoch 31: frame 32 (6a91af69bafcd74e ipv4 tcp 10.0.0.100 > 10.0.0.1) reached the switch at 1797145202854619938, ack at 1797145202863895318; 1 frame(s) of epoch 31
+reason early-frame epoch 32: frame 33 (3f8592bb73da4d03 ipv4 tcp 10.0.0.100 > 10.0.0.1) reached the switch at 1797145202893328986, ack at 1797145202902932964; 1 frame(s) of epoch 32
+reason early-frame epoch 33: frame 34 (d4fa176be5acac9c ipv4 tcp 10.0.0.100 > 10.0.0.1) reached the switch at 1797145202932049027, ack at 1797145202940091983; 1 frame(s) of epoch 33
+reason early-frame epoch 34: frame 35 (883186bcdbe225f6 ipv4 tcp 10.0.0.100 > 10.0.0.1) reached the switch at 1797145202969823914, ack at 1797145202979981707; 1 frame(s) of epoch 34
+reason early-frame epoch 35: frame 36 (87f338d190746622 ipv4 tcp 10.0.0.100 > 10.0.0.1) reached the switch at 1797145203009437195, ack at 1797145203019013318; 1 frame(s) of epoch 35
+reason early-frame epoch 36: frame 37 (445850ffbe864040 ipv4 tcp 10.0.0.100 > 10.0.0.1) reached the switch at 1797145203048026846, ack at 1797145203056427977; 1 frame(s) of epoch 36
+reason early-frame epoch 37: frame 38 (5ffb49b8a9e97de3 ipv4 tcp 10.0.0.100 > 10.0.0.1) reached the switch at 1797145203084928101, ack at 1797145203092989788; 1 frame(s) of epoch 37
+reason early-frame epoch 38: frame 39 (0a6a3e58fb372338 ipv4 tcp 10.0.0.100 > 10.0.0.1) reached the switch at 1797145203123379336, ack at 1797145203132123061; 1 frame(s) of epoch 38
+reason early-frame epoch 39: frame 40 (0665aa0b4560e13b ipv4 tcp 10.0.0.100 > 10.0.0.1) reached the switch at 1797145203162837657, ack at 1797145203171927984; 1 frame(s) of epoch 39
+reason early-frame epoch 40: frame 41 (5e1f2b3ef05e8802 ipv4 tcp 10.0.0.100 > 10.0.0.1) reached the switch at 1797145203201257296, ack at 1797145203210049837; 1 frame(s) of epoch 40
+reason early-frame epoch 41: frame 42 (ab9298a9a26d5a13 ipv4 tcp 10.0.0.100 > 10.0.0.1) reached the switch at 1797145203239472767, ack at 1797145203248696952; 1 frame(s) of epoch 41
+reason early-frame epoch 42: frame 43 (2ce56ca146e353d8 ipv4 tcp 10.0.0.100 > 10.0.0.1) reached the switch at 1797145203278014014, ack at 1797145203287528725; 1 frame(s) of epoch 42
+committed 42
+emitted 43
+at-switch 43
+held 0

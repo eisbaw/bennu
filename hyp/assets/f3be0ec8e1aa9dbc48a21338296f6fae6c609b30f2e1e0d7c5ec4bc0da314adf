@@ -1,0 +1,11 @@
+epochs 42
+epoch-cycle p50 42.540 p99 51.425 max 51.425 ms (n 41)
+hold p50 41.945 p99 50.650 max 50.650 ms (n 43)
+release-latency p50 3.923 p99 5.529 max 5.529 ms (n 42)
+block-cmd p50 4.544 p99 6.560 max 6.560 ms (n 42)
+release-cmd p50 8.792 p99 10.849 max 10.849 ms (n 42)
+ack p50 5.654 p99 8.046 max 8.046 ms (n 42)
+repl-acks-while-frames-held 42
+repl-icmp-frames 42
+throughput-ungated 2748.8 txn/s (200 in 0.073 s)
+throughput-gated 22.6 txn/s (40 in 1.771 s)

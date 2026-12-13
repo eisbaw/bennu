@@ -6,7 +6,7 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-12T22:53:16Z'
-updated_date: '2026-12-12T23:43:09Z'
+updated_date: '2026-12-13T07:21:08Z'
 labels:
   - spike
   - wave-1
@@ -29,3 +29,9 @@ PRD Decision 8. Runs on PoC-A2 (TASK-0024), not on the fork: its page compare gi
 - [ ] #3 Bandwidth, bytes per checkpoint, checkpoints per second and packet hold time measured per policy and workload; raw data committed
 - [ ] #4 hyp assessment compares policies with linked evidence and names the default to carry into PoC-C and why
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+forward-carried from TASK-0023: per-epoch gate overhead is ~13 ms of tc process spawns (block + release + drop check), measured on the rig; packet hold time per cut policy includes it. A faster driver is hyp H-4ab51b6f.
+<!-- SECTION:NOTES:END -->
