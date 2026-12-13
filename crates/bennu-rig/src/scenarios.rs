@@ -17,6 +17,7 @@ use bennu_harness::verdict::{Code, Kind, Verdict};
 use crate::artifacts;
 use crate::capture::{self, Seen};
 use crate::crashpoint::CrashPoint;
+use crate::fence::Case as Fence;
 use crate::poc::{CrashMode, Mode, OraclePlant, Tracking, Variant as Pc};
 use crate::qmp;
 use crate::rig::{Result, Rig, write_new};
@@ -27,7 +28,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 52] = [
+pub const NAMES: [&str; 59] = [
     "gate-kernel",
     "gate",
     "gate-early-release",
@@ -80,6 +81,13 @@ pub const NAMES: [&str; 52] = [
     "crash-mid-apply-no-redo",
     "crash-unreached",
     "crash-ack-before-commit",
+    "fence-partition",
+    "fence-grant-before-fence",
+    "fence-delayed-ack",
+    "fence-delayed-ack-no-fence",
+    "fence-standby-killed",
+    "fence-standby-killed-unprotected",
+    "fence-witness-unreachable",
 ];
 
 /// PoC-C with the page compare as a cross-check on every cut.
@@ -211,6 +219,23 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
             crate::poc::crash_point(out, seed, n, p, CrashMode::Clean)
         }
         "poc-c-production" => crate::poc::production(out, seed, name),
+        "fence-partition" => crate::fence::run(out, seed, name, Fence::Partition),
+        "fence-grant-before-fence" => crate::fence::run(out, seed, name, Fence::GrantBeforeFence),
+        "fence-delayed-ack" => {
+            crate::fence::run(out, seed, name, Fence::DelayedAck { fence: true })
+        }
+        "fence-delayed-ack-no-fence" => {
+            crate::fence::run(out, seed, name, Fence::DelayedAck { fence: false })
+        }
+        "fence-standby-killed" => {
+            crate::fence::run(out, seed, name, Fence::StandbyKilled { unprotected: false })
+        }
+        "fence-standby-killed-unprotected" => {
+            crate::fence::run(out, seed, name, Fence::StandbyKilled { unprotected: true })
+        }
+        "fence-witness-unreachable" => {
+            crate::fence::run(out, seed, name, Fence::WitnessUnreachable)
+        }
         n if n.starts_with("eval-") => crate::poc::eval(out, seed, n),
         n if n.starts_with("profile-") => crate::profile::run(out, n),
         n if n.starts_with("measure-") => crate::poc::measure(out, seed, n),

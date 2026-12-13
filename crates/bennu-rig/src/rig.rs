@@ -23,6 +23,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -89,8 +90,8 @@ pub struct Rig {
     guests: BTreeMap<String, Guest>,
     captures: Vec<Capture>,
     commands: File,
-    /// `rig.log` and the stamp of its last event.
-    rig_log: (File, u64),
+    /// `rig.log`, shared with the fence agent's thread.
+    rig_log: RigLogFile,
     /// Frames of every stopped capture, by label.
     captured: BTreeMap<String, Vec<pcap::Frame>>,
     /// When `stop_captures` began (every frame before it is captured) and
@@ -108,7 +109,7 @@ impl Rig {
         let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
         let commands = File::create(out.join("commands.log"))
             .map_err(|e| format!("{}/commands.log: {e}", out.display()))?;
-        let rig_log = (open_rig_log(&out.join("rig.log"))?, 0);
+        let rig_log = RigLogFile::create(&out.join("rig.log"))?;
         let mut rig = Rig {
             out: out.to_path_buf(),
             exe,
@@ -598,6 +599,23 @@ impl Rig {
             }
         }
         Ok(())
+    }
+
+    /// Delay only what `link` carries toward its node: netem on the
+    /// switch-side port, whose egress is the node's ingress. A frame
+    /// already queued in the delay is past the port's cut filter (clsact
+    /// egress runs before the root qdisc), so a later cut does not stop
+    /// it: it is in flight.
+    pub fn delay_toward_node(&mut self, link: &str, delay_us: u64) -> Result<()> {
+        topo::link(link).ok_or_else(|| format!("delay: unknown link '{link}'"))?;
+        let d = format!("{delay_us}us");
+        self.run(
+            topo::SWITCH,
+            &[
+                "tc", "qdisc", "replace", "dev", link, "root", "netem", "delay", &d,
+            ],
+        )
+        .map(drop)
     }
 
     // ---- guests ---------------------------------------------------------
@@ -1169,26 +1187,56 @@ impl Rig {
     /// Stamp an event with the current time and append it to `rig.log`.
     /// Returns the stamp.
     pub fn event(&mut self, make: impl FnOnce(u64) -> RigEvent) -> Result<u64> {
-        let t = now_ns();
-        self.append(make(t))?;
-        Ok(t)
+        self.rig_log.event(make)
     }
 
-    /// Append an event with its own time stamp. Stamps must not decrease: a
-    /// stepped clock would skew every comparison the checker makes.
-    pub fn append(&mut self, e: RigEvent) -> Result<()> {
-        let (f, last) = &mut self.rig_log;
-        if e.t() < *last {
+    // ---- fence agent ------------------------------------------------------
+
+    /// Start the fence agent (`witness.rs`) in the switch namespace,
+    /// listening on the switch's witness-segment address. A thread of the
+    /// rig reads each cut it reports, logs `link-down` per cut link and
+    /// `fence <node>`, then lets the agent confirm to the witness, so
+    /// `rig.log` keeps one writer and the fence precedes the grant.
+    /// `no_cut`: planted, the agent cuts nothing and the rig logs only the
+    /// fence (FORMATS.md "Rig log": a planted fence that cuts nothing).
+    pub fn start_fence_agent(&mut self, no_cut: bool) -> Result<std::net::SocketAddr> {
+        let at = std::net::SocketAddr::from((
+            topo::switch_addr(Segment::Wit),
+            crate::witness::FENCE_AGENT_PORT,
+        ));
+        let exe = self.exe.to_string_lossy().into_owned();
+        let listen = at.to_string();
+        let mut argv = vec![exe.as_str(), "fence-agent", "--listen", &listen];
+        if no_cut {
+            argv.extend(["--plant", "no-cut"]);
+        }
+        let log = self.out.join("fence-agent.stderr");
+        let mut child = self.spawn_piped(topo::SWITCH, &argv, &log)?;
+        let mut lines = BufReader::new(child.stdout.take().expect("piped")).lines();
+        let first = lines
+            .next()
+            .transpose()
+            .map_err(|e| format!("fence agent: {e}"))?
+            .unwrap_or_default();
+        if !first.starts_with("listening") {
+            let _ = child.kill();
             return Err(format!(
-                "rig.log: event at {} before the previous one at {last}: {}",
-                e.t(),
-                e.line().trim_end()
+                "fence agent did not start: '{first}' {}",
+                fs::read_to_string(&log).unwrap_or_default()
             ));
         }
-        *last = e.t();
-        f.write_all(e.line().as_bytes())
-            .and_then(|()| f.flush())
-            .map_err(|e| format!("rig.log: {e}"))
+        let rig_log = self.rig_log.clone();
+        let mut stdin = child.stdin.take().expect("piped");
+        thread::spawn(move || {
+            // The child lives as long as the rig (the holder reaps it).
+            let _child = child;
+            for line in lines.map_while(|l| l.ok()) {
+                if let Err(e) = log_fence(&rig_log, &line, &mut stdin) {
+                    eprintln!("bennu-rig: fence agent: {e}");
+                }
+            }
+        });
+        Ok(at)
     }
 
     /// The switch-capture evidence the checker needs, from the stopped
@@ -1205,12 +1253,67 @@ impl Rig {
     }
 }
 
+/// Log the cut the fence agent reported (`cut <node> <link>...|none`):
+/// `link-down` per link, then `fence <node>`; then tell the agent
+/// `logged <node>`, which lets it confirm to the witness.
+fn log_fence(rig_log: &RigLogFile, line: &str, agent: &mut impl Write) -> Result<()> {
+    let (node, links) = crate::witness::parse_cut(line)?;
+    for link in links {
+        rig_log.event(|t| RigEvent::LinkDown {
+            t,
+            link,
+            after_ack: None,
+        })?;
+    }
+    rig_log.event(|t| RigEvent::Fence {
+        t,
+        node: node.clone(),
+    })?;
+    agent
+        .write_all(format!("logged {node}\n").as_bytes())
+        .and_then(|()| agent.flush())
+        .map_err(|e| format!("stdin: {e}"))
+}
+
+/// `rig.log` and the stamp of its last event. Shared with the fence
+/// agent's thread: every stamp is taken under the lock, so stamps never
+/// decrease whichever thread writes (a stepped clock would skew every
+/// comparison the checker makes, and is refused).
+#[derive(Clone)]
+struct RigLogFile(Arc<Mutex<(File, u64)>>);
+
+impl RigLogFile {
+    fn create(path: &Path) -> Result<Self> {
+        Ok(RigLogFile(Arc::new(Mutex::new((open_rig_log(path)?, 0)))))
+    }
+
+    fn event(&self, make: impl FnOnce(u64) -> RigEvent) -> Result<u64> {
+        let mut g = self.0.lock().map_err(|e| format!("rig.log lock: {e}"))?;
+        let (f, last) = &mut *g;
+        let t = now_ns();
+        let e = make(t);
+        if t < *last {
+            return Err(format!(
+                "rig.log: event at {t} before the previous one at {last}: {}",
+                e.line().trim_end()
+            ));
+        }
+        *last = t;
+        f.write_all(e.line().as_bytes())
+            .and_then(|()| f.flush())
+            .map_err(|e| format!("rig.log: {e}"))?;
+        Ok(t)
+    }
+}
+
 /// The `tc -batch` input that cuts `links`: per link a clsact qdisc and a
-/// drop-everything filter in each direction. Pure.
-fn cut_batch(links: &[String]) -> String {
+/// drop-everything filter in each direction. `replace` keeps the filters
+/// of a link already cut, so a second cut of it (a fence after a
+/// partition) adds a drop instead of failing. Pure.
+pub(crate) fn cut_batch(links: &[String]) -> String {
     let mut s = String::new();
     for l in links {
-        s.push_str(&format!("qdisc add dev {l} clsact\n"));
+        s.push_str(&format!("qdisc replace dev {l} clsact\n"));
         for dir in ["ingress", "egress"] {
             s.push_str(&format!("filter add dev {l} {dir} matchall action drop\n"));
         }
@@ -1342,10 +1445,10 @@ mod tests {
         let b = cut_batch(&["primary-up".into(), "primary-wit".into()]);
         assert_eq!(
             b,
-            "qdisc add dev primary-up clsact\n\
+            "qdisc replace dev primary-up clsact\n\
              filter add dev primary-up ingress matchall action drop\n\
              filter add dev primary-up egress matchall action drop\n\
-             qdisc add dev primary-wit clsact\n\
+             qdisc replace dev primary-wit clsact\n\
              filter add dev primary-wit ingress matchall action drop\n\
              filter add dev primary-wit egress matchall action drop\n"
         );

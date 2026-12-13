@@ -148,7 +148,9 @@ not by copying.
 Standby: receive the batch whole, verify lengths, checksum and parent, commit
 it as a redo record, ACK, then apply its pages to the standby RAM file
 (decision 2). Apply is an idempotent redo, so a crash mid-apply is finished at
-promotion, never left mixed.
+promotion, never left mixed. The words stored, committed, acked, applied and
+released name these states exactly as `acceptance/FORMATS.md` "Vocabulary"
+defines them: an ack means committed, not applied.
 
 Promotion: discard incomplete staging, redo the newest committed batch,
 acquire exclusive authority (fence), load the device state, announce the
@@ -205,7 +207,7 @@ each of these fails a test:
 |---|---|
 | Reply released before standby commit | Cut at that point; promoted disk lacks the acknowledged transaction. |
 | DMA write bypasses dirty tracking | Restored RAM differs from a reference checkpoint even though the guest boots. |
-| Promotion on heartbeat loss without fencing | Partition only the replication link, keep both client paths up; test observes two hosts emitting. |
+| Promotion on heartbeat loss without fencing | Partition only the replication link, keep both client paths up; test observes two hosts emitting. On the rig (TASK-0066) this needs an ack in flight: `fence-delayed-ack-no-fence` gives FAIL two-emitters. |
 
 **Oracles.**
 - Full-state comparison: restore any retained checkpoint in a separate QEMU and
@@ -603,6 +605,36 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
    acts as a lease: a primary cut off from the standby releases nothing
    more. So the fence earns its place against delayed or in-flight acks
    (and later disk writes), not against a plain replication cut.
+   **Built on the rig (TASK-0066):** a witness process holds one lease
+   `(term, holder)` and grants `T+1` only to a claim carrying `T`, after
+   its fence agent (in the switch namespace) cut the holder's ports and
+   the rig logged the fence; a fence not confirmed within 2 s is a
+   refusal (fail closed). The lease is written whole before the grant is
+   answered, so a restarted witness refuses a second `T+1` (shown; on a
+   rig tmpfs, so it survives the witness process, not a host power
+   loss). The standby's detector takes its apply lock (no more acks),
+   then claims, and promotes only on the grant; without one it retries
+   and never promotes (an outage). There is no unprotected mode: the
+   primary releases epoch E only on the standby's ack of E, so a primary
+   that lost its standby holds its output (Remus-style degrade is parked
+   for wave 4). The delayed-ack plant shows what the fence is for: an ack
+   already queued toward the primary when the partition starts reaches it
+   after the standby promoted, and the primary releases the reply; with
+   the fence it is dropped at the cut port, without it the switch sees
+   two emitters (`fence-delayed-ack`, `-no-fence`).
+   **The ack-then-apply window (decision 2, TASK-0080):** the primary may
+   release E while the standby still applies E. The fence is not what
+   covers it: the detector takes the apply lock, so it waits for an
+   apply in progress, and promotion redoes the newest committed batch;
+   every frame the primary released belongs to an epoch the promoted
+   generation holds. A frame in flight from the primary's tap at the
+   fence either passed its switch port before the cut took effect, and
+   so before the `fence` line, the grant and any frame of the standby
+   (one handover, not two emitters), or meets the cut and is dropped.
+   The rig's cut is a `tc` drop whose return means the filter is in
+   place; a real switch or BMC fence must confirm only once the port
+   forwards nothing more, its queues included, or the witness must wait
+   out a drain bound before granting (a lab requirement, TASK-0012).
 3. **Detection heartbeat period and timeout** (TASK-0065). Whether a
    timeout below the client's 200 ms RTO floor holds without false
    promotion is to be measured, not assumed. First local numbers
@@ -640,7 +672,8 @@ standby:
 - No failure detection: the rig promotes right after the kill, so
   kill-to-reply (about 0.25 s) excludes detection, and no project code
   decides who serves.
-- No witness, fencing or partition run: milestone 4 is untested.
+- No witness, fencing or partition run: milestone 4 is untested. (Done
+  on the rig in wave 3, TASK-0066: see open decision 2.)
 - The queue is unbounded (TASK-0061); its release costs a QMP round trip
   (hyp H-bc63db94, measured on a loaded host only). PoC-A/A2 still gate
   with `sch_plug`.

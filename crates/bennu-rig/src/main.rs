@@ -69,9 +69,18 @@ internal (run by the rig inside its namespaces):
       else PoC-A full checkpoints
   bennu-rig receive --listen ADDR --dir DIR --log FILE [--ram FILE]
       [--plant ack-before-publication|early-detector] [--crash-point after-commit|mid-apply]
-      [--heartbeat ADDR --heartbeat-timeout-ms N --vm-dir DIR]
+      [--heartbeat ADDR --heartbeat-timeout-ms N --vm-dir DIR
+       [--witness ADDR --term T --node NAME]]
       checkpoint receiver, in the standby's namespace; --ram: PoC-A2, apply
-      delta batches to that shared RAM file
+      delta batches to that shared RAM file; --witness: promote only once
+      the witness granted term T+1
+  bennu-rig witness --listen ADDR --state FILE --log FILE --fence-agent ADDR
+      --init-holder NODE [--fence-timeout-ms N] [--plant grant-before-fence]
+      the witness, in the witness namespace (witness.rs)
+  bennu-rig fence-agent --listen ADDR [--plant no-cut]
+      the fence agent, in the switch namespace, driven by the rig over stdio
+  bennu-rig claim --witness ADDR --term T --node NAME
+      one claim of term T+1; prints the witness's reply
 Output directories must not exist yet: evidence is never overwritten.";
 
 fn main() -> ExitCode {
@@ -90,6 +99,9 @@ fn main() -> ExitCode {
         "emit" => cmd_emit(rest),
         "supervise" => cmd_supervise(rest),
         "receive" => cmd_receive(rest),
+        "witness" => cmd_witness(rest),
+        "fence-agent" => cmd_fence_agent(rest),
+        "claim" => cmd_claim(rest),
         "poc-report" => cmd_poc_report(rest),
         "policy-report" => cmd_policy_report(rest),
         "silence-report" => cmd_silence_report(rest),
@@ -435,8 +447,20 @@ fn cmd_receive(args: &[String]) -> Result<(), String> {
             "heartbeat",
             "heartbeat-timeout-ms",
             "vm-dir",
+            "witness",
+            "term",
+            "node",
         ],
     )?;
+    let witness = match (o.get("witness"), o.get("term"), o.get("node")) {
+        (None, None, None) => None,
+        (Some(a), Some(t), Some(n)) => Some(bennu_rig::receiver::Witness {
+            addr: addr(a)?,
+            term: t.parse().map_err(|e| format!("--term {t}: {e}"))?,
+            node: n.clone(),
+        }),
+        _ => return Err("--witness, --term and --node go together".into()),
+    };
     let (listen, dir, log) = (
         addr(&required(&o, "listen")?)?,
         absolute(&required(&o, "dir")?)?,
@@ -475,10 +499,14 @@ fn cmd_receive(args: &[String]) -> Result<(), String> {
                 ),
                 vm_dir: absolute(vm)?,
                 plant_early: early,
+                witness,
             })
         }
         _ => return Err("--heartbeat, --heartbeat-timeout-ms and --vm-dir go together".into()),
     };
+    if detect.is_none() && o.contains_key("witness") {
+        return Err("--witness needs --heartbeat: only the detector asks it".into());
+    }
     match o.get("ram") {
         None if plant || hook.is_some() || detect.is_some() => {
             Err("--plant, --crash-point and --heartbeat need --ram".into())
@@ -488,6 +516,54 @@ fn cmd_receive(args: &[String]) -> Result<(), String> {
             bennu_rig::receiver::run_delta(listen, &dir, &absolute(r)?, &log, plant, hook, detect)
         }
     }
+}
+
+/// The witness (see `witness.rs`).
+fn cmd_witness(args: &[String]) -> Result<(), String> {
+    let o = options(
+        args,
+        &[
+            "listen",
+            "state",
+            "log",
+            "fence-agent",
+            "init-holder",
+            "fence-timeout-ms",
+            "plant",
+        ],
+    )?;
+    let fence_timeout = match o.get("fence-timeout-ms") {
+        None => bennu_rig::witness::FENCE_TIMEOUT,
+        Some(ms) => Duration::from_millis(
+            ms.parse()
+                .map_err(|e| format!("--fence-timeout-ms {ms}: {e}"))?,
+        ),
+    };
+    let plant_grant_before_fence = match o.get("plant").map(String::as_str) {
+        None => false,
+        Some("grant-before-fence") => true,
+        Some(p) => return Err(format!("--plant {p}: known: grant-before-fence")),
+    };
+    bennu_rig::witness::run(&bennu_rig::witness::Config {
+        listen: addr(&required(&o, "listen")?)?,
+        state: absolute(&required(&o, "state")?)?,
+        log: absolute(&required(&o, "log")?)?,
+        fence_agent: addr(&required(&o, "fence-agent")?)?,
+        init_holder: required(&o, "init-holder")?,
+        fence_timeout,
+        plant_grant_before_fence,
+    })
+}
+
+/// The fence agent (see `witness.rs`).
+fn cmd_fence_agent(args: &[String]) -> Result<(), String> {
+    let o = options(args, &["listen", "plant"])?;
+    let no_cut = match o.get("plant").map(String::as_str) {
+        None => false,
+        Some("no-cut") => true,
+        Some(p) => return Err(format!("--plant {p}: known: no-cut")),
+    };
+    bennu_rig::witness::run_fence_agent(addr(&required(&o, "listen")?)?, no_cut)
 }
 
 /// Oracle, RAM (see `oracle.rs`): prints the report; exit 1 on a difference.
@@ -589,4 +665,15 @@ fn cmd_eval_report(args: &[String]) -> Result<(), String> {
     let dirs: Vec<&Path> = args.iter().map(Path::new).collect();
     print!("{}", bennu_rig::poc_report::eval_report(&dirs)?);
     Ok(())
+}
+
+/// One claim to the witness (see `fence.rs`).
+fn cmd_claim(args: &[String]) -> Result<(), String> {
+    let o = options(args, &["witness", "term", "node"])?;
+    let t = required(&o, "term")?;
+    bennu_rig::fence::claim_cli(
+        addr(&required(&o, "witness")?)?,
+        t.parse().map_err(|e| format!("--term {t}: {e}"))?,
+        &required(&o, "node")?,
+    )
 }

@@ -8,7 +8,8 @@
 //! (outside), [`vm`] (QEMU binary, guest image, KVM smoke), [`rig`],
 //! [`gate_io`], [`scenarios`] and [`poc`] (inside the holder), the PoC-A
 //! processes [`supervisor`] and [`receiver`], [`selftest`] (outside,
-//! drives the rest).
+//! drives the rest); the witness and fence agent [`witness`] (pure
+//! lease decision, thin IO).
 
 pub mod artifacts;
 pub mod capture;
@@ -17,6 +18,7 @@ pub mod crashpoint;
 pub mod delta;
 pub mod detect;
 pub mod devdelta;
+pub mod fence;
 pub mod gate;
 pub mod gate_io;
 pub mod gate_scenarios;
@@ -41,3 +43,4 @@ pub mod supervisor;
 pub mod topology;
 pub mod trigger;
 pub mod vm;
+pub mod witness;
