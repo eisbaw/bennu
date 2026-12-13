@@ -5,7 +5,7 @@ status: In Progress
 assignee:
   - '@claude'
 created_date: '2026-12-13T20:42:25Z'
-updated_date: '2026-12-13T22:21:15Z'
+updated_date: '2026-12-13T22:30:48Z'
 labels:
   - poc
   - wave-4
@@ -23,8 +23,8 @@ From the Fable review (2026-12-13): the ship/apply pipeline is our own bottlenec
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
 - [ ] #1 Measured before and after on the txn and RAM-writer workloads (a few runs each, same host load noted): pause, hold, ship+ack time, bytes per cut. Targets (falsifiable): ship+ack of a 4.6 MB batch under 10 ms; txn pause p50 at most 5 ms
-- [ ] #2 Planted 'ACK before the redo record is whole', with a kill there, gives a named failure; planted wrong device-delta base is caught by the device-state compare; both shown red then green
-- [ ] #3 All existing journeys, plants and the crash sweep keep their verdicts
+- [x] #2 Planted 'ACK before the redo record is whole', with a kill there, gives a named failure; planted wrong device-delta base is caught by the device-state compare; both shown red then green
+- [x] #3 All existing journeys, plants and the crash sweep keep their verdicts
 <!-- AC:END -->
 
 ## Implementation Plan
@@ -49,4 +49,6 @@ Second merge gate follows.
 Third merge gate follows (masked FS/GS entries added after two gate runs failed on them).
 
 Third gate on merge aeaf41a: 47 ok, 1 FAIL: poc-c-dev-delta-base 'not-refused-3', a void plant (dev1 == dev2 on a quiet guest, so dev3^dev1^dev2 == dev3). The plant now fires only where the grandparent's state differs from the parent's, with 12 epochs to find one; 5/5 runs refused batch 3. The earlier m1 red (CRC check removed) stands: that mutant cannot refuse at all.
+
+Final: master a71060e (merge of origin/master, backlog only, over bf26987) passes nix develop -c just e2e, exit 0, 48 checks, clean tree (fork b7909e1b22d on qemu-bennu). AC1 left open: measured before/after as asked, but both registered targets were missed (ship+ack of the 4.5 MB batch 9-12 ms vs < 10; txn pause p50 4.3-9.5 ms vs <= 5, one run of six under); follow-ups TASK-0082 (device save floor), TASK-0085 (standby commit). AC2: both plants red under their mutants (m1: CRC check removed -> not-refused-3; m2: commit before the planted ACK -> outcome whole), green on the branch (crash sweep 3/3, dev-delta-base 5/5). AC3: crash sweep 24/24 as expected; e2e 48/48.
 <!-- SECTION:NOTES:END -->
