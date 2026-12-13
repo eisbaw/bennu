@@ -42,3 +42,8 @@ poc-d-sense PASS
 poc-d-idle PASS
 poc-d-output PASS
 poc-d-output-blind-trigger PASS
+# poc-c-fail-after-clear: the failed cut of E is retried before cont, so
+# E is blocked once and released only after the ack of the batch that
+# covers it. poc-c-migrate-refused: as poc-c.
+poc-c-fail-after-clear PASS
+poc-c-migrate-refused PASS

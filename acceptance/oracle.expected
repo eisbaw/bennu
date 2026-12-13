@@ -1,5 +1,5 @@
 # Expected outcome of each full-state oracle scenario of PoC-A2
-# (crates/remus-rig/src/poc.rs `oracle`, in `just e2e`).
+# (crates/remus-rig/src/poc.rs `oracle` and `tracking`, in `just e2e`).
 # Format: <scenario> <outcome>
 # Outcomes: equal (no RAM page differs), names-dropped-page (exactly one
 # page differs and it is the one the supervisor dropped), anything else is
@@ -23,3 +23,23 @@ poc-a2-drop-page names-dropped-page
 # the oracle must name exactly that page.
 poc-c-oracle equal
 poc-c-clear-dirty-bit names-dropped-page
+#
+# poc-c-fail-after-clear (TASK-0046): PoC-C batches, cross-check on, cut
+# on output. The guest's marker page (remus_marker=1) is written only on
+# the first connection it accepts, so it changes in exactly one epoch E
+# and in no later one (later batches would repair a tear in any page the
+# guest writes again). The cut of E fails inside QEMU right after the
+# dirty bitmap was cleared (planted-fail E); the supervisor retries it
+# with the guest still stopped, so E is shipped and released once. QEMU
+# must re-mark the bits it cleared: the batch of E carries the marker
+# page, the cross-check misses nothing, and at the last cut (several
+# batches after E) the standby's RAM file equals the copy. Without the
+# re-mark the cross-check prints missed-page <marker gpa> and the oracle
+# names the same page.
+# poc-c-migrate-refused: as above without a plant; after the seed the rig
+# runs a stock migrate on the primary, which the fork must refuse while it
+# tracks dirty pages (a completed migrate stops dirty tracking once the
+# guest runs again). The marker is written after the refusal; a batch
+# carries it, the cross-check misses nothing, the standby equals the copy.
+poc-c-fail-after-clear equal
+poc-c-migrate-refused equal
