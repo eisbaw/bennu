@@ -45,6 +45,26 @@ pub struct Vm {
     /// Planted bug in the guest server (`remus_forget_seq`), for negative
     /// controls only.
     pub forget_seq: Option<u64>,
+    /// RAM-heavy workload in the guest (`remus_writer`), see [`Writer`].
+    pub writer: Option<Writer>,
+}
+
+/// Guest knobs set on the kernel line; [`Knobs::default`] is the plain
+/// reference guest.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Knobs {
+    pub forget_seq: Option<u64>,
+    pub writer: Option<Writer>,
+}
+
+/// A guest thread that writes one byte into each of `pages` pages of its
+/// own buffer every `period_ms`: a dirty working set of `pages` pages,
+/// rewritten far faster than any cut, so a batch holds it whole and
+/// squash shows as bytes per checkpoint that do not grow with the gap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Writer {
+    pub pages: u32,
+    pub period_ms: u32,
 }
 
 /// Where guest RAM lives.
@@ -114,6 +134,9 @@ pub fn kernel_cmdline(vm: &Vm) -> String {
     );
     if let Some(seq) = vm.forget_seq {
         s.push_str(&format!(" remus_forget_seq={seq}"));
+    }
+    if let Some(w) = vm.writer {
+        s.push_str(&format!(" remus_writer={}:{}", w.pages, w.period_ms));
     }
     s
 }
@@ -246,6 +269,7 @@ mod tests {
             port: 7000,
             mac: [0x52, 0x54, 0, 0, 0, 0x64],
             forget_seq: None,
+            writer: None,
         }
     }
 
@@ -376,6 +400,11 @@ mod tests {
         let mut v = vm();
         v.forget_seq = Some(5);
         assert!(kernel_cmdline(&v).ends_with(" remus_forget_seq=5"));
+        v.writer = Some(Writer {
+            pages: 1024,
+            period_ms: 10,
+        });
+        assert!(kernel_cmdline(&v).ends_with(" remus_forget_seq=5 remus_writer=1024:10"));
     }
 
     #[test]

@@ -132,6 +132,14 @@ pub struct EpochRecord {
     pub copy_us: Option<u64>,
     pub changed: Option<u64>,
     pub missed: Option<u64>,
+    /// Cut policy (PoC-D): what triggered this cut (`policy::Trigger`
+    /// word), when the supervisor decided, and under `output` the frames
+    /// the trigger saw held.
+    pub trigger: Option<String>,
+    pub trigger_t: Option<u64>,
+    pub held: Option<u64>,
+    /// The gate's release call (release plus the drop check), microseconds.
+    pub release_us: Option<u64>,
 }
 
 impl EpochRecord {
@@ -144,7 +152,7 @@ impl EpochRecord {
             "epoch {} skipped {} stop-t {} stopped-t {} blocked-t {} migrate-t {} completed-t {} \
              cont-t {} resumed-t {} bytes {} qemu-total-ms {} qemu-downtime-ms {} shipped-t {} \
              acked-t {} released-t {} compare-t {} compared-t {} pages {} encoded-t {} dirty {} save-us {} \
-             sync-us {} copy-us {} changed {} missed {}",
+             sync-us {} copy-us {} changed {} missed {} trigger {} trigger-t {} held {} release-us {}",
             self.epoch,
             self.skipped,
             self.stop_t,
@@ -169,7 +177,11 @@ impl EpochRecord {
             opt(self.sync_us),
             opt(self.copy_us),
             opt(self.changed),
-            opt(self.missed)
+            opt(self.missed),
+            self.trigger.as_deref().unwrap_or("none"),
+            opt(self.trigger_t),
+            opt(self.held),
+            opt(self.release_us)
         );
         s
     }
@@ -193,7 +205,7 @@ impl EpochRecord {
                 v => num(v, line).map(Some),
             }
         };
-        // Keys added for PoC-A2 and PoC-C are absent from older logs: absent is none.
+        // Keys added for PoC-A2, PoC-C and PoC-D are absent from older logs: absent is none.
         let new = |k: &str| -> Result<Option<u64>, String> {
             match w.chunks(2).find(|p| p[0] == k).map(|p| p[1]) {
                 None | Some("none") => Ok(None),
@@ -226,6 +238,15 @@ impl EpochRecord {
             copy_us: new("copy-us")?,
             changed: new("changed")?,
             missed: new("missed")?,
+            trigger: w
+                .chunks(2)
+                .find(|p| p[0] == "trigger")
+                .map(|p| p[1])
+                .filter(|v| *v != "none")
+                .map(String::from),
+            trigger_t: new("trigger-t")?,
+            held: new("held")?,
+            release_us: new("release-us")?,
         })
     }
 
@@ -308,13 +329,17 @@ mod tests {
             copy_us: Some(200),
             changed: Some(3),
             missed: Some(0),
+            trigger: Some("output".into()),
+            trigger_t: Some(95),
+            held: Some(2),
+            release_us: Some(80),
         };
         assert_eq!(EpochRecord::parse(r.line().trim_end()), Ok(r.clone()));
         assert_eq!((r.pause_ns(), r.pause_min_ns()), (90, 71));
         let planted = EpochRecord {
             shipped_t: None,
             acked_t: None,
-            ..r
+            ..r.clone()
         };
         let back = EpochRecord::parse(&planted.line()).unwrap();
         assert_eq!((back.shipped_t, back.acked_t), (None, None));

@@ -707,10 +707,10 @@ impl Rig {
         node: &str,
         ip: Ipv4Addr,
         mac: [u8; 6],
-        forget_seq: Option<u64>,
+        knobs: qemu::Knobs,
         ram: Option<&Path>,
     ) -> Result<Duration> {
-        let t0 = self.start_vm(node, ip, mac, forget_seq, Start::Boot, ram)?;
+        let t0 = self.start_vm(node, ip, mac, knobs, Start::Boot, ram)?;
         self.wait_listening(node, ip, t0)
     }
 
@@ -723,10 +723,10 @@ impl Rig {
         node: &str,
         ip: Ipv4Addr,
         mac: [u8; 6],
-        forget_seq: Option<u64>,
+        knobs: qemu::Knobs,
         ram: Option<&Path>,
     ) -> Result<()> {
-        self.start_vm(node, ip, mac, forget_seq, Start::Incoming, ram)?;
+        self.start_vm(node, ip, mac, knobs, Start::Incoming, ram)?;
         self.qmp(node, r#"{"execute": "query-status"}"#).map(drop)
     }
 
@@ -783,7 +783,7 @@ impl Rig {
         node: &str,
         ip: Ipv4Addr,
         mac: [u8; 6],
-        forget_seq: Option<u64>,
+        knobs: qemu::Knobs,
         start: Start,
         ram: Option<&Path>,
     ) -> Result<Instant> {
@@ -808,7 +808,8 @@ impl Rig {
             prefix: PREFIX_LEN,
             port: topo::GUEST_PORT_TCP,
             mac,
-            forget_seq,
+            forget_seq: knobs.forget_seq,
+            writer: knobs.writer,
         };
         // Resolved, so qemu.cmdline replays from its own directory (the
         // working directory QEMU runs in) wherever the run lives.

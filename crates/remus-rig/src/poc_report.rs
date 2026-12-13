@@ -1,5 +1,7 @@
-//! PoC-A and PoC-A2 measurements across runs (`remus-rig poc-report DIR...`): reads
-//! each run directory's raw data and prints one distribution per metric.
+//! PoC measurements across runs: `remus-rig poc-report DIR...` (PoC-A to
+//! C journeys, one distribution per metric) and `remus-rig policy-report
+//! DIR...` (PoC-D cut policies, one row per policy and workload over the
+//! runs' measurement windows, from each run's `measure` file).
 //! Pure apart from reading the files; nothing here judges a run.
 //!
 //! Sources, per run: `supervisor.log` (per-epoch stamps, taken outside
@@ -182,6 +184,208 @@ pub fn report(dirs: &[&Path]) -> Result<String> {
     Ok(format!("{runs}\n{}", s.table()))
 }
 
+/// One cut-policy measurement run (`measure` + `supervisor.log` +
+/// `gate.log` + `frames`), reduced to the PoC-D metrics over its window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PolicyRun {
+    pub policy: String,
+    pub workload: String,
+    pub gate: String,
+    pub window_s: f64,
+    /// Checkpoints cut in the window (the seed excluded).
+    pub ckpts: u64,
+    pub bytes: u64,
+    pub acks: u64,
+    pub pause_p50_ms: f64,
+    /// Packet hold, tap to switch, of the frames emitted in the window
+    /// (`None`: no frame).
+    pub hold_p50_ms: Option<f64>,
+    pub hold_max_ms: Option<f64>,
+    pub block_p50_ms: f64,
+    /// The gate's release call with its drop check, p50.
+    pub release_p50_ms: f64,
+    /// Cut sent to release, p50 (the hold of a frame emitted just before the cut).
+    pub cut_to_release_p50_ms: f64,
+    /// Cuts per trigger word, e.g. `forced 3`.
+    pub triggers: Vec<(String, u64)>,
+}
+
+impl PolicyRun {
+    pub fn bytes_per_s(&self) -> f64 {
+        self.bytes as f64 / self.window_s
+    }
+    pub fn ckpts_per_s(&self) -> f64 {
+        self.ckpts as f64 / self.window_s
+    }
+    pub fn bytes_per_ckpt(&self) -> Option<f64> {
+        (self.ckpts > 0).then(|| self.bytes as f64 / self.ckpts as f64)
+    }
+    pub fn txn_per_s(&self) -> f64 {
+        self.acks as f64 / self.window_s
+    }
+}
+
+fn p50(mut v: Vec<f64>) -> Option<f64> {
+    v.sort_by(f64::total_cmp);
+    v.get(v.len() / 2).copied()
+}
+
+/// Reduce one run. Pure.
+pub fn policy_run(measure: &str, sup_log: &str, gate_log: &str, frames: &str) -> Result<PolicyRun> {
+    let get = |k: &str| {
+        measure
+            .lines()
+            .find_map(|l| l.strip_prefix(k)?.strip_prefix(' '))
+            .ok_or_else(|| format!("measure: no '{k}'"))
+    };
+    let num =
+        |k: &str| -> Result<u64> { get(k)?.parse().map_err(|e| format!("measure: {k}: {e}")) };
+    let (start, end) = (num("window-start-t")?, num("window-end-t")?);
+    if end <= start {
+        return Err(format!("measure: empty window {start}..{end}"));
+    }
+    let records: Vec<EpochRecord> = sup_log
+        .lines()
+        .filter(|l| l.starts_with("epoch "))
+        .map(EpochRecord::parse)
+        .collect::<Result<_>>()?;
+    let inside: Vec<&EpochRecord> = records
+        .iter()
+        .filter(|r| r.stop_t >= start && r.stop_t <= end && r.trigger.as_deref() != Some("seed"))
+        .collect();
+    let mut triggers: Vec<(String, u64)> = Vec::new();
+    for r in &inside {
+        let w = r.trigger.clone().unwrap_or_else(|| "none".into());
+        match triggers.iter_mut().find(|(t, _)| *t == w) {
+            Some((_, n)) => *n += 1,
+            None => triggers.push((w, 1)),
+        }
+    }
+    let log = GateLog::parse(gate_log, "gate.log").map_err(|e| e.to_string())?;
+    let frames = Frames::parse(frames, "frames").map_err(|e| e.to_string())?;
+    let (paired, _) = oracle::pair(&oracle::timeline(&log)?, &frames)?;
+    let holds: Vec<f64> = paired
+        .iter()
+        .filter(|p| p.emit.t >= start && p.emit.t <= end)
+        .filter_map(|p| p.switch_t.map(|s| ms(p.emit.t, s)))
+        .collect();
+    let of =
+        |f: &dyn Fn(&EpochRecord) -> f64| p50(inside.iter().map(|r| f(r)).collect()).unwrap_or(0.0);
+    Ok(PolicyRun {
+        policy: get("policy")?.to_string(),
+        workload: get("workload")?.to_string(),
+        gate: get("gate")?.to_string(),
+        window_s: (end - start) as f64 / 1e9,
+        ckpts: inside.len() as u64,
+        bytes: inside.iter().map(|r| r.bytes).sum(),
+        acks: num("acks")?,
+        pause_p50_ms: of(&|r| r.pause_ns() as f64 / 1e6),
+        hold_p50_ms: p50(holds.clone()),
+        hold_max_ms: holds.iter().copied().reduce(f64::max),
+        block_p50_ms: of(&|r| ms(r.stopped_t, r.blocked_t)),
+        release_p50_ms: of(&|r| r.release_us.map_or(0.0, |u| u as f64 / 1e3)),
+        cut_to_release_p50_ms: of(&|r| ms(r.stop_t, r.released_t)),
+        triggers,
+    })
+}
+
+/// `min..max` of a value over the runs of a cell.
+fn range(v: impl Iterator<Item = f64>) -> String {
+    let v: Vec<f64> = v.collect();
+    match (
+        v.iter().copied().reduce(f64::min),
+        v.iter().copied().reduce(f64::max),
+    ) {
+        (Some(a), Some(b)) if (b - a).abs() < 0.05 * b.abs().max(1e-9) => format!("{a:.3}"),
+        (Some(a), Some(b)) => format!("{a:.3}..{b:.3}"),
+        _ => "-".into(),
+    }
+}
+
+/// The PoC-D table: one row per (policy, workload, gate) cell with the
+/// range over its runs, then one line per run. Pure.
+pub fn policy_table(runs: &[PolicyRun]) -> String {
+    let mut cells: Vec<(&str, &str, &str)> = Vec::new();
+    for r in runs {
+        let k = (r.policy.as_str(), r.workload.as_str(), r.gate.as_str());
+        if !cells.contains(&k) {
+            cells.push(k);
+        }
+    }
+    let mut out = String::from(
+        "# Ranges are min..max over the runs of a cell (one value: within 5%).\n\
+         # MB/s and KB/ckpt: batch bytes shipped (pages + device state + header).\n\
+         # hold: guest frame tap -> switch; pause: stop sent -> cont returned.\n\
+         policy | workload | gate | runs | MB/s | KB/ckpt | ckpt/s | hold p50 ms | hold max ms | pause p50 ms | txn/s | block p50 ms | release p50 ms | cut-to-release p50 ms\n",
+    );
+    for (p, w, g) in cells {
+        let rs: Vec<&PolicyRun> = runs
+            .iter()
+            .filter(|r| (r.policy.as_str(), r.workload.as_str(), r.gate.as_str()) == (p, w, g))
+            .collect();
+        let _ = writeln!(
+            out,
+            "{p} | {w} | {g} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {}",
+            rs.len(),
+            range(rs.iter().map(|r| r.bytes_per_s() / 1e6)),
+            range(
+                rs.iter()
+                    .filter_map(|r| r.bytes_per_ckpt())
+                    .map(|b| b / 1e3)
+            ),
+            range(rs.iter().map(|r| r.ckpts_per_s())),
+            range(rs.iter().filter_map(|r| r.hold_p50_ms)),
+            range(rs.iter().filter_map(|r| r.hold_max_ms)),
+            range(rs.iter().filter(|r| r.ckpts > 0).map(|r| r.pause_p50_ms)),
+            range(rs.iter().map(|r| r.txn_per_s())),
+            range(rs.iter().filter(|r| r.ckpts > 0).map(|r| r.block_p50_ms)),
+            range(rs.iter().filter(|r| r.ckpts > 0).map(|r| r.release_p50_ms)),
+            range(
+                rs.iter()
+                    .filter(|r| r.ckpts > 0)
+                    .map(|r| r.cut_to_release_p50_ms)
+            ),
+        );
+    }
+    out
+}
+
+/// `remus-rig policy-report DIR...`: per-run lines, then the table.
+pub fn policy_report(dirs: &[&Path]) -> Result<String> {
+    let mut runs = Vec::new();
+    let mut lines = String::new();
+    for d in dirs {
+        let read = |f: &str| {
+            fs::read_to_string(d.join(f)).map_err(|e| format!("{}/{f}: {e}", d.display()))
+        };
+        let r = policy_run(
+            &read("measure")?,
+            &read("supervisor.log")?,
+            &read("gate.log")?,
+            &read("frames")?,
+        )?;
+        let trig: Vec<String> = r.triggers.iter().map(|(t, n)| format!("{t} {n}")).collect();
+        let _ = writeln!(
+            lines,
+            "{}: {} {} {}: {:.2} s, {} ckpts ({}), {:.3} MB/s, {:.1} txn/s, hold p50 {:?} max {:?} ms, pause p50 {:.2} ms",
+            d.display(),
+            r.policy,
+            r.workload,
+            r.gate,
+            r.window_s,
+            r.ckpts,
+            trig.join(", "),
+            r.bytes_per_s() / 1e6,
+            r.txn_per_s(),
+            r.hold_p50_ms.map(|v| (v * 100.0).round() / 100.0),
+            r.hold_max_ms.map(|v| (v * 100.0).round() / 100.0),
+            r.pause_p50_ms,
+        );
+        runs.push(r);
+    }
+    Ok(format!("{lines}\n{}", policy_table(&runs)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,6 +434,74 @@ mod tests {
         assert!(row("pause-ms").contains("47.000"), "{t}");
         assert!(row("epoch-cycle-ms").contains("150.000"), "{t}");
         assert!(row("ship-ms").contains("80.000"), "{t}");
+    }
+
+    /// The window keeps cuts and frames inside it, never the seed; hold
+    /// is tap to switch of each frame.
+    #[test]
+    fn policy_run_counts_the_window_only() {
+        let ms = 1_000_000u64;
+        let rec = |e: u64, stop: u64, trigger: &str| EpochRecord {
+            epoch: e,
+            stop_t: stop,
+            stopped_t: stop + ms,
+            blocked_t: stop + 2 * ms,
+            cont_t: stop + 5 * ms,
+            resumed_t: stop + 6 * ms,
+            bytes: 400_000,
+            released_t: stop + 10 * ms,
+            trigger: Some(trigger.into()),
+            ..EpochRecord::default()
+        };
+        let sup = format!(
+            "remus-supervisor-log 1\n{}{}{}{}",
+            rec(1, 100 * ms, "seed").line(),
+            rec(2, 1000 * ms, "output").line(),
+            rec(3, 1500 * ms, "output").line(),
+            rec(4, 9000 * ms, "output").line()
+        );
+        let mut gate = String::from(
+            "remus-gate-log 1\nclock realtime\nnode primary\nlimit 4194304\n1 install\n",
+        );
+        for (e, t) in [(1, 100), (2, 1000), (3, 1500), (4, 9000)] {
+            let t = t * ms;
+            gate.push_str(&format!(
+                "{} stop {e}\n{} block {e}\n{} cont {e}\n{} ack {e}\n{} release {e}\n",
+                t,
+                t + 2 * ms,
+                t + 5 * ms,
+                t + 9 * ms,
+                t + 10 * ms
+            ));
+        }
+        let frames = format!(
+            "remus-gate-frames 1\nclock realtime\n{} emit 00000000000000aa arp\n{} switch 00000000000000aa arp\n{} emit 00000000000000bb arp\n{} switch 00000000000000bb arp\n",
+            990 * ms,
+            1012 * ms,
+            1490 * ms,
+            1516 * ms
+        );
+        let measure = format!(
+            "remus-measure 1\npolicy output\nworkload txn\ngate netlink\nwindow-start-t {}\nwindow-end-t {}\nacks 20\n",
+            500 * ms,
+            2500 * ms
+        );
+        let r = policy_run(&measure, &sup, &gate, &frames).unwrap();
+        assert_eq!((r.ckpts, r.bytes, r.acks), (2, 800_000, 20));
+        assert_eq!(r.triggers, vec![("output".to_string(), 2)]);
+        assert!((r.window_s - 2.0).abs() < 1e-9);
+        assert!((r.bytes_per_s() - 400_000.0).abs() < 1e-6);
+        assert!((r.txn_per_s() - 10.0).abs() < 1e-9);
+        assert_eq!(r.hold_p50_ms, Some(26.0));
+        assert_eq!(r.hold_max_ms, Some(26.0));
+        assert_eq!(r.pause_p50_ms, 6.0);
+        let t = policy_table(&[r.clone(), r]);
+        assert!(
+            t.contains("output | txn | netlink | 2 | 0.400 | 400.000 | 1.000 | 26.000"),
+            "{t}"
+        );
+        let bad = measure.replace("window-end-t", "window-x");
+        assert!(policy_run(&bad, &sup, &gate, &frames).is_err());
     }
 
     #[test]
