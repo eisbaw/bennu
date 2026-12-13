@@ -150,6 +150,63 @@ pub fn encode(
     (h, payload)
 }
 
+/// PoC-C: the header of a payload the fork's `x-remus-cut` wrote (same
+/// layout as [`encode`]'s: indices, pages, device state), given the page
+/// and device-state counts QEMU replied with. The length must add up.
+pub fn seal(
+    epoch: u64,
+    parent: u64,
+    pages: u64,
+    blob: u64,
+    payload: &[u8],
+) -> Result<Header, String> {
+    let mut h = Header {
+        epoch,
+        parent,
+        pages,
+        blob,
+        crc: 0,
+    };
+    let want = h.payload_len()?;
+    if payload.len() != want {
+        return Err(format!(
+            "cut {epoch}: QEMU wrote {} bytes, {pages} pages and {blob} bytes of device state make {want}",
+            payload.len()
+        ));
+    }
+    let mut c = Crc32::new();
+    c.update(payload);
+    h.crc = c.finish();
+    Ok(h)
+}
+
+/// PoC-C cross-check: the pages that changed since the standby's
+/// generation (`changed`, from [`sync_changed`]) but are not in the batch
+/// (`shipped`): each one a write the dirty tracking missed. Both
+/// ascending. Pure.
+pub fn missed(changed: &[u64], shipped: &[u64]) -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut s = shipped.iter().peekable();
+    for &c in changed {
+        while s.next_if(|&&x| x < c).is_some() {}
+        if s.peek() != Some(&&c) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The highest page where `live` and `shadow` differ, without changing
+/// either (a planted bug picks it before the cut).
+pub fn highest_changed(live: &[u8], shadow: &[u8]) -> Option<u64> {
+    let l = live.as_chunks::<PAGE>().0;
+    let s = shadow.as_chunks::<PAGE>().0;
+    (0..l.len().min(s.len()))
+        .rev()
+        .find(|&i| l[i] != s[i])
+        .map(|i| i as u64)
+}
+
 /// A batch checked against its header: lengths, CRC, ascending pages.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Batch<'a> {
@@ -377,6 +434,40 @@ mod tests {
             .apply(&mut ram(4))
             .unwrap_err();
         assert!(e.contains("past the end"), "{e}");
+    }
+
+    /// PoC-C: a payload laid out as `encode` lays it out seals to the same
+    /// header; a short one is refused.
+    #[test]
+    fn seal_matches_encode_and_checks_length() {
+        let mut live = ram(8);
+        write(&mut live, 2, 7);
+        write(&mut live, 6, 9);
+        let changed = sync_changed(&live, &mut ram(8), 2);
+        let (h, payload) = encode(3, 2, &changed, &live, b"devs");
+        assert_eq!(seal(3, 2, 2, 4, &payload), Ok(h));
+        let e = seal(3, 2, 2, 5, &payload).unwrap_err();
+        assert!(e.contains("make"), "{e}");
+    }
+
+    #[test]
+    fn missed_is_changed_minus_shipped() {
+        assert_eq!(missed(&[1, 4, 9], &[0, 1, 2, 4, 9, 12]), Vec::<u64>::new());
+        assert_eq!(missed(&[1, 4, 9], &[1, 9]), [4]);
+        assert_eq!(missed(&[1, 4, 9], &[]), [1, 4, 9]);
+        assert_eq!(missed(&[], &[3]), Vec::<u64>::new());
+        assert_eq!(missed(&[5], &[1, 2, 3]), [5]);
+    }
+
+    #[test]
+    fn highest_changed_leaves_both_alone() {
+        let mut live = ram(6);
+        write(&mut live, 1, 1);
+        write(&mut live, 4, 1);
+        let shadow = ram(6);
+        assert_eq!(highest_changed(&live, &shadow), Some(4));
+        assert_eq!(highest_changed(&shadow, &shadow), None);
+        assert_eq!(shadow, ram(6));
     }
 
     #[test]

@@ -26,7 +26,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 20] = [
+pub const NAMES: [&str; 26] = [
     "gate-kernel",
     "gate",
     "gate-early-release",
@@ -47,7 +47,16 @@ pub const NAMES: [&str; 20] = [
     "poc-a2-kill-mid-ship",
     "poc-a2-oracle",
     "poc-a2-drop-page",
+    "poc-c",
+    "poc-c-early-release",
+    "poc-c-ack-before-publication",
+    "poc-c-unchecked",
+    "poc-c-oracle",
+    "poc-c-clear-dirty-bit",
 ];
+
+/// PoC-C with the page compare as a cross-check on every cut.
+const C_CHECKED: Pc = Pc::C { cross_check: true };
 
 pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
     match name {
@@ -66,8 +75,18 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
         "poc-a2" => crate::poc::run(out, seed, name, Mode::Clean, Pc::A2),
         "poc-a2-early-release" => crate::poc::run(out, seed, name, Mode::EarlyRelease, Pc::A2),
         "poc-a2-kill-mid-ship" => crate::poc::run(out, seed, name, Mode::KillMidShip, Pc::A2),
-        "poc-a2-oracle" => crate::poc::oracle(out, name, false),
-        "poc-a2-drop-page" => crate::poc::oracle(out, name, true),
+        "poc-a2-oracle" => crate::poc::oracle(out, name, Pc::A2, false),
+        "poc-a2-drop-page" => crate::poc::oracle(out, name, Pc::A2, true),
+        "poc-c" => crate::poc::run(out, seed, name, Mode::Clean, C_CHECKED),
+        "poc-c-early-release" => crate::poc::run(out, seed, name, Mode::EarlyRelease, C_CHECKED),
+        "poc-c-ack-before-publication" => {
+            crate::poc::run(out, seed, name, Mode::AckBeforePublication, C_CHECKED)
+        }
+        "poc-c-unchecked" => {
+            crate::poc::run(out, seed, name, Mode::Clean, Pc::C { cross_check: false })
+        }
+        "poc-c-oracle" => crate::poc::oracle(out, name, C_CHECKED, false),
+        "poc-c-clear-dirty-bit" => crate::poc::oracle(out, name, C_CHECKED, true),
         "gate-kernel" => crate::gate_scenarios::kernel(out),
         "gate" => crate::gate_scenarios::run(out, name, false),
         "gate-early-release" => crate::gate_scenarios::run(out, name, true),

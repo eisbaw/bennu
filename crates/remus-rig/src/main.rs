@@ -42,11 +42,15 @@ internal (run by the rig inside its namespaces):
   remus-rig probe --server ADDR [--timeout-ms 1000]
   remus-rig emit --from IP --to ADDR --tag T --count N [--bytes 64]
   remus-rig supervise --vm-dir DIR --gate-log FILE --standby ADDR --period-ms N
-      --file FILE --log FILE [--ram FILE] [--epochs N --reference FILE]
-      [--plant early-release|drop-page|stall-mid-ship]
+      --file FILE --log FILE [--ram FILE [--capture delta|cut|cut-checked]]
+      [--epochs N --reference FILE]
+      [--plant early-release|drop-page|stall-mid-ship|clear-dirty-bit]
       checkpoint supervisor, in the primary's namespace; --ram: PoC-A2
-      delta batches from that shared RAM file, else PoC-A full checkpoints
+      delta batches from that shared RAM file (cut: PoC-C, the fork's
+      x-remus-cut; cut-checked: plus the page compare as a cross-check),
+      else PoC-A full checkpoints
   remus-rig receive --listen ADDR --dir DIR --log FILE [--ram FILE]
+      [--plant ack-before-publication]
       checkpoint receiver, in the standby's namespace; --ram: PoC-A2, apply
       delta batches to that shared RAM file
 Output directories must not exist yet: evidence is never overwritten.";
@@ -280,6 +284,7 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
             "ram",
             "epochs",
             "reference",
+            "capture",
         ],
     )?;
     let period_ms: u64 = required(&o, "period-ms")?
@@ -290,16 +295,15 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
         Some("early-release") => remus_rig::supervisor::Plant::EarlyRelease,
         Some("drop-page") => remus_rig::supervisor::Plant::DropPage,
         Some("stall-mid-ship") => remus_rig::supervisor::Plant::StallMidShip,
+        Some("clear-dirty-bit") => remus_rig::supervisor::Plant::ClearDirtyBit,
         Some(p) => {
             return Err(format!(
-                "--plant {p}: known: early-release, drop-page, stall-mid-ship"
+                "--plant {p}: known: early-release, drop-page, stall-mid-ship, clear-dirty-bit"
             ));
         }
     };
-    let capture = match o.get("ram") {
-        None => remus_rig::supervisor::Capture::Full,
-        Some(r) => remus_rig::supervisor::Capture::Delta { ram: absolute(r)? },
-    };
+    let ram = o.get("ram").map(|r| absolute(r)).transpose()?;
+    let capture = capture(o.get("capture").map(String::as_str), ram)?;
     let epochs = o
         .get("epochs")
         .map(|s| s.parse().map_err(|e| format!("--epochs {s}: {e}")))
@@ -320,15 +324,21 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
 
 /// PoC-A receiver (see `receiver.rs`).
 fn cmd_receive(args: &[String]) -> Result<(), String> {
-    let o = options(args, &["listen", "dir", "log", "ram"])?;
+    let o = options(args, &["listen", "dir", "log", "ram", "plant"])?;
     let (listen, dir, log) = (
         addr(&required(&o, "listen")?)?,
         absolute(&required(&o, "dir")?)?,
         absolute(&required(&o, "log")?)?,
     );
+    let plant = match o.get("plant").map(String::as_str) {
+        None => false,
+        Some("ack-before-publication") => true,
+        Some(p) => return Err(format!("--plant {p}: known: ack-before-publication")),
+    };
     match o.get("ram") {
+        None if plant => Err("--plant ack-before-publication needs --ram".into()),
         None => remus_rig::receiver::run(listen, &dir, &log),
-        Some(r) => remus_rig::receiver::run_delta(listen, &dir, &absolute(r)?, &log),
+        Some(r) => remus_rig::receiver::run_delta(listen, &dir, &absolute(r)?, &log, plant),
     }
 }
 
@@ -374,4 +384,31 @@ fn cmd_poc_report(args: &[String]) -> Result<(), String> {
     let dirs: Vec<&Path> = args.iter().map(Path::new).collect();
     print!("{}", remus_rig::poc_report::report(&dirs)?);
     Ok(())
+}
+
+/// `--capture` (default: delta with `--ram`, else full); every mode but
+/// full needs `--ram`.
+fn capture(
+    mode: Option<&str>,
+    ram: Option<PathBuf>,
+) -> Result<remus_rig::supervisor::Capture, String> {
+    use remus_rig::supervisor::Capture;
+    match (mode, ram) {
+        (None | Some("full"), None) => Ok(Capture::Full),
+        (None | Some("delta"), Some(ram)) => Ok(Capture::Delta { ram }),
+        (Some("cut"), Some(ram)) => Ok(Capture::Cut {
+            ram,
+            cross_check: false,
+        }),
+        (Some("cut-checked"), Some(ram)) => Ok(Capture::Cut {
+            ram,
+            cross_check: true,
+        }),
+        (Some(m @ ("full" | "delta" | "cut" | "cut-checked")), _) => {
+            Err(format!("--capture {m}: needs --ram exactly when not full"))
+        }
+        (Some(m), _) => Err(format!(
+            "--capture {m}: known: full, delta, cut, cut-checked"
+        )),
+    }
 }

@@ -122,6 +122,16 @@ pub struct EpochRecord {
     pub compared_t: Option<u64>,
     pub pages: Option<u64>,
     pub encoded_t: Option<u64>,
+    /// PoC-C (`x-remus-cut`): pages QEMU reported dirty; its own split of
+    /// the cut (device save, final dirty sync, page copy), microseconds;
+    /// with the cross-check, the pages the compare found changed and those
+    /// of them missing from the batch.
+    pub dirty: Option<u64>,
+    pub save_us: Option<u64>,
+    pub sync_us: Option<u64>,
+    pub copy_us: Option<u64>,
+    pub changed: Option<u64>,
+    pub missed: Option<u64>,
 }
 
 impl EpochRecord {
@@ -133,7 +143,8 @@ impl EpochRecord {
             s,
             "epoch {} skipped {} stop-t {} stopped-t {} blocked-t {} migrate-t {} completed-t {} \
              cont-t {} resumed-t {} bytes {} qemu-total-ms {} qemu-downtime-ms {} shipped-t {} \
-             acked-t {} released-t {} compare-t {} compared-t {} pages {} encoded-t {}",
+             acked-t {} released-t {} compare-t {} compared-t {} pages {} encoded-t {} dirty {} save-us {} \
+             sync-us {} copy-us {} changed {} missed {}",
             self.epoch,
             self.skipped,
             self.stop_t,
@@ -152,7 +163,13 @@ impl EpochRecord {
             opt(self.compare_t),
             opt(self.compared_t),
             opt(self.pages),
-            opt(self.encoded_t)
+            opt(self.encoded_t),
+            opt(self.dirty),
+            opt(self.save_us),
+            opt(self.sync_us),
+            opt(self.copy_us),
+            opt(self.changed),
+            opt(self.missed)
         );
         s
     }
@@ -176,7 +193,7 @@ impl EpochRecord {
                 v => num(v, line).map(Some),
             }
         };
-        // Keys added for PoC-A2 are absent from PoC-A logs: absent is none.
+        // Keys added for PoC-A2 and PoC-C are absent from older logs: absent is none.
         let new = |k: &str| -> Result<Option<u64>, String> {
             match w.chunks(2).find(|p| p[0] == k).map(|p| p[1]) {
                 None | Some("none") => Ok(None),
@@ -203,6 +220,12 @@ impl EpochRecord {
             compared_t: new("compared-t")?,
             pages: new("pages")?,
             encoded_t: new("encoded-t")?,
+            dirty: new("dirty")?,
+            save_us: new("save-us")?,
+            sync_us: new("sync-us")?,
+            copy_us: new("copy-us")?,
+            changed: new("changed")?,
+            missed: new("missed")?,
         })
     }
 
@@ -279,6 +302,12 @@ mod tests {
             compared_t: Some(150),
             pages: Some(3),
             encoded_t: Some(200),
+            dirty: Some(5),
+            save_us: Some(4000),
+            sync_us: Some(300),
+            copy_us: Some(200),
+            changed: Some(3),
+            missed: Some(0),
         };
         assert_eq!(EpochRecord::parse(r.line().trim_end()), Ok(r.clone()));
         assert_eq!((r.pause_ns(), r.pause_min_ns()), (90, 71));
