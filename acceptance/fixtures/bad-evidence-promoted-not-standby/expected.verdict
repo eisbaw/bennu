@@ -1,4 +1,4 @@
-remus-verdict 2
+bennu-verdict 2
 verdict INVALID
 reason bad-evidence promoted node 'primary' is not a standby in the manifest
 reason query-wrong-node queried standby, promoted primary

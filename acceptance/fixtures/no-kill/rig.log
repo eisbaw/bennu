@@ -1,4 +1,4 @@
-remus-rig-log 2
+bennu-rig-log 2
 clock realtime
 1600 promoted standby
 3100 first-reply-after-kill standby 1900

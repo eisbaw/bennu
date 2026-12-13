@@ -1,4 +1,4 @@
-remus-gate-verdict 1
+bennu-gate-verdict 1
 verdict INVALID
 reason bad-evidence acks:4: stamp before the previous one: '2440 ack 2'
 committed 0

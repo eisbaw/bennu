@@ -1,4 +1,4 @@
-remus-gate-frames 1
+bennu-gate-frames 1
 clock realtime
 900 emit 00000000000000f1 ipv4 udp 10.0.0.100 > 10.0.0.1
 950 switch 00000000000000f1 ipv4 udp 10.0.0.100 > 10.0.0.1

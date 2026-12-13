@@ -1,4 +1,4 @@
-remus-verdict 2
+bennu-verdict 2
 verdict INVALID
 reason primary-emitted-after-kill 1 frames from primary after the kill
 acks 5

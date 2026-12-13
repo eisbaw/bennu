@@ -1,16 +1,16 @@
 # Device-state fields that may differ between the primary's device state
 # at a cut and the standby's own, saved after it loaded that cut and
-# before cont (crates/remus-rig/src/poc.rs `promoted_dev_check`, every
+# before cont (crates/bennu-rig/src/poc.rs `promoted_dev_check`, every
 # PoC journey; TASK-0047). Paths are analyze-migration.py's
-# `<section> (<section id>)/<field>`, as `remus-rig dev-diff` prints them.
+# `<section> (<section id>)/<field>`, as `bennu-rig dev-diff` prints them.
 #
 # Format: <section (id)>/<field> | <reason>
 # Each entry names exactly one field: no wildcards, no whole sections.
 # Each has a fixture under devstate/ showing that field differs without
-# its entry (crates/remus-rig/tests/devstate_ignore.rs, in just test).
+# its entry (crates/bennu-rig/tests/devstate_ignore.rs, in just test).
 # Not an entry: the stock save's `ram` section (the standby's save lists
-# its RAM blocks, x-remus-cut's device state has none); RAM and the
+# its RAM blocks, x-bennu-cut's device state has none); RAM and the
 # non-shared blocks are judged by the RAM and ROM oracles.
-globalstate (41)/runstate | x-remus-cut records "running" on purpose (global_state_store_running, the state a promotion resumes to); the standby, saved while paused after its load, records "paused". The standby is promoted with an explicit cont, never by this field.
+globalstate (41)/runstate | x-bennu-cut records "running" on purpose (global_state_store_running, the state a promotion resumes to); the standby, saved while paused after its load, records "paused". The standby is promoted with an explicit cont, never by this field.
 globalstate (41)/size | the length of the runstate string above ("running" 8, "paused" 7).
 mc146818rtc (14)/cmos_data | rtc_pre_save recomputes the clock registers (seconds etc.) from the RTC clock at save time, so a second boundary between the cut and the re-save changes them. One vmstate field holds all 128 CMOS bytes, so this entry also hides the rest of CMOS RAM (BLINDSPOTS.md).

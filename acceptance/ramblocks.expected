@@ -1,7 +1,7 @@
 # Non-shared RAM blocks of the reference machine (QEMU 11.1.4, pc-q35-11.1,
 # -kernel, -nodefaults, virtio-net with romfile=; HMP `info ramblock` on
 # the primary), and how the PoC-C full-state oracle reads each one
-# without QEMU's migration code (crates/remus-rig/src/poc.rs `rom_oracle`,
+# without QEMU's migration code (crates/bennu-rig/src/poc.rs `rom_oracle`,
 # TASK-0045). Guest RAM itself is the shared block `ram0`. A non-shared
 # block not listed here, or a listed one QEMU does not have, fails the
 # run. A standby started with -incoming leaves these empty (pc.bios,

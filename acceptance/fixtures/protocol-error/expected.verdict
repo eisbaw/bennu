@@ -1,4 +1,4 @@
-remus-verdict 2
+bennu-verdict 2
 verdict FAIL
 reason protocol-error seq 4: ACK for 00000000c0ffee01:5 00000004 does not match TXN 00000000c0ffee01:4 00000004
 acks 3

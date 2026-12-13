@@ -1,4 +1,4 @@
-remus-verdict 2
+bennu-verdict 2
 verdict INVALID
 reason kill-incomplete no 'dead primary' in the rig log
 reason kill-incomplete link primary-up not down at the end of the rig log

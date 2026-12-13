@@ -1,4 +1,4 @@
-remus-query 2
+bennu-query 2
 clock realtime
 node standby
 start 2100

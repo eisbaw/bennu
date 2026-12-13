@@ -1,4 +1,4 @@
-remus-verdict 2
+bennu-verdict 2
 verdict INVALID
 reason kill-trigger-mismatch 'fence primary' has no link-down with an after-ack trigger at or before it
 acks 5

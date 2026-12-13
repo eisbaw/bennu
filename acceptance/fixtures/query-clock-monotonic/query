@@ -1,4 +1,4 @@
-remus-query 2
+bennu-query 2
 clock monotonic
 node standby
 start 2500

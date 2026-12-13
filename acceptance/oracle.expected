@@ -1,5 +1,5 @@
 # Expected outcome of each full-state oracle scenario of PoC-A2
-# (crates/remus-rig/src/poc.rs `oracle` and `tracking`, in `just e2e`).
+# (crates/bennu-rig/src/poc.rs `oracle` and `tracking`, in `just e2e`).
 # Format: <scenario> <outcome>
 # Outcomes: equal (no RAM page differs), names-dropped-page (exactly one
 # page differs and it is the one the supervisor dropped), anything else is
@@ -20,7 +20,7 @@
 poc-a2-oracle equal
 poc-a2-drop-page names-dropped-page
 #
-# poc-c-oracle: as poc-a2-oracle with PoC-C batches (x-remus-cut in the
+# poc-c-oracle: as poc-a2-oracle with PoC-C batches (x-bennu-cut in the
 # fork, cross-check on): the standby's RAM file must equal the copy.
 # poc-c-clear-dirty-bit: planted, at the last cut QEMU drops the dirty bit
 # of the highest changed page before the copy (a write the dirty tracking
@@ -30,7 +30,7 @@ poc-c-oracle equal
 poc-c-clear-dirty-bit names-dropped-page
 #
 # poc-c-fail-after-clear (TASK-0046): PoC-C batches, cross-check on, cut
-# on output. The guest's marker page (remus_marker=1) is written only on
+# on output. The guest's marker page (bennu_marker=1) is written only on
 # the first connection it accepts, so it changes in exactly one epoch E
 # and in no later one (later batches would repair a tear in any page the
 # guest writes again). The cut of E fails inside QEMU right after the
@@ -51,7 +51,7 @@ poc-c-migrate-refused equal
 #
 # Non-shared RAM blocks (TASK-0045; acceptance/ramblocks.expected): in
 # every PoC-C oracle run the standby loads the blocks the seed shipped
-# (x-remus-load-blocks, as at promotion) and each listed block must equal
+# (x-bennu-load-blocks, as at promotion) and each listed block must equal
 # the primary's, read through its listed path. The outcome is the RAM
 # outcome, or, with RAM equal, the blocks' (equal, names-dropped-rom-byte,
 # rom-differs-<n>).

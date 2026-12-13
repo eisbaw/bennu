@@ -1,6 +1,6 @@
 # Expected gate-oracle verdict of each output-gate run through the rig
-# (crates/remus-rig/src/gate_scenarios.rs, in `just e2e`; the oracle is
-# `remus-harness gate-check`, FORMATS.md "Gate verdict").
+# (crates/bennu-rig/src/gate_scenarios.rs, in `just e2e`; the oracle is
+# `bennu-harness gate-check`, FORMATS.md "Gate verdict").
 # Format: <scenario> <verdict> <reason code>...
 # The reason codes are the verdict's distinct codes in order, without details.
 #
@@ -8,8 +8,8 @@
 # journey.expected pins another policy for them; crash-* pin output.
 #
 # Gate (TASK-0050): runs cut in the fork (poc-c-*, poc-d-*, crash-*) are
-# gated by QEMU's epoch-tagged queue (filter-remus): x-remus-cut closes
-# the epoch, x-remus-release releases it, sch_plug on the uplink only
+# gated by QEMU's epoch-tagged queue (filter-bennu): x-bennu-cut closes
+# the epoch, x-bennu-release releases it, sch_plug on the uplink only
 # observes. Their emitter capture is QEMU's filter-dump ahead of the
 # queue; every run with a standby receiver also has `acks`, the
 # standby's own ack stamps, which the oracle judges the switch capture

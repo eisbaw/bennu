@@ -1,4 +1,4 @@
-remus-gate-verdict 1
+bennu-gate-verdict 1
 verdict FAIL
 reason missing-frame epoch 1: frame 2 (00000000000000b2 ipv4 udp 10.0.0.100 > 10.0.0.1) never reached the switch; 1 frame(s) of epoch 1
 committed 1

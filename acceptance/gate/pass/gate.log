@@ -1,4 +1,4 @@
-remus-gate-log 1
+bennu-gate-log 1
 clock realtime
 node primary
 limit 4194304

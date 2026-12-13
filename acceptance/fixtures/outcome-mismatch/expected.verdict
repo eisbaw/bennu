@@ -1,4 +1,4 @@
-remus-verdict 2
+bennu-verdict 2
 verdict FAIL
 reason outcome-mismatch promoted expected none observed standby
 reason outcome-mismatch emitters expected none observed standby

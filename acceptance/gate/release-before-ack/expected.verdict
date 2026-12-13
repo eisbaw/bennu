@@ -1,4 +1,4 @@
-remus-gate-verdict 1
+bennu-gate-verdict 1
 verdict FAIL
 reason release-before-ack epoch 1: release at 2300 without an ack before it
 reason early-frame epoch 1: frame 1 (00000000000000b1 ipv4 udp 10.0.0.100 > 10.0.0.1) reached the switch at 2310, ack at 2500; 2 frame(s) of epoch 1

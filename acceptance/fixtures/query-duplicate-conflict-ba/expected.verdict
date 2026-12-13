@@ -1,4 +1,4 @@
-remus-verdict 2
+bennu-verdict 2
 verdict FAIL
 reason checksum-mismatch 00000000c0ffee01:2 held 2 times by standby, checksums 00000002 00000022
 acks 5

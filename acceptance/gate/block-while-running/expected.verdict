@@ -1,4 +1,4 @@
-remus-gate-verdict 1
+bennu-gate-verdict 1
 verdict FAIL
 reason block-while-running epoch 1: guest resumed at 2100 before the block
 reason early-frame epoch 2: frame 2 (00000000000000b2 ipv4 udp 10.0.0.100 > 10.0.0.1) reached the switch at 2611, open at 2700; 1 frame(s) of epoch 2

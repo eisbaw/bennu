@@ -1,4 +1,4 @@
-remus-verdict 2
+bennu-verdict 2
 verdict INVALID
 reason query-too-early query started at 2050, client ended at 2100, kill at 1350
 acks 5

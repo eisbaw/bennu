@@ -1,4 +1,4 @@
-remus-verdict 2
+bennu-verdict 2
 verdict INVALID
 reason rig-log-inconsistent after-kill line 5: 1349 promoted standby at 1349 is before the kill at 1350
 acks 5

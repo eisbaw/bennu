@@ -1,4 +1,4 @@
-remus-verdict 2
+bennu-verdict 2
 verdict INVALID
 reason kill-trigger-mismatch 'kill primary' has no after-ack trigger
 reason too-few-acks-before-kill 0 acknowledged before the kill, need 3

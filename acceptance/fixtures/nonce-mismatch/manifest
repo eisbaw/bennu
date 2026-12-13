@@ -1,4 +1,4 @@
-remus-manifest 1
+bennu-manifest 1
 clock realtime
 nonce 00000000c0ffee02
 min-acks-before-kill 3
