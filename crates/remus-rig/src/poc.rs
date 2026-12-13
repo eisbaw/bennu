@@ -3,8 +3,8 @@
 //!
 //! - `poc`: the reference guest boots on the primary behind the output
 //!   gate; the supervisor (`supervisor.rs`, its own process in the
-//!   primary's namespace) cuts periodic whole-machine checkpoints and
-//!   ships them over the replication link to the receiver
+//!   primary's namespace) cuts whole-machine checkpoints (on output, the
+//!   default policy) and ships them over the replication link to the receiver
 //!   (`receiver.rs`, in the standby's namespace), releasing each epoch's
 //!   output only once the standby stored it. On the client's K-th ack the
 //!   primary is killed (supervisor, links, QEMU); the standby promotes by
@@ -104,7 +104,7 @@ pub enum Variant {
     /// cut, failing on a changed page the batch lacks.
     C { cross_check: bool },
     /// PoC-D: PoC-C with the cross-check, cut under this `--policy`
-    /// (`policy.rs`) instead of the default periodic tick.
+    /// (`policy.rs`) instead of the default, output.
     D { policy: &'static str },
 }
 
@@ -119,7 +119,7 @@ impl Variant {
         }
     }
 
-    /// The supervisor's `--policy` (`None`: its default, periodic).
+    /// The supervisor's `--policy` (`None`: its default, output).
     fn policy(self) -> Option<&'static str> {
         match self {
             Variant::D { policy } => Some(policy),
@@ -215,7 +215,13 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
             Mode::KillMidShip => Some("stall-mid-ship"),
             Mode::BlindTrigger => Some("blind-trigger"),
         },
-        policy: variant.policy(),
+        // The stall needs a cut while the client holds after ack K, when
+        // the guest is quiet: output would never cut it.
+        policy: if mode == Mode::KillMidShip {
+            Some("periodic")
+        } else {
+            variant.policy()
+        },
         gate: None,
         epochs: None,
         reference: None,
@@ -229,9 +235,14 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
             "seed {seed}, {scenario}: guest booted on {PRIMARY} in {} ms; gate installed; \
              supervisor policy {}, first checkpoint stored: {first}",
             boot.as_millis(),
-            variant
-                .policy()
-                .map_or_else(|| format!("periodic {PERIOD_MS} ms"), String::from)
+            sup_args.policy.map_or_else(
+                || format!("{} (default)", crate::policy::DEFAULT),
+                |p| if p == "periodic" {
+                    format!("periodic {PERIOD_MS} ms")
+                } else {
+                    p.to_string()
+                }
+            )
         ),
     })?;
     let release = out.join("client-release");
@@ -775,7 +786,8 @@ pub fn oracle(out: &Path, scenario: &str, variant: Variant, plant_kind: OraclePl
             ram: Some(&primary_file),
             capture: variant.capture(),
             plant: planted.then_some(plant),
-            policy: None,
+            // A fixed epoch count, and no client: the guest emits nothing.
+            policy: Some("periodic"),
             gate: None,
             epochs: Some(ORACLE_EPOCHS),
             reference: Some(&reference),
@@ -1523,7 +1535,7 @@ struct SupArgs<'a> {
     /// `--capture` (`None`: the supervisor's default for `ram`).
     capture: Option<&'a str>,
     plant: Option<&'a str>,
-    /// `--policy` (`None`: periodic).
+    /// `--policy` (`None`: the supervisor's default, [`crate::policy::DEFAULT`]).
     policy: Option<&'a str>,
     /// `--gate` (`None`: netlink).
     gate: Option<&'a str>,
