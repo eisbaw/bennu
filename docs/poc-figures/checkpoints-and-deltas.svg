@@ -1,0 +1,171 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 800" width="1100" height="800" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#57606a"/>
+    </marker>
+    <marker id="arb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#9a6700"/>
+    </marker>
+    <marker id="arg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a7f37"/>
+    </marker>
+    <style>
+      .t  { font-size: 13px; fill: #1f2328; }
+      .s  { font-size: 12px; fill: #1f2328; }
+      .m  { font-size: 11px; fill: #57606a; }
+      .h  { font-size: 14px; font-weight: bold; fill: #1f2328; }
+      .c0 { fill: #eaeef2; stroke: #ffffff; stroke-width: 2; }
+      .c1 { fill: #fd8c73; stroke: #ffffff; stroke-width: 2; }
+      .c2 { fill: #fff1c2; stroke: #ffffff; stroke-width: 2; }
+      .v  { font-size: 11px; font-weight: bold; fill: #1f2328; text-anchor: middle; }
+      .lane { fill: #f6f8fa; stroke: #d0d7de; }
+      .run  { fill: #ddf4ff; stroke: #0969da; }
+      .pause{ fill: #cf222e; }
+      .apply{ fill: #fff8c5; stroke: #9a6700; }
+      .hold { fill: #ffebe9; stroke: #cf222e; }
+      .ln   { stroke: #57606a; stroke-width: 1.4; fill: none; }
+      .xfer { stroke: #9a6700; stroke-width: 2.2; fill: none; }
+      .ack  { stroke: #1a7f37; stroke-width: 1.8; fill: none; stroke-dasharray: 5 3; }
+      .cut  { stroke: #cf222e; stroke-width: 1; stroke-dasharray: 3 3; }
+    </style>
+  </defs>
+  <rect width="1100" height="800" fill="#ffffff"/>
+
+  <text x="20" y="30" class="h" style="font-size:18px">Checkpoints, deltas and cuts: 16 pages of guest RAM over three epochs</text>
+  <text x="20" y="52" class="m">A cut is the moment a checkpoint is taken (guest paused a few ms). The transfer of the delta happens after the guest resumes.</text>
+
+  <!-- ===== RAM states ===== -->
+  <text x="20" y="84" class="t" font-weight="bold">Guest RAM at each checkpoint (primary)</text>
+
+  <!-- C_i at x=40 -->
+  <text x="120" y="108" class="t" text-anchor="middle" font-weight="bold">checkpoint i</text>
+  <g transform="translate(40,116)">
+    <rect x="0" y="0" width="20" height="20" class="c0"/><rect x="20" y="0" width="20" height="20" class="c0"/><rect x="40" y="0" width="20" height="20" class="c0"/><rect x="60" y="0" width="20" height="20" class="c0"/><rect x="80" y="0" width="20" height="20" class="c0"/><rect x="100" y="0" width="20" height="20" class="c0"/><rect x="120" y="0" width="20" height="20" class="c0"/><rect x="140" y="0" width="20" height="20" class="c0"/>
+    <rect x="0" y="20" width="20" height="20" class="c0"/><rect x="20" y="20" width="20" height="20" class="c0"/><rect x="40" y="20" width="20" height="20" class="c0"/><rect x="60" y="20" width="20" height="20" class="c0"/><rect x="80" y="20" width="20" height="20" class="c0"/><rect x="100" y="20" width="20" height="20" class="c0"/><rect x="120" y="20" width="20" height="20" class="c0"/><rect x="140" y="20" width="20" height="20" class="c0"/>
+  </g>
+  <text x="120" y="174" class="m" text-anchor="middle">already on the standby</text>
+
+  <!-- C_i+1 at x=240 (cut at 320) -->
+  <text x="320" y="108" class="t" text-anchor="middle" font-weight="bold">checkpoint i+1</text>
+  <g transform="translate(240,116)">
+    <rect x="0" y="0" width="20" height="20" class="c0"/><rect x="20" y="0" width="20" height="20" class="c0"/><rect x="40" y="0" width="20" height="20" class="c0"/><rect x="60" y="0" width="20" height="20" class="c1"/><rect x="80" y="0" width="20" height="20" class="c0"/><rect x="100" y="0" width="20" height="20" class="c0"/><rect x="120" y="0" width="20" height="20" class="c0"/><rect x="140" y="0" width="20" height="20" class="c0"/>
+    <rect x="0" y="20" width="20" height="20" class="c0"/><rect x="20" y="20" width="20" height="20" class="c1"/><rect x="40" y="20" width="20" height="20" class="c0"/><rect x="60" y="20" width="20" height="20" class="c0"/><rect x="80" y="20" width="20" height="20" class="c0"/><rect x="100" y="20" width="20" height="20" class="c0"/><rect x="120" y="20" width="20" height="20" class="c0"/><rect x="140" y="20" width="20" height="20" class="c0"/>
+    <text x="70" y="14" class="v">B</text><text x="30" y="34" class="v">X</text>
+  </g>
+  <text x="320" y="174" class="m" text-anchor="middle">guest wrote p3=A, p9=X, p3=B</text>
+  <text x="320" y="188" class="s" text-anchor="middle" font-weight="bold">Δ = {p3=B, p9=X}</text>
+
+  <!-- C_i+2 at x=500 (cut at 580) -->
+  <text x="580" y="108" class="t" text-anchor="middle" font-weight="bold">checkpoint i+2</text>
+  <g transform="translate(500,116)">
+    <rect x="0" y="0" width="20" height="20" class="c0"/><rect x="20" y="0" width="20" height="20" class="c0"/><rect x="40" y="0" width="20" height="20" class="c0"/><rect x="60" y="0" width="20" height="20" class="c2"/><rect x="80" y="0" width="20" height="20" class="c0"/><rect x="100" y="0" width="20" height="20" class="c1"/><rect x="120" y="0" width="20" height="20" class="c0"/><rect x="140" y="0" width="20" height="20" class="c0"/>
+    <rect x="0" y="20" width="20" height="20" class="c0"/><rect x="20" y="20" width="20" height="20" class="c2"/><rect x="40" y="20" width="20" height="20" class="c0"/><rect x="60" y="20" width="20" height="20" class="c0"/><rect x="80" y="20" width="20" height="20" class="c1"/><rect x="100" y="20" width="20" height="20" class="c0"/><rect x="120" y="20" width="20" height="20" class="c0"/><rect x="140" y="20" width="20" height="20" class="c0"/>
+    <text x="70" y="14" class="v">B</text><text x="110" y="14" class="v">C</text><text x="30" y="34" class="v">X</text><text x="90" y="34" class="v">D</text>
+  </g>
+  <text x="580" y="174" class="m" text-anchor="middle">guest wrote p5=C, p12=D</text>
+  <text x="580" y="188" class="s" text-anchor="middle" font-weight="bold">Δ = {p5=C, p12=D}</text>
+
+  <!-- C_i+3 at x=760 (cut at 840) -->
+  <text x="840" y="108" class="t" text-anchor="middle" font-weight="bold">checkpoint i+3</text>
+  <g transform="translate(760,116)">
+    <rect x="0" y="0" width="20" height="20" class="c0"/><rect x="20" y="0" width="20" height="20" class="c0"/><rect x="40" y="0" width="20" height="20" class="c0"/><rect x="60" y="0" width="20" height="20" class="c1"/><rect x="80" y="0" width="20" height="20" class="c0"/><rect x="100" y="0" width="20" height="20" class="c2"/><rect x="120" y="0" width="20" height="20" class="c0"/><rect x="140" y="0" width="20" height="20" class="c0"/>
+    <rect x="0" y="20" width="20" height="20" class="c0"/><rect x="20" y="20" width="20" height="20" class="c2"/><rect x="40" y="20" width="20" height="20" class="c0"/><rect x="60" y="20" width="20" height="20" class="c0"/><rect x="80" y="20" width="20" height="20" class="c2"/><rect x="100" y="20" width="20" height="20" class="c0"/><rect x="120" y="20" width="20" height="20" class="c1"/><rect x="140" y="20" width="20" height="20" class="c0"/>
+    <text x="70" y="14" class="v">E</text><text x="110" y="14" class="v">C</text><text x="30" y="34" class="v">X</text><text x="90" y="34" class="v">D</text><text x="130" y="34" class="v">G</text>
+  </g>
+  <text x="840" y="174" class="m" text-anchor="middle">guest wrote p3=E, p14=F, p14=G</text>
+  <text x="840" y="188" class="s" text-anchor="middle" font-weight="bold">Δ = {p3=E, p14=G}</text>
+
+  <!-- RAM legend -->
+  <rect x="960" y="116" width="14" height="14" class="c1"/><text x="980" y="127" class="m">changed this epoch</text>
+  <rect x="960" y="136" width="14" height="14" class="c2"/><text x="980" y="147" class="m">changed earlier</text>
+  <rect x="960" y="156" width="14" height="14" class="c0"/><text x="980" y="167" class="m">unchanged</text>
+  <text x="960" y="190" class="m">p0..p7 top row,</text>
+  <text x="960" y="203" class="m">p8..p15 bottom row</text>
+
+  <!-- cut guide lines down to the timeline -->
+  <line x1="320" y1="196" x2="320" y2="640" class="cut"/>
+  <line x1="580" y1="196" x2="580" y2="640" class="cut"/>
+  <line x1="840" y1="196" x2="840" y2="640" class="cut"/>
+
+  <!-- ===== timeline ===== -->
+  <text x="20" y="236" class="t" font-weight="bold">What happens over time</text>
+  <text x="316" y="236" class="s" text-anchor="end" style="fill:#cf222e">cut i+1</text>
+  <text x="576" y="236" class="s" text-anchor="end" style="fill:#cf222e">cut i+2</text>
+  <text x="836" y="236" class="s" text-anchor="end" style="fill:#cf222e">cut i+3</text>
+
+  <!-- lane: client-visible output -->
+  <rect x="160" y="250" width="920" height="46" class="lane"/>
+  <text x="20" y="270" class="t">Guest replies</text>
+  <text x="20" y="286" class="m">held at the gate</text>
+  <rect x="240" y="258" width="200" height="16" rx="3" class="hold"/>
+  <text x="245" y="270" class="m">reply sent in epoch i+1: held</text>
+  <path d="M440,266 L440,296" class="ln"/>
+  <text x="446" y="290" class="m">released on ACK i+1</text>
+  <rect x="610" y="274" width="90" height="16" rx="3" class="hold"/>
+  <text x="615" y="286" class="m">reply (i+2)</text>
+  <rect x="880" y="258" width="80" height="16" rx="3" class="hold"/>
+  <text x="885" y="270" class="m">reply (i+3)</text>
+
+  <!-- lane: primary -->
+  <rect x="160" y="310" width="920" height="46" class="lane"/>
+  <text x="20" y="330" class="t">Primary guest</text>
+  <text x="20" y="346" class="m">runs; paused only at cuts</text>
+  <rect x="160" y="320" width="160" height="26" class="run"/>
+  <rect x="320" y="316" width="12" height="34" class="pause"/>
+  <rect x="332" y="320" width="248" height="26" class="run"/>
+  <rect x="580" y="316" width="12" height="34" class="pause"/>
+  <rect x="592" y="320" width="248" height="26" class="run"/>
+  <rect x="840" y="316" width="12" height="34" class="pause"/>
+  <rect x="852" y="320" width="228" height="26" class="run"/>
+  <text x="240" y="338" class="m" text-anchor="middle">running, epoch i+1</text>
+  <text x="456" y="338" class="m" text-anchor="middle">running, epoch i+2</text>
+  <text x="716" y="338" class="m" text-anchor="middle">running, epoch i+3</text>
+
+  <!-- lane: replication link -->
+  <rect x="160" y="370" width="920" height="110" class="lane"/>
+  <text x="20" y="390" class="t">Replication link</text>
+  <text x="20" y="406" class="m">batch out, ACK back</text>
+  <path d="M332,384 L392,470" class="xfer" marker-end="url(#arb)"/>
+  <text x="470" y="398" class="s" font-weight="bold">Δ i+1</text>
+  <text x="470" y="412" class="m">p3=B, p9=X</text>
+  <text x="470" y="425" class="m">+ device state</text>
+  <path d="M592,384 L652,470" class="xfer" marker-end="url(#arb)"/>
+  <text x="730" y="398" class="s" font-weight="bold">Δ i+2</text>
+  <text x="730" y="412" class="m">p5=C, p12=D</text>
+  <text x="730" y="425" class="m">+ device state</text>
+  <path d="M852,384 L912,470" class="xfer" marker-end="url(#arb)"/>
+  <text x="990" y="398" class="s" font-weight="bold">Δ i+3</text>
+  <text x="990" y="412" class="m">p3=E, p14=G</text>
+  <text x="990" y="425" class="m">+ device state</text>
+  <path d="M414,470 L440,300" class="ack" marker-end="url(#arg)"/>
+  <text x="446" y="466" class="m" style="fill:#1a7f37">ACK i+1</text>
+  <path d="M674,470 L700,300" class="ack" marker-end="url(#arg)"/>
+  <text x="706" y="466" class="m" style="fill:#1a7f37">ACK i+2</text>
+  <path d="M934,470 L960,300" class="ack" marker-end="url(#arg)"/>
+  <text x="966" y="466" class="m" style="fill:#1a7f37">ACK i+3</text>
+
+  <!-- lane: standby -->
+  <rect x="160" y="494" width="920" height="60" class="lane"/>
+  <text x="20" y="514" class="t">Standby RAM file</text>
+  <text x="20" y="530" class="m">never runs; only applied</text>
+  <text x="240" y="530" class="s" text-anchor="middle">holds checkpoint i</text>
+  <rect x="392" y="504" width="22" height="40" class="apply"/>
+  <text x="500" y="530" class="s" text-anchor="middle">holds i+1</text>
+  <rect x="652" y="504" width="22" height="40" class="apply"/>
+  <text x="760" y="530" class="s" text-anchor="middle">holds i+2</text>
+  <rect x="912" y="504" width="22" height="40" class="apply"/>
+  <text x="1010" y="530" class="s" text-anchor="middle">holds i+3</text>
+  <text x="403" y="566" class="m" text-anchor="middle">apply</text>
+
+  <!-- ===== explanation ===== -->
+  <rect x="20" y="590" width="1060" height="196" rx="8" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="36" y="614" class="t" font-weight="bold">Reading it</text>
+  <text x="36" y="636" class="s"><tspan font-weight="bold">Cut</tspan> (red, a few ms): pause the guest, save device state, read which pages KVM marked dirty, copy those pages, resume.</text>
+  <text x="36" y="654" class="s">The copy is checkpoint i+1 as a delta: Δ = only the pages changed since checkpoint i, with their value at the cut. Unchanged pages are never sent.</text>
+  <text x="36" y="676" class="s"><tspan font-weight="bold">Squash</tspan>: p3 was written twice in epoch i+1 (A, then B) and p14 twice in i+3 (F, then G); each is shipped once, with its final value.</text>
+  <text x="36" y="694" class="s">Writes between cuts are not logged one by one: the page is just marked dirty, and its value is read at the cut.</text>
+  <text x="36" y="716" class="s"><tspan font-weight="bold">Transfer</tspan> (brown) runs after the guest resumes. The standby stages the whole Δ, checks it follows its current checkpoint, applies it, then ACKs.</text>
+  <text x="36" y="734" class="s"><tspan font-weight="bold">Release</tspan>: a reply sent during epoch i+1 leaves the primary only after ACK i+1, so no client ever sees state the standby lacks.</text>
+  <text x="36" y="756" class="s"><tspan font-weight="bold">Failure</tspan>: if the primary dies before ACK i+2, the standby promotes from i+1, a whole checkpoint. The reply from epoch i+2 was never released,</text>
+  <text x="36" y="774" class="s">so no client saw it; the client retransmits and the promoted guest answers.</text>
+</svg>
