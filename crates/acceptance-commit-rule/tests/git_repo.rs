@@ -210,3 +210,24 @@ fn a_staged_move_out_of_acceptance_with_another_edit_is_rejected() {
     git(&dir, &["add", "src/a.rs"]);
     assert_mixed(&rule(&dir, &["--staged"]), "acceptance/y", "src/a.rs y");
 }
+
+#[test]
+fn a_merge_does_not_launder_a_mixed_branch_commit() {
+    let dir = fresh_repo("merge-laundered");
+    commit(&dir, &["src/a.rs"]);
+    git(&dir, &["checkout", "-q", "-b", "side"]);
+    commit(&dir, &["acceptance/x", "src/b.rs"]);
+    commit(&dir, &["src/c.rs"]);
+    git(&dir, &["checkout", "-q", "-"]);
+    commit(&dir, &["src/d.rs"]);
+    git(&dir, &["merge", "-q", "--no-ff", "--no-commit", "side"]);
+    let staged = rule(&dir, &["--staged"]);
+    assert_mixed(&staged, "acceptance/x", "src/b.rs");
+    assert!(String::from_utf8_lossy(&staged.stderr).contains("merged commit"));
+    git(&dir, &["commit", "-q", "-m", "merge"]);
+    assert_mixed(
+        &rule(&dir, &["--commit", "HEAD"]),
+        "acceptance/x",
+        "src/b.rs",
+    );
+}

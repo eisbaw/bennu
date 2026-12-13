@@ -4,7 +4,8 @@
 //!
 //! `--staged` checks the index (what `git commit` without paths records);
 //! `--commit REV` checks a commit against its parent; a merge commit by its
-//! own changes (`git diff-tree --cc`). Renames are
+//! own edits (`git diff-tree --cc`) and by each non-merge commit it brings
+//! in (`REV^1..REV`). Renames are
 //! split into delete + add, so moving a file across the boundary is mixed.
 //! Run inside the work tree; needs `git`.
 
@@ -46,18 +47,15 @@ fn split_nul(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Paths a commit changed. For a merge, only the paths whose merged
-/// content differs from every parent (`git diff-tree --cc`): the merge's
-/// own edits, e.g. a conflict resolution or an "evil merge". A clean merge
-/// of commits that were each checked when made changes no path of its own.
-fn commit_paths(rev: &str) -> Result<Vec<String>, String> {
-    let parents = git_out(&["rev-list", "--parents", "-n", "1", rev, "--"])?;
-    let merge = parents.split_whitespace().count() > 2;
-    let mode = if merge { "--cc" } else { "--root" };
+/// One set of paths to judge, named for the report.
+type Change = (String, Vec<String>);
+
+/// Paths one commit changed against its parent (or the empty tree).
+fn own_paths(rev: &str) -> Result<Vec<String>, String> {
     git_out(&[
         "diff-tree",
         "-r",
-        mode,
+        "--root",
         "--no-commit-id",
         "--name-only",
         "--no-renames",
@@ -67,15 +65,45 @@ fn commit_paths(rev: &str) -> Result<Vec<String>, String> {
     .map(|t| split_nul(&t))
 }
 
-/// Paths the next commit records. During a merge (MERGE_HEAD present) the
-/// index is judged like the merge commit it will become: as a temporary,
-/// unreferenced commit object with HEAD and MERGE_HEAD as parents.
-fn staged_paths() -> Result<Vec<String>, String> {
+/// What a commit brings, as changes to judge. A plain commit is one change.
+/// A merge is its own edits (paths whose merged content differs from every
+/// parent, `git diff-tree --cc`, e.g. an "evil merge") plus every non-merge
+/// commit it brings in (`rev^1..rev`), each on its own: a clean merge must
+/// not launder a branch commit that mixed paths.
+fn commit_changes(rev: &str, label: &str) -> Result<Vec<Change>, String> {
+    let parents = git_out(&["rev-list", "--parents", "-n", "1", rev, "--"])?;
+    if parents.split_whitespace().count() <= 2 {
+        return Ok(vec![(label.to_string(), own_paths(rev)?)]);
+    }
+    let cc = git_out(&[
+        "diff-tree",
+        "-r",
+        "--cc",
+        "--no-commit-id",
+        "--name-only",
+        "--no-renames",
+        "-z",
+        rev,
+    ])?;
+    let mut changes = vec![(format!("{label} (merge's own edits)"), split_nul(&cc))];
+    let range = format!("{rev}^1..{rev}");
+    for c in git_out(&["rev-list", "--no-merges", &range, "--"])?.lines() {
+        let short = &c[..c.len().min(12)];
+        changes.push((format!("{label}: merged commit {short}"), own_paths(c)?));
+    }
+    Ok(changes)
+}
+
+/// What the next commit records. During a merge (MERGE_HEAD present) the
+/// index is judged like the merge commit it will become, via a temporary,
+/// unreferenced commit object with HEAD and MERGE_HEAD as parents; its
+/// merged range is HEAD..MERGE_HEAD.
+fn staged_changes(label: &str) -> Result<Vec<Change>, String> {
     let merge_head = git_out(&["rev-parse", "--git-path", "MERGE_HEAD"])?;
     let merge_head = merge_head.trim_end();
     let Ok(heads) = std::fs::read_to_string(merge_head) else {
-        return git_out(&["diff", "--cached", "--name-only", "--no-renames", "-z"])
-            .map(|t| split_nul(&t));
+        let staged = git_out(&["diff", "--cached", "--name-only", "--no-renames", "-z"])?;
+        return Ok(vec![(label.to_string(), split_nul(&staged))]);
     };
     let tree = git_out(&["write-tree"])?;
     let mut args = vec!["commit-tree", tree.trim_end(), "-p", "HEAD"];
@@ -84,53 +112,50 @@ fn staged_paths() -> Result<Vec<String>, String> {
     }
     args.extend(["-m", "acceptance-commit-rule: pending merge"]);
     let commit = git_out(&args)?;
-    commit_paths(commit.trim_end())
-}
-
-fn changed_paths(target: &Target) -> Result<Vec<String>, String> {
-    match target {
-        Target::Staged => staged_paths(),
-        Target::Commit(rev) => commit_paths(rev),
-    }
-}
-
-enum Target {
-    Staged,
-    Commit(String),
+    commit_changes(commit.trim_end(), &format!("{label} (pending merge)"))
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (target, what) = match &args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        ["--staged"] => (Target::Staged, "staged changes".to_string()),
-        ["--commit", rev] => (Target::Commit(rev.to_string()), format!("commit {rev}")),
+    let (label, changes) = match &args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["--staged"] => (
+            "staged changes".to_string(),
+            staged_changes("staged changes"),
+        ),
+        ["--commit", rev] => {
+            let label = format!("commit {rev}");
+            let changes = commit_changes(rev, &label);
+            (label, changes)
+        }
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(64);
         }
     };
-    let paths = match changed_paths(&target) {
-        Ok(p) => p,
+    let changes = match changes {
+        Ok(c) => c,
         Err(e) => {
-            eprintln!("acceptance-commit-rule: {what}: {e}");
+            eprintln!("acceptance-commit-rule: {label}: {e}");
             return ExitCode::from(2);
         }
     };
-    match mixed(&paths) {
-        None => {
-            println!("acceptance-commit-rule: {what}: ok");
-            ExitCode::SUCCESS
-        }
-        Some((acc, other)) => {
+    let mut ok = true;
+    for (what, paths) in &changes {
+        if let Some((acc, other)) = mixed(paths) {
+            ok = false;
             eprintln!(
                 "acceptance-commit-rule: {what} mixes acceptance/ with other paths; \
                  commit acceptance/ changes on their own.\n  acceptance: {}\n  other: {}",
                 acc.join(" "),
                 other.join(" ")
             );
-            ExitCode::from(1)
         }
     }
+    if !ok {
+        return ExitCode::from(1);
+    }
+    println!("acceptance-commit-rule: {label}: ok");
+    ExitCode::SUCCESS
 }
 
 #[cfg(test)]

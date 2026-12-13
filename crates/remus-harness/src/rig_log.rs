@@ -187,7 +187,26 @@ impl RigLog {
                 );
             }
         }
-        None
+        self.reply_uncounted()
+    }
+
+    /// Rule `reply-counted`: the node that carried the first reply after the
+    /// kill emitted at least that frame, so its `emitted-after-kill` is >= 1.
+    fn reply_uncounted(&self) -> Option<Violation> {
+        let (i, node) = self.events.iter().enumerate().find_map(|(i, e)| match e {
+            RigEvent::FirstReplyAfterKill { node, .. } => Some((i, node)),
+            _ => None,
+        })?;
+        let counted = self.events.iter().any(|e| {
+            matches!(e, RigEvent::EmittedAfterKill { node: n, count, .. } if n == node && *count >= 1)
+        });
+        (!counted).then(|| Violation {
+            rule: "reply-counted",
+            line: HEADER_LINES + 1 + i,
+            msg: format!(
+                "the first reply came via {node}, but no emitted-after-kill {node} counts it"
+            ),
+        })
     }
 
     pub fn parse(text: &str, file: &str) -> Result<Self, ParseError> {
@@ -319,6 +338,11 @@ mod tests {
                     node: n(),
                     count: 0,
                 },
+                RigEvent::EmittedAfterKill {
+                    t: 8,
+                    node: "standby".into(),
+                    count: 2,
+                },
                 RigEvent::Note {
                     t: 9,
                     text: "seed 42, netem 5ms".into(),
@@ -392,7 +416,25 @@ mod tests {
             frame_t,
         };
         assert_eq!(violation(vec![kill(5), reply(4)]), Some(("after-kill", 4)));
-        assert_eq!(violation(vec![kill(5), reply(5)]), None);
+        let emitted = |count| RigEvent::EmittedAfterKill {
+            t: 10,
+            node: "s".into(),
+            count,
+        };
+        // Capture-side tie: a frame at the kill instant is after it.
+        assert_eq!(violation(vec![kill(5), reply(5), emitted(1)]), None);
+        assert_eq!(
+            violation(vec![kill(5), reply(5), emitted(0)]),
+            Some(("reply-counted", 4))
+        );
+        assert_eq!(
+            violation(vec![kill(5), reply(5)]),
+            Some(("reply-counted", 4))
+        );
+        assert_eq!(
+            violation(vec![kill(5), reply(5), reply(6)]),
+            Some(("unique-per-key", 5))
+        );
         // Without a kill of the primary there is nothing to be after.
         assert_eq!(violation(vec![promoted(4)]), None);
     }
