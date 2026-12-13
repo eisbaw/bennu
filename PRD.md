@@ -585,7 +585,15 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
    (and later disk writes), not against a plain replication cut.
 3. **Detection heartbeat period and timeout** (TASK-0065). Whether a
    timeout below the client's 200 ms RTO floor holds without false
-   promotion is to be measured, not assumed.
+   promotion is to be measured, not assumed. First local numbers
+   (hyp H-34384181): a UDP heartbeat every 10 ms on its own socket and
+   a 50 ms timeout on the receiver, which then promotes through the
+   rig's promotion path and acks nothing more. No false promotion in
+   the runs so far; last heartbeat to detection 50-51 ms; kill to
+   promoted (standby's RARP) 110-226 ms on a heavily loaded host, under
+   the asserted 250 ms bound. Blind spot: the heartbeat comes from the
+   supervisor, not the guest, so a hung QEMU with a live supervisor is
+   never detected.
 
 ## Direction after wave 2
 

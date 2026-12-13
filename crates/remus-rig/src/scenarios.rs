@@ -27,7 +27,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 47] = [
+pub const NAMES: [&str; 49] = [
     "gate-kernel",
     "gate",
     "gate-early-release",
@@ -58,6 +58,8 @@ pub const NAMES: [&str; 47] = [
     "poc-c-migrate-refused",
     "poc-c-reboot",
     "poc-c-dev-field",
+    "poc-detect",
+    "poc-detect-early-detector",
     "poc-c-drop-rom-byte",
     "poc-d-periodic",
     "poc-d-sense",
@@ -113,6 +115,10 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
         "poc-c-migrate-refused" => crate::poc::tracking(out, name, Tracking::MigrateRefused),
         "poc-c-reboot" => crate::poc::run(out, seed, name, Mode::Reboot, C_CHECKED),
         "poc-c-dev-field" => crate::poc::run(out, seed, name, Mode::DevField, C_CHECKED),
+        "poc-detect" => crate::poc::run(out, seed, name, Mode::Detect, C_CHECKED),
+        "poc-detect-early-detector" => {
+            crate::poc::run(out, seed, name, Mode::EarlyDetector, C_CHECKED)
+        }
         "poc-c-drop-rom-byte" => crate::poc::oracle(out, name, C_CHECKED, OraclePlant::RomByte),
         "poc-d-periodic" => crate::poc::run(
             out,
@@ -1019,9 +1025,7 @@ const MIGRATION_PORT: u16 = 4444;
 /// guest takes well under a second; this only catches a stuck one.
 const MIGRATION_TIMEOUT: Duration = Duration::from_secs(30);
 const MIGRATION_POLL: Duration = Duration::from_millis(5);
-/// QEMU's default announce parameters (migration parameters announce-*),
-/// sent explicitly with `announce-self` at promotion.
-pub(crate) const ANNOUNCE_SELF: &str = r#"{"execute": "announce-self", "arguments": {"initial": 50, "max": 550, "rounds": 5, "step": 100}}"#;
+pub(crate) use crate::promote::ANNOUNCE_SELF;
 /// Query timeout of the planted no-announce run. The quiet guest emits
 /// nothing until its ARP neighbour probe, 5 s (Linux
 /// delay_first_probe_time) after its last frame; the client's reply

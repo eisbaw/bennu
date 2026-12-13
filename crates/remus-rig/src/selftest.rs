@@ -99,7 +99,7 @@ fn expect_refusal(out: &std::process::Output, want: &str) -> Result<()> {
 
 /// Every journey scenario of the selftest: each is re-judged by
 /// [`replay_journeys`].
-const JOURNEYS: [&str; 17] = [
+const JOURNEYS: [&str; 19] = [
     "unprotected",
     "unprotected-noop-kill",
     "migration",
@@ -117,6 +117,8 @@ const JOURNEYS: [&str; 17] = [
     "poc-d-output-bg-quiet",
     "poc-e-release-ahead",
     "crash-after-commit",
+    "poc-detect",
+    "poc-detect-early-detector",
 ];
 
 /// AC: a run is re-judged from its artifact directory alone:
@@ -452,6 +454,14 @@ pub fn selftest(out: &Path, seed: u64) -> Result<()> {
         (
             "PoC-C, planted device field changed before the seal (device-state compare at promotion)",
             Box::new(|| scenario(out, "poc-c-dev-field", seed)),
+        ),
+        (
+            "failure detection: the standby's detector promotes on lost heartbeats (checker, liveness bound)",
+            Box::new(|| scenario(out, "poc-detect", seed)),
+        ),
+        (
+            "failure detection, planted early detector: promoted before the kill",
+            Box::new(|| scenario(out, "poc-detect-early-detector", seed)),
         ),
         (
             "PoC-C, planted BIOS byte not loaded on the standby (ROM oracle)",

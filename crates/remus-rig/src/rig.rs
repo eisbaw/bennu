@@ -978,6 +978,27 @@ impl Rig {
         Ok(kill_t)
     }
 
+    /// Pull the power of `node` in a detection run (FORMATS.md "Rig
+    /// log"): freeze its QEMU ([`freeze`]), stamp `kill`, cut its links,
+    /// SIGKILL and reap QEMU (`dead`). The node's supervisor, which sends
+    /// the heartbeats, runs until the cut, so the kill is stamped before
+    /// the heartbeats stop; the frozen QEMU emits nothing after the stamp.
+    pub fn kill_node_frozen(&mut self, node: &str, after_ack: Option<u64>) -> Result<u64> {
+        freeze(self.qemu_pid(node)?)?;
+        let kill_t = self.event(|t| RigEvent::Kill {
+            t,
+            node: node.to_string(),
+            after_ack,
+        })?;
+        self.cut_all(&topo::links_of(node))?;
+        self.reap_guest(node)?;
+        self.event(|t| RigEvent::Dead {
+            t,
+            node: node.to_string(),
+        })?;
+        Ok(kill_t)
+    }
+
     // ---- probes ---------------------------------------------------------
 
     /// Start one traffic check of `path`; its exit status says if it got
@@ -1242,6 +1263,35 @@ fn kill_and_reap(child: &mut Child, what: &str) -> Result<()> {
     Ok(())
 }
 
+/// SIGSTOP `pid`, then wait until every thread of it is stopped: a
+/// thread in the middle of a syscall (a tap write) finishes it first.
+fn freeze(pid: u32) -> Result<()> {
+    let st = Command::new("kill")
+        .args(["-STOP", &pid.to_string()])
+        .status()
+        .map_err(|e| format!("kill -STOP {pid}: {e}"))?;
+    if !st.success() {
+        return Err(format!("kill -STOP {pid}: {st}"));
+    }
+    wait_until(&format!("every thread of {pid} stopped"), || {
+        let dir = format!("/proc/{pid}/task");
+        for e in fs::read_dir(&dir).map_err(|e| format!("{dir}: {e}"))? {
+            let p = e.map_err(|e| format!("{dir}: {e}"))?.path().join("stat");
+            let stat = fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+            if !matches!(stat_state(&stat), Some('T' | 't')) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    })
+}
+
+/// The state letter of a `/proc/<pid>/stat` line: the first field after
+/// the command name, which may itself hold spaces and parentheses. Pure.
+fn stat_state(stat: &str) -> Option<char> {
+    stat.rsplit_once(')')?.1.trim_start().chars().next()
+}
+
 /// Poll `cond` until true or [`SETTLE`] passes.
 fn wait_until(what: &str, mut cond: impl FnMut() -> Result<bool>) -> Result<()> {
     let deadline = Instant::now() + SETTLE;
@@ -1277,6 +1327,14 @@ pub fn write_new(path: &Path, text: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stat_state_skips_a_command_name_with_parentheses() {
+        assert_eq!(stat_state("42 (qemu) T 1 2"), Some('T'));
+        assert_eq!(stat_state("42 (a) b) (c) t 1"), Some('t'));
+        assert_eq!(stat_state("42 (CPU 0/KVM) R 1"), Some('R'));
+        assert_eq!(stat_state("garbage"), None);
+    }
 
     #[test]
     fn cuts_are_one_batch_in_both_directions() {

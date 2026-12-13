@@ -127,7 +127,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -327,6 +327,9 @@ pub struct Config {
     /// Test-only hook: once armed by [`crashpoint::ARM`] on stdin, the next
     /// cut parks at this point (`held ...` on stdout) until killed.
     pub crash_point: Option<CrashPoint>,
+    /// Failure detection: the standby detector's UDP address and the
+    /// heartbeat period ([`start_heartbeat`]).
+    pub heartbeat: Option<(SocketAddr, Duration)>,
 }
 
 /// Delta mode: the guest's RAM file and the shadow of the generation the
@@ -487,6 +490,9 @@ pub fn run(cfg: &Config) -> Result<()> {
         _ => None,
     };
     let mut link = connect_receiver(cfg.standby)?;
+    if let Some((to, period)) = cfg.heartbeat {
+        start_heartbeat(to, period)?;
+    }
     let mut acks = BufReader::new(link.try_clone().map_err(|e| e.to_string())?);
     let mut log = OpenOptions::new()
         .append(true)
@@ -1344,6 +1350,28 @@ fn connect_qmp(vm_dir: &Path) -> Result<Qmp> {
             Err(_) => thread::sleep(Duration::from_millis(10)),
         }
     }
+}
+
+/// Heartbeat to the standby's detector (`detect.rs`): one UDP datagram
+/// every `period`, from its own thread and socket, so it never queues
+/// behind a batch on the replication stream. It ends with the process,
+/// not with the guest: a QEMU that hangs while the supervisor lives keeps
+/// the heartbeats going (a known blind spot of this detector).
+fn start_heartbeat(to: SocketAddr, period: Duration) -> Result<()> {
+    let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("heartbeat socket: {e}"))?;
+    thread::spawn(move || {
+        let start = Instant::now();
+        let mut seq = 0u64;
+        loop {
+            seq += 1;
+            if let Err(e) = sock.send_to(crate::detect::render(seq, now_ns()).as_bytes(), to) {
+                eprintln!("remus-rig supervise: heartbeat {seq} to {to}: {e}");
+            }
+            let due = start + period * u32::try_from(seq).unwrap_or(u32::MAX);
+            thread::sleep(due.saturating_duration_since(Instant::now()));
+        }
+    });
+    Ok(())
 }
 
 fn connect_receiver(addr: SocketAddr) -> Result<TcpStream> {
