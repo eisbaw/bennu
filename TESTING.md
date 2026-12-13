@@ -65,10 +65,10 @@ The checker returns one of three verdicts:
 
 | Gate | Runs | Blocks |
 |---|---|---|
-| `just lint` (Nix, shell, Rust, acceptance-commit rule, QEMU `checkpatch.pl` on the fork commits; Signed-off-by not judged, it is the owner's to add) | every commit | commit |
+| `just lint` (Nix, shell, Rust, acceptance-commit rule, QEMU `checkpatch.pl` on the fork commits; Signed-off-by not judged, it is the owner's to add) | every commit | nothing: reports what to fix (PRD decision 11) |
 | `just test` (unit + single-host integration) | every commit | commit |
-| `just e2e` (depends on lint and test; local namespace rig) | every commit | commit |
-| `nix flake check` (lint + unit only; no KVM in the sandbox) | every commit | commit |
+| `just e2e` (test plus the local namespace rig; the recipe still runs lint first) | every commit | commit |
+| `nix flake check` (lint + unit only; no KVM in the sandbox) | on demand | nothing |
 | Lab runs | nightly / milestone | milestone |
 
 `just e2e` has a time budget, set when the Justfile is written and recorded
@@ -165,3 +165,39 @@ thresholds recorded before measuring.
 - **PoC scale:** about 3 runs per cell, ranges not distributions; no soaks
   (owner steer). The e2e gate gets one PASS journey plus one biting plant
   per PoC.
+
+### Wave 2
+
+- **The survival checker cannot see a wrong generation.** A mutant whose
+  redo picked the older committed batch got checker PASS; only the
+  activated-generation check (expected E, activated E-1) caught it. Crash
+  points judge the generation and the RAM and device oracles, not the
+  verdict alone.
+- **A cross-check that advances on failure is blind.** The shadow moved
+  with every `x-remus-cut`, including a failed one, so a cut that lost
+  its dirty bits looked clean. The shadow now models the standby and
+  advances only by applying a sealed batch. Name a quiet victim page:
+  later batches repair the noisy ones.
+- **Judge the gate from outside it.** The gate oracle reads the switch
+  capture against the standby's own ack stamps, never the queue's release
+  events; planted passthrough and release-ahead queues both give
+  `early-frame` that way.
+- **A test fixture can rewrite what is tested.** `-no-reboot` in the
+  machine arguments turned a reboot test into a QEMU shutdown; the reboot
+  action is set at runtime. The device-state re-save on a loaded, never-run
+  standby made QEMU re-read kvmclock and moved the promoted guest's clock;
+  the first compare runs found it (fixed in the fork), not an ignore entry.
+- **Timestamps and logs must be atomic and taken at the right moment.**
+  `receiver.log` lines from two threads interleaved (`writeln!` is several
+  writes), failing crash-sweep runs; one write per line fixed it. A link-up
+  stamp taken after `tc` returned ended the cut window late and made the
+  capture check flaky.
+- **Pin the cut policy a run depends on.** Under the output default a
+  quiet guest never cuts: runs that need cuts while quiet pin periodic,
+  and runs that must not cut while quiet (crash points) pin plain output,
+  or a background cut reaches the point first. Unpinned, they stall with
+  a named "no <word> line", shown red.
+- **Say how a pre-registered rule passed.** output-bg became the default
+  by the rule registered before measuring, but one clause held only
+  through its min..max overlap allowance (a fixed working set at T=4 s was
+  slower). Record that in the assessment and the PRD, not just "supported".

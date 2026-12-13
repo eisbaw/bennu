@@ -328,12 +328,14 @@ able to reproduce and debug from that directory alone.
 
 ### Commit gate
 
-`just e2e` depends on `just lint` and `just test` and adds simulated failover;
-it must pass before every commit, and runs outside the Nix sandbox (it needs
-`/dev/kvm` and namespaces). `nix flake check` covers lint and unit tests only.
-Lab results gate milestones, not commits. Acceptance tests live in
+`just e2e` runs `just test` and adds simulated failover; it must pass before
+every commit, and runs outside the Nix sandbox (it needs `/dev/kvm` and
+namespaces). `just lint` does not block commits (decision 11). The e2e
+recipe still runs lint first, so a lint failure stops that recipe until the
+Justfile drops the dependency. `nix flake check` covers lint and unit tests
+only. Lab results gate milestones, not commits. Acceptance tests live in
 `acceptance/` and are changed in their own commits, so a fix cannot quietly
-weaken the test that caught the bug; `just lint` rejects a commit that mixes
+weaken the test that caught the bug; `just lint` flags a commit that mixes
 `acceptance/` with other paths.
 
 ## Metrics (collected from day one)
@@ -493,8 +495,10 @@ weaken the test that caught the bug; `just lint` rejects a commit that mixes
    depends on the state, so no commit is needed (Kemari used this trigger).
    Every output path counts (network now; disk and serial later), every
    frame included (bare TCP ACKs too), or correctness breaks silently. The
-   PoC trigger is the gate's own backlog, with a stall watchdog that fails
-   loudly if held output is never cut. Measured against periodic (TASK-0020,
+   trigger is the gate's first held packet of an epoch
+   (`X_REMUS_OUTPUT_HELD`, decision 14; the `sch_plug` backlog for the
+   stock-migrate PoCs), with a stall watchdog that fails loudly if held
+   output is never cut. Measured against periodic (TASK-0020,
    hyp H-51135aef): transaction hold 11–16 ms vs 38–39, nothing shipped
    while the guest is silent, 1.2–1.4x periodic's bandwidth under a RAM-heavy
    writer, about one cut per transaction. Periodic stays a setting; see the
@@ -509,23 +513,30 @@ weaken the test that caught the bug; `just lint` rejects a commit that mixes
    4.5 MB/s for the 4 MiB set). It costs up to one in-flight background
    batch on the first reply when the dirty set does not grow (fixed set,
    T=4 s: 134 vs 62 ms p50). Plain output stays a setting; runs that need
-   no cut while the guest is quiet (crash points) pin it.
+   no cut while the guest is quiet (crash points) pin it, and runs that
+   need cuts while the guest is quiet (oracle runs, kill-mid-ship) pin
+   periodic.
 9. **Prior art is input, not direction** (see Non-goals).
 10. **Lab hardware waits** until two local QEMUs fail over correctly on the
     namespace rig. Met in wave 1 for the acceptance journey (PoC-A to D).
-    Fencing stays an open decision; when the lab starts is a wave-2 choice
-    (see [Direction after wave 1](#direction-after-wave-1)).
+    No lab exists yet (TASK-0011 waits on the owner's hardware input);
+    wave 3 builds detection, a witness and a stand-in fence on the rig
+    instead (see [Direction after wave 2](#direction-after-wave-2)).
 11. **Verdict-changing work merges with `--no-ff`** (proposed during
-    TASK-0006, approved by the owner 2026-12-13). A change that alters
-    expected verdicts is done on a local branch: the `acceptance/`-only
-    commit first, then the code commit, then `git merge --no-ff` onto the
-    main branch. This is the one exception to "`just e2e` before every
-    commit": branch commits must pass `just lint` (including the
-    acceptance-commit rule) but may fail tests; the full gate must pass on
-    every first-parent commit of the main branch. The acceptance-commit rule
-    judges every commit a merge brings in, and the merge itself by its own
-    changes (`git diff-tree --cc`), so an "evil merge" editing `acceptance/`
-    with other paths is rejected. Details: `acceptance/README.md`.
+    TASK-0006, approved by the owner 2026-12-13). This is the recommended
+    flow: a change that alters expected verdicts is done on a local
+    branch, the `acceptance/`-only commit first, then the code commit,
+    then `git merge --no-ff` onto the main branch. It is the one exception
+    to "`just e2e` before every commit": branch commits may fail tests;
+    the full gate must pass on every first-parent commit of the main
+    branch. The acceptance-commit rule judges every commit a merge brings
+    in, and the merge itself by its own changes (`git diff-tree --cc`), so
+    an "evil merge" editing `acceptance/` with other paths is flagged.
+    **Lint does not block commits** (owner, wave 2: "lint does not matter,
+    this is rapid R&D, prototypes and eval"). `just lint`, the
+    acceptance-commit rule included, reports what to fix; it is not a
+    gate. The flow stays recommended because it keeps a fix from quietly
+    weakening the test that caught the bug. Details: `acceptance/README.md`.
 12. **Resident standby with a receiver outside QEMU** (PoC-A2, hyp
     H-1824b70d, H-848ef626). Both QEMUs keep guest RAM in a shared
     `memory-backend-file` with `x-ignore-shared`. The standby QEMU is started
@@ -540,8 +551,9 @@ weaken the test that caught the bug; `just lint` rejects a commit that mixes
     device stream with stock `migrate-incoming`. Not reused: COLO's receiver
     (decision 12 instead) and `filter-buffer` (rejected table).
 
-14. **The output gate is QEMU's epoch-tagged queue** (PoC-E, TASK-0050;
-    closes former open decision 1). `filter-remus` on the guest's netdev
+14. **The output gate is QEMU's epoch-tagged queue** for every fork-cut
+    run (PoC-E, TASK-0050; closes former open decision 1). PoC-A/A2 cut
+    with stock `migrate` and still gate with `sch_plug`. `filter-remus` on the guest's netdev
     holds every guest packet tagged with the filling epoch; `x-remus-cut`
     closes the epoch, `x-remus-release` releases epochs up to E in order,
     nothing is dropped; the first packet held in an epoch emits
@@ -557,56 +569,77 @@ weaken the test that caught the bug; `just lint` rejects a commit that mixes
     than a netlink plug release, so transaction hold is a few ms longer,
     not shorter (hyp H-bc63db94, falsified at confidence 0.7). Chosen for
     design (one choke point, many epochs, no host qdisc, a path to
-    `sent_cb` backpressure), not speed. Not yet bounded (TASK-0061).
+    `sent_cb` backpressure), not speed; the cost is to be remeasured on a
+    quiet host. Not yet bounded (TASK-0061, wave 3).
 
 ## Open decisions
 
 1. *(Closed by decision 14.)*
-2. **Fencing mechanism.** Local failover works (decision 10); fencing needs
-   the lab. Candidates: switch-port / SDN cut, BMC power-off, lease-based
-   self-fencing.
+2. **Fencing mechanism.** Wave 3 fences on the rig with a switch-port cut
+   ordered by the witness (TASK-0066), a stand-in that tests the protocol.
+   The real mechanism needs the lab (TASK-0011, TASK-0012; no lab yet).
+   Candidates: switch-port / SDN cut, BMC power-off, lease-based
+   self-fencing. For network output the standby's per-epoch ack already
+   acts as a lease: a primary cut off from the standby releases nothing
+   more. So the fence earns its place against delayed or in-flight acks
+   (and later disk writes), not against a plain replication cut.
+3. **Detection heartbeat period and timeout** (TASK-0065). Whether a
+   timeout below the client's 200 ms RTO floor holds without false
+   promotion is to be measured, not assumed.
 
-## Direction after wave 1
+## Direction after wave 2
 
-The design holds on the local rig: the stage-2 cut, the resident standby and
-the output-triggered gate pass the acceptance journey and their planted bugs
-bite. Kill to next reply is about 0.25 s, set by the client's retransmit floor.
+**Wave 2 established**, on the local rig with the fork cut and the resident
+standby:
+- A promoted guest is whole: the non-shared RAM blocks (BIOS, `pc.rom`,
+  ACPI blobs) ship once in the seed, and a promoted guest reboots
+  (TASK-0045).
+- A failed cut keeps its dirty bits and is retried once in the same
+  stopped window; a stock `migrate` is refused while tracking (TASK-0046).
+- The standby's device state after load equals the primary's at the
+  promoted cut, modulo single-field ignore entries with fixtures; a QEMU
+  kvmclock bug when saving a loaded, never-run VM is fixed in the fork
+  (TASK-0047).
+- Each named crash point (mid-cut, mid-transfer, after-commit, after-ack,
+  mid-apply) activates the whole expected generation (`just crash-sweep`,
+  TASK-0048).
+- output-bg is the default cut policy (decision 8; TASK-0049, TASK-0054);
+  the output gate is QEMU's epoch-tagged queue for every fork-cut run
+  (decision 14, TASK-0050); `checkpatch.pl` runs in `just lint`
+  (TASK-0053).
 
-**Known gaps:**
-- Closed in wave 2: ROMs are shipped once (a promoted guest reboots);
-  a failed cut keeps its dirty bits; a stock `migrate` is refused while
-  tracking (TASK-0045, TASK-0046).
-- Device state is compared after the standby loads it at promotion only
-  (TASK-0047); other cuts are checked in transport (TASK-0059).
-- Crash points are swept on the composed system (TASK-0048): mid-cut,
-  mid-transfer, after-commit, after-ack and mid-apply each activate the
-  whole expected generation (`just crash-sweep`); the gate runs
-  after-commit and the planted promote-without-redo. Not swept: a kill
-  between a failed `x-remus-cut` and its retry, and kills on the standby.
-- The cost of the first output after a long silence is measured and
-  bounded by background cuts (TASK-0049, decision 8); one background
-  interval (1 s) measured, and it is not adaptive (TASK-0064).
-- `checkpatch.pl` runs in `just lint` (TASK-0053) but does not judge the missing Signed-off-by, which is the owner's to add.
-- The output gate is in QEMU (PoC-E, decision 14) for the fork's cut;
-  it is unbounded (TASK-0061), and its release costs a QMP round trip
-  (hyp H-bc63db94).
-- Local rig only: no detection, fencing, real takeover or power loss.
+**Remaining gaps:**
+- No failure detection: the rig promotes right after the kill, so
+  kill-to-reply (about 0.25 s) excludes detection, and no project code
+  decides who serves.
+- No witness, fencing or partition run: milestone 4 is untested.
+- The queue is unbounded (TASK-0061); its release costs a QMP round trip
+  (hyp H-bc63db94, measured on a loaded host only). PoC-A/A2 still gate
+  with `sch_plug`.
+- Checks with known holes: device state compared at promotion only
+  (TASK-0059); CMOS ignored whole (TASK-0058); mutable blocks assumed
+  read-only after the seed (TASK-0056); no kill in the cut-retry window or
+  on the standby (TASK-0060); one fixed background interval (TASK-0064).
+- The fork commits await the owner's review and Signed-off-by.
+- No lab yet: TASK-0011 waits on the owner's hardware input, so fencing
+  latency, real takeover and power loss stay unmeasured (TASK-0012).
 
-**Options for wave 2:**
+**Wave 3**, in order: a checker that can judge partition and fence runs
+(TASK-0069: a fence event as the authority change, emitters judged on
+delivered frames, two-emitters and promoted-before-kill rules); local
+failure detection and autonomous promotion (TASK-0065); a witness and
+local fencing (TASK-0066); the queue bound (TASK-0061); the partition
+matrix on the composed system (TASK-0067, which also covers standby-side
+kills); re-plan (TASK-0068). The lab (TASK-0011, TASK-0012) starts when
+hardware exists.
 
-| Option | Gains | Costs and risks |
-|---|---|---|
-| A. Close the correctness gaps on the local rig: ship non-shared RAM once, keep dirty bits on a failed cut, refuse stock `migrate` while tracking, compare device state after load, sweep named crash points, measure first output after silence, checkpatch in lint. | Makes "failover works" true beyond the reference journey; every later measurement rests on it. All local. | No latency gain. Mostly fork and receiver work the owner must review. |
-| B. Epoch-tagged egress queue in QEMU replacing `sch_plug` (open decision 1; done in PoC-E, decision 14, unbounded so far). | The PRD's own gate: one choke point, an event instead of a 0.5 ms poll, backpressure through `sent_cb`, no host qdisc setup. `sch_plug` stays as its oracle. | More fork code. Hold gains are under 1 ms; the value is design, not speed. |
-| C. Failure detection and fencing on the lab (TASK-0011, TASK-0012). | The only part of the metric not yet measured, and the one that can break the sub-second target (a slow BMC fence alone can). | Needs hardware; slow loop. Local numbers say nothing about it. |
-| D. Faster replication and wider capture coverage: transfer and apply speed (~95 MB/s now, 49 ms for a 4.6 MB batch under the RAM writer), multi-vCPU, dirty ring. | Shorter hold under RAM-heavy guests; removes the 1-vCPU scope. | Optimises a path that does not limit the target today; multi-vCPU is a v1 non-goal. |
-
-**Recommendation:** A as wave 2's main line, with C's lab definition
-(TASK-0011, paper and hardware lead time only) in parallel. Fencing
-measurement (TASK-0012) follows once hardware exists and A is done. B next
-after A, before the lab gates milestones, since the lab should test the
-PRD's gate rather than a host qdisc. D waits until a declared workload shows
-replication bounding the hold.
+Why local detection belongs in wave 3: kill-to-reply excludes detection
+today, though the metric counts it and it dominates takeover; and
+promotion is decided by the rig, so "at most one node serves" has never
+been exercised by project code. A heartbeat on the replication link needs
+no hardware, and the witness, fence and partition cases build on it. A
+switch-port cut in the switch namespace stands in for the fence, so the
+lab later measures the fence's latency, not the protocol.
 
 ## Milestones
 

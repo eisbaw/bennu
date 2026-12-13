@@ -4,15 +4,13 @@ title: 'Spike: measure fencing latency on the lab'
 status: To Do
 assignee: []
 created_date: '2026-12-12T22:35:29Z'
-updated_date: '2026-12-13T12:39:29Z'
+updated_date: '2026-12-13T18:02:08Z'
 labels:
   - spike
   - needs-human
   - wave-2
 dependencies:
-  - TASK-0002
   - TASK-0011
-  - TASK-0019
 ordinal: 12000
 ---
 
@@ -33,4 +31,6 @@ Milestone 0b, closes PRD open decision 2. Hypothesis: at least one fencing candi
 
 <!-- SECTION:NOTES:BEGIN -->
 Deferred by owner: starts only after TASK-0019 passes locally. PRD Decision 10.
+
+Carried by TASK-0052 (wave-3 re-plan): still depends on TASK-0011. Lab status: no lab yet; owner input pending on TASK-0011. Wave 3 tests the fence protocol on the rig with a switch-port cut stand-in (TASK-0066); this spike measures a real mechanism's latency once hardware exists.
 <!-- SECTION:NOTES:END -->
