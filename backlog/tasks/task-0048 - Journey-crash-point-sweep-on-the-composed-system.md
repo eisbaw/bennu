@@ -4,7 +4,7 @@ title: 'Journey: crash-point sweep on the composed system'
 status: To Do
 assignee: []
 created_date: '2026-12-13T12:34:58Z'
-updated_date: '2026-12-13T12:39:27Z'
+updated_date: '2026-12-13T13:47:44Z'
 labels:
   - journey
   - wave-2
@@ -29,3 +29,9 @@ Gap 4: a crash-point sweep on the composed system (x-remus-cut, output policy as
 - [ ] #3 Planted promote-without-redo on the receiver mid-apply point gives a named failure (the oracle names a GPA, or 'activated E-1 expected E'), shown red then green
 - [ ] #4 In just e2e: the after-commit-before-ACK point and the plant. The sweep (about 3 runs per point) is a measurement outside the gate, linked from hyp
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+forward-carried from TASK-0045/0046: (1) The supervisor retries a failed x-remus-cut once in the same stopped window (same epoch, one gate block); a crash point 'mid-cut' can use --plant fail-after-clear (fires at the first cut after the seed whose read-only compare shows --victim changed; victim = the guest's remus_marker page, found by remus_wire::marker::find). (2) Under --policy output a quiet guest never cuts: poc.rs tracking() drives cuts with ID queries (query_node_to) until 'done'. (3) The cross-check shadow now models the standby (applied from the sealed batch), so a missed page stays reported at later cuts; outside the fail-after-clear/clear-dirty-bit plants the first miss ends the run. (4) Promotion of a PoC-C standby now also loads the 'blocks' file the receiver kept from the seed (x-remus-load-blocks) before the device state; a sweep that kills before the seed is committed must expect promotion to fail on a missing blocks file, which is right (no promotable generation). (5) Supervisor stdout lines of other kinds are dropped by wait_line; collect with Supervisor::drain if order matters.
+<!-- SECTION:NOTES:END -->

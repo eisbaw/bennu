@@ -4,7 +4,7 @@ title: Device-state equality after load on the standby
 status: To Do
 assignee: []
 created_date: '2026-12-13T12:34:58Z'
-updated_date: '2026-12-13T12:39:01Z'
+updated_date: '2026-12-13T13:47:44Z'
 labels:
   - poc
   - wave-2
@@ -24,3 +24,9 @@ PRD gap 3 and the TESTING.md full-state oracle. Device state is checked only in 
 - [ ] #2 Plant (in e2e): one named field is changed before delta::seal (CRC valid); the report names exactly <section>/<field>, not a CRC error
 - [ ] #3 Blind spots (state no capture path sees) are listed in acceptance/ (closes TASK-0007 AC5)
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+forward-carried from TASK-0045/0046: (1) The PoC-C oracle now loads the kept device state into the resident standby (poc.rs load_device_state, after x-remus-load-blocks) before comparing ROMs, without cont: that is the natural place to save the standby's device state and diff it against reference.dev (but migrate-incoming is one-shot, so that standby can load nothing else afterwards). (2) pmemsave is refused while the standby waits in INMIGRATE ('Guest memory access not allowed during migration'); read it via /proc/<pid>/mem (rom_oracle read_block, Rig::qemu_pid) or after the load. (3) A standby loaded with announce-rounds 0 had a NULL virtio-net announce timer and crashed on reset; fixed in the fork (33bea261ab), so a promoted QEMU can now be reset/rebooted in tests. (4) human-monitor-command replies are JSON-escaped: qmp::hmp_text.
+<!-- SECTION:NOTES:END -->

@@ -376,13 +376,20 @@ weaken the test that caught the bug; `just lint` rejects a commit that mixes
   virtio-net receive, 1 vCPU, dirty ring off, low dirty rate. Multi-vCPU, the
   dirty ring and other writers are untested.
 - **Dirty bits are state too.** The fork's cut clears the bitmap before it
-  writes the batch, so a failed cut loses dirty pages unless they are merged
-  back or the next cut re-seeds. A stock `migrate` on the same QEMU stops
-  global dirty tracking and silently blinds later cuts (TASK-0043).
+  writes the batch, so a failed cut must mark those pages dirty again (it
+  does; the supervisor retries the cut once while the guest is stopped).
+  A stock `migrate` on the same QEMU stops global dirty tracking once the
+  guest runs again and silently blinds later cuts; the fork refuses it
+  while it tracks (TASK-0046). A cross-check shadow must move only with
+  sealed batches, or it forgets what a failed cut lost.
 - **Non-shared RAM blocks** (BIOS, option ROMs, ACPI blobs) are not in the
-  shared RAM file and the fork does not send them; an `-incoming` standby
-  leaves them zero, so a promoted guest that reboots finds no BIOS
-  (TASK-0043).
+  shared RAM file, and an `-incoming` standby leaves the ROMs zero (QEMU
+  expects the stream to fill them), so a promoted guest that reboots
+  finds no BIOS. The seed ships them once, by block name; the standby
+  loads them before its device state (TASK-0045).
+- **Reset after an `announce-rounds 0` load** crashed stock virtio-net
+  (`timer_del` of the freed announce timer); fixed in the fork
+  (TASK-0045).
 - **`sch_plug` as a gate**: it tracks one epoch only (a second block before
   release breaks the boundary), drops above its byte limit, and the block must
   land while the guest is stopped. A stats read needs a netlink dump; a plain
@@ -531,8 +538,9 @@ the output-triggered gate pass the acceptance journey and their planted bugs
 bite. Kill to next reply is about 0.25 s, set by the client's retransmit floor.
 
 **Known gaps:**
-- ROMs and other non-shared RAM blocks are not shipped (pitfalls).
-- A failed cut loses dirty bits; a stock `migrate` blinds tracking.
+- Closed in wave 2: ROMs are shipped once (a promoted guest reboots);
+  a failed cut keeps its dirty bits; a stock `migrate` is refused while
+  tracking (TASK-0045, TASK-0046).
 - Device state is checked in transport only (stream equals the kept copy),
   not compared after it is loaded on the standby.
 - Crash points mid-apply and after commit are unit-tested, not swept on the
