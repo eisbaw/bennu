@@ -1,10 +1,11 @@
 ---
 id: TASK-0065
 title: Failure detection and autonomous promotion on the local rig
-status: To Do
-assignee: []
+status: In Progress
+assignee:
+  - '@claude'
 created_date: '2026-12-13T17:56:02Z'
-updated_date: '2026-12-13T18:38:18Z'
+updated_date: '2026-12-13T18:49:19Z'
 labels:
   - poc
   - wave-3
@@ -26,6 +27,12 @@ PRD milestone 4 groundwork. Until now the rig promotes the standby straight afte
 - [ ] #3 Planted early detector (timeout below the heartbeat period), armed on stdin after ack K-2 with the existing arming pattern: expected verdict exactly FAIL promoted-before-kill
 - [ ] #4 Liveness: kill -> promoted is at most the bound registered in hyp, asserted in the journey (a slow detector would otherwise pass up to the client's 1.5 s reply timeout)
 <!-- AC:END -->
+
+## Implementation Plan
+
+<!-- SECTION:PLAN:BEGIN -->
+1) hyp: register period/timeout, detection and liveness bound + falsify-if before measuring. 2) Branch task-0065-detect; acceptance-only commit: journey.expected (poc-detect PASS, poc-detect-early-detector FAIL promoted-before-kill), FORMATS kill order for detection runs. 3) Code: supervisor --heartbeat ADDR --heartbeat-ms (UDP, own socket/thread); receiver --heartbeat ADDR --heartbeat-timeout-ms --vm-dir --resave, detector thread promotes via shared promote path (redo, blocks, load, resave, cont, announce) over the standby's supervisor QMP socket and stops acking; plant early-detector armed on stdin. Rig: freeze QEMU, stamp kill, cut, reap; no rig promote; observed 'promoted standby rarp <t>' after stop_captures; assert liveness bound. 4) Measure a few runs vs poc-c. 5) e2e, merge --no-ff.
+<!-- SECTION:PLAN:END -->
 
 ## Implementation Notes
 
