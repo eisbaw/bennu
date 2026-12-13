@@ -4,7 +4,7 @@ title: 'PoC-C: PRD stage-2 cut and receiver in the QEMU fork'
 status: To Do
 assignee: []
 created_date: '2026-12-12T23:31:11Z'
-updated_date: '2026-12-12T23:42:51Z'
+updated_date: '2026-12-13T10:23:11Z'
 labels:
   - poc
   - wave-1
@@ -28,3 +28,9 @@ The PRD design proper, in the fork, kept as small as PoC-A2 and PoC-B allow. Pri
 - [ ] #3 Restored standby state matches an independent capture at the same cut (full-state oracle), over repeated cuts under the transaction workload
 - [ ] #4 Primary pause per cut measured, shown to exclude network transfer and to scale with dirty pages, not RAM size (set against PoC-A2 and PoC-B); patch diffstat recorded
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+forward-carried from TASK-0024 (PoC-A2 measured, 3 runs, loaded host): pause p50 11.5 ms = stop 1.0 + tc block 2.6 + device-only save to postmigrate 6.3 (QEMU own 5 ms; file: URI, query-migrate/query-status polling) + cont 1.2; the 8-thread page compare (4.3 ms here, 15-25 ms if the guest touched all 128 MiB, since untouched RAM is a tmpfs hole) runs concurrently with the save, so it is not on the critical path today. Batch 0.52 MB p50 of which ~330 KB is the device stream and ~200 KB of that is ROM/BIOS RAM blocks re-sent every cut (x-ignore-shared skips only shared blocks). Ship 1.9 ms, standby stage+commit+apply+ack 5 ms, cut-to-release 19 ms, hold p50 40 ms (now mostly waiting for the next 50 ms tick), failover 238-266 ms of which 210-232 ms is the client first retransmit at the 200 ms RTO floor; promote itself (redo 2.3 + load 8 ms) is ~11 ms. Levers for PoC-C, in order: (1) save device state to memory inside QEMU and drop the migration state machine + polling (the 6 ms); (2) the dirty bitmap replaces the compare and the 128 MiB shadow is needed only for the debug cross-check (delta::sync_changed is that cross-check, ready to call); (3) skip unchanged non-shared RAM blocks (ROMs) in the device stream to halve the batch. Reusable as is: delta.rs batch format and receiver.rs run_delta/redo_latest (an outside-QEMU receiver costs ~5 ms per batch), supervisor --epochs/--reference for the full-state oracle on a resumed cut, acceptance/oracle.expected. The gate tc spawns (block 2.6 ms + release) are the next fixed cost (H-4ab51b6f).
+<!-- SECTION:NOTES:END -->
