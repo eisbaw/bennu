@@ -1,2 +1,7 @@
 gate: implementer-reported (TASK-0006), not re-run by orchestrator; deep review pending
 reported: nix develop -c just e2e exit=0, 50 tests (wire 11, harness unit 21, fakes 5, fixtures 1, commit-rule 1+6); nix build checks lint,test exit=0 (commit rule reports NOT RUN in sandbox)
+
+gate: DEEP (TASK-0006) | 2026-12-13 | reviewed at 39cadcf
+qa-test-runner: GO on gates (e2e exit=0, 45 tests; flake check exit=0; 15/15 + 25/25 + 25/25 under load stable); mutants 56/60 killed; 14 adversarial evidence sets wrongly PASS (reconnect, repeated acks, client-log structure)
+mped-architect: NO-GO to freeze (client-log order false PASS, query timing, per-node emitted-after-kill, TESTING INVALID/FAIL)
+outcome: NO-GO; fixes sent to implementer; task reopened in 5d4c936
