@@ -1,0 +1,5 @@
+remus-verdict 2
+verdict PASS
+acks 5
+acks-before-kill 3
+failover-latency-ns 550

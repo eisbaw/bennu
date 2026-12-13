@@ -1,0 +1,6 @@
+remus-verdict 2
+verdict INVALID
+reason crash-point-not-reached after-commit
+acks 5
+acks-before-kill 3
+failover-latency-ns 550
