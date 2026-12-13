@@ -266,6 +266,13 @@ How the rig produces the evidence:
 - "Pull the power" cuts every link of the node first, then SIGKILLs its
   QEMU, then waits until the process is reaped (`dead`). The `link-down`
   lines therefore precede `kill`.
+- A detection run (the standby decides promotion on a heartbeat timeout)
+  pulls the power in another order, so that the kill is stamped before
+  the heartbeats stop: the node's QEMU is frozen (SIGSTOP, every thread
+  seen stopped), `kill` is stamped, the links are cut (`link-down`
+  after `kill`), then QEMU is SIGKILLed and reaped (`dead`). A frozen
+  QEMU emits nothing, so no guest frame of the node follows the stamp;
+  its supervisor, which sends the heartbeats, lives until the cut.
 - A fence cuts the node's switch ports; `fence` is logged once the cut
   took effect. A planted fence that cuts nothing logs `fence` but no
   `link-down`: the log records only cuts that happened.

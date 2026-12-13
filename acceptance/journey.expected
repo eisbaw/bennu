@@ -186,3 +186,29 @@ poc-d-output-plug PASS
 # release E with plant-ahead, which also lets out E+1's held frames. The
 # kill fires on ack K. The standby holds E, without K.
 poc-e-release-ahead FAIL reply-timeout missing-id
+#
+# Failure detection (TASK-0065): poc-c, but the rig does not promote.
+# The supervisor sends a UDP heartbeat every 10 ms on its own socket over
+# the replication link; the receiver's detector promotes the standby
+# itself after 50 ms without one (redo, ROM blocks, device load, cont,
+# announce-self) and acks no batch from then on. The rig only pulls the
+# power (QEMU frozen, kill stamped, links cut, QEMU reaped; the
+# supervisor lives until the cut, so heartbeats stop after the kill
+# stamp) and derives "promoted" from the standby's first RARP in the
+# capture (`promoted standby rarp <t>`), never from the receiver's
+# report. Checked in the run: no rig-form promoted line, no QMP command
+# from the rig to the standby, kill -> promoted at most 250 ms (hyp
+# H-34384181), and every acknowledged ID on the same connection.
+poc-detect PASS
+# poc-detect-early-detector: planted on the standby. Once the client has
+# ack K-2 the rig arms the receiver, whose timeout drops to 2 ms, below
+# the heartbeat period, so it promotes at the next gap between two
+# heartbeats while the primary is alive; the switch follows its RARP and
+# the standby serves. The client holds after ack K, so the guest is quiet
+# at the kill (a reply straddling the kill would make the run INVALID
+# ack-before-reply-frame); once the receiver logged its promotion the
+# kill fires, then the client is released. A promoted standby acks
+# nothing, so the primary releases nothing more: no frame of the primary
+# follows the standby's, hence no two-emitters, and every acknowledged ID
+# is on the standby. Exactly promoted-before-kill.
+poc-detect-early-detector FAIL promoted-before-kill

@@ -28,17 +28,21 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener};
+use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use remus_harness::text::now_ns;
 
 use crate::checkpoint;
 use crate::crashpoint::{self, CrashPoint};
 use crate::delta;
+use crate::detect;
+use crate::promote;
+use crate::qmp::Qmp;
 use crate::rig::Result;
 
 /// Append one log line in a single write. The receiver's main loop and its
@@ -164,6 +168,12 @@ pub fn current(dir: &Path) -> Result<(u64, PathBuf)> {
 /// with the batch committed and applied and its ACK not sent; mid-apply
 /// with the batch committed and the first half of its pages written
 /// (`pages <written> of <n>` follows).
+///
+/// `detect`: the standby decides promotion itself
+/// ([`Detect`], [`run_detector`]). From the detection on, no batch is
+/// committed, applied or acknowledged: the old primary releases nothing
+/// more. After promoting, the process exits 0; a closed connection does
+/// not end it before that.
 pub fn run_delta(
     listen: SocketAddr,
     dir: &Path,
@@ -171,10 +181,16 @@ pub fn run_delta(
     log: &Path,
     plant: bool,
     crash_point: Option<CrashPoint>,
+    detect: Option<Detect>,
 ) -> Result<()> {
     if crash_point.is_some_and(|p| p.side() != crashpoint::Side::Receiver) {
         return Err("--crash-point: that point is the supervisor's".into());
     }
+    // Held by the main loop from commit to ack, and by the detector from
+    // the detection to the exit: no ack follows a detection.
+    let apply = Arc::new(Mutex::new(()));
+    // The generation the standby holds (0: none yet).
+    let held = Arc::new(AtomicU64::new(0));
     let armed = Arc::new(AtomicBool::new(false));
     if plant {
         watch_stdin(
@@ -187,6 +203,7 @@ pub fn run_delta(
         watch_stdin(Arc::clone(&armed), log.to_path_buf(), crashpoint::ARM);
     }
     let listener = TcpListener::bind(listen).map_err(|e| format!("bind {listen}: {e}"))?;
+    let log_path = log;
     let mut log = OpenOptions::new()
         .append(true)
         .create_new(true)
@@ -198,12 +215,51 @@ pub fn run_delta(
         ram.display()
     )
     .map_err(|e| format!("receiver log: {e}"))?;
+    let detector = detect
+        .map(|d| start_detector(d, dir, ram, log_path, Arc::clone(&apply), Arc::clone(&held)))
+        .transpose()?;
     let ram_file = OpenOptions::new()
         .write(true)
         .open(ram)
         .map_err(|e| format!("{}: {e}", ram.display()))?;
     println!("listening {listen}");
     io::stdout().flush().map_err(|e| e.to_string())?;
+    let served = serve(
+        &listener,
+        dir,
+        &ram_file,
+        &mut log,
+        (plant, crash_point, &armed),
+        &apply,
+        &held,
+    );
+    let Some(detector) = detector else {
+        return served;
+    };
+    // The replication stream ended (the primary died, or a protocol error):
+    // the detector alone decides now, and ends the process.
+    let why = served.as_ref().err().map_or("closed", String::as_str);
+    log_line!(log, "{} replication-ended {why}", now_ns()).map_err(|e| e.to_string())?;
+    if let Err(e) = &served {
+        eprintln!("remus-rig receive: {e}; the detector decides");
+    }
+    let _ = detector.join();
+    Err("the detector ended without promoting".into())
+}
+
+/// Serve one supervisor connection of delta batches (see [`run_delta`]).
+/// `plants`: the ack-before-publication plant, the crash-point hook and
+/// their stdin flag.
+fn serve(
+    listener: &TcpListener,
+    dir: &Path,
+    ram_file: &File,
+    log: &mut File,
+    plants: (bool, Option<CrashPoint>, &AtomicBool),
+    apply: &Mutex<()>,
+    held_gen: &AtomicU64,
+) -> Result<()> {
+    let (plant, crash_point, armed) = plants;
     let (stream, peer) = listener.accept().map_err(|e| format!("accept: {e}"))?;
     let mut reply = stream.try_clone().map_err(|e| format!("{peer}: {e}"))?;
     let mut input = BufReader::new(stream);
@@ -248,7 +304,9 @@ pub fn run_delta(
         let batch = delta::decode(&h, &payload)?;
         // Before commit: a committed batch that cannot apply would leave no
         // promotable generation.
-        fits(&batch, &ram_file)?;
+        fits(&batch, ram_file)?;
+        // A detector that fired holds this until the process exits.
+        let _applying = apply.lock().map_err(|e| format!("apply lock: {e}"))?;
         if !batch.blocks.is_empty() {
             // Shipped once (the seed); kept for promotion, never dropped.
             write_whole(dir, BLOCKS, &[batch.blocks])?;
@@ -257,9 +315,9 @@ pub fn run_delta(
         let committed_t = now_ns();
         if hold == Some(CrashPoint::MidApply) {
             let n = batch.pages.len();
-            apply_writes(&batch, &ram_file, n / 2)?;
+            apply_writes(&batch, ram_file, n / 2)?;
             hold_at(
-                &mut log,
+                log,
                 &format!(
                     "{} pages {} of {n}",
                     crashpoint::held_line(CrashPoint::MidApply, h.epoch, h.parent),
@@ -267,12 +325,13 @@ pub fn run_delta(
                 ),
             );
         }
-        apply_file(&batch, &ram_file)?;
+        apply_file(&batch, ram_file)?;
         drop_older(dir, h.epoch)?;
         held = h.epoch;
+        held_gen.store(held, Ordering::SeqCst);
         if hold == Some(CrashPoint::AfterCommit) {
             hold_at(
-                &mut log,
+                log,
                 &crashpoint::held_line(CrashPoint::AfterCommit, h.epoch, h.parent),
             );
         }
@@ -291,6 +350,135 @@ pub fn run_delta(
         .and_then(|()| log.flush())
         .map_err(|e| format!("receiver log: {e}"))?;
     }
+}
+
+/// Failure detection on the standby (`remus-rig receive --heartbeat`).
+pub struct Detect {
+    /// Bound to the standby's replication address before `listening`.
+    pub sock: UdpSocket,
+    pub timeout: Duration,
+    /// The standby QEMU's directory: the detector promotes through its
+    /// spare QMP socket ([`crate::qmp::SUPERVISOR_SOCKET`]), the rig keeps
+    /// the main one.
+    pub vm_dir: PathBuf,
+    /// Planted: once stdin says `early-detector`, the timeout drops to
+    /// [`detect::PLANTED_TIMEOUT_MS`], below the heartbeat period.
+    pub plant_early: bool,
+}
+
+/// Connect to the standby QEMU, then run [`run_detector`] on its own
+/// thread. It ends the process: exit 0 once promoted, 1 on any error.
+fn start_detector(
+    d: Detect,
+    dir: &Path,
+    ram: &Path,
+    log: &Path,
+    apply: Arc<Mutex<()>>,
+    held: Arc<AtomicU64>,
+) -> Result<std::thread::JoinHandle<()>> {
+    let qmp = Qmp::connect(
+        &d.vm_dir,
+        crate::qmp::SUPERVISOR_SOCKET,
+        &d.vm_dir.join("qmp-detector.log"),
+        "standby QEMU (detector)",
+    )?;
+    let early = Arc::new(AtomicBool::new(false));
+    if d.plant_early {
+        watch_stdin(Arc::clone(&early), log.to_path_buf(), "early-detector");
+    }
+    let (dir, ram, log) = (dir.to_path_buf(), ram.to_path_buf(), log.to_path_buf());
+    Ok(std::thread::spawn(move || {
+        let r = run_detector(&d, qmp, &dir, &ram, &log, &apply, &held, &early);
+        if let Err(e) = r {
+            eprintln!("remus-rig receive: detector: {e}");
+            std::process::exit(1);
+        }
+        std::process::exit(0);
+    }))
+}
+
+/// Wait until heartbeats stop for the timeout while a generation is held,
+/// then, holding the apply lock (no ack from here on), log `detected`,
+/// promote ([`promote::resident`]) and log `self-promoted`.
+#[allow(clippy::too_many_arguments)]
+fn run_detector(
+    d: &Detect,
+    mut qmp: Qmp,
+    dir: &Path,
+    ram: &Path,
+    log: &Path,
+    apply: &Mutex<()>,
+    held: &AtomicU64,
+    early: &AtomicBool,
+) -> Result<()> {
+    let mut last: Option<detect::Heard> = None;
+    let mut buf = [0u8; 128];
+    let (timeout_ms, heard) = loop {
+        let timeout_ms = if early.load(Ordering::SeqCst) {
+            detect::PLANTED_TIMEOUT_MS
+        } else {
+            u64::try_from(d.timeout.as_millis()).map_err(|e| e.to_string())?
+        };
+        let wait = match detect::next(last, now_ns(), timeout_ms * 1_000_000) {
+            detect::Next::WaitFirst => None,
+            detect::Next::Wait(ns) => Some(Duration::from_nanos(ns)),
+            detect::Next::Expired => {
+                let h = last.expect("expired after a heartbeat");
+                if held.load(Ordering::SeqCst) == 0 {
+                    return Err(format!(
+                        "no heartbeat since {} ({timeout_ms} ms) and no generation held: \
+                         nothing to promote",
+                        h.recv_t
+                    ));
+                }
+                break (timeout_ms, h);
+            }
+        };
+        d.sock
+            .set_read_timeout(wait)
+            .map_err(|e| format!("heartbeat socket: {e}"))?;
+        match d.sock.recv(&mut buf) {
+            Ok(n) => {
+                let recv_t = now_ns();
+                let (seq, sent_t) = detect::parse(&buf[..n])?;
+                last = Some(detect::Heard {
+                    seq,
+                    sent_t,
+                    recv_t,
+                });
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) => {}
+            Err(e) => return Err(format!("heartbeat socket: {e}")),
+        }
+    };
+    let _no_more_acks = apply.lock().map_err(|e| format!("apply lock: {e}"))?;
+    let detected_t = append(log, &detect::render_detected(&heard, timeout_ms))?;
+    let p = promote::resident(
+        &mut qmp,
+        dir,
+        ram,
+        log,
+        true,
+        None,
+        ("split-detect-ms", detected_t),
+        |_| Ok(now_ns()),
+    )?;
+    append(log, &detect::render_self_promoted(&p)).map(drop)
+}
+
+/// Append `<t> <line>` to the log through its own handle; returns `t`.
+fn append(log: &Path, line: &str) -> Result<u64> {
+    let t = now_ns();
+    OpenOptions::new()
+        .append(true)
+        .open(log)
+        .and_then(|mut f| log_line!(f, "{t} {line}"))
+        .map_err(|e| format!("{}: {e}", log.display()))?;
+    Ok(t)
 }
 
 /// The acks a receiver log records, as (epoch, stamp) in log order: the

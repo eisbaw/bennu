@@ -72,17 +72,19 @@ use remus_harness::text::now_ns;
 use crate::capture;
 use crate::checkpoint::EpochRecord;
 use crate::crashpoint::{self, CrashPoint, Side};
+use crate::detect;
 use crate::gate;
 use crate::gate_scenarios::{expect_gate, gate_verdict};
 use crate::oracle;
 use crate::pcap;
+use crate::promote::{self, Monitor, Promotion};
 use crate::qmp;
 use crate::receiver;
 use crate::rig::{Result, Rig, write_new};
 use crate::scenarios::{
-    ANNOUNCE_SELF, HoldAt, JOURNEY_EXPECTED, POSITIVE_REPLY_TIMEOUT_MS, ensure, harness,
-    journey_case, journey_manifest, journey_setup, judge_journey, note_kill_latency, query_node,
-    query_node_to, say, single_emitter, spawn_journey_client, wait_kill_ack,
+    HoldAt, JOURNEY_EXPECTED, POSITIVE_REPLY_TIMEOUT_MS, ensure, harness, journey_case,
+    journey_manifest, journey_setup, judge_journey, note_kill_latency, query_node, query_node_to,
+    say, single_emitter, spawn_journey_client, wait_kill_ack,
 };
 use crate::supervisor::{GateKind, default_gate};
 use crate::topology::{
@@ -95,6 +97,17 @@ use crate::trigger;
 pub const PERIOD_MS: u64 = 50;
 /// TCP port of the receiver on the standby's replication address.
 const RECEIVER_PORT: u16 = 4445;
+/// Failure detection (hyp H-34384181, registered before
+/// measuring): the supervisor's heartbeat period and the detector's
+/// timeout, both below the client's 200 ms RTO floor, and the liveness
+/// bound on kill -> promoted (the standby's first RARP) that each
+/// detection journey asserts.
+pub const HEARTBEAT_MS: u64 = 10;
+pub const DETECT_TIMEOUT_MS: u64 = 50;
+pub const PROMOTED_BOUND_MS: u64 = 250;
+const _: () = assert!(crate::detect::PLANTED_TIMEOUT_MS < HEARTBEAT_MS);
+/// UDP port of the detector on the standby's replication address.
+const HEARTBEAT_PORT: u16 = 4446;
 /// Bounds the supervisor's start up to its first stored checkpoint, and
 /// the wait for the planted epoch.
 const SUPERVISOR_TIMEOUT: Duration = Duration::from_secs(30);
@@ -104,8 +117,6 @@ const ORACLE_EPOCHS: u64 = 4;
 /// The shared RAM file on each node's tmpfs, and the device-state file.
 const RAM: &str = "guest.ram";
 const DEVSTATE: &str = "devstate";
-/// The standby's own device state, saved after its load at promotion.
-const RESAVE: &str = "resaved.dev";
 const ANNOUNCE_OFF: &str =
     r#"{"execute": "migrate-set-parameters", "arguments": {"announce-rounds": 0}}"#;
 /// Bounds the promoted QEMU's load of the checkpoint.
@@ -250,10 +261,30 @@ pub enum Mode {
     /// batches. The standby must promote a background batch, no older than
     /// the last one seen; the client is released after promotion.
     BackgroundQuiet,
+    /// PoC-C, failure detection: the supervisor sends heartbeats, the
+    /// receiver's detector promotes the standby on their loss. The rig only
+    /// pulls the power ([`Rig::kill_node_frozen`]) and derives `promoted`
+    /// from the standby's first RARP in the capture; kill -> promoted must
+    /// stay within [`PROMOTED_BOUND_MS`].
+    Detect,
+    /// Planted, as [`Mode::Detect`]: once the client has ack K-2 the rig
+    /// arms the receiver's early detector (timeout below the heartbeat
+    /// period); the client holds after ack K, quiet; once the receiver
+    /// logged its promotion the kill fires, then the client is released.
+    EarlyDetector,
+}
+
+impl Mode {
+    /// The standby promotes itself on a heartbeat timeout.
+    fn detects(self) -> bool {
+        matches!(self, Mode::Detect | Mode::EarlyDetector)
+    }
 }
 
 /// [`Mode::BackgroundQuiet`]: background batches acknowledged before the kill.
 const QUIET_BACKGROUND: usize = 2;
+/// Bounds the detector's promotion, from the kill to the receiver's exit.
+const DETECT_PROMOTE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) -> Result<()> {
     // Plants the rig arms while the client holds after ack K-1, so that
@@ -267,7 +298,8 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
     // the positive control's timeout leaves room for several of them.
     let reply_timeout_ms = POSITIVE_REPLY_TIMEOUT_MS;
     let hold = match mode {
-        Mode::Clean | Mode::Reboot | Mode::DevField => HoldAt::None,
+        Mode::Clean | Mode::Reboot | Mode::DevField | Mode::Detect => HoldAt::None,
+        Mode::EarlyDetector => HoldAt::KillAck,
         Mode::EarlyRelease | Mode::AckBeforePublication | Mode::ReleaseAhead => {
             HoldAt::BeforeKillAck
         }
@@ -309,24 +341,38 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
             crate::qemu::Knobs::default(),
         )?),
     };
-    let mut recv = start_receiver(
-        &mut rig,
-        out,
-        &standby_ram,
-        standby_shared,
-        if mode == Mode::AckBeforePublication {
-            &["--plant", "ack-before-publication"]
-        } else {
-            &[]
-        },
-    )?;
+    let (hb_at, hb_timeout) = (heartbeat_addr(), DETECT_TIMEOUT_MS.to_string());
+    let standby_vm = out
+        .join(format!("vm-{STANDBY}"))
+        .to_string_lossy()
+        .into_owned();
+    let detect_args = [
+        "--heartbeat",
+        &hb_at,
+        "--heartbeat-timeout-ms",
+        &hb_timeout,
+        "--vm-dir",
+        &standby_vm,
+    ];
+    let receiver_args: Vec<&str> = match mode {
+        Mode::AckBeforePublication => vec!["--plant", "ack-before-publication"],
+        Mode::Detect => detect_args.to_vec(),
+        Mode::EarlyDetector => [&detect_args[..], &["--plant", "early-detector"]].concat(),
+        _ => vec![],
+    };
+    let mut recv = start_receiver(&mut rig, out, &standby_ram, standby_shared, &receiver_args)?;
     // The primary's side of the device-state compare at promotion.
     let keep_dir = primary_ram.join("dev");
     let sup_args = SupArgs {
         ram: primary_shared,
         capture: variant.capture(),
         plant: match mode {
-            Mode::Clean | Mode::AckBeforePublication | Mode::Reboot | Mode::BackgroundQuiet => None,
+            Mode::Clean
+            | Mode::AckBeforePublication
+            | Mode::Reboot
+            | Mode::BackgroundQuiet
+            | Mode::Detect
+            | Mode::EarlyDetector => None,
             Mode::EarlyRelease => Some("early-release"),
             Mode::KillMidShip => Some("stall-mid-ship"),
             Mode::BlindTrigger => Some("blind-trigger"),
@@ -347,6 +393,7 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
         keep_dev: shared.then_some(keep_dir.as_path()),
         keep_ram: None,
         crash_point: None,
+        heartbeat: mode.detects(),
     };
     let mut sup = start_supervisor(&mut rig, out, &primary_ram, &sup_args)?;
     let first = sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
@@ -405,13 +452,33 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
             write_new(&release, "released\n")?;
         }
         Some(armed)
+    } else if mode == Mode::EarlyDetector {
+        // Armed once the client has ack K-2; the client runs on and holds
+        // after ack K, so the guest is quiet at the kill and no reply
+        // straddles it.
+        let mut pre = sched.clone();
+        pre.kill_after_ack -= 2;
+        if let Err(e) = wait_kill_ack(&mut rig, &mut client, out, &pre) {
+            return Err(sup.explain(e));
+        }
+        let armed = arm_receiver(&mut recv, out, "early-detector")?;
+        say(&format!(
+            "{scenario}: early detector armed after ack {}",
+            pre.kill_after_ack
+        ));
+        Some(armed)
     } else {
         None
     };
-    // The faults fired already in the planted run (all before ack K-1).
+    // The faults fired already in the planted run (all before ack K-1);
+    // the early detector's wait fired those up to ack K-2.
     let mut rest = sched.clone();
     if planted {
         rest.faults.clear();
+    }
+    if mode == Mode::EarlyDetector {
+        rest.faults
+            .retain(|f| f.after_ack > sched.kill_after_ack - 2);
     }
     let trigger = match wait_kill_ack(&mut rig, &mut client, out, &rest) {
         Ok(a) => a,
@@ -419,6 +486,14 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
     };
     if let Some(st) = client.try_wait().map_err(|e| format!("client: {e}"))? {
         return Err(format!("client ended ({st}) before the kill"));
+    }
+    if mode == Mode::EarlyDetector {
+        // The receiver's own word that it promoted only sequences the
+        // plant (the kill follows it); the verdict reads the RARP.
+        let l = wait_receiver_line(out, "self-promoted", DETECT_PROMOTE_TIMEOUT)?;
+        say(&format!(
+            "{scenario}: receiver: {l}; killing the primary now"
+        ));
     }
     // Kill mid-transfer: the client holds after ack K; the next batch is
     // sent half way and the supervisor hangs there.
@@ -471,6 +546,10 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
             "{scenario}: supervisor {l}, exited {st}; killing the primary now"
         ));
         Some(e)
+    } else if mode.detects() {
+        // The supervisor sends the heartbeats: it lives until the cut
+        // (kill_node_frozen); the frozen QEMU releases nothing.
+        None
     } else {
         // Pull the power: the supervisor first, so no release can follow
         // the cut (released frames would reach the switch-side capture
@@ -495,20 +574,36 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
             )
         })?;
     }
-    let kill_t = rig.kill_node(PRIMARY, Some(trigger.seq))?;
+    let kill_t = if mode.detects() {
+        rig.kill_node_frozen(PRIMARY, Some(trigger.seq))?
+    } else {
+        rig.kill_node(PRIMARY, Some(trigger.seq))?
+    };
     let dead_t = now_ns();
     note_kill_latency(&mut rig, trigger, kill_t)?;
-    let p = match variant {
-        Variant::A => promote(&mut rig, out, &mut recv, &standby_ram)?,
-        Variant::A2 | Variant::C { .. } | Variant::D { .. } => promote_resident(
-            &mut rig,
-            &mut recv,
-            &standby_ram,
-            &standby_file,
-            variant != Variant::A2,
-            &out.join("receiver.log"),
-            None,
-        )?,
+    let (mut p, detection) = if mode.detects() {
+        let st = sup.end()?;
+        say(&format!("{scenario}: supervisor ended: {st}"));
+        // The rig promotes nothing: the standby's detector does, then exits.
+        let (p, heard) = detected_promotion(out, &mut recv, &standby_ram)?;
+        if mode == Mode::EarlyDetector {
+            write_new(&release, "released\n")?;
+        }
+        (p, Some(heard))
+    } else {
+        let p = match variant {
+            Variant::A => promote(&mut rig, out, &mut recv, &standby_ram)?,
+            Variant::A2 | Variant::C { .. } | Variant::D { .. } => promote_resident(
+                &mut rig,
+                &mut recv,
+                &standby_ram,
+                &standby_file,
+                variant != Variant::A2,
+                &out.join("receiver.log"),
+                None,
+            )?,
+        };
+        (p, None)
     };
     if let Some(e) = blind {
         // The stalled epoch was never cut: the standby holds the one before.
@@ -565,6 +660,9 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
     query_node(&mut rig, &harness, out, STANDBY, None)?;
     let seen = rig.stop_captures()?;
     rig.write_guest_frames(&seen, &[PRIMARY, STANDBY])?;
+    if mode.detects() {
+        p.promoted = observe_promotion(&mut rig, &seen)?;
+    }
     let tk = capture::takeover(&seen, GUEST_MAC, CLIENT_IP, STANDBY, kill_t);
     let client_ack = trigger::scan(&read(out, "client.log")?)
         .acks
@@ -580,7 +678,10 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
         dead: dead_t,
         client_next_ack: client_ack,
     };
-    let text = render(&times, &p, &tk);
+    let mut text = render(&times, &p, &tk);
+    if let Some(heard) = &detection {
+        text.push_str(&render_detection(&times, &p, heard));
+    }
     write_new(&out.join("poc"), &text)?;
     say(&format!(
         "{scenario}: failover split\n{}",
@@ -614,6 +715,32 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
     )?;
     if mode == Mode::Reboot {
         reboot_promoted(&mut rig, &harness, out)?;
+    }
+    if mode.detects() {
+        rig_did_not_promote(out)?;
+    }
+    if mode == Mode::Detect {
+        // Liveness (hyp H-34384181): the checker alone would pass a slow
+        // detector up to the client's reply timeout.
+        let ms = p.promoted.saturating_sub(kill_t) / 1_000_000;
+        ensure(p.promoted >= kill_t && ms <= PROMOTED_BOUND_MS, || {
+            format!(
+                "kill at {kill_t} -> promoted (RARP) at {}: {ms} ms, bound {PROMOTED_BOUND_MS} ms",
+                p.promoted
+            )
+        })?;
+        say(&format!(
+            "{scenario}: kill -> promoted (RARP) {ms} ms, within {PROMOTED_BOUND_MS} ms"
+        ));
+    }
+    if mode == Mode::EarlyDetector {
+        let verdict = read(out, "verdict")?;
+        ensure(
+            verdict
+                .lines()
+                .any(|l| l.starts_with("reason promoted-before-kill standby rarp at ")),
+            || format!("verdict does not name the standby's early RARP:\n{verdict}"),
+        )?;
     }
     if planted {
         // The plant must be caught for the right reason: the ID whose
@@ -1104,6 +1231,7 @@ fn measure_run(out: &Path, seed: u64, scenario: &str, spec: &Spec) -> Result<()>
             keep_dev: None,
             keep_ram: None,
             crash_point: None,
+            heartbeat: false,
         },
     )?;
     sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
@@ -1382,6 +1510,7 @@ pub fn oracle(out: &Path, scenario: &str, variant: Variant, plant_kind: OraclePl
             keep_dev: None,
             keep_ram: None,
             crash_point: None,
+            heartbeat: false,
         },
     )?;
     let dropped = if planted {
@@ -1588,6 +1717,7 @@ pub fn tracking(out: &Path, scenario: &str, case: Tracking) -> Result<()> {
             keep_dev: None,
             keep_ram: None,
             crash_point: None,
+            heartbeat: false,
         },
     )?;
     sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
@@ -1844,8 +1974,8 @@ fn rom_oracle(
     };
     let load = scratch.join("blocks-to-load");
     fs::write(&load, &shipped).map_err(|e| format!("{}: {e}", load.display()))?;
-    load_blocks(rig, &load)?;
-    load_device_state(rig, dev.0, dev.1)?;
+    promote::load_blocks(&mut OnNode { rig, node: STANDBY }, &load)?;
+    promote::load_device_state(&mut OnNode { rig, node: STANDBY }, dev.0, dev.1)?;
     let mut diffs = Vec::new();
     for spec in &list {
         let p = read_block(rig, PRIMARY, spec, &pinfo, scratch)?;
@@ -1931,40 +2061,7 @@ fn read_block(
 /// completed and the VM is `postmigrate`, so a `cont` that follows is not
 /// overridden.
 fn device_save(rig: &mut Rig, node: &str, file: &Path) -> Result<()> {
-    rig.qmp(
-        node,
-        &format!(
-            r#"{{"execute": "migrate-set-parameters", "arguments": {{"max-bandwidth": {}}}}}"#,
-            crate::supervisor::MAX_BANDWIDTH
-        ),
-    )?;
-    rig.qmp(
-        node,
-        &format!(
-            r#"{{"execute": "migrate", "arguments": {{"uri": "file:{}"}}}}"#,
-            file.display()
-        ),
-    )?;
-    let deadline = Instant::now() + LOAD_TIMEOUT;
-    loop {
-        let q = rig.qmp(node, r#"{"execute": "query-migrate"}"#)?;
-        match qmp::field(&q, "status")? {
-            "completed" => break,
-            "failed" | "cancelled" => return Err(format!("{node}: device save: {q}")),
-            _ if Instant::now() > deadline => return Err(format!("{node}: device save: {q}")),
-            _ => thread::sleep(POLL),
-        }
-    }
-    loop {
-        let s = rig.qmp(node, r#"{"execute": "query-status"}"#)?;
-        match qmp::field(&s, "status")? {
-            "postmigrate" => return Ok(()),
-            _ if Instant::now() > deadline => {
-                return Err(format!("{node}: after the device save: {s}"));
-            }
-            _ => thread::sleep(POLL),
-        }
-    }
+    promote::device_save(&mut OnNode { rig, node }, file)
 }
 
 /// PoC-C: `x-remus-cut` of the stopped primary into `cut`, its device
@@ -2129,6 +2226,10 @@ fn check_target_cmdline(out: &Path) -> Result<()> {
     })
 }
 
+fn heartbeat_addr() -> String {
+    format!("{}:{HEARTBEAT_PORT}", repl_addr())
+}
+
 fn repl_addr() -> std::net::Ipv4Addr {
     topo::addr(STANDBY, topo::Segment::Repl).expect("standby has a replication address")
 }
@@ -2164,6 +2265,9 @@ struct SupArgs<'a> {
     keep_ram: Option<&'a Path>,
     /// `--crash-point`: a supervisor-side hook, armed through stdin.
     crash_point: Option<&'a str>,
+    /// `--heartbeat`: heartbeats to the standby's detector every
+    /// [`HEARTBEAT_MS`].
+    heartbeat: bool,
 }
 
 fn start_supervisor(rig: &mut Rig, out: &Path, store: &Path, a: &SupArgs) -> Result<Supervisor> {
@@ -2238,6 +2342,10 @@ fn start_supervisor(rig: &mut Rig, out: &Path, store: &Path, a: &SupArgs) -> Res
     }
     if let Some(p) = a.crash_point {
         argv.extend(["--crash-point", p]);
+    }
+    let (hb_to, hb_ms) = (heartbeat_addr(), HEARTBEAT_MS.to_string());
+    if a.heartbeat {
+        argv.extend(["--heartbeat", &hb_to, "--heartbeat-ms", &hb_ms]);
     }
     let stderr = out.join("supervisor.stderr");
     let mut child = rig.spawn_piped(PRIMARY, &argv, &stderr)?;
@@ -2319,6 +2427,17 @@ impl Supervisor {
         }
     }
 
+    /// Detection runs, after the kill: the supervisor may have ended on its
+    /// own (its QEMU or its receiver gone); kill it if not. Returns how it
+    /// ended, for the run's output.
+    fn end(&mut self) -> Result<String> {
+        if let Some(st) = self.child.try_wait().map_err(|e| e.to_string())? {
+            let err = fs::read_to_string(&self.stderr).unwrap_or_default();
+            return Ok(format!("exited {st}: {}", err.trim_end()));
+        }
+        self.kill().map(|()| "killed".to_string())
+    }
+
     fn kill(&mut self) -> Result<()> {
         if let Some(st) = self.child.try_wait().map_err(|e| e.to_string())? {
             return Err(self.explain(format!("supervisor already exited ({st}) at the kill")));
@@ -2330,28 +2449,26 @@ impl Supervisor {
     }
 }
 
-/// Stamps of the promotion, CLOCK_REALTIME ns.
-struct Promotion {
-    epoch: u64,
-    bytes: u64,
-    /// The rig began promoting: the receiver stopped.
-    start: u64,
-    /// The standby made ready to load, as contiguous `(split key, end
-    /// stamp)` steps from `start`: PoC-A spawns QEMU and waits for its
-    /// QMP monitor; PoC-A2 redoes the newest batch into the RAM file.
-    prepare: Vec<(&'static str, u64)>,
-    /// `migrate-incoming` sent; the VM `paused` with the state loaded.
-    incoming: u64,
-    loaded: u64,
-    /// The stream the standby loaded, and its own device state saved
-    /// right after the load (before `cont`), for the device-state compare.
-    loaded_file: PathBuf,
-    resave: PathBuf,
-    resaved: u64,
-    /// `cont` sent; `promoted` logged; `announce-self` returned.
-    cont: u64,
-    promoted: u64,
-    announced: u64,
+/// The rig's own QMP connection to `node`'s QEMU, as a promotion
+/// [`Monitor`]; its commands go to `commands.log`.
+struct OnNode<'a> {
+    rig: &'a mut Rig,
+    node: &'a str,
+}
+
+impl Monitor for OnNode<'_> {
+    fn execute(&mut self, cmd: &str) -> Result<String> {
+        self.rig.qmp(self.node, cmd)
+    }
+}
+
+/// The rig's own promotion mark: a rig-form `promoted <standby>` line.
+fn rig_promoted(n: &mut OnNode) -> Result<u64> {
+    n.rig.event(|t| RigEvent::Promoted {
+        t,
+        node: STANDBY.to_string(),
+        seen: None,
+    })
 }
 
 /// Promote the standby from its last whole checkpoint: stop the receiver
@@ -2379,24 +2496,20 @@ fn promote(rig: &mut Rig, out: &Path, recv: &mut Child, store: &Path) -> Result<
         ("split-promote-cmd-ms", qemu_start),
         ("split-qemu-start-ms", qmp_up),
     ];
-    load_and_cont(
-        rig,
+    promote::load_and_cont(
+        &mut OnNode { rig, node: STANDBY },
         epoch,
         bytes,
         &file,
         start,
         prepare,
-        &store.join(RESAVE),
+        &store.join(promote::RESAVE),
+        rig_promoted,
     )
 }
 
-/// PoC-A2: promote the resident standby. Stop the receiver, redo the
-/// newest committed batch into the RAM file (finishing an apply a kill
-/// interrupted; idempotent), with `blocks` (PoC-C) load the non-shared
-/// RAM blocks the seed shipped, then load that batch's device state,
-/// `cont`, `promoted`, announce. The activated generation goes to the
-/// receiver's `log`; with `snapshot`, the RAM file right after the redo is
-/// copied there (a test step with its own split).
+/// PoC-A2: the rig promotes the resident standby ([`promote::resident`]),
+/// after stopping its receiver, and logs `promoted` itself.
 fn promote_resident(
     rig: &mut Rig,
     recv: &mut Child,
@@ -2407,35 +2520,134 @@ fn promote_resident(
     snapshot: Option<&Path>,
 ) -> Result<Promotion> {
     stop_receiver(recv)?;
-    let start = now_ns();
-    let (epoch, dev) = receiver::activate(store, ram, log, true)?;
-    let redone = now_ns();
-    let bytes = file_len(&store.join(crate::delta::batch_name(epoch)))?;
-    let mut prepare = vec![("split-promote-cmd-ms", start), ("split-redo-ms", redone)];
-    if let Some(s) = snapshot {
-        // Before the device-state load, which writes the kvmclock page.
-        fs::copy(ram, s).map_err(|e| format!("snapshot {}: {e}", s.display()))?;
-        prepare.push(("split-ram-snapshot-ms", now_ns()));
-    }
-    if blocks {
-        load_blocks(rig, &store.join(receiver::BLOCKS))?;
-        prepare.push(("split-blocks-ms", now_ns()));
-    }
-    load_and_cont(rig, epoch, bytes, &dev, start, prepare, &store.join(RESAVE))
+    promote::resident(
+        &mut OnNode { rig, node: STANDBY },
+        store,
+        ram,
+        log,
+        blocks,
+        snapshot,
+        ("split-promote-cmd-ms", now_ns()),
+        rig_promoted,
+    )
 }
 
-/// PoC-C: copy the non-shared RAM blocks (ROMs) the seed shipped into the
-/// paused standby (`x-remus-load-blocks`, by block name). Without them a
-/// promoted guest that reboots finds no BIOS.
-fn load_blocks(rig: &mut Rig, file: &Path) -> Result<()> {
-    rig.qmp(
-        STANDBY,
-        &format!(
-            r#"{{"execute": "x-remus-load-blocks", "arguments": {{"filename": "{}"}}}}"#,
-            file.display()
-        ),
+/// Detection runs: wait until the receiver, whose detector promoted the
+/// standby, exited 0; then its report from `receiver.log` (timing split
+/// only; the rig observes the promotion itself, [`observe_promotion`]).
+fn detected_promotion(
+    out: &Path,
+    recv: &mut Child,
+    store: &Path,
+) -> Result<(Promotion, detect::Heard)> {
+    let deadline = Instant::now() + DETECT_PROMOTE_TIMEOUT;
+    let st = loop {
+        if let Some(st) = recv.try_wait().map_err(|e| format!("receiver: {e}"))? {
+            break st;
+        }
+        if Instant::now() > deadline {
+            stop_receiver(recv)?;
+            return Err(format!(
+                "the standby's detector did not promote within {DETECT_PROMOTE_TIMEOUT:?}"
+            ));
+        }
+        thread::sleep(POLL);
+    };
+    ensure(st.success(), || {
+        format!(
+            "receiver exited {st}: {}",
+            fs::read_to_string(out.join("receiver.stderr")).unwrap_or_default()
+        )
+    })?;
+    let (_, heard, mut p) = detect::parse_report(&read(out, "receiver.log")?)?
+        .ok_or("receiver exited 0 without a detection in receiver.log")?;
+    p.resave = store.join(promote::RESAVE);
+    Ok((p, heard))
+}
+
+/// The rig's own evidence of a self-promotion: the standby's first RARP
+/// in the capture, logged as `promoted <standby> rarp <t>` (stamped now,
+/// after the captures stopped). Returns its frame time.
+fn observe_promotion(rig: &mut Rig, seen: &[capture::Seen]) -> Result<u64> {
+    let t = capture::first_rarp(seen, GUEST_MAC, STANDBY, 0)
+        .ok_or_else(|| format!("no RARP of {STANDBY} in the capture: promotion not observed"))?;
+    rig.event(|now| RigEvent::Promoted {
+        t: now,
+        node: STANDBY.to_string(),
+        seen: Some((remus_harness::rig_log::Seen::Rarp, t)),
+    })?;
+    Ok(t)
+}
+
+/// Detection runs: the rig logged no promotion of its own and sent the
+/// standby no promotion command; the receiver's detector did it all.
+fn rig_did_not_promote(out: &Path) -> Result<()> {
+    let own = read(out, "rig.log")?
+        .lines()
+        .filter(|l| l.split(' ').skip(1).eq(["promoted", STANDBY]))
+        .count();
+    let prefix = format!("{STANDBY}: qmp ");
+    let commands: Vec<String> = read(out, "commands.log")?
+        .lines()
+        .filter(|l| l.starts_with(&prefix))
+        .filter(|l| {
+            [
+                "\"cont\"",
+                "migrate-incoming",
+                "x-remus-load-blocks",
+                "announce-self",
+            ]
+            .iter()
+            .any(|c| l.contains(c))
+        })
+        .map(String::from)
+        .collect();
+    ensure(own == 0 && commands.is_empty(), || {
+        format!("the rig promoted: {own} rig-form promoted line(s); commands: {commands:?}")
+    })
+}
+
+/// The detection lines of the `poc` artifact: the standby's last
+/// heartbeat and detection (its own report), the observed promotion and
+/// the next reply, from the kill (ms, negative before it). Pure.
+fn render_detection(t: &Times, p: &Promotion, h: &detect::Heard) -> String {
+    let ms = |at: u64| format!("{:.3}", (at as i128 - t.kill as i128) as f64 / 1e6);
+    format!(
+        "heartbeat-ms {HEARTBEAT_MS}\n\
+         detect-timeout-ms {DETECT_TIMEOUT_MS}\n\
+         last-heartbeat-seq {}\n\
+         last-heartbeat-sent-t {}\n\
+         last-heartbeat-recv-t {}\n\
+         kill-to-last-heartbeat-sent-ms {}\n\
+         kill-to-detected-ms {}\n\
+         kill-to-promoted-ms {}\n\
+         kill-to-next-reply-ms {}\n",
+        h.seq,
+        h.sent_t,
+        h.recv_t,
+        ms(h.sent_t),
+        ms(p.start),
+        ms(p.promoted),
+        t.client_next_ack.map_or("none".to_string(), ms),
     )
-    .map(drop)
+}
+
+/// The first `receiver.log` line whose event (after the stamp) is `word`,
+/// waiting up to `timeout` for it.
+fn wait_receiver_line(out: &Path, word: &str, timeout: Duration) -> Result<String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(l) = read(out, "receiver.log")?
+            .lines()
+            .find(|l| l.split(' ').nth(1) == Some(word))
+        {
+            return Ok(l.to_string());
+        }
+        if Instant::now() > deadline {
+            return Err(format!("receiver.log: no '{word}' line within {timeout:?}"));
+        }
+        thread::sleep(POLL);
+    }
 }
 
 fn stop_receiver(recv: &mut Child) -> Result<()> {
@@ -2448,76 +2660,6 @@ fn file_len(p: &Path) -> Result<u64> {
     Ok(fs::metadata(p)
         .map_err(|e| format!("{}: {e}", p.display()))?
         .len())
-}
-
-/// `migrate-incoming` of the device state `file` (checkpoint `epoch`) into
-/// the standby; returns once it is loaded and paused.
-fn load_device_state(rig: &mut Rig, epoch: u64, file: &Path) -> Result<u64> {
-    rig.qmp(
-        STANDBY,
-        &format!(
-            r#"{{"execute": "migrate-incoming", "arguments": {{"uri": "file:{}"}}}}"#,
-            file.display()
-        ),
-    )?;
-    let deadline = Instant::now() + LOAD_TIMEOUT;
-    loop {
-        let s = rig.qmp(STANDBY, r#"{"execute": "query-status"}"#)?;
-        match qmp::field(&s, "status")? {
-            "paused" => return Ok(now_ns()),
-            "inmigrate" if Instant::now() <= deadline => thread::sleep(POLL),
-            _ => {
-                let q = rig.qmp(STANDBY, r#"{"execute": "query-migrate"}"#)?;
-                return Err(format!(
-                    "checkpoint {epoch} ({}) not loaded on {STANDBY}: {s} {q}",
-                    file.display()
-                ));
-            }
-        }
-    }
-}
-
-/// Load `file` into the paused standby, save its device state to
-/// `resave` (TESTING.md full-state oracle: `migrate-incoming` works once
-/// per process, so the state the standby loaded is read back here, before
-/// the guest runs), `cont`, log `promoted`, announce. The save is a test
-/// step with its own split (`split-dev-resave-ms`).
-fn load_and_cont(
-    rig: &mut Rig,
-    epoch: u64,
-    bytes: u64,
-    file: &Path,
-    start: u64,
-    prepare: Vec<(&'static str, u64)>,
-    resave: &Path,
-) -> Result<Promotion> {
-    let incoming = now_ns();
-    let loaded = load_device_state(rig, epoch, file)?;
-    device_save(rig, STANDBY, resave)?;
-    let resaved = now_ns();
-    let cont = now_ns();
-    rig.qmp(STANDBY, r#"{"execute": "cont"}"#)?;
-    let promoted = rig.event(|t| RigEvent::Promoted {
-        t,
-        node: STANDBY.to_string(),
-        seen: None,
-    })?;
-    rig.qmp(STANDBY, ANNOUNCE_SELF)?;
-    let announced = now_ns();
-    Ok(Promotion {
-        epoch,
-        bytes,
-        start,
-        prepare,
-        incoming,
-        loaded,
-        loaded_file: file.to_path_buf(),
-        resave: resave.to_path_buf(),
-        resaved,
-        cont,
-        promoted,
-        announced,
-    })
 }
 
 struct Times {
@@ -2603,12 +2745,22 @@ fn render(t: &Times, p: &Promotion, tk: &capture::Takeover) -> String {
         ms(t.trigger.t, Some(t.kill)),
     ));
     // The split, contiguous from the kill to the client's next ack, so its
-    // parts add up to failover-ms. kill -> primary reaped; -> the standby
+    // parts add up to failover-ms. kill -> primary reaped (the rig waits
+    // for it before promoting; a detecting standby does not, so a
+    // detection run starts with split-detect-ms instead); -> the standby
     // ready to load (PoC-A: promote command, QEMU start; PoC-A2: promote
-    // command, redo; failure detection is not modelled); -> loaded and
-    // paused; -> cont sent; -> first standby frame at the switch; -> the
-    // client's next ack (TCP retransmit steps).
-    let mut steps: Vec<(&str, Option<u64>)> = vec![("split-kill-ms", Some(t.dead))];
+    // command, redo; detection: timeout, redo); -> loaded and paused; ->
+    // cont sent; -> first standby frame at the switch; -> the client's
+    // next ack (TCP retransmit steps).
+    let detected = p
+        .prepare
+        .first()
+        .is_some_and(|(k, _)| *k == "split-detect-ms");
+    let mut steps: Vec<(&str, Option<u64>)> = if detected {
+        vec![]
+    } else {
+        vec![("split-kill-ms", Some(t.dead))]
+    };
     steps.extend(p.prepare.iter().map(|(k, v)| (*k, Some(*v))));
     steps.extend([
         ("split-load-ms", Some(p.loaded)),
@@ -2790,6 +2942,7 @@ pub fn crash_point(
         keep_dev: Some(&keep_dir),
         keep_ram: Some(&ram_dir),
         crash_point: (side == Side::Supervisor).then_some(point.name()),
+        heartbeat: false,
     };
     let mut sup = start_supervisor(&mut rig, out, &primary_ram, &sup_args)?;
     let first = sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;

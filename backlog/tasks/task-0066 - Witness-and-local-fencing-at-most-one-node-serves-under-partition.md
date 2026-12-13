@@ -4,12 +4,13 @@ title: 'Witness and local fencing: at most one node serves under partition'
 status: To Do
 assignee: []
 created_date: '2026-12-13T17:56:03Z'
-updated_date: '2026-12-13T18:38:19Z'
+updated_date: '2026-12-13T19:11:25Z'
 labels:
   - poc
   - wave-3
 dependencies:
   - TASK-0065
+  - TASK-0071
 ordinal: 66000
 ---
 

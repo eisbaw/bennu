@@ -58,12 +58,14 @@ internal (run by the rig inside its namespaces):
       [--plant early-release|drop-page|stall-mid-ship|clear-dirty-bit|blind-trigger
                |fail-after-clear|dev-field|release-ahead] [--victim GPA] [--keep-dev DIR]
       [--keep-ram DIR] [--crash-point mid-cut|mid-transfer|after-ack]
+      [--heartbeat ADDR --heartbeat-ms N]
       checkpoint supervisor, in the primary's namespace; --ram: PoC-A2
       delta batches from that shared RAM file (cut: PoC-C, the fork's
       x-remus-cut; cut-checked: plus the page compare as a cross-check),
       else PoC-A full checkpoints
   remus-rig receive --listen ADDR --dir DIR --log FILE [--ram FILE]
-      [--plant ack-before-publication] [--crash-point after-commit|mid-apply]
+      [--plant ack-before-publication|early-detector] [--crash-point after-commit|mid-apply]
+      [--heartbeat ADDR --heartbeat-timeout-ms N --vm-dir DIR]
       checkpoint receiver, in the standby's namespace; --ram: PoC-A2, apply
       delta batches to that shared RAM file
 Output directories must not exist yet: evidence is never overwritten.";
@@ -320,6 +322,8 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
             "keep-dev",
             "keep-ram",
             "crash-point",
+            "heartbeat",
+            "heartbeat-ms",
         ],
     )?;
     let ms = |k: &str| -> Result<Option<Duration>, String> {
@@ -384,6 +388,11 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
         keep_dev: o.get("keep-dev").map(|d| absolute(d)).transpose()?,
         keep_ram: o.get("keep-ram").map(|d| absolute(d)).transpose()?,
         crash_point: crash_point(&o)?,
+        heartbeat: match (o.get("heartbeat"), ms("heartbeat-ms")?) {
+            (None, None) => None,
+            (Some(a), Some(p)) if !p.is_zero() => Some((addr(a)?, p)),
+            _ => return Err("--heartbeat ADDR and --heartbeat-ms N (N > 0) go together".into()),
+        },
     })
 }
 
@@ -391,28 +400,68 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
 fn cmd_receive(args: &[String]) -> Result<(), String> {
     let o = options(
         args,
-        &["listen", "dir", "log", "ram", "plant", "crash-point"],
+        &[
+            "listen",
+            "dir",
+            "log",
+            "ram",
+            "plant",
+            "crash-point",
+            "heartbeat",
+            "heartbeat-timeout-ms",
+            "vm-dir",
+        ],
     )?;
     let (listen, dir, log) = (
         addr(&required(&o, "listen")?)?,
         absolute(&required(&o, "dir")?)?,
         absolute(&required(&o, "log")?)?,
     );
-    let plant = match o.get("plant").map(String::as_str) {
-        None => false,
-        Some("ack-before-publication") => true,
-        Some(p) => return Err(format!("--plant {p}: known: ack-before-publication")),
+    let (plant, early) = match o.get("plant").map(String::as_str) {
+        None => (false, false),
+        Some("ack-before-publication") => (true, false),
+        Some("early-detector") => (false, true),
+        Some(p) => {
+            return Err(format!(
+                "--plant {p}: known: ack-before-publication, early-detector"
+            ));
+        }
     };
     let hook = crash_point(&o)?;
     if plant && hook.is_some() {
         return Err("--plant and --crash-point are both armed through stdin: give one".into());
     }
+    let detect = match (
+        o.get("heartbeat"),
+        o.get("heartbeat-timeout-ms"),
+        o.get("vm-dir"),
+    ) {
+        (None, None, None) if early => {
+            return Err("--plant early-detector needs --heartbeat".into());
+        }
+        (None, None, None) => None,
+        (Some(a), Some(ms), Some(vm)) => {
+            let a = addr(a)?;
+            Some(remus_rig::receiver::Detect {
+                sock: std::net::UdpSocket::bind(a).map_err(|e| format!("bind {a}: {e}"))?,
+                timeout: Duration::from_millis(
+                    ms.parse()
+                        .map_err(|e| format!("--heartbeat-timeout-ms {ms}: {e}"))?,
+                ),
+                vm_dir: absolute(vm)?,
+                plant_early: early,
+            })
+        }
+        _ => return Err("--heartbeat, --heartbeat-timeout-ms and --vm-dir go together".into()),
+    };
     match o.get("ram") {
-        None if plant || hook.is_some() => {
-            Err("--plant ack-before-publication and --crash-point need --ram".into())
+        None if plant || hook.is_some() || detect.is_some() => {
+            Err("--plant, --crash-point and --heartbeat need --ram".into())
         }
         None => remus_rig::receiver::run(listen, &dir, &log),
-        Some(r) => remus_rig::receiver::run_delta(listen, &dir, &absolute(r)?, &log, plant, hook),
+        Some(r) => {
+            remus_rig::receiver::run_delta(listen, &dir, &absolute(r)?, &log, plant, hook, detect)
+        }
     }
 }
 
