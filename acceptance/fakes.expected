@@ -1,8 +1,11 @@
 # Expected verdict and reason codes for each loopback fake server, run by
 # crates/remus-harness/tests/fakes.rs. Format: <fake> <VERDICT> [<code>...]
 # (the set of distinct reason codes). The test also asserts the details:
-# lossy names the ID it dropped, stale names every ID it re-keyed.
+# lossy names the ID it dropped, stale names every ID it re-keyed, the
+# misack fakes make the client end the run as a protocol error.
 honest PASS
 lossy FAIL missing-id
 resetting FAIL connection-reset
 stale FAIL missing-id
+misack-seq FAIL protocol-error
+misack-checksum FAIL protocol-error

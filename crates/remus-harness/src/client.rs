@@ -49,6 +49,10 @@ pub fn run<W: Write>(cfg: &ClientConfig, log: &mut W) -> io::Result<EndReason> {
     let header = ClientLogHeader {
         nonce: cfg.nonce,
         server: cfg.server.clone(),
+        count: cfg.count,
+        payload_bytes: cfg.payload_bytes as u64,
+        interval_ns: duration_ns(cfg.interval),
+        reply_timeout_ns: duration_ns(cfg.reply_timeout),
     };
     log.write_all(header.render().as_bytes())?;
     log.flush()?;
@@ -69,6 +73,10 @@ pub fn run<W: Write>(cfg: &ClientConfig, log: &mut W) -> io::Result<EndReason> {
         detail,
     })?;
     Ok(reason)
+}
+
+fn duration_ns(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
 }
 
 fn connect(cfg: &ClientConfig) -> Result<TcpStream, String> {

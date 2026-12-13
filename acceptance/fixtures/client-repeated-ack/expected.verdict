@@ -1,0 +1,6 @@
+remus-verdict 2
+verdict INVALID
+reason client-log-inconsistent ack-matches-send line 12: ack 1 without an unacknowledged send
+acks 7
+acks-before-kill 5
+failover-latency-ns 550

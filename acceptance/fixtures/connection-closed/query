@@ -1,7 +1,9 @@
-remus-query 1
+remus-query 2
 node standby
+start 2500
 record 00000000c0ffee01 1 00000001
 record 00000000c0ffee01 2 00000002
 record 00000000c0ffee01 3 00000003
 record 00000000c0ffee01 4 00000004
 end 4
+done 2600

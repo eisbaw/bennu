@@ -42,7 +42,7 @@ pub fn scan(text: &str) -> Progress {
 mod tests {
     use super::*;
 
-    const HEAD: &str = "remus-client-log 1\nclock realtime\nnonce 00000000c0ffee01\nserver 10.0.0.100:7000\n1 connect\n";
+    const HEAD: &str = "remus-client-log 2\nclock realtime\nnonce 00000000c0ffee01\nserver 10.0.0.100:7000\ncount 2\npayload-bytes 64\ninterval-ns 10000000\nreply-timeout-ns 1500000000\n1 connect\n";
 
     #[test]
     fn counts_complete_ack_lines_only() {
@@ -50,7 +50,7 @@ mod tests {
         assert_eq!(scan(&log).acks, [1]);
         assert_eq!(scan(&format!("{log}b\n")).acks, [1, 2]);
         assert_eq!(scan(""), Progress::default());
-        assert_eq!(scan("remus-client-log 1"), Progress::default());
+        assert_eq!(scan("remus-client-log 2"), Progress::default());
     }
 
     #[test]

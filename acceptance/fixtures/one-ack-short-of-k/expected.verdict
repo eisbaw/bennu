@@ -1,4 +1,4 @@
-remus-verdict 1
+remus-verdict 2
 verdict INVALID
 reason too-few-acks-before-kill 2 acknowledged before the kill, need 3
 acks 5

@@ -1,0 +1,6 @@
+remus-verdict 2
+verdict FAIL
+reason unpromoted-node-emitted standby2 emitted 3 frames after the kill
+acks 5
+acks-before-kill 3
+failover-latency-ns 550

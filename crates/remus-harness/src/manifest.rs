@@ -54,7 +54,7 @@ impl Manifest {
         if clock != CLOCK {
             return Err(doc.err(
                 no,
-                format!("unsupported clock '{clock}' (v1 knows '{CLOCK}')"),
+                format!("unsupported clock '{clock}' (only '{CLOCK}' is defined)"),
             ));
         }
         let (no, nonce) = doc.keyed("nonce")?;

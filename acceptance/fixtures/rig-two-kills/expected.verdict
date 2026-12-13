@@ -1,0 +1,6 @@
+remus-verdict 2
+verdict INVALID
+reason rig-log-inconsistent unique-per-key line 7: a second 'kill primary' line
+acks 5
+acks-before-kill 3
+failover-latency-ns 550

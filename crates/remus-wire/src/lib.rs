@@ -20,6 +20,9 @@ pub const VERSION: u8 = 1;
 /// Upper bound on the length field (version + kind + body), so a garbage
 /// length fails fast instead of allocating gigabytes.
 pub const MAX_FRAME_LEN: u32 = 16 << 20;
+/// Most records one RECORDS frame can carry: version, kind and count take
+/// 6 bytes, each record 20. A server holding more answers QUERY with ERROR.
+pub const MAX_RECORDS: usize = (MAX_FRAME_LEN as usize - 6) / SUMMARY_LEN;
 
 const KIND_TXN: u8 = 1;
 const KIND_ACK: u8 = 2;
@@ -173,7 +176,9 @@ pub fn decode_body(buf: &[u8]) -> Result<Frame, Error> {
             buf.len()
         )));
     };
-    if *version != VERSION {
+    // ERROR keeps its layout in every version, so a peer can always read
+    // why it was refused, even by a server of another version.
+    if *version != VERSION && *kind != KIND_ERROR {
         return Err(protocol(format!(
             "unsupported protocol version {version} (this side speaks {VERSION})"
         )));
@@ -348,8 +353,12 @@ impl Store {
 /// cleanly. A refused request is answered with an ERROR frame and returned
 /// as an error, after which the caller closes the connection.
 pub fn serve_one<S: Read + Write>(stream: &mut S, store: &Mutex<Store>) -> Result<bool, Error> {
-    let Some(frame) = read_frame(stream)? else {
-        return Ok(false);
+    let frame = match read_frame(stream) {
+        Ok(Some(f)) => f,
+        Ok(None) => return Ok(false),
+        // Tell the peer why before closing; an IO error has no peer to tell.
+        Err(Error::Protocol(m)) => return refuse(stream, m),
+        Err(e) => return Err(e),
     };
     let reply = match frame {
         Frame::Txn {
@@ -635,5 +644,40 @@ mod tests {
         let (res, replies) = exchange(&[Frame::Records(vec![])], &store);
         assert!(matches!(res, Err(Error::Protocol(m)) if m.contains("RECORDS")));
         assert_eq!(replies.len(), 1);
+    }
+
+    #[test]
+    fn a_malformed_request_gets_an_error_frame() {
+        let store = Mutex::new(Store::new());
+        let mut d = Duplex {
+            input: io::Cursor::new(vec![0, 0, 0, 2, VERSION, 99]),
+            output: vec![],
+        };
+        assert!(
+            matches!(serve_one(&mut d, &store), Err(Error::Protocol(m)) if m.contains("unknown frame kind 99"))
+        );
+        let mut out = &d.output[..];
+        assert!(
+            matches!(read_frame(&mut out).unwrap(), Some(Frame::Error(m)) if m.contains("kind 99"))
+        );
+    }
+
+    #[test]
+    fn error_frames_decode_in_any_version() {
+        assert_eq!(
+            decode_body(&[9, KIND_ERROR, b'x']).unwrap(),
+            Frame::Error("x".into())
+        );
+        assert!(decode_body(&[9, KIND_ACK]).is_err());
+    }
+
+    #[test]
+    fn max_records_fills_exactly_one_frame() {
+        let rec = RecordSummary {
+            id: id(1),
+            checksum: 0,
+        };
+        assert!(encode(&Frame::Records(vec![rec; MAX_RECORDS])).is_ok());
+        assert!(encode(&Frame::Records(vec![rec; MAX_RECORDS + 1])).is_err());
     }
 }

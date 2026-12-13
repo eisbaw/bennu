@@ -28,11 +28,14 @@ The checker returns one of three verdicts:
 - **INVALID**: a precondition failed, so the run proves nothing. Preconditions:
   the kill happened (primary PID gone, links down, per rig log); at least K
   IDs were acknowledged before the kill; after the kill no packet left the
-  primary's node (switch capture).
+  primary's node (switch capture). Any frame from the primary's node after
+  the kill, a reply included, means the kill failed: INVALID, not FAIL.
 - **FAIL**: preconditions held and the system broke a rule: an acknowledged ID
   is missing from the promoted node; the connection reset, closed or timed out
-  (the client never reconnects); no node was promoted; or a reply after the
-  kill came from the primary's node.
+  (the client never reconnects); no node was promoted; a node without
+  authority (a standby that was not promoted) emitted after the kill
+  (`unpromoted-node-emitted`); or the first reply after the kill came via a
+  node other than the promoted one.
 - **PASS**: preconditions held, every acknowledged ID is present on the promoted
   node, and the next reply arrived on the same connection via the standby's
   uplink.

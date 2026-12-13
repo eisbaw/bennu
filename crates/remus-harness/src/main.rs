@@ -138,6 +138,14 @@ fn cmd_client(args: &[String]) -> Result<u8, CliError> {
     if cfg.reply_timeout.is_zero() || cfg.connect_timeout.is_zero() {
         return Err(CliError::Usage("timeouts must be positive".into()));
     }
+    // The checker must be able to read back every record in one RECORDS reply.
+    if cfg.count > remus_wire::MAX_RECORDS as u64 {
+        return Err(CliError::Usage(format!(
+            "--count {} exceeds {}, the most records one query reply carries",
+            cfg.count,
+            remus_wire::MAX_RECORDS
+        )));
+    }
     let path = required(&o, "log")?;
     let mut log = create_new(path)?;
     let end = client::run(&cfg, &mut log)

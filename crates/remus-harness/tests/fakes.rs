@@ -25,7 +25,7 @@ use remus_harness::manifest::Manifest;
 use remus_harness::rig_log::{self, RigEvent};
 use remus_harness::text::now_ns;
 use remus_harness::verdict::{Code, Kind, Verdict};
-use remus_wire::{Store, TxnId};
+use remus_wire::{Frame, RecordSummary, Store, TxnId};
 
 const BIN: &str = env!("CARGO_BIN_EXE_remus-harness");
 /// Low-entropy fixture nonces: this run's, and a "previous run's".
@@ -45,13 +45,19 @@ enum Fake {
     /// At failover, holds the same sequence numbers under an earlier run's
     /// nonce instead of this run's (a guest left over from a previous run).
     Stale,
+    /// After failover, stores each TXN but ACKs it with a wrong seq.
+    MisackSeq,
+    /// After failover, stores each TXN but ACKs it with a wrong checksum.
+    MisackChecksum,
 }
 
-const FAKES: [(&str, Fake); 4] = [
+const FAKES: [(&str, Fake); 6] = [
     ("honest", Fake::Honest),
     ("lossy", Fake::Lossy),
     ("resetting", Fake::Resetting),
     ("stale", Fake::Stale),
+    ("misack-seq", Fake::MisackSeq),
+    ("misack-checksum", Fake::MisackChecksum),
 ];
 
 struct FakeServer {
@@ -86,7 +92,7 @@ impl FakeServer {
     fn fail_over(&self, kind: Fake) -> Vec<TxnId> {
         let mut store = self.store.lock().unwrap();
         let lost = match kind {
-            Fake::Honest | Fake::Resetting => vec![],
+            Fake::Honest | Fake::Resetting | Fake::MisackSeq | Fake::MisackChecksum => vec![],
             Fake::Lossy => vec![store.pop_last().expect("records before failover").id],
             Fake::Stale => {
                 let mut stale = Store::new();
@@ -124,11 +130,43 @@ fn serve(
                 Ok(_) => {}
             }
         }
+        let misack = matches!(kind, Fake::MisackSeq | Fake::MisackChecksum);
+        if misack && old && failed_over.load(Ordering::SeqCst) {
+            if !misack_one(kind, &mut stream, store) {
+                return;
+            }
+            continue;
+        }
         match remus_wire::serve_one(&mut stream, store) {
             Ok(true) => {}
             Ok(false) | Err(_) => return,
         }
     }
+}
+
+/// Store one TXN like the real server, then ACK it with one field wrong.
+/// Returns false when the connection is done.
+fn misack_one(kind: Fake, stream: &mut TcpStream, store: &Mutex<Store>) -> bool {
+    let Ok(Some(Frame::Txn {
+        id,
+        checksum,
+        payload,
+    })) = remus_wire::read_frame(stream)
+    else {
+        return false;
+    };
+    store.lock().unwrap().insert(id, payload).unwrap();
+    let (id, checksum) = match kind {
+        Fake::MisackSeq => (
+            TxnId {
+                seq: id.seq + 1,
+                ..id
+            },
+            checksum,
+        ),
+        _ => (id, checksum ^ 1),
+    };
+    remus_wire::write_frame(stream, &Frame::Ack(RecordSummary { id, checksum })).is_ok()
 }
 
 fn scratch(name: &str) -> PathBuf {
@@ -205,22 +243,24 @@ fn run(name: &str, kind: Fake) -> Outcome {
         );
         std::thread::sleep(Duration::from_millis(1));
     }
-    let kill_t = now_ns();
-    let lost = fake.fail_over(kind);
+    // Links are cut before the SIGKILL, as the rig does.
     let mut rig = fs::OpenOptions::new()
         .append(true)
         .open(dir.join("rig.log"))
         .unwrap();
     let mut log_event = |e: RigEvent| rig.write_all(e.line().as_bytes()).unwrap();
-    log_event(RigEvent::Kill {
-        t: kill_t,
-        node: "primary".into(),
-    });
     log_event(RigEvent::LinkDown {
         t: now_ns(),
         link: "primary-up".into(),
     });
-    log_event(RigEvent::PidGone {
+    let kill_t = now_ns();
+    let lost = fake.fail_over(kind);
+    log_event(RigEvent::Kill {
+        t: kill_t,
+        node: "primary".into(),
+        after_ack: Some(K),
+    });
+    log_event(RigEvent::Dead {
         t: now_ns(),
         node: "primary".into(),
     });
@@ -231,19 +271,6 @@ fn run(name: &str, kind: Fake) -> Outcome {
 
     let status = client.wait().unwrap();
     let log = ClientLog::parse(&fs::read_to_string(&client_log).unwrap(), "client.log").unwrap();
-    // A real rig derives these from the switch capture. On loopback the
-    // "standby" is the fake itself and nothing else can emit.
-    if let Some((t, _, _)) = log.acks().find(|a| a.0 >= kill_t) {
-        log_event(RigEvent::FirstReplyAfterKill {
-            t,
-            node: "standby".into(),
-        });
-    }
-    log_event(RigEvent::EmittedAfterKill {
-        t: now_ns(),
-        node: "primary".into(),
-        count: 0,
-    });
     assert_eq!(status.success(), log.end().unwrap().1.as_str() == "done");
 
     let q = Command::new(BIN)
@@ -259,6 +286,23 @@ fn run(name: &str, kind: Fake) -> Outcome {
         .status()
         .unwrap();
     assert!(q.success(), "query failed, see {}", dir.display());
+
+    // A real rig derives these from the switch capture, after the query.
+    // On loopback the "standby" is the fake itself and nothing else emits.
+    if let Some((frame_t, _, _)) = log.acks().find(|a| a.0 > kill_t) {
+        log_event(RigEvent::FirstReplyAfterKill {
+            t: now_ns(),
+            node: "standby".into(),
+            frame_t,
+        });
+    }
+    for node in ["primary", "standby"] {
+        log_event(RigEvent::EmittedAfterKill {
+            t: now_ns(),
+            node: node.into(),
+            count: 0,
+        });
+    }
 
     let out = Command::new(BIN)
         .arg("check")
@@ -379,4 +423,18 @@ fn previous_run_ids_are_not_counted_as_present() {
     let lost: BTreeSet<String> = o.lost.iter().map(TxnId::to_string).collect();
     assert!(lost.len() as u64 >= K);
     assert_eq!(missing, lost);
+}
+
+#[test]
+fn a_mismatched_ack_seq_ends_the_run_as_a_protocol_error() {
+    let o = run("misack-seq", Fake::MisackSeq);
+    assert_expected("misack-seq", &o);
+    assert!(o.verdict.reasons()[0].detail.contains("does not match TXN"));
+}
+
+#[test]
+fn a_mismatched_ack_checksum_ends_the_run_as_a_protocol_error() {
+    let o = run("misack-checksum", Fake::MisackChecksum);
+    assert_expected("misack-checksum", &o);
+    assert!(o.verdict.reasons()[0].detail.contains("does not match TXN"));
 }

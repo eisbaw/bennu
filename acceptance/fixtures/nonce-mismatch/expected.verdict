@@ -1,4 +1,4 @@
-remus-verdict 1
+remus-verdict 2
 verdict INVALID
 reason nonce-mismatch client 00000000c0ffee01 manifest 00000000c0ffee02
 acks 5

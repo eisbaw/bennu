@@ -1,0 +1,6 @@
+remus-verdict 2
+verdict INVALID
+reason rig-log-inconsistent time-order line 6: t 1340 is before the previous event's 1350
+acks 5
+acks-before-kill 3
+failover-latency-ns 550

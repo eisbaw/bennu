@@ -65,6 +65,11 @@ fn rule(dir: &Path, args: &[&str]) -> Output {
         .current_dir(dir)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        // A pending merge is judged as a temporary commit object.
+        .env("GIT_AUTHOR_NAME", "fixture")
+        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+        .env("GIT_COMMITTER_NAME", "fixture")
+        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
         .output()
         .unwrap()
 }
@@ -149,20 +154,59 @@ fn a_git_error_is_not_a_pass() {
     assert_eq!(rule(&dir, &[]).status.code(), Some(64));
 }
 
-#[test]
-fn a_merge_of_separate_commits_is_not_judged_as_one() {
-    let dir = fresh_repo("merge");
+/// main: a.rs, c.rs; branch side: acceptance/x, then b.rs (each pure).
+fn repo_with_side_branch(name: &str) -> PathBuf {
+    let dir = fresh_repo(name);
     commit(&dir, &["src/a.rs"]);
     git(&dir, &["checkout", "-q", "-b", "side"]);
     commit(&dir, &["acceptance/x"]);
     commit(&dir, &["src/b.rs"]);
     git(&dir, &["checkout", "-q", "-"]);
     commit(&dir, &["src/c.rs"]);
-    git(&dir, &["merge", "-q", "--no-ff", "-m", "merge", "side"]);
+    dir
+}
+
+#[test]
+fn a_clean_merge_of_a_compliant_branch_passes() {
+    let dir = repo_with_side_branch("merge-clean");
+    git(&dir, &["merge", "-q", "--no-ff", "--no-commit", "side"]);
+    assert_ok(&rule(&dir, &["--staged"]));
+    git(&dir, &["commit", "-q", "-m", "merge"]);
     let out = rule(&dir, &["--commit", "HEAD"]);
     assert_ok(&out);
-    assert!(String::from_utf8_lossy(&out.stdout).contains("merge commit, not checked"));
-    // The branch commits themselves are each pure.
+    assert!(String::from_utf8_lossy(&out.stdout).contains("commit HEAD: ok"));
     assert_ok(&rule(&dir, &["--commit", "HEAD^2~1"]));
     assert_ok(&rule(&dir, &["--commit", "HEAD^2"]));
+}
+
+#[test]
+fn an_evil_merge_is_rejected_staged_and_committed() {
+    let dir = repo_with_side_branch("merge-evil");
+    git(&dir, &["merge", "-q", "--no-ff", "--no-commit", "side"]);
+    // Edits made in the merge itself, on neither branch.
+    write(&dir, "acceptance/FORMATS.md");
+    write(&dir, "PRD.md");
+    git(&dir, &["add", "acceptance/FORMATS.md", "PRD.md"]);
+    assert_mixed(
+        &rule(&dir, &["--staged"]),
+        "acceptance/FORMATS.md",
+        "PRD.md",
+    );
+    git(&dir, &["commit", "-q", "-m", "evil merge"]);
+    assert_mixed(
+        &rule(&dir, &["--commit", "HEAD"]),
+        "acceptance/FORMATS.md",
+        "PRD.md",
+    );
+}
+
+#[test]
+fn a_staged_move_out_of_acceptance_with_another_edit_is_rejected() {
+    let dir = fresh_repo("staged-move");
+    commit(&dir, &["acceptance/y"]);
+    commit(&dir, &["src/a.rs"]);
+    git(&dir, &["mv", "acceptance/y", "y"]);
+    write(&dir, "src/a.rs");
+    git(&dir, &["add", "src/a.rs"]);
+    assert_mixed(&rule(&dir, &["--staged"]), "acceptance/y", "src/a.rs y");
 }

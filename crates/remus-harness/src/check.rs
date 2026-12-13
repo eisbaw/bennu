@@ -1,10 +1,12 @@
 //! The survival checker: a pure function from run evidence to a verdict
 //! (TESTING.md "Verdicts"; rules in acceptance/FORMATS.md, "Checker rules").
 //!
-//! Preconditions are checked first; if any fails the verdict is INVALID and
-//! FAIL rules are not evaluated, because a run that proves nothing cannot
-//! show a system bug either. Within a class every violated rule is reported,
-//! not just the first.
+//! Order: consistency of the client and rig logs first (a log that breaks
+//! one is reported alone: nothing else in it can be trusted), then the
+//! preconditions; if any fails the verdict is INVALID and FAIL rules are not
+//! evaluated, because a run that proves nothing cannot show a system bug
+//! either. Within a class every violated rule is reported, not just the
+//! first.
 
 use std::collections::HashMap;
 
@@ -25,16 +27,17 @@ pub struct Evidence<'a> {
     pub query: Option<&'a QueryResult>,
 }
 
+/// Acks are (t, seq, checksum). An ack stamped exactly at the kill counts
+/// as before it: it cannot be a reply from the node that took over.
+type Ack = (u64, u64, u32);
+
 pub fn check(ev: &Evidence) -> Verdict {
-    let m = ev.manifest;
-    let primary = m.primary.as_str();
-    let acks: Vec<(u64, u64, u32)> = ev.client.acks().collect();
-    let kill_t = ev.rig.events.iter().find_map(|e| match e {
-        RigEvent::Kill { t, node } if node == primary => Some(*t),
-        _ => None,
-    });
-    let acks_before_kill = kill_t.map_or(0, |k| acks.iter().filter(|a| a.0 < k).count() as u64);
-    let first_ack_after_kill = kill_t.and_then(|k| acks.iter().find(|a| a.0 >= k).map(|a| a.0 - k));
+    let primary = ev.manifest.primary.as_str();
+    let acks: Vec<Ack> = ev.client.acks().collect();
+    let kill = ev.rig.kill_of(primary);
+    let kill_t = kill.map(|k| k.0);
+    let acks_before_kill = kill_t.map_or(0, |k| acks.iter().filter(|a| a.0 <= k).count() as u64);
+    let first_ack_after_kill = kill_t.and_then(|k| acks.iter().find(|a| a.0 > k).map(|a| a.0 - k));
     let verdict = |reasons| {
         Verdict::new(
             reasons,
@@ -43,6 +46,21 @@ pub fn check(ev: &Evidence) -> Verdict {
             first_ack_after_kill,
         )
     };
+
+    let inconsistent: Vec<Reason> = [
+        ev.client
+            .first_violation()
+            .map(|v| Reason::new(Code::ClientLogInconsistent, v.to_string())),
+        ev.rig
+            .first_violation(primary)
+            .map(|v| Reason::new(Code::RigLogInconsistent, v.to_string())),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !inconsistent.is_empty() {
+        return verdict(inconsistent);
+    }
 
     let promoted: Vec<&str> = ev
         .rig
@@ -54,13 +72,7 @@ pub fn check(ev: &Evidence) -> Verdict {
         })
         .collect();
 
-    let invalid = preconditions(
-        ev,
-        kill_t,
-        acks_before_kill,
-        first_ack_after_kill.is_some(),
-        &promoted,
-    );
+    let invalid = preconditions(ev, kill, &acks, first_ack_after_kill.is_some(), &promoted);
     if !invalid.is_empty() {
         return verdict(invalid);
     }
@@ -70,8 +82,8 @@ pub fn check(ev: &Evidence) -> Verdict {
 
 fn preconditions(
     ev: &Evidence,
-    kill_t: Option<u64>,
-    acks_before_kill: u64,
+    kill: Option<(u64, Option<u64>)>,
+    acks: &[Ack],
     ack_after_kill: bool,
     promoted: &[&str],
 ) -> Vec<Reason> {
@@ -107,24 +119,33 @@ fn preconditions(
         Some(_) => {}
     }
 
-    let Some(kill_t) = kill_t else {
+    let Some((kill_t, trigger)) = kill else {
         r.push(Reason::new(
             Code::NoKill,
             format!("no 'kill {primary}' in the rig log"),
         ));
         return r;
     };
-    let after = |e: &&RigEvent| e.t() >= kill_t;
-    let pid_gone = ev
+    match trigger {
+        None => r.push(Reason::new(
+            Code::KillTriggerMismatch,
+            format!("'kill {primary}' has no after-ack trigger"),
+        )),
+        Some(seq) if !acks.iter().any(|a| a.1 == seq && a.0 <= kill_t) => r.push(Reason::new(
+            Code::KillTriggerMismatch,
+            format!("kill after-ack {seq}, but the client log has no ack {seq} by the kill"),
+        )),
+        Some(_) => {}
+    }
+    let dead = ev
         .rig
         .events
         .iter()
-        .filter(after)
-        .any(|e| matches!(e, RigEvent::PidGone { node, .. } if node == primary));
-    if !pid_gone {
+        .any(|e| matches!(e, RigEvent::Dead { node, .. } if node == primary));
+    if !dead {
         r.push(Reason::new(
             Code::KillIncomplete,
-            format!("no 'pid-gone {primary}' after the kill"),
+            format!("no 'dead {primary}' in the rig log"),
         ));
     }
     for link in m.links_of(primary) {
@@ -135,6 +156,7 @@ fn preconditions(
             ));
         }
     }
+    let acks_before_kill = acks.iter().filter(|a| a.0 <= kill_t).count() as u64;
     if acks_before_kill < m.min_acks_before_kill {
         r.push(Reason::new(
             Code::TooFewAcksBeforeKill,
@@ -150,16 +172,18 @@ fn preconditions(
             "client finished without a transaction after the kill",
         ));
     }
-    match emitted_after_kill(ev.rig, primary) {
-        None => r.push(Reason::new(
-            Code::NoCaptureEvidence,
-            format!("no 'emitted-after-kill {primary}' in the rig log"),
-        )),
-        Some(0) => {}
-        Some(n) => r.push(Reason::new(
-            Code::PrimaryEmittedAfterKill,
-            format!("{n} frames from {primary} after the kill"),
-        )),
+    for node in std::iter::once(primary).chain(m.standbys.iter().map(String::as_str)) {
+        match emitted_after_kill(ev.rig, node) {
+            None => r.push(Reason::new(
+                Code::NoCaptureEvidence,
+                format!("no 'emitted-after-kill {node}' in the rig log"),
+            )),
+            Some((_, n)) if node == primary && n > 0 => r.push(Reason::new(
+                Code::PrimaryEmittedAfterKill,
+                format!("{n} frames from {primary} after the kill"),
+            )),
+            Some(_) => {}
+        }
     }
     if ack_after_kill && first_reply_node(ev.rig).is_none() {
         r.push(Reason::new(
@@ -173,18 +197,44 @@ fn preconditions(
                 Code::NoQueryEvidence,
                 format!("node {node} was promoted but not queried"),
             )),
-            Some(q) if q.node != *node => r.push(Reason::new(
-                Code::QueryWrongNode,
-                format!("queried {}, promoted {node}", q.node),
-            )),
-            Some(_) => {}
+            Some(q) => {
+                if q.node != *node {
+                    r.push(Reason::new(
+                        Code::QueryWrongNode,
+                        format!("queried {}, promoted {node}", q.node),
+                    ));
+                }
+                let end_t = end.map_or(0, |e| e.0);
+                if q.start <= end_t || q.start <= kill_t {
+                    r.push(Reason::new(
+                        Code::QueryTooEarly,
+                        format!(
+                            "query started at {}, client ended at {end_t}, kill at {kill_t}",
+                            q.start
+                        ),
+                    ));
+                }
+                for e in &ev.rig.events {
+                    if let RigEvent::EmittedAfterKill { t, node, .. } = e
+                        && *t < q.done
+                    {
+                        r.push(Reason::new(
+                            Code::CaptureTooEarly,
+                            format!(
+                                "emitted-after-kill {node} at {t}, before the query was done at {}",
+                                q.done
+                            ),
+                        ));
+                    }
+                }
+            }
         }
     }
     r
 }
 
-/// The link's last event is link-down. The rig may cut links just before
-/// or after the SIGKILL, so the order relative to the kill is not checked.
+/// The link's last event is link-down. The rig cuts links just before the
+/// SIGKILL, so the order relative to the kill is not checked.
 fn link_ends_down(rig: &RigLog, link: &str) -> bool {
     let last = rig.events.iter().fold(None, |state, e| match e {
         RigEvent::LinkDown { link: l, .. } if l == link => Some(false),
@@ -194,9 +244,10 @@ fn link_ends_down(rig: &RigLog, link: &str) -> bool {
     last == Some(false)
 }
 
-fn emitted_after_kill(rig: &RigLog, node: &str) -> Option<u64> {
+/// (stamp, count) of the node's capture summary.
+fn emitted_after_kill(rig: &RigLog, node: &str) -> Option<(u64, u64)> {
     rig.events.iter().find_map(|e| match e {
-        RigEvent::EmittedAfterKill { node: n, count, .. } if n == node => Some(*count),
+        RigEvent::EmittedAfterKill { t, node: n, count } if n == node => Some((*t, *count)),
         _ => None,
     })
 }
@@ -208,7 +259,7 @@ fn first_reply_node(rig: &RigLog) -> Option<&str> {
     })
 }
 
-fn rules(ev: &Evidence, kill_t: u64, acks: &[(u64, u64, u32)], promoted: &[&str]) -> Vec<Reason> {
+fn rules(ev: &Evidence, kill_t: u64, acks: &[Ack], promoted: &[&str]) -> Vec<Reason> {
     let mut r = Vec::new();
     let (_, end, detail) = ev
         .client
@@ -228,14 +279,26 @@ fn rules(ev: &Evidence, kill_t: u64, acks: &[(u64, u64, u32)], promoted: &[&str]
     let node = match promoted {
         [] => {
             r.push(Reason::new(Code::NoPromotedNode, ""));
-            return r;
+            None
         }
-        [node] => *node,
+        [node] => Some(*node),
         many => {
             r.push(Reason::new(Code::MultiplePromotedNodes, many.join(" ")));
             return r;
         }
     };
+    // Single authority: after the kill only the promoted node may emit.
+    for standby in &ev.manifest.standbys {
+        if Some(standby.as_str()) != node
+            && let Some((_, n)) = emitted_after_kill(ev.rig, standby).filter(|e| e.1 > 0)
+        {
+            r.push(Reason::new(
+                Code::UnpromotedNodeEmitted,
+                format!("{standby} emitted {n} frames after the kill"),
+            ));
+        }
+    }
+    let Some(node) = node else { return r };
     let query = ev
         .query
         .expect("preconditions guarantee a query of the promoted node");
@@ -261,7 +324,7 @@ fn rules(ev: &Evidence, kill_t: u64, acks: &[(u64, u64, u32)], promoted: &[&str]
             }
         }
     }
-    let replied_after_kill = acks.iter().any(|a| a.0 >= kill_t);
+    let replied_after_kill = acks.iter().any(|a| a.0 > kill_t);
     if let Some(via) = first_reply_node(ev.rig).filter(|_| replied_after_kill)
         && via != node
     {
@@ -284,10 +347,16 @@ mod tests {
 
     const NONCE: u64 = 1;
 
+    /// A consistent client log with one send/ack pair per ack time.
     fn client(ack_times: &[u64], end: EndReason) -> ClientLog {
         let mut events = vec![ClientEvent::Connect { t: 0 }];
         for (i, &t) in ack_times.iter().enumerate() {
             let seq = i as u64 + 1;
+            events.push(ClientEvent::Send {
+                t,
+                seq,
+                checksum: 0,
+            });
             events.push(ClientEvent::Ack {
                 t,
                 seq,
@@ -303,6 +372,10 @@ mod tests {
             header: ClientLogHeader {
                 nonce: NONCE,
                 server: "s".into(),
+                count: ack_times.len() as u64 + u64::from(end != EndReason::Done),
+                payload_bytes: 0,
+                interval_ns: 0,
+                reply_timeout_ns: 1,
             },
             events,
         }
@@ -313,46 +386,55 @@ mod tests {
             nonce: NONCE,
             min_acks_before_kill: 1,
             primary: "p".into(),
-            standbys: vec!["s".into()],
+            standbys: vec!["s".into(), "s2".into()],
             links: vec![("p-up".into(), "p".into())],
         }
     }
 
-    fn rig(kill_t: u64, extra: Vec<RigEvent>) -> RigLog {
-        let mut events = vec![
-            RigEvent::LinkDown {
-                t: kill_t - 1,
-                link: "p-up".into(),
-            },
-            RigEvent::Kill {
-                t: kill_t,
-                node: "p".into(),
-            },
-            RigEvent::PidGone {
-                t: kill_t,
-                node: "p".into(),
-            },
-            RigEvent::Promoted {
-                t: kill_t,
-                node: "s".into(),
-            },
-            RigEvent::FirstReplyAfterKill {
-                t: kill_t,
-                node: "s".into(),
-            },
-            RigEvent::EmittedAfterKill {
-                t: kill_t,
-                node: "p".into(),
-                count: 0,
-            },
-        ];
-        events.extend(extra);
-        RigLog { events }
+    /// A rig log for a clean failover to `s`, killed after ack 1, with the
+    /// capture summaries stamped after the query (done at 20_000).
+    fn rig(kill_t: u64) -> RigLog {
+        let emitted = |node: &str| RigEvent::EmittedAfterKill {
+            t: 30_000,
+            node: node.into(),
+            count: 0,
+        };
+        RigLog {
+            events: vec![
+                RigEvent::LinkDown {
+                    t: kill_t - 1,
+                    link: "p-up".into(),
+                },
+                RigEvent::Kill {
+                    t: kill_t,
+                    node: "p".into(),
+                    after_ack: Some(1),
+                },
+                RigEvent::Dead {
+                    t: kill_t,
+                    node: "p".into(),
+                },
+                RigEvent::Promoted {
+                    t: kill_t,
+                    node: "s".into(),
+                },
+                RigEvent::FirstReplyAfterKill {
+                    t: 30_000,
+                    node: "s".into(),
+                    frame_t: kill_t + 1,
+                },
+                emitted("p"),
+                emitted("s"),
+                emitted("s2"),
+            ],
+        }
     }
 
     fn holding(seqs: &[u64]) -> QueryResult {
         QueryResult {
             node: "s".into(),
+            start: 15_000,
+            done: 20_000,
             outcome: QueryOutcome::Records(
                 seqs.iter()
                     .map(|&seq| RecordSummary {
@@ -373,73 +455,97 @@ mod tests {
         })
     }
 
-    #[test]
-    fn an_ack_at_the_kill_instant_counts_as_after() {
-        let v = run(
-            &client(&[10, 50], EndReason::Done),
-            &rig(50, vec![]),
-            &holding(&[1, 2]),
-        );
-        assert_eq!(v.kind(), Kind::Pass, "{}", v.render());
-        assert_eq!((v.acks_before_kill, v.failover_latency_ns), (1, Some(0)));
+    fn codes(v: &Verdict) -> Vec<Code> {
+        v.reasons().iter().map(|r| r.code).collect()
     }
 
     #[test]
-    fn a_link_cut_just_before_the_sigkill_is_accepted() {
-        // rig() downs the link at kill_t - 1.
+    fn the_base_case_passes() {
         let v = run(
             &client(&[10, 60], EndReason::Done),
-            &rig(50, vec![]),
+            &rig(50),
             &holding(&[1, 2]),
         );
         assert_eq!(v.kind(), Kind::Pass, "{}", v.render());
+        assert_eq!((v.acks_before_kill, v.failover_latency_ns), (1, Some(10)));
     }
 
     #[test]
-    fn a_pid_seen_gone_before_the_kill_does_not_confirm_it() {
-        let mut r = rig(50, vec![]);
-        r.events.retain(|e| !matches!(e, RigEvent::PidGone { .. }));
+    fn an_ack_at_the_kill_instant_counts_as_before() {
+        let v = run(
+            &client(&[10, 50], EndReason::Done),
+            &rig(50),
+            &holding(&[1, 2]),
+        );
+        assert_eq!(codes(&v), [Code::ClientIdleAfterKill], "{}", v.render());
+        assert_eq!((v.acks_before_kill, v.failover_latency_ns), (2, None));
+    }
+
+    #[test]
+    fn a_dead_line_before_the_kill_breaks_the_rig_log() {
+        let mut r = rig(50);
+        r.events.retain(|e| !matches!(e, RigEvent::Dead { .. }));
         r.events.insert(
             0,
-            RigEvent::PidGone {
+            RigEvent::Dead {
                 t: 5,
                 node: "p".into(),
             },
         );
         let v = run(&client(&[10, 60], EndReason::Done), &r, &holding(&[1, 2]));
-        assert_eq!(v.reasons()[0].code, Code::KillIncomplete, "{}", v.render());
+        assert_eq!(codes(&v), [Code::RigLogInconsistent], "{}", v.render());
+        assert!(v.reasons()[0].detail.starts_with("after-kill"));
     }
 
     #[test]
     fn invalid_preconditions_hide_fail_rules() {
         // Missing ID 2 and a reset, but the primary kept emitting: the run
         // proves nothing, so only the INVALID reason is reported.
-        let mut r = rig(50, vec![]);
+        let mut r = rig(50);
         for e in &mut r.events {
-            if let RigEvent::EmittedAfterKill { count, .. } = e {
+            if let RigEvent::EmittedAfterKill { node, count, .. } = e
+                && node == "p"
+            {
                 *count = 1;
             }
         }
         let v = run(&client(&[10, 60], EndReason::Reset), &r, &holding(&[1]));
-        assert_eq!(v.kind(), Kind::Invalid, "{}", v.render());
-        assert!(
-            v.reasons()
-                .iter()
-                .all(|x| x.code == Code::PrimaryEmittedAfterKill)
-        );
+        assert_eq!(codes(&v), [Code::PrimaryEmittedAfterKill], "{}", v.render());
     }
 
     #[test]
     fn every_fail_rule_is_reported_not_just_the_first() {
-        let v = run(
-            &client(&[10, 60, 70], EndReason::Reset),
-            &rig(50, vec![]),
-            &holding(&[1]),
-        );
-        let codes: Vec<Code> = v.reasons().iter().map(|r| r.code).collect();
+        let mut r = rig(50);
+        for e in &mut r.events {
+            if let RigEvent::EmittedAfterKill { node, count, .. } = e
+                && node == "s2"
+            {
+                *count = 2;
+            }
+        }
+        let v = run(&client(&[10, 60, 70], EndReason::Reset), &r, &holding(&[1]));
         assert_eq!(
-            codes,
-            [Code::ConnectionReset, Code::MissingId, Code::MissingId]
+            codes(&v),
+            [
+                Code::ConnectionReset,
+                Code::UnpromotedNodeEmitted,
+                Code::MissingId,
+                Code::MissingId
+            ]
         );
+    }
+
+    #[test]
+    fn the_promoted_node_may_emit() {
+        let mut r = rig(50);
+        for e in &mut r.events {
+            if let RigEvent::EmittedAfterKill { node, count, .. } = e
+                && node == "s"
+            {
+                *count = 9;
+            }
+        }
+        let v = run(&client(&[10, 60], EndReason::Done), &r, &holding(&[1, 2]));
+        assert_eq!(v.kind(), Kind::Pass, "{}", v.render());
     }
 }

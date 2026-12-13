@@ -1,4 +1,4 @@
-remus-verdict 1
+remus-verdict 2
 verdict INVALID
 reason client-log-incomplete no 'end' line: the client did not finish
 acks 4

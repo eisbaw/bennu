@@ -1,6 +1,6 @@
-remus-rig-log 1
+remus-rig-log 2
 clock realtime
-1350 kill primary
-1351 link-down primary-up
-1353 pid-gone primary
+1349 link-down primary-up
+1350 kill primary after-ack 3
+1353 dead primary
 11500 emitted-after-kill primary 0

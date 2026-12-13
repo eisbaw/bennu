@@ -1,7 +1,11 @@
-remus-client-log 1
+remus-client-log 2
 clock realtime
 nonce 00000000c0ffee01
 server 10.0.0.2:7000
+count 5
+payload-bytes 64
+interval-ns 10000000
+reply-timeout-ns 1500000000
 1000 connect
 1100 send 1 00000001
 1110 ack 1 00000001
@@ -10,4 +14,4 @@ server 10.0.0.2:7000
 1300 send 3 00000003
 1310 ack 3 00000003
 1400 send 4 00000004
-1700 end protocol seq 4: server refused: transaction 00000000c0ffee01:4 already stored with another payload
+1700 end protocol seq 4: ACK for 00000000c0ffee01:5 00000004 does not match TXN 00000000c0ffee01:4 00000004

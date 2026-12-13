@@ -17,12 +17,16 @@ lint:
     cargo clippy --workspace --all-targets --locked -- -D warnings
     just acceptance-commit-rule
 
-# Not run in the nix sandbox (no commit history there); it says so instead.
+# Not run in the nix sandbox (no commit history there; the flake sets REMUS_NIX_SANDBOX=1),
+# and it says so. Any other non-empty value is an error, not a silent skip.
 # No shebang: the sandbox has no /usr/bin/env.
 # Reject a commit mixing acceptance/ with other paths: checks HEAD and the staged set
 acceptance-commit-rule:
-    @if [ -n "${REMUS_NIX_SANDBOX:-}" ]; then \
+    @if [ "${REMUS_NIX_SANDBOX:-}" = 1 ]; then \
         echo "acceptance-commit-rule: NOT RUN: the nix sandbox has no commit history; just lint in the dev shell runs it"; \
+    elif [ -n "${REMUS_NIX_SANDBOX:-}" ]; then \
+        echo "acceptance-commit-rule: REMUS_NIX_SANDBOX must be 1 or unset, got '${REMUS_NIX_SANDBOX}'" >&2; \
+        exit 1; \
     else \
         cargo run -q --locked -p acceptance-commit-rule -- --commit HEAD \
         && cargo run -q --locked -p acceptance-commit-rule -- --staged; \

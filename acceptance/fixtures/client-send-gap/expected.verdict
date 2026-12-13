@@ -1,0 +1,6 @@
+remus-verdict 2
+verdict INVALID
+reason client-log-inconsistent send-seq line 12: send 3, expected 2 of count 5
+acks 4
+acks-before-kill 2
+failover-latency-ns 550

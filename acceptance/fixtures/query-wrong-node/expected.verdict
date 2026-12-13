@@ -1,4 +1,4 @@
-remus-verdict 1
+remus-verdict 2
 verdict INVALID
 reason query-wrong-node queried primary, promoted standby
 acks 5

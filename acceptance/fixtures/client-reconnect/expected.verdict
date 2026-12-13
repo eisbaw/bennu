@@ -1,0 +1,6 @@
+remus-verdict 2
+verdict INVALID
+reason client-log-inconsistent connect-first line 16: a second connect: the client never reconnects
+acks 5
+acks-before-kill 3
+failover-latency-ns 550

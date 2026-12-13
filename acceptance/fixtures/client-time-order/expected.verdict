@@ -1,0 +1,6 @@
+remus-verdict 2
+verdict INVALID
+reason client-log-inconsistent time-order line 15: t 1290 is before the previous event's 1300
+acks 5
+acks-before-kill 3
+failover-latency-ns 550

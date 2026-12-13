@@ -1,4 +1,4 @@
-remus-verdict 1
+remus-verdict 2
 verdict FAIL
 reason connection-reset seq 4: reply: io: Connection reset by peer (os error 104)
 acks 3

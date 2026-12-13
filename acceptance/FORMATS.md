@@ -1,11 +1,15 @@
-# Acceptance formats, version 1
+# Acceptance formats
 
 The formats every run is judged by (TESTING.md "Acceptance signal" and
 "Verdicts"). The code implementing them is `crates/remus-wire` (wire
 protocol, record store) and `crates/remus-harness` (client, query, evidence
 files, checker). Every format carries a version; a reader rejects a version
 it does not know. Changing a format means a new version, a change here, and
-new fixtures, in an `acceptance/`-only commit apart from the code.
+new fixtures, in an `acceptance/`-only commit (see README.md for the
+workflow).
+
+Current versions: wire protocol 1, client log 2, rig manifest 1, rig log 2,
+query result 2, verdict 2.
 
 Data flow of one run:
 
@@ -13,6 +17,7 @@ Data flow of one run:
 rig ──writes──> manifest, rig.log
 client ──TXN/ACK (wire)──> guest server        client ──writes──> client.log
 rig ──runs── remus-harness query ──QUERY/RECORDS (wire)──> promoted guest ──> query
+rig ──stops capture, appends summaries──> rig.log
 remus-harness check (manifest, rig.log, client.log, query) ──> verdict
 ```
 
@@ -33,7 +38,7 @@ computes it at send time; the server recomputes it from the stored payload
 when answering the ID query, so a record whose bytes changed is reported
 with a different checksum.
 
-## Wire protocol (TCP)
+## Wire protocol (TCP), version 1
 
 Every frame:
 
@@ -55,6 +60,14 @@ body has the wrong size, is a protocol error.
 | 4    | RECORDS | server -> checker | count u32, then count x (nonce u64, seq u64, checksum u32) |
 | 5    | ERROR   | server -> peer | UTF-8 text |
 
+ERROR's layout (length, any version byte, kind 5, UTF-8 text) is stable
+across versions: readers decode kind 5 whatever the version byte, so a peer
+always learns why it was refused.
+
+The 16 MiB frame cap bounds one RECORDS reply to 838 860 records
+(`remus_wire::MAX_RECORDS`). The client refuses a `--count` above that; a
+server holding more answers QUERY with ERROR.
+
 Server rules:
 
 - TXN: verify the checksum against the payload; store the record (in RAM
@@ -64,14 +77,15 @@ Server rules:
 - QUERY (on any connection, usually a fresh one): RECORDS with every
   record held, any nonce, in insertion order. The server does not filter
   by nonce; the checker does.
-- A refused or malformed request gets an ERROR frame, then the server
-  closes the connection.
+- A refused request, or one that does not decode, gets an ERROR frame,
+  then the server closes the connection.
 
 Client rules: one connection per run, never reconnected. One TXN in flight
 at a time: send, wait for its ACK (bounded by the reply timeout), pause for
-the interval, next. An ACK that does not echo the TXN exactly ends the run
-as a protocol error. Payload bytes are a deterministic function of the ID
-(`client::payload`), so they can be regenerated from the log.
+the interval, next. An ACK that does not echo the TXN's seq and checksum
+exactly ends the run as a protocol error. Payload bytes are a deterministic
+function of the ID and `payload-bytes` (`remus_harness::client::payload`),
+so the client log's header is enough to regenerate every payload.
 
 ## Evidence files: common rules
 
@@ -80,7 +94,7 @@ means a truncated write and is rejected), no empty lines, no `\r`. Fields
 are separated by one space. The first line is `<format-name> <version>`.
 
 - `t`: nanoseconds since the Unix epoch, CLOCK_REALTIME, decimal. Files
-  with timestamps state `clock realtime`; v1 knows no other clock. Client
+  with timestamps state `clock realtime`; no other clock is defined. Client
   and rig timestamps are compared directly, which needs one clock: true on
   the local rig, needs synchronised clocks in the lab.
 - nonce: 16 lowercase hex digits; checksum: 8 lowercase hex digits;
@@ -90,28 +104,49 @@ are separated by one space. The first line is `<format-name> <version>`.
   writers replace newlines with spaces.
 
 Writers append and flush one line at a time, so a reader can tail a file
-while it grows.
+while it grows. A file that does not parse makes the run INVALID
+(`bad-evidence`, naming file and line).
 
-## Client log (`client.log`)
+## Client log (`client.log`), version 2
 
 ```
-remus-client-log 1
+remus-client-log 2
 clock realtime
 nonce <nonce>
 server <address as given to the client>
+count <n>                    transactions requested, seq 1..=n
+payload-bytes <n>
+interval-ns <n>              pause after each ACK
+reply-timeout-ns <n>
 <t> connect
 <t> send <seq> <checksum>
 <t> ack <seq> <checksum>
 <t> end <reason>[ <detail>]
 ```
 
-`end` is the last line; a log without it is incomplete. Reasons: `done`
-(every transaction acknowledged), `connect-failed`, `reset` (peer reset),
-`closed` (peer closed), `timeout` (no reply within the reply timeout),
-`protocol` (malformed frame, ERROR frame or mismatched ACK), `io` (other IO
-error). The rig triggers the kill on the k-th `ack` line.
+The eight header lines are in this order. `end` is the last line; a log
+without it is incomplete. Reasons: `done` (every transaction acknowledged),
+`connect-failed`, `reset` (peer reset), `closed` (peer closed), `timeout`
+(no reply within the reply timeout), `protocol` (malformed frame, ERROR
+frame or mismatched ACK), `io` (other IO error). The rig triggers the kill
+on the k-th `ack` line.
 
-## Rig manifest (`manifest`)
+### Client log rules
+
+A log that breaks one was not written by an honest client: the run is
+INVALID `client-log-inconsistent`, detail `<rule> line <n>: <what>`, and
+nothing else is reported.
+
+| rule | requirement |
+|------|-------------|
+| `connect-first` | exactly one `connect`, and it is the first event; or, alone, `end connect-failed` |
+| `send-seq` | `send` seqs run 1, 2, 3, ... without gaps, up to `count` |
+| `one-in-flight` | no `send` while the previous send has no ack |
+| `ack-matches-send` | each `ack` answers the immediately preceding unacknowledged send: same seq, same checksum, at most once |
+| `time-order` | timestamps never decrease (so each ack follows its send, `end` follows every ack) |
+| `done-all-acked` | `end done` only after `count` acks |
+
+## Rig manifest (`manifest`), version 1
 
 Written by the rig before the client starts.
 
@@ -129,109 +164,140 @@ The first five lines are in this order; `standby` and `link` lines follow
 in any order. Node and link names are unique; every link names a declared
 node.
 
-## Rig log (`rig.log`)
+## Rig log (`rig.log`), version 2
 
 ```
-remus-rig-log 1
+remus-rig-log 2
 clock realtime
-<t> kill <node>                      SIGKILL sent (lab: power pulled)
-<t> pid-gone <node>                  the node's QEMU PID observed gone
+<t> kill <node>[ after-ack <seq>]    SIGKILL sent (lab: power pulled); the
+                                     client ack that triggered it
+<t> dead <node>                      the node's QEMU process reaped
 <t> link-down <link>
 <t> link-up <link>
 <t> promoted <node>                  node promoted to serve the guest
-<t> emitted-after-kill <node> <n>    switch capture: guest frames the node's links
-                                     emitted after the kill (t: when summarised)
-<t> first-reply-after-kill <node>    switch capture: node whose uplink carried the
-                                     first reply to the client after the kill
-                                     (t: that frame's time)
+<t> first-reply-after-kill <node> <frame-t>
+                                     capture summary: node whose uplink carried
+                                     the first reply to the client after the
+                                     kill, and that frame's time
+<t> emitted-after-kill <node> <n>    capture summary: guest frames the node
+                                     emitted after the kill
 <t> note <text>                      for humans; ignored by the checker
 ```
 
-Unknown event names are rejected. "The kill" is the first `kill` naming the
-manifest's primary.
+Every line is stamped when the rig writes it; times observed earlier (a
+captured frame) are fields, never the stamp. Unknown event names are
+rejected. "The kill" is the `kill` naming the manifest's primary.
 
-## Query result (`query`)
+How the rig produces the evidence:
+
+- "Pull the power" cuts every link of the node first, then SIGKILLs its
+  QEMU, then waits until the process is reaped (`dead`). The `link-down`
+  lines therefore precede `kill`.
+- Capture runs on the node side of each cut (between the node and the
+  point where its links are cut), so frames a killed node still pushes out
+  are counted even though the cut stops them.
+- The capture summaries (`first-reply-after-kill`, `emitted-after-kill` for
+  every manifest node) are written after the client ended and after the
+  query's `done`, so they cover the whole run after the kill, query
+  included.
+
+### Rig log rules
+
+A log that breaks one is INVALID `rig-log-inconsistent`, detail
+`<rule> line <n>: <what>`, and nothing else is reported.
+
+| rule | requirement |
+|------|-------------|
+| `time-order` | stamps never decrease |
+| `unique-per-key` | at most one `kill`, `dead`, `promoted` and `emitted-after-kill` per node, and one `first-reply-after-kill`; a duplicate is never resolved by "first wins" |
+| `after-kill` | `promoted`, `dead <primary>`, `emitted-after-kill` and the first reply's frame time are not before the kill of the primary |
+
+## Query result (`query`), version 2
 
 Written by `remus-harness query`, which sends QUERY to the promoted node.
 
 ```
-remus-query 1
+remus-query 2
 node <node>                           node the query was sent to
+start <t>                             before connecting
 record <nonce> <seq> <checksum>       zero or more, as the server reported
 end <count>                           must equal the number of record lines
+done <t>                              after the reply; not before start
 ```
 
-or, if the query did not complete:
+or, if the query did not complete, `error <text>` in place of the records
+and `end` line.
 
-```
-remus-query 1
-node <node>
-error <text>
-```
-
-## Verdict (`verdict`)
+## Verdict (`verdict`), version 2
 
 Printed by `remus-harness check`; exit code 0 PASS, 1 FAIL, 2 INVALID.
 
 ```
-remus-verdict 1
+remus-verdict 2
 verdict PASS|FAIL|INVALID
 reason <code>[ <detail>]              zero for PASS, one or more otherwise
 acks <n>                              ack lines in the client log
-acks-before-kill <n>                  acks with t < kill t (0 without a kill)
-failover-latency-ns <n>|none          first ack with t >= kill t, minus kill t
+acks-before-kill <n>                  acks with t <= kill t (0 without a kill)
+failover-latency-ns <n>|none          first ack with t > kill t, minus kill t
 ```
 
 The verdict is derived from the reasons: none is PASS, otherwise all
 reasons have the same class and that class is the verdict.
+
+Tie rule: an ack stamped exactly at the kill counts as **before** the kill.
+It cannot be a reply from the node that took over, so it never counts as
+the reply after the kill, and it does count toward K.
+
 `failover-latency-ns` is recorded on every run; it includes up to one
 client interval of idle time, so keep the interval small where latency
 matters.
 
 ## Checker rules
 
-INVALID (a precondition failed; the run proves nothing). All are evaluated
-and all failing ones are reported; FAIL rules are then not evaluated.
+Evaluation order: the client log and rig log rules (above); then the
+INVALID preconditions; then, only if none failed, the FAIL rules. Within a
+class every violated rule is reported.
+
+INVALID (a precondition failed; the run proves nothing):
 
 | code | when |
 |------|------|
 | `bad-evidence` | a file is missing, unreadable or malformed; or a `promoted` node is not a manifest standby |
+| `client-log-inconsistent` | a client log rule is broken |
+| `rig-log-inconsistent` | a rig log rule is broken |
 | `nonce-mismatch` | client log nonce differs from the manifest's |
 | `client-log-incomplete` | no `end` line |
 | `client-connect-failed` | client ended `connect-failed` |
 | `no-kill` | no `kill <primary>` |
-| `kill-incomplete` | no `pid-gone <primary>` at or after the kill; or one of the primary's links does not end the log down |
-| `too-few-acks-before-kill` | fewer than K acks before the kill |
-| `client-idle-after-kill` | client ended `done` with no ack at or after the kill |
-| `no-capture-evidence` | no `emitted-after-kill <primary>`; or an ack after the kill but no `first-reply-after-kill` |
-| `primary-emitted-after-kill` | the primary emitted frames after the kill |
+| `kill-trigger-mismatch` | the kill has no `after-ack <seq>`, or the client log has no `ack <seq>` at or before the kill |
+| `kill-incomplete` | no `dead <primary>`; or one of the primary's links does not end the log down |
+| `too-few-acks-before-kill` | fewer than K acks at or before the kill |
+| `client-idle-after-kill` | client ended `done` with no ack after the kill |
+| `no-capture-evidence` | no `emitted-after-kill` for some manifest node; or an ack after the kill but no `first-reply-after-kill` |
+| `primary-emitted-after-kill` | the primary emitted frames after the kill: the kill did not take, whatever the frames were (a reply from the primary's node is this case) |
 | `no-query-evidence` | exactly one node promoted, no query file |
 | `query-wrong-node` | the query file names another node than the promoted one |
+| `query-too-early` | the query started at or before the client's `end` or the kill |
+| `capture-too-early` | an `emitted-after-kill` line is stamped before the query's `done` |
 
-FAIL (preconditions held, the system broke a rule). All failing rules are
-reported.
+FAIL (preconditions held, the system broke a rule):
 
 | code | when |
 |------|------|
 | `connection-reset` / `connection-closed` / `reply-timeout` / `protocol-error` / `connection-error` | client ended `reset` / `closed` / `timeout` / `protocol` / `io` |
 | `no-promoted-node` | no `promoted` event |
 | `multiple-promoted-nodes` | more than one `promoted` event |
+| `unpromoted-node-emitted` | a standby other than the promoted node emitted frames after the kill (single authority) |
 | `query-failed` | the query result is `error` |
 | `missing-id` | an acknowledged ID (this run's nonce) is not among the records; detail is the ID. Records of other nonces never count |
 | `checksum-mismatch` | the promoted node holds the ID with another checksum |
-| `reply-not-via-promoted` | first reply after the kill came via another node than the promoted one |
+| `reply-not-via-promoted` | the first reply after the kill came via another node than the promoted one |
 
 PASS: no reason at all.
 
-TESTING.md lists "a reply after the kill came from the primary's node" as a
-FAIL. Any frame from the primary after the kill already fails the
-precondition "no packet left the primary's node", so v1 reports that case as
-INVALID `primary-emitted-after-kill`; `reply-not-via-promoted` covers a reply
-via any other non-promoted node.
-
 ## Known gaps
 
-- The checker trusts the rig's capture summary and its choice of the node
+- The checker trusts the rig's capture summaries and its choice of the node
   to query; on the local rig the guest keeps one IP on either node, so only
   the switch capture shows which node answered the query.
 - Timestamps assume one shared CLOCK_REALTIME; a clock step during a run

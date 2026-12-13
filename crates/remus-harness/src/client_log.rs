@@ -1,17 +1,26 @@
-//! Client log v1 (acceptance/FORMATS.md, "Client log"). The client appends
+//! Client log v2 (acceptance/FORMATS.md, "Client log"). The client appends
 //! one line per event and flushes it, so the rig can tail the log to trigger
 //! faults on the k-th acknowledgement.
 
-use crate::text::{self, CLOCK, Doc, ParseError};
+use crate::text::{self, CLOCK, Doc, ParseError, Violation};
 
 pub const MAGIC: &str = "remus-client-log";
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
+/// Header lines before the first event; event i is on line HEADER_LINES + 1 + i.
+pub const HEADER_LINES: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientLogHeader {
     pub nonce: u64,
     /// Server address as given to the client; informational.
     pub server: String,
+    /// Transactions the client was asked to send (seq 1..=count).
+    pub count: u64,
+    /// The client settings that, with the nonce, regenerate every payload
+    /// ([`crate::client::payload`]) and explain the run's timing.
+    pub payload_bytes: u64,
+    pub interval_ns: u64,
+    pub reply_timeout_ns: u64,
 }
 
 /// Why the client stopped. It never reconnects, so anything but `Done`
@@ -117,9 +126,13 @@ impl ClientEvent {
 impl ClientLogHeader {
     pub fn render(&self) -> String {
         format!(
-            "{MAGIC} {VERSION}\nclock {CLOCK}\nnonce {}\nserver {}\n",
+            "{MAGIC} {VERSION}\nclock {CLOCK}\nnonce {}\nserver {}\ncount {}\npayload-bytes {}\ninterval-ns {}\nreply-timeout-ns {}\n",
             text::fmt_nonce(self.nonce),
-            text::one_line(&self.server)
+            text::one_line(&self.server),
+            self.count,
+            self.payload_bytes,
+            self.interval_ns,
+            self.reply_timeout_ns
         )
     }
 }
@@ -155,21 +168,117 @@ impl ClientLog {
         })
     }
 
+    /// The first broken consistency rule (acceptance/FORMATS.md, "Client
+    /// log rules"), if any. A log that breaks one was not written by an
+    /// honest client, so nothing else in it can be trusted.
+    pub fn first_violation(&self) -> Option<Violation> {
+        let mut last_t = 0;
+        let mut next_send = 1;
+        let mut open: Option<(u64, u32)> = None;
+        let mut acked = 0;
+        for (i, e) in self.events.iter().enumerate() {
+            let line = HEADER_LINES + 1 + i;
+            let v = |rule, msg: String| Some(Violation { rule, line, msg });
+            if e.t() < last_t {
+                return v(
+                    "time-order",
+                    format!("t {} is before the previous event's {last_t}", e.t()),
+                );
+            }
+            last_t = e.t();
+            match e {
+                ClientEvent::Connect { .. } if i != 0 => {
+                    return v(
+                        "connect-first",
+                        "a second connect: the client never reconnects".into(),
+                    );
+                }
+                ClientEvent::End {
+                    reason: EndReason::ConnectFailed,
+                    ..
+                } if i != 0 => {
+                    return v("connect-first", "connect-failed after other events".into());
+                }
+                ClientEvent::Connect { .. }
+                | ClientEvent::End {
+                    reason: EndReason::ConnectFailed,
+                    ..
+                } => {}
+                _ if i == 0 => {
+                    return v("connect-first", "the first event is not connect".into());
+                }
+                ClientEvent::Send { seq, checksum, .. } => {
+                    if let Some((s, _)) = open {
+                        return v(
+                            "one-in-flight",
+                            format!("send {seq} while send {s} has no ack"),
+                        );
+                    }
+                    if *seq != next_send || *seq > self.header.count {
+                        return v(
+                            "send-seq",
+                            format!(
+                                "send {seq}, expected {next_send} of count {}",
+                                self.header.count
+                            ),
+                        );
+                    }
+                    open = Some((*seq, *checksum));
+                    next_send += 1;
+                }
+                ClientEvent::Ack { seq, checksum, .. } => match open.take() {
+                    None => {
+                        return v(
+                            "ack-matches-send",
+                            format!("ack {seq} without an unacknowledged send"),
+                        );
+                    }
+                    Some((s, c)) if (s, c) != (*seq, *checksum) => {
+                        return v(
+                            "ack-matches-send",
+                            format!("ack {seq} {checksum:08x} does not match send {s} {c:08x}"),
+                        );
+                    }
+                    Some(_) => acked += 1,
+                },
+                ClientEvent::End {
+                    reason: EndReason::Done,
+                    ..
+                } if acked != self.header.count => {
+                    return v(
+                        "done-all-acked",
+                        format!("end done after {acked} acks of count {}", self.header.count),
+                    );
+                }
+                ClientEvent::End { .. } => {}
+            }
+        }
+        None
+    }
+
     pub fn parse(text: &str, file: &str) -> Result<Self, ParseError> {
         let mut doc = Doc::new(text, file, MAGIC, VERSION)?;
         let (no, clock) = doc.keyed("clock")?;
         if clock != CLOCK {
             return Err(doc.err(
                 no,
-                format!("unsupported clock '{clock}' (v1 knows '{CLOCK}')"),
+                format!("unsupported clock '{clock}' (only '{CLOCK}' is defined)"),
             ));
         }
         let (no, nonce) = doc.keyed("nonce")?;
         let nonce = text::parse_nonce(nonce).map_err(|e| doc.err(no, e))?;
         let (_, server) = doc.keyed("server")?;
+        let mut num = |key: &str| -> Result<u64, ParseError> {
+            let (no, v) = doc.keyed(key)?;
+            text::parse_u64(v).map_err(|e| doc.err(no, e))
+        };
         let header = ClientLogHeader {
             nonce,
             server: server.to_string(),
+            count: num("count")?,
+            payload_bytes: num("payload-bytes")?,
+            interval_ns: num("interval-ns")?,
+            reply_timeout_ns: num("reply-timeout-ns")?,
         };
         let mut events = Vec::new();
         while let Some((no, line)) = doc.next_line() {
@@ -220,6 +329,10 @@ mod tests {
             header: ClientLogHeader {
                 nonce: 0xfeed,
                 server: "10.0.0.2:7000".into(),
+                count: 2,
+                payload_bytes: 64,
+                interval_ns: 10_000_000,
+                reply_timeout_ns: 1_000_000_000,
             },
             events: vec![
                 ClientEvent::Connect { t: 10 },
@@ -257,7 +370,7 @@ mod tests {
     fn rejects_malformed_lines_with_line_numbers() {
         let base = sample().header.render();
         let e = |tail: &str| ClientLog::parse(&format!("{base}{tail}"), "c").unwrap_err();
-        assert_eq!(e("1 frobnicate\n").line, 5);
+        assert_eq!(e("1 frobnicate\n").line, HEADER_LINES + 1);
         assert!(e("1 ack 1\n").msg.contains("<seq> <checksum>"));
         assert!(e("x connect\n").msg.contains("timestamp"));
         assert!(e("1 end bogus\n").msg.contains("unknown end reason"));
@@ -282,5 +395,62 @@ mod tests {
         });
         let parsed = ClientLog::parse(&log.render(), "c").unwrap();
         assert_eq!(parsed.acks().count(), 1);
+    }
+
+    /// Replace the events and report the first broken rule and its line.
+    fn rule(lines: &str) -> Option<(&'static str, usize)> {
+        let text = format!("{}{lines}", sample().header.render());
+        let log = ClientLog::parse(&text, "c").unwrap();
+        log.first_violation().map(|v| (v.rule, v.line))
+    }
+
+    #[test]
+    fn consistency_rules_name_the_rule_and_line() {
+        let l = |i: usize| HEADER_LINES + i;
+        assert_eq!(
+            rule("1 connect\n2 send 1 00000001\n3 ack 1 00000001\n4 end reset\n"),
+            None
+        );
+        assert_eq!(rule("1 end connect-failed refused\n"), None);
+        assert_eq!(rule("1 send 1 00000001\n"), Some(("connect-first", l(1))));
+        assert_eq!(
+            rule("1 connect\n2 connect\n"),
+            Some(("connect-first", l(2)))
+        );
+        assert_eq!(
+            rule("1 connect\n2 end connect-failed x\n"),
+            Some(("connect-first", l(2)))
+        );
+        assert_eq!(
+            rule("1 connect\n2 send 2 00000001\n"),
+            Some(("send-seq", l(2)))
+        );
+        assert_eq!(
+            rule(
+                "1 connect\n2 send 1 00000001\n3 ack 1 00000001\n4 send 2 00000002\n5 ack 2 00000002\n6 send 3 00000003\n"
+            ),
+            Some(("send-seq", l(6)))
+        );
+        assert_eq!(
+            rule("1 connect\n2 send 1 00000001\n3 send 2 00000002\n"),
+            Some(("one-in-flight", l(3)))
+        );
+        assert_eq!(
+            rule("1 connect\n2 ack 1 00000001\n"),
+            Some(("ack-matches-send", l(2)))
+        );
+        assert_eq!(
+            rule("1 connect\n2 send 1 00000001\n3 ack 1 00000001\n4 ack 1 00000001\n"),
+            Some(("ack-matches-send", l(4)))
+        );
+        assert_eq!(
+            rule("1 connect\n2 send 1 00000001\n3 ack 1 00000002\n"),
+            Some(("ack-matches-send", l(3)))
+        );
+        assert_eq!(rule("5 connect\n4 end reset\n"), Some(("time-order", l(2))));
+        assert_eq!(
+            rule("1 connect\n2 send 1 00000001\n3 ack 1 00000001\n4 end done\n"),
+            Some(("done-all-acked", l(4)))
+        );
     }
 }
