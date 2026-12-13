@@ -6,7 +6,7 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-12T22:53:16Z'
-updated_date: '2026-12-13T10:23:12Z'
+updated_date: '2026-12-13T11:17:06Z'
 labels:
   - spike
   - wave-1
@@ -38,4 +38,6 @@ forward-carried from TASK-0023: per-epoch gate overhead is ~13 ms of tc process 
 forward-carried from TASK-0019: PoC-A at a 50 ms period: cut-to-release 172 ms p50, so the cycle is 200 ms p50 (3 of 4 ticks skipped) and the hold 204 ms p50; one request/reply txn per cycle. The client's RTO grows to ~0.86 s under that hold, which then dominates failover-to-next-reply (hyp H-8f2a11f4): hold time is a failover-latency input, not only steady-state latency; record the client RTO (client-up capture) per policy. Raw per-epoch data format: checkpoint::EpochRecord in supervisor.log; remus-rig poc-report gives the distributions; skipped ticks are recorded per epoch.
 
 forward-carried from TASK-0024: measure cut policies on the delta path (just poc-soak N poc-a2). With 0.5 MB batches the epoch cycle equals the 50 ms period (no skipped ticks) and cut-to-release is 19 ms, so packet hold (p50 40 ms) is now dominated by waiting for the next tick: on-external-observation cutting or a shorter period is the lever for reply latency; per-cut fixed costs are ~11.5 ms pause and ~13 ms of tc spawns.
+
+forward-carried from TASK-0022: PoC-C (supervisor --capture cut, scenario poc-c-unchecked) is the cheapest capture now: pause p50 ~12.9 ms = stop 1.4 + tc block 3.4 + x-remus-cut ~7 (device save 4.4 fixed, dirty sync 0.1, copy ~0.9 at ~64 pages) + cont 0.6; batch ~0.39 MB; hold p50 ~40 ms is mostly waiting for the 50 ms tick, so the cut policy (cut-on-output) is now the main lever for hold time. x-remus-cut is policy-free: any trigger can call it with the VM stopped. Fixed costs left per cut: device save (~4.4 ms) and gate tc spawns (H-4ab51b6f).
 <!-- SECTION:NOTES:END -->

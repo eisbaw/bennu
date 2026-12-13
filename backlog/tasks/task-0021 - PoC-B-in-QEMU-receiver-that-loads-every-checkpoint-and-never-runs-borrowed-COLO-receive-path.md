@@ -6,7 +6,7 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-12T23:31:11Z'
-updated_date: '2026-12-12T23:43:09Z'
+updated_date: '2026-12-13T11:17:06Z'
 labels:
   - poc
   - wave-1
@@ -29,3 +29,9 @@ Question this PoC answers: does the standby need to load each checkpoint inside 
 - [ ] #3 Promote-to-first-reply and pause per cut measured and set against PoC-A and PoC-A2; patch diffstat recorded
 - [ ] #4 hyp assessment: in-QEMU load per checkpoint vs load once at promotion, with the evidence for each; shortcuts listed, follow-ups filed
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+forward-carried from TASK-0022: PoC-C reused PoC-A2's outside-QEMU receiver (stage, parent check, commit, apply, ACK) and stock migrate-incoming of the fork's device-only stream (no RAM sections, x-ignore-shared must match on both sides) at promotion; standby promote ~10 ms (redo 2.2 + load 7-8). An in-QEMU receiver is not needed for correctness or speed at this scale.
+<!-- SECTION:NOTES:END -->
