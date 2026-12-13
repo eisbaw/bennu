@@ -626,7 +626,8 @@ pub fn run(out: &Path, scenario: &str, planted: bool) -> Result<()> {
     let end_t = now_ns();
     let seen = rig.stop_captures()?;
 
-    let (frames, verdict, exit) = gate_verdict(&rig, &harness, out, &emit_label, install_t)?;
+    let (frames, verdict, exit) =
+        gate_verdict(&rig, &harness, out, rig.captured(&emit_label)?, install_t)?;
 
     let log_text =
         fs::read_to_string(out.join("gate.log")).map_err(|e| format!("gate.log: {e}"))?;
@@ -653,19 +654,20 @@ pub fn run(out: &Path, scenario: &str, planted: bool) -> Result<()> {
     })
 }
 
-/// After the captures stopped: write `frames` (the emitter capture
-/// `emit_label` and the gated uplink's switch capture, from `since`), run
-/// the gate oracle (`remus-harness gate-check`) and write `gate-verdict`.
-/// Returns the frames, the verdict text and the oracle's exit code.
+/// After the captures stopped: write `frames` (the emitter capture `emit`,
+/// before the gate, and the gated uplink's switch capture, from `since`),
+/// run the gate oracle (`remus-harness gate-check`) and write
+/// `gate-verdict`. Returns the frames, the verdict text and the oracle's
+/// exit code.
 pub(crate) fn gate_verdict(
     rig: &Rig,
     harness: &Path,
     out: &Path,
-    emit_label: &str,
+    emit: &[pcap::Frame],
     since: u64,
 ) -> Result<(Frames, String, Option<i32>)> {
     let frames = Frames {
-        emit: to_frames(rig.captured(emit_label)?, since),
+        emit: to_frames(emit, since),
         switch: to_frames(rig.captured(SWITCH_LINK)?, since),
     };
     write_new(&out.join("frames"), &frames.render())?;

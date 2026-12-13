@@ -27,7 +27,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 43] = [
+pub const NAMES: [&str; 46] = [
     "gate-kernel",
     "gate",
     "gate-early-release",
@@ -64,6 +64,9 @@ pub const NAMES: [&str; 43] = [
     "poc-d-idle",
     "poc-d-output",
     "poc-d-output-blind-trigger",
+    "poc-d-output-plug",
+    "poc-e-queue-passthrough",
+    "poc-e-release-ahead",
     "crash-mid-cut",
     "crash-mid-transfer",
     "crash-after-commit",
@@ -110,18 +113,67 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
         "poc-c-reboot" => crate::poc::run(out, seed, name, Mode::Reboot, C_CHECKED),
         "poc-c-dev-field" => crate::poc::run(out, seed, name, Mode::DevField, C_CHECKED),
         "poc-c-drop-rom-byte" => crate::poc::oracle(out, name, C_CHECKED, OraclePlant::RomByte),
-        "poc-d-periodic" => {
-            crate::poc::run(out, seed, name, Mode::Clean, Pc::D { policy: "periodic" })
-        }
-        "poc-d-sense" => crate::poc::run(out, seed, name, Mode::Clean, Pc::D { policy: "sense" }),
-        "poc-d-idle" => crate::poc::run(out, seed, name, Mode::Clean, Pc::D { policy: "idle" }),
-        "poc-d-output" => crate::poc::run(out, seed, name, Mode::Clean, Pc::D { policy: "output" }),
+        "poc-d-periodic" => crate::poc::run(
+            out,
+            seed,
+            name,
+            Mode::Clean,
+            Pc::D {
+                policy: "periodic",
+                plug: false,
+            },
+        ),
+        "poc-d-sense" => crate::poc::run(
+            out,
+            seed,
+            name,
+            Mode::Clean,
+            Pc::D {
+                policy: "sense",
+                plug: false,
+            },
+        ),
+        "poc-d-idle" => crate::poc::run(
+            out,
+            seed,
+            name,
+            Mode::Clean,
+            Pc::D {
+                policy: "idle",
+                plug: false,
+            },
+        ),
+        "poc-d-output" => crate::poc::run(
+            out,
+            seed,
+            name,
+            Mode::Clean,
+            Pc::D {
+                policy: "output",
+                plug: false,
+            },
+        ),
+        "poc-d-output-plug" => crate::poc::run(
+            out,
+            seed,
+            name,
+            Mode::Clean,
+            Pc::D {
+                policy: "output",
+                plug: true,
+            },
+        ),
+        "poc-e-queue-passthrough" => crate::poc::queue_passthrough(out, seed, name),
+        "poc-e-release-ahead" => crate::poc::run(out, seed, name, Mode::ReleaseAhead, C_CHECKED),
         "poc-d-output-blind-trigger" => crate::poc::run(
             out,
             seed,
             name,
             Mode::BlindTrigger,
-            Pc::D { policy: "output" },
+            Pc::D {
+                policy: "output",
+                plug: false,
+            },
         ),
         "crash-mid-apply-no-redo" => {
             crate::poc::crash_point(out, seed, name, CrashPoint::MidApply, CrashMode::NoRedo)

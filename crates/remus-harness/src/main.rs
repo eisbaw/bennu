@@ -398,8 +398,9 @@ fn cmd_ids(args: &[String]) -> Result<u8, CliError> {
     }
 }
 
-/// Judge an output-gate run directory (`gate.log`, `frames`). Unreadable
-/// or malformed evidence is INVALID `bad-evidence`, naming the file.
+/// Judge an output-gate run directory (`gate.log`, `frames`, and `acks`
+/// if there is one). Unreadable or malformed evidence is INVALID
+/// `bad-evidence`, naming the file.
 fn cmd_gate_check(args: &[String]) -> Result<u8, CliError> {
     let o = options(args, &["run"])?;
     let dir = run_dir(&o)?;
@@ -409,7 +410,12 @@ fn cmd_gate_check(args: &[String]) -> Result<u8, CliError> {
         .and_then(|log| {
             let f = read("frames")?;
             let frames = gate::Frames::parse(&f, "frames").map_err(|e| e.to_string())?;
-            Ok(gate::judge(&log, &frames))
+            let acks = match fs::read_to_string(dir.join("acks")) {
+                Ok(t) => Some(gate::Acks::parse(&t, "acks").map_err(|e| e.to_string())?),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(format!("acks: {e}")),
+            };
+            Ok(gate::judge(&log, &frames, acks.as_ref()))
         })
         .unwrap_or_else(|e| gate::GateVerdict {
             reasons: vec![gate::Reason {

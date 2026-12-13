@@ -39,8 +39,17 @@
 //! to cut is the `--policy` (`policy.rs`, PRD decision 8): periodic,
 //! sense, idle or output (the default); every policy but periodic cuts
 //! the seed at once.
-//! The gate is driven through one netlink socket (`--gate tc`: `tc`
-//! processes, for comparison).
+//!
+//! The gate (`--gate`, [`default_gate`] per capture mode):
+//! - `queue` (cut modes): QEMU's `filter-remus` on the guest's netdev
+//!   (`gate_io.rs`). `x-remus-cut` closes the epoch inside the cut (no
+//!   block step before it); `x-remus-release` releases it. Under
+//!   `output` the trigger is QEMU's `X_REMUS_OUTPUT_HELD` event for the
+//!   filling epoch; the stall watchdog asks the queue what it holds
+//!   (`x-remus-queue`) every [`WATCH`].
+//! - `netlink` (full and delta modes): `sch_plug` on the uplink through
+//!   one netlink socket; the output trigger polls its backlog.
+//! - `tc`: `sch_plug` through `tc` processes, for comparison.
 //!
 //! Planted bugs:
 //! - `--plant early-release` (TESTING.md "Guest server / PoC"): once the
@@ -72,6 +81,14 @@
 //!   `stall-mid-ship` on stdin, the next batch is sent half way, then
 //!   `stalled <epoch> <sent> <of>` on stdout and the supervisor hangs until
 //!   killed: the rig kills the primary in the middle of a transfer.
+//! - `--plant release-ahead` (`--gate queue`): once armed by
+//!   `release-ahead` on stdin, the next release (of epoch E, after its
+//!   ack) first says `release-ahead-wait <E>` and waits until the queue
+//!   holds a frame of the filling epoch E+1 (the rig lets the client go
+//!   on), then asks QEMU to release E+1's held frames too
+//!   (`x-remus-release` `plant-ahead`), a bug in the queue: `gate.log`
+//!   says `release <E>`, and only the switch capture shows E+1's frames
+//!   leaving before their ack. Once (`planted-release-ahead <E>`).
 //! - `--plant dev-field` (cut, with `--keep-dev`): every batch's device
 //!   state has [`DEV_FIELD`] changed before the seal (`planted-dev-field
 //!   <field> epoch <E>`), so its CRC holds; the standby loads it at
@@ -145,6 +162,52 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MIGRATE_TIMEOUT: Duration = Duration::from_secs(30);
 /// `query-migrate` polling interval: adds at most this to the pause.
 const POLL: Duration = Duration::from_micros(500);
+/// The queue's stall watchdog asks QEMU what it holds this often while
+/// the supervisor waits for a cut (the trigger itself is an event).
+pub const WATCH: Duration = Duration::from_millis(50);
+/// Bounds the planted release-ahead's wait for the client's reply.
+const PLANT_WAIT: Duration = Duration::from_secs(10);
+
+/// Which output gate the supervisor drives (`--gate`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateKind {
+    /// `sch_plug` through one netlink socket.
+    Netlink,
+    /// `sch_plug` through `tc` processes.
+    Tc,
+    /// QEMU's `filter-remus`.
+    Queue,
+}
+
+impl GateKind {
+    pub fn word(self) -> &'static str {
+        match self {
+            GateKind::Netlink => "netlink",
+            GateKind::Tc => "tc",
+            GateKind::Queue => "queue",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<GateKind> {
+        match s {
+            "netlink" => Ok(GateKind::Netlink),
+            "tc" => Ok(GateKind::Tc),
+            "queue" => Ok(GateKind::Queue),
+            g => Err(format!("--gate {g}: known: queue, netlink, tc")),
+        }
+    }
+}
+
+/// The gate a capture mode (`--capture`, `None`: full checkpoints) runs
+/// behind unless `--gate` says otherwise: the in-QEMU queue where the cut
+/// is the fork's (`x-remus-cut` closes its epochs), `sch_plug` through
+/// netlink for the stock-QEMU modes.
+pub fn default_gate(capture: Option<&str>) -> GateKind {
+    match capture {
+        Some("cut" | "cut-checked") => GateKind::Queue,
+        _ => GateKind::Netlink,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Plant {
@@ -179,6 +242,10 @@ pub enum Plant {
     /// keeps the state as cut. The standby loads the changed field at
     /// promotion, and the device-state compare must name exactly it.
     DevField,
+    /// PoC-E, `--gate queue`: once armed by `release-ahead` on stdin, the
+    /// next release also lets out the filling epoch, inside QEMU; the log
+    /// stays truthful about what the supervisor asked for.
+    ReleaseAhead,
 }
 
 /// The field `--plant dev-field` changes: the 16550 scratch register of
@@ -198,6 +265,7 @@ impl Plant {
             Plant::EarlyRelease => Some("early-release"),
             Plant::StallMidShip => Some("stall-mid-ship"),
             Plant::BlindTrigger => Some("blind-trigger"),
+            Plant::ReleaseAhead => Some("release-ahead"),
             Plant::None
             | Plant::DropPage
             | Plant::ClearDirtyBit
@@ -230,9 +298,8 @@ pub struct Config {
     pub standby: SocketAddr,
     /// When to cut (PRD decision 8).
     pub policy: Policy,
-    /// Drive the gate with `tc` processes instead of one netlink socket
-    /// (for comparing the two).
-    pub gate_tc: bool,
+    /// The output gate the rig installed.
+    pub gate: GateKind,
     /// The migration stream file on the primary's tmpfs (whole machine or
     /// device state only); overwritten per epoch.
     pub file: PathBuf,
@@ -404,10 +471,11 @@ pub fn run(cfg: &Config) -> Result<()> {
         _ => None,
     };
     let migrate_params = qmp.execute(r#"{"execute": "query-migrate-parameters"}"#)?;
-    let driver = if cfg.gate_tc {
-        Driver::Tc(Vec::new())
-    } else {
-        Driver::netlink()?
+    let driver = match cfg.gate {
+        GateKind::Tc => Driver::Tc(Vec::new()),
+        GateKind::Netlink => Driver::netlink()?,
+        // Only the output trigger reads the queue's events.
+        GateKind::Queue => Driver::queue(&cfg.vm_dir, matches!(cfg.policy, Policy::Output { .. }))?,
     };
     let mut gate = Gate::attach(&cfg.gate_log, driver)?;
     // idle: the vCPU thread whose CPU time tells an idle guest.
@@ -430,7 +498,7 @@ pub fn run(cfg: &Config) -> Result<()> {
         "remus-supervisor-log 1\nclock realtime\npolicy {:?}\ngate-driver {}\nplant {:?}\ncapture {:?}\nuri {uri}\n\
          standby {}\nmigrate-parameters {}\n",
         cfg.policy,
-        if cfg.gate_tc { "tc" } else { "netlink" },
+        cfg.gate.word(),
         cfg.plant,
         cfg.capture,
         cfg.standby,
@@ -451,6 +519,8 @@ pub fn run(cfg: &Config) -> Result<()> {
     let mut first = true;
     let mut done = 0u64;
     let (mut last_cut, mut last_release) = (start, start);
+    // The planted release-ahead fires once.
+    let mut released_ahead = false;
     loop {
         let w = match cfg.policy {
             Policy::Periodic { period } => {
@@ -506,6 +576,7 @@ pub fn run(cfg: &Config) -> Result<()> {
         let armed = planted.load(Ordering::SeqCst);
         let early = armed && cfg.plant == Plant::EarlyRelease;
         let stall = armed && cfg.plant == Plant::StallMidShip;
+        let ahead = armed && cfg.plant == Plant::ReleaseAhead && !released_ahead;
         r.skipped = w.skipped;
         r.trigger = Some(w.trigger.word().to_string());
         r.trigger_t = Some(trigger_t);
@@ -547,10 +618,20 @@ pub fn run(cfg: &Config) -> Result<()> {
             if let (Some(CrashPoint::AfterAck), Some(b)) = (hold, &batch) {
                 hold_at(CrashPoint::AfterAck, r.epoch, b.header.parent)?;
             }
+            if ahead {
+                // The rig releases the client now; its reply is held in
+                // the filling epoch before the planted release lets it out.
+                say(&format!("release-ahead-wait {}", r.epoch))?;
+                wait_held_filling(&mut gate, PLANT_WAIT)?;
+            }
             r.released_t = now_ns();
-            gate.release(r.epoch)?;
+            gate.release_planted(r.epoch, ahead)?;
             r.release_us = Some((now_ns() - r.released_t) / 1000);
             last_release = Instant::now();
+            if ahead {
+                released_ahead = true;
+                say(&format!("planted-release-ahead {}", r.epoch))?;
+            }
         }
         log.write_all(r.line().as_bytes())
             .and_then(|()| log.flush())
@@ -612,6 +693,11 @@ fn wait_for_cut(
     last_release: Instant,
     blind: impl Fn() -> bool,
 ) -> Result<Wait> {
+    if gate.is_queue()
+        && let Policy::Output { .. } = p
+    {
+        return wait_for_output_event(p, gate, last_cut, last_release, blind);
+    }
     let schedstat = vcpu.map(|tid| format!("/proc/{tid}/schedstat"));
     let cpu_ns = |path: &str| -> Result<u64> {
         policy::parse_schedstat(&std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?)
@@ -671,6 +757,95 @@ fn wait_for_cut(
             });
         }
         thread::sleep(poll);
+    }
+}
+
+/// The planted release-ahead: wait until the queue holds a frame of the
+/// filling epoch, at most `timeout`.
+fn wait_held_filling(gate: &mut Gate, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    while gate.held_filling()? == 0 {
+        if Instant::now() > deadline {
+            return Err(format!(
+                "plant void: nothing held in epoch {} within {timeout:?}",
+                gate.filling()
+            ));
+        }
+        thread::sleep(policy::POLL);
+    }
+    Ok(())
+}
+
+/// `output` behind the queue: cut once QEMU reports output held in the
+/// filling epoch (`X_REMUS_OUTPUT_HELD`; events of epochs already cut are
+/// stale), not before `min_gap` after the last release. The stall
+/// watchdog asks the queue itself every [`WATCH`]: frames of the filling
+/// epoch held for [`policy::STALL`] without a cut print `stalled-epoch`
+/// and end the run. The planted `blind-trigger` drops the events.
+fn wait_for_output_event(
+    p: &Policy,
+    gate: &mut Gate,
+    last_cut: Instant,
+    last_release: Instant,
+    blind: impl Fn() -> bool,
+) -> Result<Wait> {
+    let mut seen = false;
+    let mut held_since: Option<Instant> = None;
+    let mut next_watch = Instant::now();
+    loop {
+        let now = Instant::now();
+        if now >= next_watch {
+            let real = gate.held_filling()?;
+            if real == 0 {
+                held_since = None;
+            } else {
+                let since = *held_since.get_or_insert(now);
+                if now - since >= policy::STALL {
+                    let epoch = gate.filling();
+                    let ms = (now - since).as_millis();
+                    say(&format!("stalled-epoch {epoch} frames {real} held-ms {ms}"))?;
+                    return Err(format!(
+                        "stalled epoch {epoch}: the queue has held {real} frame(s) for {ms} ms \
+                         and the output trigger did not cut (trigger saw {})",
+                        if seen {
+                            "the held event"
+                        } else {
+                            "no held event"
+                        }
+                    ));
+                }
+            }
+            next_watch = now + WATCH;
+        }
+        let o = Obs {
+            since_cut: now - last_cut,
+            since_release: now - last_release,
+            held: u64::from(seen),
+            ..Obs::default()
+        };
+        if let Some(trigger) = policy::decide(p, &o) {
+            return Ok(Wait {
+                trigger,
+                skipped: 0,
+                held: Some(o.held),
+            });
+        }
+        let wait = if seen {
+            // Held, but inside min_gap: wake when it has passed.
+            policy::POLL
+        } else {
+            next_watch.saturating_duration_since(Instant::now())
+        };
+        match gate.held_event(wait)? {
+            Some(e) if e == gate.filling() => seen |= !blind(),
+            Some(e) if e > gate.filling() => {
+                return Err(format!(
+                    "X_REMUS_OUTPUT_HELD for epoch {e}, ahead of the filling epoch {}",
+                    gate.filling()
+                ));
+            }
+            _ => {}
+        }
     }
 }
 
@@ -763,6 +938,8 @@ fn cut(
 /// A failed `x-remus-cut` is retried once in the same stopped window, so
 /// the batch of epoch E covers E and the gate keeps one closed epoch (a
 /// second `block` before the release would break `sch_plug`'s count).
+/// Behind the queue there is no block before the cut: a successful
+/// `x-remus-cut` closes the epoch itself (`queue-epoch`), once.
 /// QEMU re-marks the dirty bits a failed cut had cleared. The planted
 /// fault (`--plant fail-after-clear`) fails the first cut after the seed
 /// whose compare shows the victim page changed (`planted-fail <E>`); the compare then
@@ -783,11 +960,14 @@ fn cut_fork(
     qmp.execute(r#"{"execute": "stop"}"#)?;
     let stopped_t = now_ns();
     gate.mark(Mark::Stop, epoch)?;
-    let blocked = gate.block()?;
-    if blocked != epoch {
-        return Err(format!("gate closed epoch {blocked}, expected {epoch}"));
+    let mut blocked_t = 0;
+    if !gate.is_queue() {
+        let blocked = gate.block()?;
+        if blocked != epoch {
+            return Err(format!("gate closed epoch {blocked}, expected {epoch}"));
+        }
+        blocked_t = now_ns();
     }
-    let blocked_t = now_ns();
     if let Some(p) = reference {
         std::fs::write(p, f.live.as_slice()).map_err(|e| format!("{}: {e}", p.display()))?;
     }
@@ -874,6 +1054,11 @@ fn cut_fork(
             (r, now_ns())
         }
     };
+    if gate.is_queue() {
+        gate.closed_by_cut(qmp::field_u64(&reply, "queue-epoch")?)?;
+        // No block step: x-remus-cut closed the epoch while it cut.
+        blocked_t = stopped_t;
+    }
     if hold == Some(CrashPoint::MidCut) {
         hold_at(CrashPoint::MidCut, epoch, f.parent)?;
     }
@@ -1034,6 +1219,12 @@ fn check_config(cfg: &Config) -> Result<()> {
         Plant::StallMidShip if !(delta || fork) => Err("--plant stall-mid-ship needs --ram".into()),
         Plant::BlindTrigger if !matches!(cfg.policy, Policy::Output { .. }) => {
             Err("--plant blind-trigger needs --policy output".into())
+        }
+        Plant::ReleaseAhead if cfg.gate != GateKind::Queue => {
+            Err("--plant release-ahead needs --gate queue".into())
+        }
+        _ if cfg.gate == GateKind::Queue && !fork => {
+            Err("--gate queue needs --capture cut or cut-checked (x-remus-cut closes its epochs)".into())
         }
         Plant::FailAfterClear if !checked || cfg.victim.is_none() || cfg.reference.is_none() => Err(
             "--plant fail-after-clear needs --capture cut-checked, --victim, --epochs and --reference"

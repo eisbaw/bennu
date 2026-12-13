@@ -280,6 +280,25 @@ pub fn run_delta(
     }
 }
 
+/// The acks a receiver log records, as (epoch, stamp) in log order: the
+/// `stored`, `applied` and planted `planted-ack-before-publication` lines,
+/// each stamped just before its ack was sent. The gate oracle's `acks`.
+/// Pure.
+pub fn acks_of_log(text: &str) -> Vec<(u64, u64)> {
+    text.lines()
+        .filter_map(|l| {
+            let mut w = l.split(' ');
+            let t = w.next()?.parse().ok()?;
+            match w.next()? {
+                "stored" | "applied" | "planted-ack-before-publication" => {
+                    Some((w.next()?.parse().ok()?, t))
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
 /// Crash-point hook: log `<t> <line>` and park until killed. A log that
 /// cannot be written still parks: the rig then sees no `held` line and
 /// reports the point not reached.
@@ -445,6 +464,16 @@ fn latest(dir: &Path, ram: &Path, redo: bool) -> Result<(u64, PathBuf)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acks_are_read_from_every_ack_line() {
+        let log = "remus-receiver-log 1\nclock realtime\nmode delta\nlisten 1.2.3.4:5\nram /r\n\
+                   10 applied 1 pages 3 blob 9 recv-t 8 received-t 9 committed-t 9\n\
+                   20 planted-ack-before-publication 2\n\
+                   25 held after-commit epoch 3 parent 2\n\
+                   30 stored 4 bytes 7 recv-t 29\n31 closed 1.2.3.4:6\n";
+        assert_eq!(acks_of_log(log), [(1, 10), (2, 20), (4, 30)]);
+    }
 
     fn scratch(name: &str) -> PathBuf {
         // Under target/, like the integration tests' CARGO_TARGET_TMPDIR.

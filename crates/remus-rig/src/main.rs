@@ -49,9 +49,9 @@ internal (run by the rig inside its namespaces):
   remus-rig supervise --vm-dir DIR --gate-log FILE --standby ADDR
       --file FILE --log FILE [--ram FILE [--capture delta|cut|cut-checked]]
       [--policy periodic|sense|idle|output(default)] [--period-ms N] [--min-gap-ms N]
-      [--gate netlink|tc] [--epochs N --reference FILE]
+      [--gate queue|netlink|tc] [--epochs N --reference FILE]
       [--plant early-release|drop-page|stall-mid-ship|clear-dirty-bit|blind-trigger
-               |fail-after-clear|dev-field] [--victim GPA] [--keep-dev DIR]
+               |fail-after-clear|dev-field|release-ahead] [--victim GPA] [--keep-dev DIR]
       [--keep-ram DIR] [--crash-point mid-cut|mid-transfer|after-ack]
       checkpoint supervisor, in the primary's namespace; --ram: PoC-A2
       delta batches from that shared RAM file (cut: PoC-C, the fork's
@@ -327,10 +327,9 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
         ms("period-ms")?,
         ms("min-gap-ms")?,
     )?;
-    let gate_tc = match o.get("gate").map(String::as_str) {
-        None | Some("netlink") => false,
-        Some("tc") => true,
-        Some(g) => return Err(format!("--gate {g}: known: netlink, tc")),
+    let gate = match o.get("gate") {
+        Some(g) => remus_rig::supervisor::GateKind::parse(g)?,
+        None => remus_rig::supervisor::default_gate(o.get("capture").map(String::as_str)),
     };
     let plant = match o.get("plant").map(String::as_str) {
         None => remus_rig::supervisor::Plant::None,
@@ -341,10 +340,11 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
         Some("blind-trigger") => remus_rig::supervisor::Plant::BlindTrigger,
         Some("fail-after-clear") => remus_rig::supervisor::Plant::FailAfterClear,
         Some("dev-field") => remus_rig::supervisor::Plant::DevField,
+        Some("release-ahead") => remus_rig::supervisor::Plant::ReleaseAhead,
         Some(p) => {
             return Err(format!(
                 "--plant {p}: known: early-release, drop-page, stall-mid-ship, clear-dirty-bit, \
-                 blind-trigger, fail-after-clear, dev-field"
+                 blind-trigger, fail-after-clear, dev-field, release-ahead"
             ));
         }
     };
@@ -359,7 +359,7 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
         gate_log: absolute(&required(&o, "gate-log")?)?,
         standby: addr(&required(&o, "standby")?)?,
         policy,
-        gate_tc,
+        gate,
         file: absolute(&required(&o, "file")?)?,
         log: absolute(&required(&o, "log")?)?,
         plant,

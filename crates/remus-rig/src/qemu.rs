@@ -201,6 +201,9 @@ pub fn guest_args(
         // The checkpoint supervisor's own monitor (a separate process).
         "-qmp",
         &format!("unix:{},server=on,wait=off", crate::qmp::SUPERVISOR_SOCKET),
+        // The output gate's monitor (filter-remus), driven by the supervisor.
+        "-qmp",
+        &format!("unix:{},server=on,wait=off", crate::qmp::GATE_SOCKET),
     ]));
     if start == Start::Incoming {
         a.extend(strings(&["-S", "-incoming", "defer"]));
@@ -323,7 +326,8 @@ mod tests {
             qmp,
             [
                 "unix:qmp.sock,server=on,wait=off",
-                "unix:supervisor.sock,server=on,wait=off"
+                "unix:supervisor.sock,server=on,wait=off",
+                "unix:gate.sock,server=on,wait=off"
             ]
         );
         assert_eq!(value_of(&a, "-chardev"), "file,id=console,path=console.log");
