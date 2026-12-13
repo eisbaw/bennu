@@ -184,8 +184,8 @@ mod tests {
                 "path /g\nkernel-release 6.18.67\nbzImage-sha256 ab\ninitrd-sha256 cd\n",
             ),
             ("client.log", "remus-client-log 2\n"),
-            ("rig.log", "remus-rig-log 2\n"),
-            ("manifest", "remus-manifest 1\n"),
+            ("rig.log", "remus-rig-log 3\n"),
+            ("manifest", "remus-manifest 2\n"),
             ("capture/summary", "# x\ntwo-emitters none\n"),
             ("verdict", "remus-verdict 2\n"),
         ]
@@ -253,7 +253,7 @@ mod tests {
         m.insert("rig.log".into(), "remus-rig-log 1\n".into());
         assert_eq!(
             gaps_of(&m),
-            ["rig log: rig.log has no line 'remus-rig-log 2...'"]
+            ["rig log: rig.log has no line 'remus-rig-log 3...'"]
         );
     }
 

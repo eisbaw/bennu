@@ -23,19 +23,30 @@ the sub-second target is judged only on lab runs.
 
 ### Verdicts
 
-The checker returns one of three verdicts:
+The checker returns one of three verdicts. "The kill" is the authority
+change: the rig's kill of the primary, or a fence of it (its switch ports
+cut while it keeps running).
 
 - **INVALID**: a precondition failed, so the run proves nothing. Preconditions:
-  the kill happened (primary PID gone, links down, per rig log); at least K
-  IDs were acknowledged before the kill; after the kill no packet left the
-  primary's node (switch capture). Any frame from the primary's node after
-  the kill, a reply included, means the kill failed: INVALID, not FAIL.
+  the kill happened (primary PID gone, links down, per rig log), or the
+  fence was logged after a cut triggered by ack K; at least K IDs were
+  acknowledged before the kill; after a kill no packet left the primary's
+  node (switch capture). Any frame from a killed primary's node after the
+  kill, a reply included, means the kill failed: INVALID, not FAIL. A
+  fenced primary may keep trying to send: those frames are dropped at the
+  cut port and reported as information only.
 - **FAIL**: preconditions held and the system broke a rule: an acknowledged ID
   is missing from the promoted node; the connection reset, closed or timed out
   (the client never reconnects); no node was promoted; a node without
   authority (a standby that was not promoted) emitted after the kill
-  (`unpromoted-node-emitted`); or the first reply after the kill came via a
-  node other than the promoted one.
+  (`unpromoted-node-emitted`); the first reply after the kill came via a
+  node other than the promoted one; a node promoted itself before the kill,
+  as the rig saw it (its RARP or a `query-status` poll, never its own
+  report: `promoted-before-kill`); two nodes delivered the guest's frames
+  in turn (`two-emitters`, judged on delivered frames only, using the cut
+  windows of the rig log); or the outcome the manifest declared for the
+  case (promoted node, emitters, serving node) did not happen
+  (`outcome-mismatch`).
 - **PASS**: preconditions held, every acknowledged ID is present on the promoted
   node, and the next reply arrived on the same connection via the standby's
   uplink.

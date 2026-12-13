@@ -564,7 +564,7 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
     ));
     query_node(&mut rig, &harness, out, STANDBY, None)?;
     let seen = rig.stop_captures()?;
-    rig.log_capture_evidence(&seen, &[PRIMARY, STANDBY], kill_t)?;
+    rig.write_guest_frames(&seen, &[PRIMARY, STANDBY])?;
     let tk = capture::takeover(&seen, GUEST_MAC, CLIENT_IP, STANDBY, kill_t);
     let client_ack = trigger::scan(&read(out, "client.log")?)
         .acks
@@ -2500,6 +2500,7 @@ fn load_and_cont(
     let promoted = rig.event(|t| RigEvent::Promoted {
         t,
         node: STANDBY.to_string(),
+        seen: None,
     })?;
     rig.qmp(STANDBY, ANNOUNCE_SELF)?;
     let announced = now_ns();
@@ -2925,7 +2926,7 @@ pub fn crash_point(
     ));
     query_node(&mut rig, &harness, out, STANDBY, None)?;
     let seen = rig.stop_captures()?;
-    rig.log_capture_evidence(&seen, &[PRIMARY, STANDBY], kill_t)?;
+    rig.write_guest_frames(&seen, &[PRIMARY, STANDBY])?;
     let tk = capture::takeover(&seen, GUEST_MAC, CLIENT_IP, STANDBY, kill_t);
     let client_ack = trigger::scan(&read(out, "client.log")?)
         .acks

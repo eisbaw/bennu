@@ -89,6 +89,9 @@ reason_codes! {
     ReplyTimeout = "reply-timeout", Fail;
     ProtocolError = "protocol-error", Fail;
     ConnectionError = "connection-error", Fail;
+    PromotedBeforeKill = "promoted-before-kill", Fail;
+    TwoEmitters = "two-emitters", Fail;
+    OutcomeMismatch = "outcome-mismatch", Fail;
     NoPromotedNode = "no-promoted-node", Fail;
     MultiplePromotedNodes = "multiple-promoted-nodes", Fail;
     QueryFailed = "query-failed", Fail;

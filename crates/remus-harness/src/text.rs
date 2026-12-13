@@ -42,6 +42,19 @@ impl<'a> Doc<'a> {
         magic: &str,
         version: u32,
     ) -> Result<Self, ParseError> {
+        Self::versioned(text, file, magic, &[version]).map(|(doc, _)| doc)
+    }
+
+    /// [`Doc::new`] for a format whose reader accepts several versions
+    /// (the newest last; named in a missing-header error). Returns the
+    /// version found.
+    pub fn versioned(
+        text: &'a str,
+        file: &'a str,
+        magic: &str,
+        versions: &[u32],
+    ) -> Result<(Self, u32), ParseError> {
+        let newest = *versions.last().expect("at least one version");
         let err = |line, msg: String| ParseError {
             file: file.to_string(),
             line,
@@ -50,7 +63,7 @@ impl<'a> Doc<'a> {
         if text.is_empty() {
             return Err(err(
                 1,
-                format!("empty file, expected header '{magic} {version}'"),
+                format!("empty file, expected header '{magic} {newest}'"),
             ));
         }
         let mut lines: Vec<(usize, &str)> = text
@@ -74,21 +87,29 @@ impl<'a> Doc<'a> {
             }
         }
         let (_, header) = lines[0];
-        let want = format!("{magic} {version}");
-        if header != want {
+        let found = versions
+            .iter()
+            .copied()
+            .find(|v| header == format!("{magic} {v}"));
+        let Some(version) = found else {
+            let reads: Vec<String> = versions.iter().map(u32::to_string).collect();
             let msg = match header.split_once(' ') {
-                Some((m, v)) if m == magic => {
-                    format!("unsupported {magic} version {v} (this checker reads {version})")
-                }
-                _ => format!("expected header '{want}', found '{header}'"),
+                Some((m, v)) if m == magic => format!(
+                    "unsupported {magic} version {v} (this checker reads {})",
+                    reads.join(", ")
+                ),
+                _ => format!("expected header '{magic} {newest}', found '{header}'"),
             };
             return Err(err(1, msg));
-        }
-        Ok(Doc {
-            file,
-            lines,
-            pos: 1,
-        })
+        };
+        Ok((
+            Doc {
+                file,
+                lines,
+                pos: 1,
+            },
+            version,
+        ))
     }
 
     pub fn file(&self) -> &str {
