@@ -97,6 +97,10 @@
 //!   state has [`DEV_FIELD`] changed before the seal (`planted-dev-field
 //!   <field> epoch <E>`), so its CRC holds; the standby loads it at
 //!   promotion, where the rig's device-state compare must name it.
+//! - `--plant fail-fused` (cut, fused): once armed by `fail-fused` on
+//!   stdin, the next fused `x-bennu-cut` fails right after the dirty bitmap
+//!   was cleared (`planted-fail-fused <E>`), the VM left stopped; it is
+//!   retried unfused in the same stopped window, then `cont`. Once.
 //! - `--plant dev-delta-base` (cut): from the first cut whose grandparent's
 //!   device state differs from the parent's on, the device state is
 //!   encoded against the grandparent's, a base the standby does not
@@ -263,6 +267,13 @@ pub enum Plant {
     /// (`planted-dev-delta-base <E>`): a base the standby does not hold.
     /// Its check of the whole state's CRC must refuse the batch.
     DevDeltaBase,
+    /// PoC-C fault on the shipping path: once armed by `fail-fused` on
+    /// stdin, the next cut is fused and fails inside QEMU right after the
+    /// dirty bitmap was cleared (`planted-fail-fused <E>`), which leaves the
+    /// VM stopped; the supervisor retries unfused in the same stopped
+    /// window, then conts. Once. QEMU must have re-marked the cleared bits,
+    /// or the retried batch lacks the pages epoch E wrote.
+    FailFused,
 }
 
 /// The field `--plant dev-field` changes: the 16550 scratch register of
@@ -283,6 +294,7 @@ impl Plant {
             Plant::StallMidShip => Some("stall-mid-ship"),
             Plant::BlindTrigger => Some("blind-trigger"),
             Plant::ReleaseAhead => Some("release-ahead"),
+            Plant::FailFused => Some("fail-fused"),
             Plant::None
             | Plant::DropPage
             | Plant::ClearDirtyBit
@@ -347,6 +359,10 @@ pub struct Config {
     /// Failure detection: the standby detector's UDP address and the
     /// heartbeat period ([`start_heartbeat`]).
     pub heartbeat: Option<(SocketAddr, Duration)>,
+    /// Cut mode: fuse stop, cut and cont into one `x-bennu-cut` where
+    /// nothing needs the guest held after the cut (`--fuse no`: never, for
+    /// comparison).
+    pub fuse: bool,
 }
 
 /// Delta mode: the guest's RAM file and the shadow of the generation the
@@ -379,6 +395,8 @@ struct Fork {
     held_dev: Option<Vec<u8>>,
     /// The one before it (grandparent's), for `--plant dev-delta-base`.
     older_dev: Option<Vec<u8>>,
+    /// `--fuse`.
+    fuse: bool,
 }
 
 /// What a PoC-C cut plants.
@@ -387,6 +405,8 @@ struct ForkPlants {
     clear_page: bool,
     dev_field: bool,
     dev_delta_base: bool,
+    /// `--plant fail-fused`, armed and not yet fired.
+    fail_fused: bool,
 }
 
 /// What a PoC-C cut keeps for the rig, besides the batch.
@@ -498,6 +518,7 @@ pub fn run(cfg: &Config) -> Result<()> {
                     .map(|g| g / delta::PAGE as u64),
                 held_dev: None,
                 older_dev: None,
+                fuse: cfg.fuse,
             })
         }
         _ => None,
@@ -556,6 +577,8 @@ pub fn run(cfg: &Config) -> Result<()> {
     let (mut last_cut, mut last_release) = (start, start);
     // The planted release-ahead fires once.
     let mut released_ahead = false;
+    // The planted fused failure fires once.
+    let mut failed_fused = false;
     loop {
         let w = match cfg.policy {
             Policy::Periodic { period } => {
@@ -587,6 +610,9 @@ pub fn run(cfg: &Config) -> Result<()> {
         let last = cfg.epochs.is_some_and(|n| done + 1 >= n);
         let reference = cfg.reference.as_deref().filter(|_| last);
         let plant_page = last && cfg.plant == Plant::ClearDirtyBit;
+        let fail_fused =
+            cfg.plant == Plant::FailFused && !failed_fused && planted.load(Ordering::SeqCst);
+        failed_fused |= fail_fused;
         let (mut r, mut pages, batch) = match fork.as_mut() {
             None => {
                 let (r, p) = cut(&mut qmp, &mut gate, &uri, delta.as_mut(), reference)?;
@@ -597,6 +623,7 @@ pub fn run(cfg: &Config) -> Result<()> {
                     clear_page: plant_page,
                     dev_field: cfg.plant == Plant::DevField,
                     dev_delta_base: cfg.plant == Plant::DevDeltaBase,
+                    fail_fused,
                 };
                 let keep = Keep {
                     reference,
@@ -998,6 +1025,8 @@ fn cut(
 /// the first cut after the seed whose compare shows the victim page
 /// changed (`planted-fail <E>`); the compare then runs before the cut
 /// instead of beside it.
+/// `plants.fail_fused` (`--plant fail-fused`): the fused cut itself fails
+/// the same way (`planted-fail-fused <E>`), and the retry is unfused.
 fn cut_fork(
     qmp: &mut Qmp,
     gate: &mut Gate,
@@ -1011,13 +1040,19 @@ fn cut_fork(
     let plant = plants.clear_page;
     let epoch = gate.filling();
     let fail_planted = f.fail_victim.is_some() && f.parent != 0;
-    let fused = gate.is_queue()
+    let fused = f.fuse
+        && gate.is_queue()
         && f.shadow.is_none()
         && reference.is_none()
         && keep.ram.is_none()
         && hold.is_none()
         && !plant
         && !fail_planted;
+    if plants.fail_fused && !fused {
+        return Err(format!(
+            "plant void: epoch {epoch}: --plant fail-fused armed on a cut that is not fused"
+        ));
+    }
     let stop_t = now_ns();
     let mut stopped_t = stop_t;
     if fused {
@@ -1092,10 +1127,11 @@ fn cut_fork(
             _ => None,
         };
         let migrate_t = now_ns();
-        let extra = match (fail, fused) {
-            (true, _) => r#", "plant-fail-after-clear": true"#,
-            (false, true) => r#", "resume": true"#,
-            (false, false) => "",
+        let extra = match (fail, fused, plants.fail_fused) {
+            (true, _, _) => r#", "plant-fail-after-clear": true"#,
+            (false, true, true) => r#", "resume": true, "plant-fail-after-clear": true"#,
+            (false, true, false) => r#", "resume": true"#,
+            (false, false, _) => "",
         };
         let first = qmp.execute(&cut_cmd(extra));
         let completed_t = now_ns();
@@ -1108,7 +1144,7 @@ fn cut_fork(
     // Whether the VM runs again: a fused cut that succeeded resumed it.
     let mut resumed = false;
     let (reply, completed_t) = match first {
-        Ok(r) if !fail => {
+        Ok(r) if !fail && !plants.fail_fused => {
             resumed = fused;
             (r, completed_t)
         }
@@ -1121,6 +1157,9 @@ fn cut_fork(
             if fail {
                 f.fail_victim = None;
                 say(&format!("planted-fail {epoch}"))?;
+            }
+            if plants.fail_fused {
+                say(&format!("planted-fail-fused {epoch}"))?;
             }
             eprintln!("bennu-rig supervise: epoch {epoch}: x-bennu-cut failed, retrying once: {e}");
             let r = qmp
@@ -1353,6 +1392,11 @@ fn check_config(cfg: &Config) -> Result<()> {
         }
         Plant::DevDeltaBase if !fork => {
             Err("--plant dev-delta-base needs --capture cut or cut-checked".into())
+        }
+        Plant::FailFused
+            if !fork || checked || !cfg.fuse || cfg.gate != GateKind::Queue || cfg.keep_ram.is_some() =>
+        {
+            Err("--plant fail-fused needs fused cuts: --capture cut, --gate queue, no --fuse no, no --keep-ram".into())
         }
         _ if (cfg.crash_point.is_some() || cfg.keep_ram.is_some()) && !fork => {
             Err("--crash-point and --keep-ram need --capture cut or cut-checked".into())

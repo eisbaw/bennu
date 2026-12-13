@@ -56,7 +56,8 @@ internal (run by the rig inside its namespaces):
       [--background-ms N]
       [--gate queue|netlink|tc] [--epochs N --reference FILE]
       [--plant early-release|drop-page|stall-mid-ship|clear-dirty-bit|blind-trigger
-               |fail-after-clear|dev-field|release-ahead] [--victim GPA] [--keep-dev DIR]
+               |fail-after-clear|dev-field|release-ahead|dev-delta-base|fail-fused]
+      [--victim GPA] [--keep-dev DIR] [--fuse yes|no]
       [--keep-ram DIR] [--crash-point mid-cut|mid-transfer|after-ack]
       [--heartbeat ADDR --heartbeat-ms N]
       checkpoint supervisor, in the primary's namespace; --ram: PoC-A2
@@ -324,6 +325,7 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
             "crash-point",
             "heartbeat",
             "heartbeat-ms",
+            "fuse",
         ],
     )?;
     let ms = |k: &str| -> Result<Option<Duration>, String> {
@@ -357,10 +359,12 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
         Some("dev-field") => bennu_rig::supervisor::Plant::DevField,
         Some("release-ahead") => bennu_rig::supervisor::Plant::ReleaseAhead,
         Some("dev-delta-base") => bennu_rig::supervisor::Plant::DevDeltaBase,
+        Some("fail-fused") => bennu_rig::supervisor::Plant::FailFused,
         Some(p) => {
             return Err(format!(
                 "--plant {p}: known: early-release, drop-page, stall-mid-ship, clear-dirty-bit, \
-                 blind-trigger, fail-after-clear, dev-field, release-ahead, dev-delta-base"
+                 blind-trigger, fail-after-clear, dev-field, release-ahead, dev-delta-base, \
+                 fail-fused"
             ));
         }
     };
@@ -393,6 +397,11 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
             (None, None) => None,
             (Some(a), Some(p)) if !p.is_zero() => Some((addr(a)?, p)),
             _ => return Err("--heartbeat ADDR and --heartbeat-ms N (N > 0) go together".into()),
+        },
+        fuse: match o.get("fuse").map(String::as_str) {
+            None | Some("yes") => true,
+            Some("no") => false,
+            Some(v) => return Err(format!("--fuse {v}: want yes or no")),
         },
     });
     match run {

@@ -83,8 +83,8 @@ use crate::receiver;
 use crate::rig::{Result, Rig, write_new};
 use crate::scenarios::{
     HoldAt, JOURNEY_EXPECTED, POSITIVE_REPLY_TIMEOUT_MS, ensure, harness, journey_case,
-    journey_manifest, journey_setup, judge_journey, note_kill_latency, query_node, query_node_to,
-    say, single_emitter, spawn_journey_client, wait_kill_ack,
+    journey_manifest, journey_setup, journey_setup_with, judge_journey, note_kill_latency,
+    query_node, query_node_to, say, single_emitter, spawn_journey_client, wait_kill_ack,
 };
 use crate::supervisor::{GateKind, default_gate};
 use crate::topology::{
@@ -272,14 +272,45 @@ pub enum Mode {
     /// period); the client holds after ack K, quiet; once the receiver
     /// logged its promotion the kill fires, then the client is released.
     EarlyDetector,
+    /// The path that ships (TASK-0083): PoC-C without the cross-check and
+    /// without `--keep-dev`, so every cut is fused and asks for no vmdesc,
+    /// promoted by the standby's detector as in [`Mode::Detect`]; no
+    /// device-state compare at promotion (it needs the vmdesc). With
+    /// `fail_fused` the client holds after ack K-1, the rig arms
+    /// `--plant fail-fused` and releases it: the next fused cut fails and
+    /// is retried unfused; the standby must promote that epoch or a later
+    /// one. Both: the standby QEMU must have loaded a stream without vmdesc.
+    Production {
+        fail_fused: bool,
+    },
 }
 
 impl Mode {
     /// The standby promotes itself on a heartbeat timeout.
     fn detects(self) -> bool {
-        matches!(self, Mode::Detect | Mode::EarlyDetector)
+        matches!(
+            self,
+            Mode::Detect | Mode::EarlyDetector | Mode::Production { .. }
+        )
     }
 }
+
+/// What a production-path run varies besides the [`Mode`] (TASK-0088's
+/// candidates): the guest workload, unfused cuts, the cut policy, and the
+/// client's kill point (`None`: the seed's).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Ship {
+    pub knobs: crate::qemu::Knobs,
+    pub unfused: bool,
+    pub policy: Option<&'static str>,
+    pub kill_after_ack: Option<u64>,
+    /// Eval runs: `(candidate, workload)`; the run also writes `measure`
+    /// over the client's acks up to the kill ack, for `eval-report`.
+    pub eval: Option<(&'static str, &'static str)>,
+}
+
+/// The standby QEMU's word that the stream it loaded had no vmdesc.
+const NO_VMDESC: &str = "Expected vmdescription section";
 
 /// [`Mode::BackgroundQuiet`]: background batches acknowledged before the kill.
 const QUIET_BACKGROUND: usize = 2;
@@ -287,27 +318,62 @@ const QUIET_BACKGROUND: usize = 2;
 const DETECT_PROMOTE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) -> Result<()> {
+    run_with(
+        out,
+        seed,
+        scenario,
+        scenario,
+        mode,
+        variant,
+        Ship::default(),
+    )
+}
+
+/// `case`: the scenario whose `journey.expected` and `gate.expected`
+/// lines judge the run (an eval run is judged as `poc-c-production`).
+fn run_with(
+    out: &Path,
+    seed: u64,
+    scenario: &str,
+    case: &str,
+    mode: Mode,
+    variant: Variant,
+    ship: Ship,
+) -> Result<()> {
     // Plants the rig arms while the client holds after ack K-1, so that
     // the reply to K is the one they let out early.
     let planted = matches!(
         mode,
         Mode::EarlyRelease | Mode::AckBeforePublication | Mode::ReleaseAhead
     );
-    let want = journey_case(JOURNEY_EXPECTED, scenario)?;
+    // Armed the same way, but a fault the run must survive.
+    let fail_fused = mode == Mode::Production { fail_fused: true };
+    let production = matches!(mode, Mode::Production { .. });
+    let want = journey_case(JOURNEY_EXPECTED, case)?;
     // The client's TCP retransmits drive the next reply after failover;
     // the positive control's timeout leaves room for several of them.
     let reply_timeout_ms = POSITIVE_REPLY_TIMEOUT_MS;
     let hold = match mode {
-        Mode::Clean | Mode::Reboot | Mode::DevField | Mode::Detect => HoldAt::None,
+        Mode::Clean
+        | Mode::Reboot
+        | Mode::DevField
+        | Mode::Detect
+        | Mode::Production { fail_fused: false } => HoldAt::None,
         Mode::EarlyDetector => HoldAt::KillAck,
-        Mode::EarlyRelease | Mode::AckBeforePublication | Mode::ReleaseAhead => {
-            HoldAt::BeforeKillAck
-        }
+        Mode::EarlyRelease
+        | Mode::AckBeforePublication
+        | Mode::ReleaseAhead
+        | Mode::Production { fail_fused: true } => HoldAt::BeforeKillAck,
         // Quiet from ack K on, so the stalled batch is the one in flight
         // at the kill and the client resumes only after promotion.
         Mode::KillMidShip | Mode::BlindTrigger | Mode::BackgroundQuiet => HoldAt::KillAck,
     };
-    let sched = journey_setup(out, seed, scenario, reply_timeout_ms, hold)?;
+    let sched = journey_setup_with(out, seed, scenario, reply_timeout_ms, hold, |s| {
+        if let Some(k) = ship.kill_after_ack {
+            s.transactions = k + (s.transactions - s.kill_after_ack);
+            s.kill_after_ack = k;
+        }
+    })?;
     let mut rig = Rig::build(out)?;
     let harness = harness(&rig)?;
     let primary_ram = rig.mount_tmpfs("primary-ram")?;
@@ -318,13 +384,7 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
         shared.then_some(primary_file.as_path()),
         shared.then_some(standby_file.as_path()),
     );
-    let boot = rig.boot_vm(
-        PRIMARY,
-        GUEST_IP,
-        GUEST_MAC,
-        crate::qemu::Knobs::default(),
-        primary_shared,
-    )?;
+    let boot = rig.boot_vm(PRIMARY, GUEST_IP, GUEST_MAC, ship.knobs, primary_shared)?;
     let gate_kind = variant.gate();
     let (install_t, emitter) = install_gate(&mut rig, gate_kind, false)?;
     rig.gate_hand_over()?;
@@ -334,12 +394,9 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
     }
     let resident_t = match variant {
         Variant::A => None,
-        Variant::A2 | Variant::C { .. } | Variant::D { .. } => Some(start_resident(
-            &mut rig,
-            out,
-            &standby_file,
-            crate::qemu::Knobs::default(),
-        )?),
+        Variant::A2 | Variant::C { .. } | Variant::D { .. } => {
+            Some(start_resident(&mut rig, out, &standby_file, ship.knobs)?)
+        }
     };
     let (hb_at, hb_timeout) = (heartbeat_addr(), DETECT_TIMEOUT_MS.to_string());
     let standby_vm = out
@@ -356,7 +413,7 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
     ];
     let receiver_args: Vec<&str> = match mode {
         Mode::AckBeforePublication => vec!["--plant", "ack-before-publication"],
-        Mode::Detect => detect_args.to_vec(),
+        Mode::Detect | Mode::Production { .. } => detect_args.to_vec(),
         Mode::EarlyDetector => [&detect_args[..], &["--plant", "early-detector"]].concat(),
         _ => vec![],
     };
@@ -372,7 +429,9 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
             | Mode::Reboot
             | Mode::BackgroundQuiet
             | Mode::Detect
-            | Mode::EarlyDetector => None,
+            | Mode::EarlyDetector
+            | Mode::Production { fail_fused: false } => None,
+            Mode::Production { fail_fused: true } => Some("fail-fused"),
             Mode::EarlyRelease => Some("early-release"),
             Mode::KillMidShip => Some("stall-mid-ship"),
             Mode::BlindTrigger => Some("blind-trigger"),
@@ -384,16 +443,18 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
         policy: if matches!(mode, Mode::KillMidShip | Mode::ReleaseAhead) {
             Some("periodic")
         } else {
-            variant.policy()
+            ship.policy.or(variant.policy())
         },
         gate: Some(gate_kind.word()),
         epochs: None,
         reference: None,
         victim: None,
-        keep_dev: shared.then_some(keep_dir.as_path()),
+        // Production: no device compare, so no vmdesc in the stream.
+        keep_dev: (shared && !production).then_some(keep_dir.as_path()),
         keep_ram: None,
         crash_point: None,
         heartbeat: mode.detects(),
+        fuse: !ship.unfused,
     };
     let mut sup = start_supervisor(&mut rig, out, &primary_ram, &sup_args)?;
     let first = sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
@@ -424,7 +485,7 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
         reply_timeout_ms,
         hold.ack(&sched).map(|a| (a, release.as_path())),
     )?;
-    let armed_t = if planted {
+    let armed_t = if planted || fail_fused {
         // The client holds after ack K-1. Arm the plant and release the
         // client only once the supervisor confirmed: transaction K is
         // sent after that, so the epoch carrying its reply is planted
@@ -446,6 +507,7 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
                 say(&format!("{scenario}: supervisor {l}, client released, {p}"));
                 armed
             }
+            Mode::Production { fail_fused: true } => sup.arm("fail-fused")?,
             _ => sup.arm("early-release")?,
         };
         if !release.exists() {
@@ -473,7 +535,7 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
     // The faults fired already in the planted run (all before ack K-1);
     // the early detector's wait fired those up to ack K-2.
     let mut rest = sched.clone();
-    if planted {
+    if planted || fail_fused {
         rest.faults.clear();
     }
     if mode == Mode::EarlyDetector {
@@ -495,6 +557,15 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
             "{scenario}: receiver: {l}; killing the primary now"
         ));
     }
+    // The fused cut armed before K failed and was retried before reply K
+    // could leave: its epoch.
+    let failed_fused = if fail_fused {
+        let l = sup.wait_line("planted-fail-fused", SUPERVISOR_TIMEOUT)?;
+        say(&format!("{scenario}: supervisor {l}, retried unfused"));
+        Some(stalled_epoch(&l)?)
+    } else {
+        None
+    };
     // Kill mid-transfer: the client holds after ack K; the next batch is
     // sent half way and the supervisor hangs there.
     let stalled = if mode == Mode::KillMidShip {
@@ -645,6 +716,15 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
             p.epoch
         ));
     }
+    if let Some(e) = failed_fused {
+        // The retried batch covers E: promoting E or later loses nothing.
+        ensure(p.epoch >= e, || {
+            format!(
+                "the fused cut of epoch {e} failed and was retried, but promoted {}",
+                p.epoch
+            )
+        })?;
+    }
     if let Some(t) = resident_t {
         // AC: the promoted QEMU process was started before the kill.
         ensure(t < kill_t, || {
@@ -683,6 +763,21 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
         text.push_str(&render_detection(&times, &p, heard));
     }
     write_new(&out.join("poc"), &text)?;
+    if let Some((candidate, workload)) = ship.eval {
+        let acks = trigger::scan(&read(out, "client.log")?).acks;
+        let start = acks.first().map_or(trigger.t, |a| a.t);
+        let n = acks.iter().filter(|a| a.t <= trigger.t).count();
+        write_new(
+            &out.join("measure"),
+            &format!(
+                "bennu-measure 1\npolicy {}\nworkload {workload}\ngate {}\nwindow-start-t {start}\n\
+                 window-end-t {}\nacks {n}\ncandidate {candidate}\n",
+                sup_args.policy.unwrap_or(crate::policy::DEFAULT),
+                gate_kind.word(),
+                trigger.t,
+            ),
+        )?;
+    }
     say(&format!(
         "{scenario}: failover split\n{}",
         split_lines(&text)
@@ -696,7 +791,7 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
             tk.first_frame_t
         )
     })?;
-    expect_gate(scenario, &gate_text, gate_exit)?;
+    expect_gate(case, &gate_text, gate_exit)?;
     judge_journey(out, &harness, &want, true)?;
     // The primary's device state at the promoted cut: kept by the
     // supervisor (resident standby), or the whole checkpoint PoC-A loaded
@@ -706,20 +801,31 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
     } else {
         p.loaded_file.clone()
     };
-    promoted_dev_check(
-        out,
-        scenario,
-        &primary_dev,
-        &p.resave,
-        mode == Mode::DevField,
-    )?;
+    if production {
+        // No vmdesc was asked for, so no device compare; the standby
+        // QEMU says it loaded such a stream.
+        let stderr = read(out, &format!("vm-{STANDBY}/qemu.stderr"))?;
+        ensure(stderr.contains(NO_VMDESC), || {
+            format!(
+                "the standby QEMU did not load a stream without vmdesc (no '{NO_VMDESC}'):\n{stderr}"
+            )
+        })?;
+    } else {
+        promoted_dev_check(
+            out,
+            scenario,
+            &primary_dev,
+            &p.resave,
+            mode == Mode::DevField,
+        )?;
+    }
     if mode == Mode::Reboot {
         reboot_promoted(&mut rig, &harness, out)?;
     }
     if mode.detects() {
         rig_did_not_promote(out)?;
     }
-    if mode == Mode::Detect {
+    if matches!(mode, Mode::Detect | Mode::Production { .. }) {
         // Liveness (hyp H-34384181): the checker alone would pass a slow
         // detector up to the client's reply timeout. Timed from the
         // standby's last heartbeat, the last sign of life it could see:
@@ -972,6 +1078,88 @@ pub const WALK: crate::qemu::Writer = crate::qemu::Writer {
     period_ms: 10,
     span: 8192,
 };
+/// The realistic writer (TASK-0087): 20 puts every 10 ms (about 2000/s)
+/// into the guest's key-value store under a Zipf key popularity.
+pub const KV: crate::qemu::Kv = crate::qemu::Kv {
+    ops: 20,
+    period_ms: 10,
+};
+/// Eval runs kill on this ack, so the window before the kill holds enough
+/// cuts to measure (the seed's own kill point is 3 to 30 acks).
+const EVAL_KILL_ACK: u64 = 150;
+
+/// `poc-c-production` ([`Mode::Production`], TASK-0083).
+pub fn production(out: &Path, seed: u64, scenario: &str) -> Result<()> {
+    run_with(
+        out,
+        seed,
+        scenario,
+        scenario,
+        Mode::Production { fail_fused: true },
+        Variant::C { cross_check: false },
+        Ship::default(),
+    )
+}
+
+/// `eval-<candidate>-<workload>` (TASK-0088): a production-path failover
+/// ([`Mode::Production`] without the plant, judged as `poc-c-production`)
+/// under a candidate setting and a guest workload, killed on
+/// [`EVAL_KILL_ACK`]; writes `measure` for `bennu-rig eval-report`.
+/// Candidates: `fused` (the shipping path: fused cut, no vmdesc,
+/// device-state delta, output-bg), `unfused` (the same with stop, cut and
+/// cont as three commands), `periodic` (fused, cut every [`PERIOD_MS`]).
+/// Workloads: `txn` (the client only), `writer` ([`WRITER`]), `kv` ([`KV`]).
+pub fn eval(out: &Path, seed: u64, scenario: &str) -> Result<()> {
+    let ship = parse_eval(scenario)?;
+    run_with(
+        out,
+        seed,
+        scenario,
+        "poc-c-production",
+        Mode::Production { fail_fused: false },
+        Variant::C { cross_check: false },
+        ship,
+    )
+}
+
+/// The [`Ship`] of an `eval-<candidate>-<workload>` name. Pure.
+pub fn parse_eval(scenario: &str) -> Result<Ship> {
+    let want = || format!("{scenario}: want eval-<fused|unfused|periodic>-<txn|writer|kv>");
+    let rest = scenario.strip_prefix("eval-").ok_or_else(want)?;
+    let (candidate, workload) = rest.split_once('-').ok_or_else(want)?;
+    let (candidate, unfused, policy): (&'static str, bool, Option<&'static str>) = match candidate {
+        "fused" => ("fused", false, None),
+        "unfused" => ("unfused", true, None),
+        "periodic" => ("periodic", false, Some("periodic")),
+        _ => return Err(want()),
+    };
+    let (workload, knobs): (&'static str, crate::qemu::Knobs) = match workload {
+        "txn" => ("txn", crate::qemu::Knobs::default()),
+        "writer" => (
+            "writer",
+            crate::qemu::Knobs {
+                writer: Some(WRITER),
+                ..crate::qemu::Knobs::default()
+            },
+        ),
+        "kv" => (
+            "kv",
+            crate::qemu::Knobs {
+                kv: Some(KV),
+                ..crate::qemu::Knobs::default()
+            },
+        ),
+        _ => return Err(want()),
+    };
+    Ok(Ship {
+        knobs,
+        unfused,
+        policy,
+        kill_after_ack: Some(EVAL_KILL_ACK),
+        eval: Some((candidate, workload)),
+    })
+}
+
 /// Silence runs: transactions before the silence (the client holds after
 /// this ack) and after it (the first of them is the one measured).
 pub const SILENCE_ACK: u64 = 20;
@@ -1242,6 +1430,7 @@ fn measure_run(out: &Path, seed: u64, scenario: &str, spec: &Spec) -> Result<()>
             keep_ram: None,
             crash_point: None,
             heartbeat: false,
+            fuse: true,
         },
     )?;
     sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
@@ -1525,6 +1714,7 @@ pub fn oracle(out: &Path, scenario: &str, variant: Variant, plant_kind: OraclePl
             keep_ram: None,
             crash_point: None,
             heartbeat: false,
+            fuse: true,
         },
     )?;
     let dropped = if planted {
@@ -1691,6 +1881,7 @@ pub fn dev_delta_base(out: &Path, scenario: &str, variant: Variant) -> Result<()
             keep_ram: None,
             crash_point: None,
             heartbeat: false,
+            fuse: true,
         },
     )?;
     let planted = sup.wait_line("planted-dev-delta-base", SUPERVISOR_TIMEOUT)?;
@@ -1823,6 +2014,7 @@ pub fn tracking(out: &Path, scenario: &str, case: Tracking) -> Result<()> {
             keep_ram: None,
             crash_point: None,
             heartbeat: false,
+            fuse: true,
         },
     )?;
     sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
@@ -2373,6 +2565,8 @@ struct SupArgs<'a> {
     /// `--heartbeat`: heartbeats to the standby's detector every
     /// [`HEARTBEAT_MS`].
     heartbeat: bool,
+    /// `false`: `--fuse no`, every cut unfused (stop, cut, cont).
+    fuse: bool,
 }
 
 fn start_supervisor(rig: &mut Rig, out: &Path, store: &Path, a: &SupArgs) -> Result<Supervisor> {
@@ -2451,6 +2645,9 @@ fn start_supervisor(rig: &mut Rig, out: &Path, store: &Path, a: &SupArgs) -> Res
     let (hb_to, hb_ms) = (heartbeat_addr(), HEARTBEAT_MS.to_string());
     if a.heartbeat {
         argv.extend(["--heartbeat", &hb_to, "--heartbeat-ms", &hb_ms]);
+    }
+    if !a.fuse {
+        argv.extend(["--fuse", "no"]);
     }
     let stderr = out.join("supervisor.stderr");
     let mut child = rig.spawn_piped(PRIMARY, &argv, &stderr)?;
@@ -3050,6 +3247,7 @@ pub fn crash_point(
         keep_ram: Some(&ram_dir),
         crash_point: (side == Side::Supervisor).then_some(point.name()),
         heartbeat: false,
+        fuse: true,
     };
     let mut sup = start_supervisor(&mut rig, out, &primary_ram, &sup_args)?;
     let first = sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
@@ -3601,6 +3799,21 @@ mod tests {
         assert!(parse_measure("measure-output-busy").is_err());
         assert!(parse_measure("measure-output").is_err());
         assert!(parse_measure("poc-c").is_err());
+    }
+
+    #[test]
+    fn eval_names() {
+        let s = parse_eval("eval-unfused-kv").unwrap();
+        assert!(s.unfused && s.policy.is_none() && s.knobs.kv == Some(KV));
+        assert_eq!(s.eval, Some(("unfused", "kv")));
+        let s = parse_eval("eval-periodic-writer").unwrap();
+        assert!(!s.unfused && s.policy == Some("periodic") && s.knobs.writer == Some(WRITER));
+        let s = parse_eval("eval-fused-txn").unwrap();
+        assert_eq!(s.knobs, crate::qemu::Knobs::default());
+        assert_eq!(s.kill_after_ack, Some(EVAL_KILL_ACK));
+        for bad in ["eval-fused", "eval-often-txn", "eval-fused-busy", "poc-c"] {
+            assert!(parse_eval(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

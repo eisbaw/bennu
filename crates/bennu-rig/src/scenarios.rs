@@ -27,7 +27,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 51] = [
+pub const NAMES: [&str; 52] = [
     "gate-kernel",
     "gate",
     "gate-early-release",
@@ -60,6 +60,7 @@ pub const NAMES: [&str; 51] = [
     "poc-c-dev-field",
     "poc-detect",
     "poc-detect-early-detector",
+    "poc-c-production",
     "poc-c-drop-rom-byte",
     "poc-c-dev-delta-base",
     "poc-d-periodic",
@@ -209,6 +210,8 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
             let p = CrashPoint::parse(&n["crash-".len()..])?;
             crate::poc::crash_point(out, seed, n, p, CrashMode::Clean)
         }
+        "poc-c-production" => crate::poc::production(out, seed, name),
+        n if n.starts_with("eval-") => crate::poc::eval(out, seed, n),
         n if n.starts_with("measure-") => crate::poc::measure(out, seed, n),
         n if n.starts_with("silence-") => crate::poc::silence(out, seed, n),
         "gate-kernel" => crate::gate_scenarios::kernel(out),
@@ -745,9 +748,23 @@ pub(crate) fn journey_setup(
     reply_timeout_ms: u64,
     hold: HoldAt,
 ) -> Result<schedule::Schedule> {
+    journey_setup_with(out, seed, scenario, reply_timeout_ms, hold, |_| ())
+}
+
+/// [`journey_setup`], with the seed's schedule adjusted before it is
+/// written (measurement runs that need a longer window).
+pub(crate) fn journey_setup_with(
+    out: &Path,
+    seed: u64,
+    scenario: &str,
+    reply_timeout_ms: u64,
+    hold: HoldAt,
+    adjust: impl FnOnce(&mut schedule::Schedule),
+) -> Result<schedule::Schedule> {
     // Witness links may flap: losing one does not stop the client.
     let wit = topo::segment_links(topo::Segment::Wit);
-    let sched = schedule::schedule(seed, &wit);
+    let mut sched = schedule::schedule(seed, &wit);
+    adjust(&mut sched);
     write_new(&out.join("schedule"), &sched.render())?;
     let host_kernel = fs::read_to_string("/proc/sys/kernel/osrelease")
         .map_err(|e| format!("/proc/sys/kernel/osrelease: {e}"))?;
