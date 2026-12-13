@@ -75,3 +75,16 @@ fn a_planted_field_off_the_list_still_differs() {
     let d = oracle::differing_modulo(&a, &b, &list).unwrap();
     assert_eq!(paths(&d), ["serial (22)/state/scr"]);
 }
+
+/// A masked entry ignores its bits only: FS's present bit differing,
+/// beside the ignored accessed bit, still fails.
+#[test]
+fn a_masked_entry_still_fails_on_any_other_bit() {
+    let list = ignore_list();
+    let (_, a, b) = fixtures()
+        .into_iter()
+        .find(|f| f.0 == "cpu-segs-planted")
+        .expect("acceptance/devstate/cpu-segs-planted");
+    let d = oracle::differing_modulo(&a, &b, &list).unwrap();
+    assert_eq!(paths(&d), ["cpu (4)/env.segs[4]/flags"]);
+}

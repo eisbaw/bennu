@@ -144,26 +144,55 @@ pub fn render_dev(d: &[FieldDiff]) -> String {
 }
 
 /// One entry of `acceptance/devstate.ignore`: a single field, by its full
-/// path, and why it may differ.
+/// path, and why it may differ; with `mask`, only those bits of a hex
+/// value may differ.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IgnoreEntry {
     pub path: String,
+    pub mask: Option<u64>,
     pub reason: String,
 }
 
-/// `<section (id)>/<field> | <reason>` lines; `#` comments. Every entry
-/// names one field of one section: no wildcards, no bare sections, no
-/// duplicates. Pure.
+impl IgnoreEntry {
+    /// Whether this entry covers `d`: its path, and, with a mask, two hex
+    /// values that differ in masked bits only. Pure.
+    pub fn covers(&self, d: &FieldDiff) -> bool {
+        let hex = |v: &Option<String>| {
+            v.as_deref()
+                .and_then(|s| s.strip_prefix("0x"))
+                .and_then(|h| u64::from_str_radix(h, 16).ok())
+        };
+        self.path == d.path
+            && self.mask.is_none_or(|m| match (hex(&d.a), hex(&d.b)) {
+                (Some(a), Some(b)) => (a ^ b) & !m == 0,
+                _ => false,
+            })
+    }
+}
+
+/// `<section (id)>/<field>[ ^<mask>] | <reason>` lines; `#` comments.
+/// Every entry names one field of one section: no wildcards, no bare
+/// sections, no duplicates. Pure.
 pub fn parse_ignore_list(text: &str) -> Result<Vec<IgnoreEntry>, String> {
     let mut out: Vec<IgnoreEntry> = Vec::new();
     for l in text
         .lines()
         .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
     {
-        let (path, reason) = l
+        let (lhs, reason) = l
             .split_once(" | ")
             .map(|(p, r)| (p.trim(), r.trim()))
             .ok_or_else(|| format!("devstate.ignore: want '<field path> | <reason>', got '{l}'"))?;
+        let (path, mask) = match lhs.rsplit_once(" ^0x") {
+            Some((p, m)) => (
+                p,
+                Some(
+                    u64::from_str_radix(m, 16)
+                        .map_err(|e| format!("devstate.ignore: '{l}': mask: {e}"))?,
+                ),
+            ),
+            None => (lhs, None),
+        };
         let field = section_of(path).and_then(|s| path.get(s.len() + 1..));
         if reason.is_empty() || path.contains('*') || field.is_none_or(str::is_empty) {
             return Err(format!(
@@ -174,6 +203,7 @@ pub fn parse_ignore_list(text: &str) -> Result<Vec<IgnoreEntry>, String> {
             return Err(format!("devstate.ignore: '{path}' listed twice"));
         }
         out.push(IgnoreEntry {
+            mask,
             path: path.to_string(),
             reason: reason.to_string(),
         });
@@ -251,7 +281,7 @@ pub fn dev_compare_fields(
 /// rest. Pure.
 fn split_ignored(d: Vec<FieldDiff>, ignore: &[IgnoreEntry]) -> (Vec<FieldDiff>, Vec<FieldDiff>) {
     d.into_iter()
-        .partition(|d| ignore.iter().any(|e| e.path == d.path))
+        .partition(|d| ignore.iter().any(|e| e.covers(d)))
 }
 
 /// The fields of two `-d state` outputs that differ modulo `ignore`,
