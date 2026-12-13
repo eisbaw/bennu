@@ -3110,6 +3110,12 @@ pub fn crash_point(
             point.name()
         ));
     }
+    if let Some(h) = held.as_ref().filter(|h| h.point.acked_when_held()) {
+        // The ACK of E left before the point: let the supervisor finish
+        // releasing E, or the kill can cut a release gate.log already
+        // claims (a missing-frame the rig made, not the system).
+        wait_released(out, h.epoch, CRASH_POINT_TIMEOUT)?;
+    }
     sup.kill()?;
     let kill_t = rig.kill_node(PRIMARY, Some(trigger.seq))?;
     let dead_t = now_ns();
@@ -3313,6 +3319,29 @@ pub fn crash_point(
         p.epoch
     ));
     Ok(())
+}
+
+/// Wait until `supervisor.log` holds the record of `epoch`, which the
+/// supervisor writes once the gate's release of it returned.
+fn wait_released(out: &Path, epoch: u64, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let log = read(out, "supervisor.log")?;
+        let done = log
+            .lines()
+            .filter(|l| l.starts_with("epoch "))
+            .filter_map(|l| EpochRecord::parse(l).ok())
+            .any(|r| r.epoch == epoch);
+        if done {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err(format!(
+                "the supervisor did not release epoch {epoch} within {timeout:?} of its ack"
+            ));
+        }
+        thread::sleep(POLL);
+    }
 }
 
 /// The receiver's `held` line in receiver.log, waiting up to `timeout`.

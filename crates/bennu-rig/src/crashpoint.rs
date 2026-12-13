@@ -59,6 +59,12 @@ impl CrashPoint {
         }
     }
 
+    /// Receiver points held after the ACK of E left: the supervisor
+    /// releases E while the point is held.
+    pub fn acked_when_held(self) -> bool {
+        matches!(self, CrashPoint::MidApply | CrashPoint::AckBeforeCommit)
+    }
+
     /// A point that exists only through a planted bug.
     pub fn planted(self) -> bool {
         self == CrashPoint::AckBeforeCommit
