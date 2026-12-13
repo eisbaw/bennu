@@ -1,6 +1,28 @@
 //! CRC-32/ISO-HDLC (the zlib/Ethernet CRC): reflected polynomial
-//! 0xEDB88320, initial value and final XOR 0xFFFFFFFF. Bitwise, no table:
-//! records are small and the server only checksums at store and query time.
+//! 0xEDB88320, initial value and final XOR 0xFFFFFFFF. Byte-wise with one
+//! 256-entry table built at compile time: checkpoint batches (up to tens of
+//! MB) are checksummed too, not only small records.
+
+/// The CRC of each byte value: the bitwise algorithm, run once per entry.
+const TABLE: [u32; 256] = {
+    let mut t = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if c & 1 == 1 {
+                (c >> 1) ^ 0xEDB8_8320
+            } else {
+                c >> 1
+            };
+            k += 1;
+        }
+        t[i] = c;
+        i += 1;
+    }
+    t
+};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Crc32(u32);
@@ -18,11 +40,7 @@ impl Crc32 {
 
     pub fn update(&mut self, data: &[u8]) {
         for &b in data {
-            self.0 ^= u32::from(b);
-            for _ in 0..8 {
-                let mask = (self.0 & 1).wrapping_neg();
-                self.0 = (self.0 >> 1) ^ (0xEDB8_8320 & mask);
-            }
+            self.0 = TABLE[((self.0 ^ u32::from(b)) & 0xff) as usize] ^ (self.0 >> 8);
         }
     }
 

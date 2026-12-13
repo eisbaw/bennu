@@ -1,4 +1,4 @@
-//! PoC-A measurements across runs (`remus-rig poc-report DIR...`): reads
+//! PoC-A and PoC-A2 measurements across runs (`remus-rig poc-report DIR...`): reads
 //! each run directory's raw data and prints one distribution per metric.
 //! Pure apart from reading the files; nothing here judges a run.
 //!
@@ -76,7 +76,14 @@ pub fn add_epochs(s: &mut Samples, log: &str) -> Result<()> {
         s.push("  stop-cmd-ms", ms(r.stop_t, r.stopped_t));
         s.push("  block-ms (tc plug block)", ms(r.stopped_t, r.blocked_t));
         s.push("  migrate-ms (to postmigrate)", ms(r.migrate_t, r.cont_t));
+        if let (Some(a), Some(b)) = (r.compare_t, r.compared_t) {
+            // PoC-A2: runs while QEMU saves, so it overlaps migrate-ms.
+            s.push("  compare-ms (page diff, threads)", ms(a, b));
+        }
         s.push("  cont-cmd-ms", ms(r.cont_t, r.resumed_t));
+        if let Some(p) = r.pages {
+            s.push("pages-changed", p as f64);
+        }
         s.push("qemu-total-ms (QEMU's own)", r.qemu_total_ms as f64);
         s.push("checkpoint-MB", r.bytes as f64 / 1e6);
         if let (Some(sh), Some(a)) = (r.shipped_t, r.acked_t) {

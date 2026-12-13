@@ -16,6 +16,7 @@ use remus_harness::verdict::{Code, Kind, Verdict};
 
 use crate::artifacts;
 use crate::capture::{self, Seen};
+use crate::poc::{Mode, Variant as Pc};
 use crate::qmp;
 use crate::rig::{Result, Rig, write_new};
 use crate::schedule::{self, Action};
@@ -25,7 +26,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 15] = [
+pub const NAMES: [&str; 20] = [
     "gate-kernel",
     "gate",
     "gate-early-release",
@@ -41,6 +42,11 @@ pub const NAMES: [&str; 15] = [
     "guest",
     "poc",
     "poc-early-release",
+    "poc-a2",
+    "poc-a2-early-release",
+    "poc-a2-kill-mid-ship",
+    "poc-a2-oracle",
+    "poc-a2-drop-page",
 ];
 
 pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
@@ -55,8 +61,13 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
         "migration-source-resumed" => migration(out, seed, name, Variant::SourceResumed),
         "hold" => hold(out),
         "guest" => guest(out),
-        "poc" => crate::poc::run(out, seed, name, false),
-        "poc-early-release" => crate::poc::run(out, seed, name, true),
+        "poc" => crate::poc::run(out, seed, name, Mode::Clean, Pc::A),
+        "poc-early-release" => crate::poc::run(out, seed, name, Mode::EarlyRelease, Pc::A),
+        "poc-a2" => crate::poc::run(out, seed, name, Mode::Clean, Pc::A2),
+        "poc-a2-early-release" => crate::poc::run(out, seed, name, Mode::EarlyRelease, Pc::A2),
+        "poc-a2-kill-mid-ship" => crate::poc::run(out, seed, name, Mode::KillMidShip, Pc::A2),
+        "poc-a2-oracle" => crate::poc::oracle(out, false),
+        "poc-a2-drop-page" => crate::poc::oracle(out, true),
         "gate-kernel" => crate::gate_scenarios::kernel(out),
         "gate" => crate::gate_scenarios::run(out, name, false),
         "gate-early-release" => crate::gate_scenarios::run(out, name, true),
@@ -780,7 +791,7 @@ fn unprotected(out: &Path, seed: u64, scenario: &str, kill: Kill) -> Result<()> 
     let sched = journey_setup(out, seed, scenario, REPLY_TIMEOUT_MS, HoldAt::None)?;
     let mut rig = Rig::build(out)?;
     let harness = harness(&rig)?;
-    let boot = rig.boot_vm(PRIMARY, GUEST_IP, GUEST_MAC, None)?;
+    let boot = rig.boot_vm(PRIMARY, GUEST_IP, GUEST_MAC, None, None)?;
     let manifest = journey_manifest(out, &harness, &sched, &[])?;
     rig.event(|t| RigEvent::Note {
         t,
@@ -1080,8 +1091,8 @@ fn migration(out: &Path, seed: u64, scenario: &str, variant: Variant) -> Result<
     )?;
     let mut rig = Rig::build(out)?;
     let harness = harness(&rig)?;
-    let boot = rig.boot_vm(PRIMARY, GUEST_IP, GUEST_MAC, None)?;
-    rig.start_incoming(STANDBY, GUEST_IP, GUEST_MAC, None)?;
+    let boot = rig.boot_vm(PRIMARY, GUEST_IP, GUEST_MAC, None, None)?;
+    rig.start_incoming(STANDBY, GUEST_IP, GUEST_MAC, None, None)?;
     let cmdline = |n: &str| {
         fs::read_to_string(out.join(format!("vm-{n}/qemu.cmdline")))
             .map_err(|e| format!("vm-{n}/qemu.cmdline: {e}"))
@@ -1531,7 +1542,7 @@ fn guest(out: &Path) -> Result<()> {
     ];
     let mut boots = Vec::new();
     for (c, (node, ip, mac)) in cases.iter().zip(placed) {
-        let d = rig.boot_vm(node, ip, mac, c.forget_seq)?;
+        let d = rig.boot_vm(node, ip, mac, c.forget_seq, None)?;
         boots.push(format!("{node} ({}) {} ms", c.run, d.as_millis()));
     }
     let boots = format!(
@@ -1629,6 +1640,12 @@ mod tests {
         assert_eq!(early.kind, Kind::Fail);
         assert_eq!(early.codes, [Code::ReplyTimeout, Code::MissingId]);
         assert!(NAMES.contains(&"poc") && NAMES.contains(&"poc-early-release"));
+        let a2 = journey_case(JOURNEY_EXPECTED, "poc-a2").unwrap();
+        assert_eq!((a2.kind, a2.codes.len()), (Kind::Pass, 0));
+        let a2_early = journey_case(JOURNEY_EXPECTED, "poc-a2-early-release").unwrap();
+        assert_eq!(a2_early.kind, Kind::Fail);
+        assert!(a2_early.codes.contains(&Code::MissingId));
+        assert!(NAMES.contains(&"poc-a2") && NAMES.contains(&"poc-a2-early-release"));
     }
 
     #[test]

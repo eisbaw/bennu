@@ -1,32 +1,60 @@
-//! PoC-A primary side (`remus-rig supervise`, PRD stage 1): a process of
-//! its own in the primary's network namespace, with its own QMP monitor
-//! (`supervisor.sock`) and the output gate handed over by the rig. Per
-//! epoch, strictly in this order:
+//! Checkpoint supervisor, primary side (`remus-rig supervise`): a process
+//! of its own in the primary's network namespace, with its own QMP monitor
+//! (`supervisor.sock`) and the output gate handed over by the rig. Two
+//! capture modes:
+//!
+//! - full (PoC-A, PRD stage 1): QEMU saves the whole machine to the
+//!   checkpoint file each epoch; the file is shipped as is
+//!   (`checkpoint.rs`, receiver stores and renames it);
+//! - delta (PoC-A2): guest RAM is a shared `memory-backend-file`; QEMU
+//!   saves only device state (`x-ignore-shared`), and the supervisor finds
+//!   the RAM pages that changed since the last batch by comparing the RAM
+//!   file with its shadow of what the standby holds (`delta.rs`). The
+//!   batch (changed pages + device state) is read from the shadow, which
+//!   keeps the values at the cut, so the guest may run while it ships.
+//!
+//! Per epoch, strictly in this order:
 //!
 //! 1. QMP `stop`; gate `block` (the guest is stopped, so no frame produced
 //!    after the cut joins the closing epoch);
-//! 2. migrate the whole machine to the checkpoint file (stock QEMU,
-//!    `file:` URI on a tmpfs) and wait for `completed` and `postmigrate`;
+//! 2. migrate to the checkpoint file (stock QEMU, `file:` URI on a tmpfs)
+//!    and wait for `completed` and `postmigrate`; in delta mode the page
+//!    compare runs meanwhile, in threads (QEMU's device save does not
+//!    write guest RAM);
 //! 3. `cont` (a completed migration leaves the VM in postmigrate, and a
 //!    second migrate is refused until `cont`, so this order is fixed);
-//! 4. ship the file over the replication link and wait for `stored E`;
+//! 4. ship over the replication link and wait for the standby's ack;
 //! 5. gate `release` of E.
 //!
 //! One epoch in flight: the next cut waits for the release, and periodic
-//! ticks that pass meanwhile are skipped (`checkpoint::next_tick`). The
-//! guest runs while the checkpoint ships.
+//! ticks that pass meanwhile are skipped (`checkpoint::next_tick`).
 //!
-//! Planted bug (`--plant early-release`, TESTING.md "Guest server / PoC"):
-//! once the rig writes `early-release` to stdin (confirmed on stdout as
-//! `armed <t>`), every epoch whose cut comes later is released right
-//! after `cont` and never shipped, so its output leaves before any standby
-//! holds the state that produced it; `gate.log` shows each such release
-//! without an ack.
+//! Planted bugs:
+//! - `--plant early-release` (TESTING.md "Guest server / PoC"): once the
+//!   rig writes `early-release` to stdin (confirmed on stdout as
+//!   `armed <t>`), every epoch whose cut comes later is released right
+//!   after `cont` and never shipped, so its output leaves before any
+//!   standby holds the state that produced it; `gate.log` shows each such
+//!   release without an ack.
+//! - `--plant drop-page` (delta, with `--epochs`): the last epoch's batch
+//!   leaves out its highest changed page (`dropped-page <gpa>` on stdout),
+//!   while the shadow believes it shipped: the full-state oracle must
+//!   name that address.
+//! - `--plant stall-mid-ship` (delta; a fault, not a bug): once armed by
+//!   `stall-mid-ship` on stdin, the next batch is sent half way, then
+//!   `stalled <epoch> <sent> <of>` on stdout and the supervisor hangs until
+//!   killed: the rig kills the primary in the middle of a transfer.
+//!
+//! `--epochs N` (oracle runs): after the N-th epoch is acknowledged the
+//! supervisor prints `done N` and exits, leaving the guest stopped at that
+//! cut (no `cont`), so the primary's RAM file is the state the standby
+//! must hold.
 //!
 //! stdout lines for the rig: `ready <epoch>` once the first checkpoint is
-//! stored and released, `armed <t>`. Raw data:
-//! `supervisor.log` (one `checkpoint::EpochRecord` line per epoch). Runs
-//! until killed (the rig kills it with the primary); any error ends it.
+//! stored and released, `armed <t>`, `dropped-page <gpa>`, `done <epoch>`.
+//! Raw data: `supervisor.log` (one `checkpoint::EpochRecord` line per
+//! epoch). Runs until killed (the rig kills it with the primary) or done;
+//! any error ends it.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
@@ -41,7 +69,9 @@ use remus_harness::gate::Mark;
 use remus_harness::text::now_ns;
 
 use crate::checkpoint::{self, EpochRecord};
+use crate::delta;
 use crate::gate_io::Gate;
+use crate::mapping::Mapped;
 use crate::qmp::{self, Qmp};
 use crate::rig::Result;
 
@@ -49,6 +79,10 @@ use crate::rig::Result;
 /// is 128 MiB/s). The VM is stopped during the save, so a throttle only
 /// stretches the pause.
 pub const MAX_BANDWIDTH: u64 = 1 << 40;
+/// Threads comparing guest RAM with the shadow. Measured on the dev host
+/// (128 MiB, loaded): 1 thread 28-50 ms, 4 about 21, 8 about 17, 16 no
+/// better (memory bandwidth).
+pub const COMPARE_THREADS: usize = 8;
 /// Bounds connecting to QEMU and to the receiver at the start.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bounds one migration to the file; a stopped 128 MiB guest takes well
@@ -61,6 +95,30 @@ const POLL: Duration = Duration::from_micros(500);
 pub enum Plant {
     None,
     EarlyRelease,
+    DropPage,
+    /// Not a bug, a fault: once armed, the next batch is sent half way and
+    /// the supervisor hangs (`stalled <epoch>` on stdout) until killed, so
+    /// the rig can kill the primary in the middle of a transfer.
+    StallMidShip,
+}
+
+impl Plant {
+    /// The stdin line that arms it, for plants armed by the rig.
+    fn stdin_word(self) -> Option<&'static str> {
+        match self {
+            Plant::EarlyRelease => Some("early-release"),
+            Plant::StallMidShip => Some("stall-mid-ship"),
+            Plant::None | Plant::DropPage => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Capture {
+    /// PoC-A: the whole machine per epoch.
+    Full,
+    /// PoC-A2: device state plus the changed pages of this RAM file.
+    Delta { ram: PathBuf },
 }
 
 #[derive(Debug, Clone)]
@@ -72,19 +130,53 @@ pub struct Config {
     /// The receiver on the standby's replication address.
     pub standby: SocketAddr,
     pub period: Duration,
-    /// The checkpoint file on the primary's tmpfs; overwritten per epoch.
+    /// The migration stream file on the primary's tmpfs (whole machine or
+    /// device state only); overwritten per epoch.
     pub file: PathBuf,
     /// `supervisor.log`.
     pub log: PathBuf,
     pub plant: Plant,
+    pub capture: Capture,
+    /// Stop after this many epochs, the guest left stopped at the last cut.
+    pub epochs: Option<u64>,
+}
+
+/// Delta mode: the guest's RAM file and the shadow of the generation the
+/// standby holds once the batch in flight is applied.
+struct Delta {
+    live: Mapped,
+    shadow: Vec<u8>,
+    /// The generation the next batch applies to (0: all-zero RAM, which a
+    /// fresh standby RAM file is).
+    parent: u64,
 }
 
 pub fn run(cfg: &Config) -> Result<()> {
+    if cfg.plant == Plant::DropPage && (cfg.epochs.is_none() || cfg.capture == Capture::Full) {
+        return Err("--plant drop-page needs delta capture and --epochs".into());
+    }
     let mut qmp = connect_qmp(&cfg.vm_dir)?;
     let params = format!(
         r#"{{"execute": "migrate-set-parameters", "arguments": {{"max-bandwidth": {MAX_BANDWIDTH}}}}}"#
     );
     qmp.execute(&params)?;
+    let mut delta = match &cfg.capture {
+        Capture::Full => None,
+        Capture::Delta { ram } => {
+            // RAM blocks backed by shared files stay out of the stream.
+            qmp.execute(
+                r#"{"execute": "migrate-set-capabilities", "arguments": {"capabilities": [{"capability": "x-ignore-shared", "state": true}]}}"#,
+            )?;
+            let f = File::open(ram).map_err(|e| format!("{}: {e}", ram.display()))?;
+            let live = Mapped::read_only(&f).map_err(|e| format!("map {}: {e}", ram.display()))?;
+            let shadow = vec![0u8; live.as_slice().len()];
+            Some(Delta {
+                live,
+                shadow,
+                parent: 0,
+            })
+        }
+    };
     let migrate_params = qmp.execute(r#"{"execute": "query-migrate-parameters"}"#)?;
     let mut gate = Gate::attach(&cfg.gate_log, Vec::new())?;
     let mut link = connect_receiver(cfg.standby)?;
@@ -97,39 +189,59 @@ pub fn run(cfg: &Config) -> Result<()> {
     let uri = format!("file:{}", opt_path(&cfg.file)?);
     write!(
         log,
-        "remus-supervisor-log 1\nclock realtime\nperiod-ns {}\nplant {:?}\nuri {uri}\n\
+        "remus-supervisor-log 1\nclock realtime\nperiod-ns {}\nplant {:?}\ncapture {:?}\nuri {uri}\n\
          standby {}\nmigrate-parameters {}\n",
         cfg.period.as_nanos(),
         cfg.plant,
+        cfg.capture,
         cfg.standby,
         migrate_params.trim()
     )
     .map_err(|e| format!("supervisor log: {e}"))?;
     let planted = Arc::new(AtomicBool::new(false));
-    if cfg.plant == Plant::EarlyRelease {
-        watch_stdin(Arc::clone(&planted));
+    if let Some(word) = cfg.plant.stdin_word() {
+        if cfg.plant == Plant::StallMidShip && cfg.capture == Capture::Full {
+            return Err("--plant stall-mid-ship needs delta capture".into());
+        }
+        watch_stdin(Arc::clone(&planted), word);
     }
 
     let start = Instant::now();
     let mut tick = 0;
     let mut first = true;
+    let mut done = 0u64;
     loop {
         let (next, skipped) = checkpoint::next_tick(tick, start.elapsed(), cfg.period);
         tick = next;
         let due = start + cfg.period * u32::try_from(tick).map_err(|e| e.to_string())?;
         thread::sleep(due.saturating_duration_since(Instant::now()));
-        let mut r = cut(&mut qmp, &mut gate, &uri, &cfg.file)?;
+        let last = cfg.epochs.is_some_and(|n| done + 1 >= n);
+        let (mut r, mut pages) = cut(&mut qmp, &mut gate, &uri, delta.as_mut(), !last)?;
         // Read once the guest is stopped: a frame produced after arming
         // belongs to this epoch or a later one, so it is never shipped.
-        let early = planted.load(Ordering::SeqCst);
+        let armed = planted.load(Ordering::SeqCst);
+        let early = armed && cfg.plant == Plant::EarlyRelease;
+        let stall = armed && cfg.plant == Plant::StallMidShip;
         r.skipped = skipped;
+        if delta.is_none() {
+            r.bytes = file_len(&cfg.file)?;
+        }
+        if last && cfg.plant == Plant::DropPage {
+            let p = pages
+                .pop()
+                .ok_or("plant void: the last batch has no changed page to drop")?;
+            say(&format!("dropped-page {:#x}", p * delta::PAGE as u64))?;
+        }
         if early {
             // Planted: the epoch's output leaves now; the state that
             // produced it is never shipped.
             r.released_t = now_ns();
             gate.release(r.epoch)?;
         } else {
-            ship(&mut link, &mut acks, &cfg.file, &mut r)?;
+            match delta.as_mut() {
+                None => ship(&mut link, &mut acks, &cfg.file, &mut r)?,
+                Some(d) => ship_delta(&mut link, &mut acks, &cfg.file, d, &pages, &mut r, stall)?,
+            }
             gate.mark(Mark::Ack, r.epoch)?;
             r.released_t = now_ns();
             gate.release(r.epoch)?;
@@ -141,12 +253,24 @@ pub fn run(cfg: &Config) -> Result<()> {
             first = false;
             say(&format!("ready {}", r.epoch))?;
         }
+        done += 1;
+        if last {
+            say(&format!("done {}", r.epoch))?;
+            return Ok(());
+        }
     }
 }
 
-/// Stop, block, save the whole machine to `file`, resume. Returns the
-/// epoch's record so far (shipping and release still to come).
-fn cut(qmp: &mut Qmp, gate: &mut Gate, uri: &str, file: &Path) -> Result<EpochRecord> {
+/// Stop, block, save (the whole machine, or device state while the
+/// changed pages are found), and resume unless `resume` is false. Returns
+/// the epoch's record so far and, in delta mode, the changed pages.
+fn cut(
+    qmp: &mut Qmp,
+    gate: &mut Gate,
+    uri: &str,
+    delta: Option<&mut Delta>,
+    resume: bool,
+) -> Result<(EpochRecord, Vec<u64>)> {
     let epoch = gate.filling();
     let stop_t = now_ns();
     qmp.execute(r#"{"execute": "stop"}"#)?;
@@ -157,33 +281,58 @@ fn cut(qmp: &mut Qmp, gate: &mut Gate, uri: &str, file: &Path) -> Result<EpochRe
         return Err(format!("gate closed epoch {blocked}, expected {epoch}"));
     }
     let blocked_t = now_ns();
-    let migrate_t = now_ns();
-    qmp.execute(&format!(
-        r#"{{"execute": "migrate", "arguments": {{"uri": "{uri}"}}}}"#
-    ))?;
-    let (completed_t, done) = wait_migrated(qmp, uri)?;
+    let (migrate_t, completed_t, done, compared) = thread::scope(|s| -> Result<_> {
+        // The guest is stopped from here to cont: its RAM holds still.
+        let compare = delta.map(|d| {
+            s.spawn(move || {
+                let t0 = now_ns();
+                let pages = delta::sync_changed(d.live.as_slice(), &mut d.shadow, COMPARE_THREADS);
+                (t0, now_ns(), pages)
+            })
+        });
+        let migrate_t = now_ns();
+        let saved = qmp
+            .execute(&format!(
+                r#"{{"execute": "migrate", "arguments": {{"uri": "{uri}"}}}}"#
+            ))
+            .and_then(|_| wait_migrated(qmp, uri));
+        let compared = compare
+            .map(|h| h.join().map_err(|_| "page compare panicked".to_string()))
+            .transpose()?;
+        let (completed_t, done) = saved?;
+        Ok((migrate_t, completed_t, done, compared))
+    })?;
     let cont_t = gate.mark(Mark::Cont, epoch)?;
-    qmp.execute(r#"{"execute": "cont"}"#)?;
-    let resumed_t = now_ns();
-    let bytes = std::fs::metadata(file)
-        .map_err(|e| format!("{}: {e}", file.display()))?
-        .len();
-    Ok(EpochRecord {
-        epoch,
-        stop_t,
-        stopped_t,
-        blocked_t,
-        migrate_t,
-        completed_t,
-        cont_t,
-        resumed_t,
-        bytes,
-        qemu_total_ms: qmp::field_u64(&done, "total-time")?,
-        qemu_downtime_ms: qmp::field_u64(&done, "downtime")?,
-        ..EpochRecord::default()
-    })
+    let resumed_t = if resume {
+        qmp.execute(r#"{"execute": "cont"}"#)?;
+        now_ns()
+    } else {
+        cont_t
+    };
+    let (compare_t, compared_t, pages) = match compared {
+        Some((a, b, p)) => (Some(a), Some(b), p),
+        None => (None, None, Vec::new()),
+    };
+    Ok((
+        EpochRecord {
+            epoch,
+            stop_t,
+            stopped_t,
+            blocked_t,
+            migrate_t,
+            completed_t,
+            cont_t,
+            resumed_t,
+            qemu_total_ms: qmp::field_u64(&done, "total-time")?,
+            qemu_downtime_ms: qmp::field_u64(&done, "downtime")?,
+            compare_t,
+            compared_t,
+            pages: compare_t.map(|_| pages.len() as u64),
+            ..EpochRecord::default()
+        },
+        pages,
+    ))
 }
-
 /// Poll until the migration is `completed` and the VM `postmigrate`
 /// (QEMU sets the run state after the status, under the BQL; a `cont` in
 /// between would be overridden). Returns when `completed` was first seen
@@ -241,6 +390,58 @@ fn ship(
     Ok(())
 }
 
+/// Delta mode: send the batch of `pages` (read from the shadow, which holds
+/// their values at the cut) and the device state in `blob_file`, and wait
+/// until the standby applied it. The shipped batch becomes the parent.
+fn ship_delta(
+    link: &mut TcpStream,
+    acks: &mut BufReader<TcpStream>,
+    blob_file: &Path,
+    d: &mut Delta,
+    pages: &[u64],
+    r: &mut EpochRecord,
+    stall: bool,
+) -> Result<()> {
+    let blob = std::fs::read(blob_file).map_err(|e| format!("{}: {e}", blob_file.display()))?;
+    let (h, payload) = delta::encode(r.epoch, d.parent, pages, &d.shadow, &blob);
+    let line = h.line();
+    r.bytes = (line.len() + payload.len()) as u64;
+    r.encoded_t = Some(now_ns());
+    if stall {
+        let half = &payload[..payload.len() / 2];
+        link.write_all(line.as_bytes())
+            .and_then(|()| link.write_all(half))
+            .and_then(|()| link.flush())
+            .map_err(|e| format!("ship batch {} (stalling): {e}", r.epoch))?;
+        say(&format!(
+            "stalled {} {} of {}",
+            r.epoch,
+            half.len(),
+            payload.len()
+        ))?;
+        loop {
+            thread::park();
+        }
+    }
+    link.write_all(line.as_bytes())
+        .and_then(|()| link.write_all(&payload))
+        .map_err(|e| format!("ship batch {}: {e}", r.epoch))?;
+    r.shipped_t = Some(now_ns());
+    let mut ack = String::new();
+    acks.read_line(&mut ack)
+        .map_err(|e| format!("ack of batch {}: {e}", r.epoch))?;
+    delta::check_ack(&ack, r.epoch)?;
+    r.acked_t = Some(now_ns());
+    d.parent = r.epoch;
+    Ok(())
+}
+
+fn file_len(p: &Path) -> Result<u64> {
+    Ok(std::fs::metadata(p)
+        .map_err(|e| format!("{}: {e}", p.display()))?
+        .len())
+}
+
 fn connect_qmp(vm_dir: &Path) -> Result<Qmp> {
     let deadline = Instant::now() + CONNECT_TIMEOUT;
     loop {
@@ -273,12 +474,12 @@ fn connect_receiver(addr: SocketAddr) -> Result<TcpStream> {
     }
 }
 
-/// Set `planted` once stdin says `early-release`. Anything else on stdin
-/// is reported and ignored; end of input ends the watch.
-fn watch_stdin(planted: Arc<AtomicBool>) {
+/// Set `planted` once stdin says `word`. Anything else on stdin is
+/// reported and ignored; end of input ends the watch.
+fn watch_stdin(planted: Arc<AtomicBool>, word: &'static str) {
     thread::spawn(move || {
         for line in io::stdin().lock().lines().map_while(|l| l.ok()) {
-            if line.trim() == "early-release" {
+            if line.trim() == word {
                 planted.store(true, Ordering::SeqCst);
                 if let Err(e) = say(&format!("armed {}", now_ns())) {
                     eprintln!("remus-rig supervise: {e}");

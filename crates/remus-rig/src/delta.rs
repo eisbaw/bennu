@@ -1,0 +1,419 @@
+//! PoC-A2 delta checkpoints, pure part (PRD core principle: remember what
+//! changed, read its value at the cut). Both QEMUs keep guest RAM in a
+//! shared `memory-backend-file`; the supervisor keeps a shadow of the RAM
+//! the standby holds and, at each cut, finds the pages of the live RAM
+//! that differ from it ([`sync_changed`]). Writes between cuts are never
+//! recorded: a page written twice is one page with its final value.
+//!
+//! The IO is in `supervisor.rs` (primary) and `receiver.rs` (standby).
+//!
+//! Batch on the replication link, one at a time:
+//!
+//! ```text
+//! -> batch <epoch> <parent> <pages> <blob-bytes> <crc32>\n
+//!    <pages> x u64 LE page index (ascending)
+//!    <pages> x 4096 bytes of page data, same order
+//!    <blob-bytes> bytes of QEMU device state (migration stream, RAM skipped)
+//! <- applied <epoch>\n   once the standby holds the whole batch (staged
+//!                        in its memory) and applied it to its RAM file
+//! ```
+//!
+//! The CRC covers everything after the header line. The receiver refuses
+//! a batch whose parent is not the generation it holds.
+
+use std::fmt::Write as _;
+use std::thread;
+
+use remus_wire::crc32::Crc32;
+
+/// Guest page size; the unit of comparison and of transfer.
+pub const PAGE: usize = 4096;
+
+/// The pages of `live` that differ from `shadow`, ascending, each copied
+/// into `shadow` (which then equals `live`). Compared by `threads`
+/// threads over contiguous ranges. Both must have the same length, a
+/// multiple of [`PAGE`].
+pub fn sync_changed(live: &[u8], shadow: &mut [u8], threads: usize) -> Vec<u64> {
+    assert_eq!(live.len(), shadow.len(), "live and shadow RAM sizes");
+    assert!(live.len().is_multiple_of(PAGE), "RAM is whole pages");
+    let pages = live.len() / PAGE;
+    let per = pages.div_ceil(threads.max(1)).max(1);
+    thread::scope(|s| {
+        let workers: Vec<_> = shadow
+            .chunks_mut(per * PAGE)
+            .zip(live.chunks(per * PAGE))
+            .enumerate()
+            .map(|(i, (sh, lv))| s.spawn(move || sync_range(lv, sh, (i * per) as u64)))
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().expect("compare thread panicked"))
+            .collect()
+    })
+}
+
+fn sync_range(live: &[u8], shadow: &mut [u8], first: u64) -> Vec<u64> {
+    let mut out = Vec::new();
+    for (i, (lv, sh)) in live
+        .as_chunks::<PAGE>()
+        .0
+        .iter()
+        .zip(shadow.as_chunks_mut::<PAGE>().0.iter_mut())
+        .enumerate()
+    {
+        if lv != sh {
+            sh.copy_from_slice(lv);
+            out.push(first + i as u64);
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Header {
+    pub epoch: u64,
+    /// The generation the batch applies to (0: the empty, all-zero RAM the
+    /// standby starts with).
+    pub parent: u64,
+    pub pages: u64,
+    pub blob: u64,
+    pub crc: u32,
+}
+
+impl Header {
+    pub fn line(&self) -> String {
+        format!(
+            "batch {} {} {} {} {:08x}\n",
+            self.epoch, self.parent, self.pages, self.blob, self.crc
+        )
+    }
+
+    pub fn parse(line: &str) -> Result<Header, String> {
+        let bad = || {
+            format!(
+                "batch header: want 'batch <epoch> <parent> <pages> <blob-bytes> <crc32>', got '{}'",
+                line.trim_end()
+            )
+        };
+        let w: Vec<&str> = line.trim_end_matches('\n').split(' ').collect();
+        let ["batch", e, p, n, b, c] = w[..] else {
+            return Err(bad());
+        };
+        let num = |s: &str| s.parse::<u64>().map_err(|_| bad());
+        Ok(Header {
+            epoch: num(e)?,
+            parent: num(p)?,
+            pages: num(n)?,
+            blob: num(b)?,
+            crc: u32::from_str_radix(c, 16).map_err(|_| bad())?,
+        })
+    }
+
+    /// Bytes after the header line.
+    pub fn payload_len(&self) -> Result<usize, String> {
+        let n = usize::try_from(self.pages).map_err(|e| e.to_string())?;
+        let b = usize::try_from(self.blob).map_err(|e| e.to_string())?;
+        n.checked_mul(8 + PAGE)
+            .and_then(|x| x.checked_add(b))
+            .ok_or_else(|| format!("batch {}: payload length overflows", self.epoch))
+    }
+}
+
+/// The payload of a batch (everything after the header line) of `pages`
+/// read from `ram` (the shadow, holding the values at the cut) and the
+/// device-state `blob`, with its header.
+pub fn encode(
+    epoch: u64,
+    parent: u64,
+    pages: &[u64],
+    ram: &[u8],
+    blob: &[u8],
+) -> (Header, Vec<u8>) {
+    let mut payload = Vec::with_capacity(pages.len() * (8 + PAGE) + blob.len());
+    for p in pages {
+        payload.extend_from_slice(&p.to_le_bytes());
+    }
+    for &p in pages {
+        let o = p as usize * PAGE;
+        payload.extend_from_slice(&ram[o..o + PAGE]);
+    }
+    payload.extend_from_slice(blob);
+    let mut c = Crc32::new();
+    c.update(&payload);
+    let h = Header {
+        epoch,
+        parent,
+        pages: pages.len() as u64,
+        blob: blob.len() as u64,
+        crc: c.finish(),
+    };
+    (h, payload)
+}
+
+/// A batch checked against its header: lengths, CRC, ascending pages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Batch<'a> {
+    pub header: Header,
+    pub pages: Vec<u64>,
+    /// Page data, `PAGE` bytes per entry of `pages`.
+    pub data: &'a [u8],
+    pub blob: &'a [u8],
+}
+
+pub fn decode<'a>(header: &Header, payload: &'a [u8]) -> Result<Batch<'a>, String> {
+    let want = header.payload_len()?;
+    if payload.len() != want {
+        return Err(format!(
+            "batch {}: payload is {} bytes, the header says {want}",
+            header.epoch,
+            payload.len()
+        ));
+    }
+    let mut c = Crc32::new();
+    c.update(payload);
+    let crc = c.finish();
+    if crc != header.crc {
+        return Err(format!(
+            "batch {}: crc32 {crc:08x}, the header says {:08x}",
+            header.epoch, header.crc
+        ));
+    }
+    let n = header.pages as usize;
+    let (idx, rest) = payload.split_at(n * 8);
+    let (data, blob) = rest.split_at(n * PAGE);
+    let pages: Vec<u64> = idx
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|b| u64::from_le_bytes(*b))
+        .collect();
+    if !pages.is_sorted_by(|a, b| a < b) {
+        return Err(format!(
+            "batch {}: page indices not strictly ascending",
+            header.epoch
+        ));
+    }
+    Ok(Batch {
+        header: header.clone(),
+        pages,
+        data,
+        blob,
+    })
+}
+
+impl Batch<'_> {
+    /// `(byte offset in the RAM file, page data)` of every page.
+    pub fn writes(&self) -> impl Iterator<Item = (u64, &[u8])> {
+        self.pages
+            .iter()
+            .zip(self.data.as_chunks::<PAGE>().0)
+            .map(|(&p, d)| (p * PAGE as u64, d.as_slice()))
+    }
+
+    /// Apply to RAM held in memory (tests and the oracle); the receiver
+    /// writes the same pages to its file.
+    pub fn apply(&self, ram: &mut [u8]) -> Result<(), String> {
+        let len = ram.len();
+        for (off, d) in self.writes() {
+            let o = usize::try_from(off).map_err(|e| e.to_string())?;
+            ram.get_mut(o..o + PAGE)
+                .ok_or_else(|| {
+                    format!(
+                        "batch {}: page at {off:#x} is past the end of RAM ({:#x})",
+                        self.header.epoch, len
+                    )
+                })?
+                .copy_from_slice(d);
+        }
+        Ok(())
+    }
+}
+
+/// The receiver's acknowledgement: the batch of `epoch` is applied.
+pub fn ack(epoch: u64) -> String {
+    format!("applied {epoch}\n")
+}
+
+pub fn check_ack(line: &str, epoch: u64) -> Result<(), String> {
+    if line.trim_end_matches('\n') == ack(epoch).trim_end() {
+        Ok(())
+    } else {
+        Err(format!(
+            "batch ack: want 'applied {epoch}', got '{}'",
+            line.trim_end()
+        ))
+    }
+}
+
+/// File name of a committed (whole, verified) batch on the standby.
+pub fn batch_name(epoch: u64) -> String {
+    format!("batch-{epoch}")
+}
+
+pub fn epoch_of_batch_name(name: &str) -> Option<u64> {
+    name.strip_prefix("batch-")?.parse().ok()
+}
+
+/// The pages of a batch as a short list for logs: `n` first offsets.
+pub fn describe(pages: &[u64], n: usize) -> String {
+    let mut s = String::new();
+    for p in pages.iter().take(n) {
+        let _ = write!(s, "{:#x} ", p * PAGE as u64);
+    }
+    if pages.len() > n {
+        let _ = write!(s, "...");
+    }
+    s.trim_end().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ram(pages: usize) -> Vec<u8> {
+        vec![0u8; pages * PAGE]
+    }
+
+    fn write(ram: &mut [u8], page: usize, value: u8) {
+        ram[page * PAGE..(page + 1) * PAGE].fill(value);
+    }
+
+    /// PRD core principle: P=A, Q=X, P=B between two cuts gives one batch
+    /// holding P and Q once, with their final values.
+    #[test]
+    fn writes_between_cuts_squash_to_final_values() {
+        let (p, q) = (3, 7);
+        let mut live = ram(16);
+        let mut shadow = ram(16);
+        let mut standby = ram(16);
+        write(&mut live, p, b'A');
+        write(&mut live, q, b'X');
+        write(&mut live, p, b'B');
+        let changed = sync_changed(&live, &mut shadow, 4);
+        assert_eq!(changed, [p as u64, q as u64]);
+        assert_eq!(shadow, live);
+        let (h, payload) = encode(2, 1, &changed, &shadow, b"dev");
+        assert_eq!(payload.len(), 2 * (8 + PAGE) + 3);
+        let b = decode(&h, &payload).unwrap();
+        let values: Vec<(u64, u8)> = b.writes().map(|(o, d)| (o, d[0])).collect();
+        assert_eq!(
+            values,
+            [((p * PAGE) as u64, b'B'), ((q * PAGE) as u64, b'X')]
+        );
+        b.apply(&mut standby).unwrap();
+        assert_eq!(standby, live);
+        assert_eq!(b.blob, b"dev");
+        // Nothing changed since: an empty batch.
+        assert!(sync_changed(&live, &mut shadow, 4).is_empty());
+    }
+
+    #[test]
+    fn any_thread_count_finds_the_same_pages() {
+        let mut live = ram(37);
+        for p in [0, 1, 18, 36] {
+            write(&mut live, p, 1);
+        }
+        for t in [1, 2, 5, 37, 64] {
+            let mut shadow = ram(37);
+            assert_eq!(sync_changed(&live, &mut shadow, t), [0, 1, 18, 36], "{t}");
+        }
+    }
+
+    #[test]
+    fn a_single_flipped_byte_is_a_changed_page() {
+        let mut live = ram(4);
+        live[2 * PAGE + 4095] = 1;
+        assert_eq!(sync_changed(&live, &mut ram(4), 3), [2]);
+    }
+
+    #[test]
+    fn header_round_trips_and_rejects_garbage() {
+        let h = Header {
+            epoch: 5,
+            parent: 4,
+            pages: 2,
+            blob: 9,
+            crc: 0xdead_beef,
+        };
+        assert_eq!(Header::parse(&h.line()), Ok(h.clone()));
+        assert_eq!(h.payload_len(), Ok(2 * (8 + PAGE) + 9));
+        assert!(Header::parse("batch 5 4 2 9\n").is_err());
+        assert!(Header::parse("ckpt 5 22\n").is_err());
+        assert!(Header::parse("batch 5 4 2 9 zz\n").is_err());
+    }
+
+    #[test]
+    fn decode_catches_corruption_and_length() {
+        let mut live = ram(4);
+        write(&mut live, 1, 9);
+        let mut shadow = ram(4);
+        let changed = sync_changed(&live, &mut shadow, 1);
+        let (h, mut payload) = encode(1, 0, &changed, &shadow, b"blob");
+        payload[20] ^= 1;
+        let e = decode(&h, &payload).unwrap_err();
+        assert!(e.contains("crc32"), "{e}");
+        let e = decode(&h, &payload[1..]).unwrap_err();
+        assert!(e.contains("header says"), "{e}");
+    }
+
+    #[test]
+    fn a_page_past_the_end_is_refused() {
+        let mut big = ram(8);
+        write(&mut big, 7, 1);
+        let changed = sync_changed(&big.clone(), &mut ram(8), 1);
+        let (h, payload) = encode(1, 0, &changed, &big, b"");
+        let e = decode(&h, &payload)
+            .unwrap()
+            .apply(&mut ram(4))
+            .unwrap_err();
+        assert!(e.contains("past the end"), "{e}");
+    }
+
+    #[test]
+    fn acks_and_names() {
+        assert_eq!(check_ack(&ack(3), 3), Ok(()));
+        assert!(check_ack(&ack(2), 3).is_err());
+        assert_eq!(epoch_of_batch_name(&batch_name(12)), Some(12));
+        assert_eq!(epoch_of_batch_name("batch-12.staging"), None);
+        assert_eq!(describe(&[1, 2, 3], 2), "0x1000 0x2000 ...");
+    }
+}
+
+/// Timing of [`sync_changed`] on a real RAM image: `REMUS_BENCH_RAM=<file>
+/// cargo test --release -p remus-rig compare_speed -- --ignored --nocapture`.
+#[cfg(test)]
+mod bench {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    #[ignore = "measurement, needs REMUS_BENCH_RAM"]
+    fn compare_speed() {
+        let path = std::env::var("REMUS_BENCH_RAM").expect("REMUS_BENCH_RAM");
+        let f = std::fs::File::open(path).unwrap();
+        let live = crate::mapping::Mapped::read_only(&f).unwrap();
+        let live = live.as_slice();
+        for threads in [1, 2, 4, 8, 16] {
+            let mut times = Vec::new();
+            for round in 0..5 {
+                let mut shadow = live.to_vec();
+                // About a hundred changed pages, as a cut at 20 txns has.
+                for p in (0..shadow.len() / PAGE).step_by(300).take(100) {
+                    shadow[p * PAGE + round] ^= 1;
+                }
+                let t = Instant::now();
+                let n = sync_changed(live, &mut shadow, threads).len();
+                times.push(t.elapsed().as_secs_f64() * 1e3);
+                assert_eq!(n, 100);
+            }
+            times.sort_by(f64::total_cmp);
+            println!(
+                "threads {threads}: compare {} MiB: min {:.1} p50 {:.1} max {:.1} ms",
+                live.len() >> 20,
+                times[0],
+                times[2],
+                times[4]
+            );
+        }
+    }
+}

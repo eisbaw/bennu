@@ -17,6 +17,19 @@
 //!   the kill fires on ack K: between that release and a store that never
 //!   came. Must FAIL naming ID K as lost.
 //!
+//! - `poc-a2`, `poc-a2-early-release` (TASK-0024): the same journeys with
+//!   PoC-A2 delta checkpoints (`delta.rs`). Guest RAM is a shared file on
+//!   both nodes; the standby QEMU is resident from the start (`-S
+//!   -incoming defer`, `x-ignore-shared`, announce off) and the receiver
+//!   writes each batch's pages into its RAM file. Promotion: redo the
+//!   newest committed batch, load its device state, `cont`, announce.
+//! - `poc-a2-oracle`, `poc-a2-drop-page` ([`oracle`]): no failover. The
+//!   supervisor stops after a few epochs with the guest stopped at the
+//!   last cut; the full-state oracle compares the primary's and the
+//!   standby's RAM files and device state. Clean: equal. Planted (one
+//!   changed page left out of the last batch): the oracle names exactly
+//!   that page's guest address.
+//!
 //! Each run writes `poc` (failover split), `supervisor.log` (per-epoch
 //! raw data), `receiver.log`, `gate.log`, `frames`, `gate-verdict` next
 //! to the journey evidence.
@@ -36,6 +49,7 @@ use remus_harness::text::now_ns;
 use crate::capture;
 use crate::gate;
 use crate::gate_scenarios::{expect_gate, gate_verdict};
+use crate::oracle;
 use crate::qmp;
 use crate::receiver;
 use crate::rig::{Result, Rig, write_new};
@@ -55,26 +69,64 @@ const RECEIVER_PORT: u16 = 4445;
 /// Bounds the supervisor's start up to its first stored checkpoint, and
 /// the wait for the planted epoch.
 const SUPERVISOR_TIMEOUT: Duration = Duration::from_secs(30);
+/// PoC-A2 oracle runs: epochs before the supervisor stops (the first is
+/// the seed with all of RAM).
+const ORACLE_EPOCHS: u64 = 4;
+/// The shared RAM file on each node's tmpfs, and the device-state file.
+const RAM: &str = "guest.ram";
+const DEVSTATE: &str = "devstate";
+const X_IGNORE_SHARED: &str = r#"{"execute": "migrate-set-capabilities", "arguments": {"capabilities": [{"capability": "x-ignore-shared", "state": true}]}}"#;
+const ANNOUNCE_OFF: &str =
+    r#"{"execute": "migrate-set-parameters", "arguments": {"announce-rounds": 0}}"#;
 /// Bounds the promoted QEMU's load of the checkpoint.
 const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(1);
 
-pub fn run(out: &Path, seed: u64, scenario: &str, planted: bool) -> Result<()> {
+/// Which PoC a journey runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Variant {
+    /// PoC-A: whole-machine checkpoints, standby QEMU started at promotion.
+    A,
+    /// PoC-A2: delta batches into a resident standby.
+    A2,
+}
+
+/// What a journey does besides the plain failover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Clean,
+    /// Planted: epochs released before the standby holds them.
+    EarlyRelease,
+    /// Fault (PoC-A2): the kill lands while a batch is half sent; the
+    /// standby must promote the generation before it.
+    KillMidShip,
+}
+
+pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) -> Result<()> {
+    let planted = mode == Mode::EarlyRelease;
     let want = journey_case(JOURNEY_EXPECTED, scenario)?;
     // The client's TCP retransmits drive the next reply after failover;
     // the positive control's timeout leaves room for several of them.
     let reply_timeout_ms = POSITIVE_REPLY_TIMEOUT_MS;
-    let hold = if planted {
-        HoldAt::BeforeKillAck
-    } else {
-        HoldAt::None
+    let hold = match mode {
+        Mode::Clean => HoldAt::None,
+        Mode::EarlyRelease => HoldAt::BeforeKillAck,
+        // Quiet from ack K on, so the stalled batch is the one in flight
+        // at the kill and the client resumes only after promotion.
+        Mode::KillMidShip => HoldAt::KillAck,
     };
     let sched = journey_setup(out, seed, scenario, reply_timeout_ms, hold)?;
     let mut rig = Rig::build(out)?;
     let harness = harness(&rig)?;
     let primary_ram = rig.mount_tmpfs("primary-ram")?;
     let standby_ram = rig.mount_tmpfs("standby-ram")?;
-    let boot = rig.boot_vm(PRIMARY, GUEST_IP, GUEST_MAC, None)?;
+    let (primary_file, standby_file) = (primary_ram.join(RAM), standby_ram.join(RAM));
+    let a2 = variant == Variant::A2;
+    let (primary_shared, standby_shared) = (
+        a2.then_some(primary_file.as_path()),
+        a2.then_some(standby_file.as_path()),
+    );
+    let boot = rig.boot_vm(PRIMARY, GUEST_IP, GUEST_MAC, None, primary_shared)?;
     let emit_label = rig.start_node_capture(PRIMARY, GUEST_PORT)?;
     let install_t = rig.gate_install(PRIMARY, gate::LIMIT_BYTES)?;
     rig.gate_hand_over()?;
@@ -82,8 +134,21 @@ pub fn run(out: &Path, seed: u64, scenario: &str, planted: bool) -> Result<()> {
     if sched.repl_netem.delay_us > 0 {
         rig.netem("primary-repl", sched.repl_netem.delay_us)?;
     }
-    let mut recv = start_receiver(&mut rig, out, &standby_ram)?;
-    let mut sup = start_supervisor(&mut rig, out, &primary_ram, planted)?;
+    let resident_t = match variant {
+        Variant::A => None,
+        Variant::A2 => Some(start_resident(&mut rig, out, &standby_file)?),
+    };
+    let mut recv = start_receiver(&mut rig, out, &standby_ram, standby_shared)?;
+    let sup_args = SupArgs {
+        ram: primary_shared,
+        plant: match mode {
+            Mode::Clean => None,
+            Mode::EarlyRelease => Some("early-release"),
+            Mode::KillMidShip => Some("stall-mid-ship"),
+        },
+        epochs: None,
+    };
+    let mut sup = start_supervisor(&mut rig, out, &primary_ram, &sup_args)?;
     let first = sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
     rig.event(|t| RigEvent::Note {
         t,
@@ -113,7 +178,7 @@ pub fn run(out: &Path, seed: u64, scenario: &str, planted: bool) -> Result<()> {
         if let Err(e) = wait_kill_ack(&mut rig, &mut client, out, &pre) {
             return Err(sup.explain(e));
         }
-        let armed = sup.arm()?;
+        let armed = sup.arm("early-release")?;
         write_new(&release, "released\n")?;
         Some(armed)
     } else {
@@ -131,6 +196,18 @@ pub fn run(out: &Path, seed: u64, scenario: &str, planted: bool) -> Result<()> {
     if let Some(st) = client.try_wait().map_err(|e| format!("client: {e}"))? {
         return Err(format!("client ended ({st}) before the kill"));
     }
+    // Kill mid-transfer: the client holds after ack K; the next batch is
+    // sent half way and the supervisor hangs there.
+    let stalled = if mode == Mode::KillMidShip {
+        sup.arm("stall-mid-ship")?;
+        let l = sup.wait_line("stalled", SUPERVISOR_TIMEOUT)?;
+        say(&format!(
+            "{scenario}: supervisor {l}; killing the primary now"
+        ));
+        Some(stalled_epoch(&l)?)
+    } else {
+        None
+    };
     // Pull the power: the supervisor first, so no release can follow
     // the cut (released frames would reach the switch-side capture after
     // the kill), then links and QEMU.
@@ -147,7 +224,30 @@ pub fn run(out: &Path, seed: u64, scenario: &str, planted: bool) -> Result<()> {
     let kill_t = rig.kill_node(PRIMARY, Some(trigger.seq))?;
     let dead_t = now_ns();
     note_kill_latency(&mut rig, trigger, kill_t)?;
-    let p = promote(&mut rig, out, &mut recv, &standby_ram)?;
+    let p = match variant {
+        Variant::A => promote(&mut rig, out, &mut recv, &standby_ram)?,
+        Variant::A2 => promote_resident(&mut rig, &mut recv, &standby_ram, &standby_file)?,
+    };
+    if let Some(e) = stalled {
+        // The half-sent batch never became promotable.
+        ensure(p.epoch + 1 == e, || {
+            format!(
+                "killed while batch {e} was half sent, but promoted {}",
+                p.epoch
+            )
+        })?;
+        write_new(&release, "released\n")?;
+        say(&format!(
+            "{scenario}: promoted batch {} (batch {e} was half sent); client released",
+            p.epoch
+        ));
+    }
+    if let Some(t) = resident_t {
+        // AC: the promoted QEMU process was started before the kill.
+        ensure(t < kill_t, || {
+            format!("resident standby started at {t}, not before the kill at {kill_t}")
+        })?;
+    }
     let status = client.wait().map_err(|e| format!("client wait: {e}"))?;
     say(&format!(
         "{scenario}: seed {seed}: killed after ack {} of {}, {STANDBY} promoted from checkpoint \
@@ -164,6 +264,7 @@ pub fn run(out: &Path, seed: u64, scenario: &str, planted: bool) -> Result<()> {
         .find(|a| a.t > kill_t)
         .map(|a| a.t);
     let times = Times {
+        resident: resident_t,
         trigger,
         armed: armed_t,
         early_release: early_t,
@@ -208,24 +309,142 @@ pub fn run(out: &Path, seed: u64, scenario: &str, planted: bool) -> Result<()> {
     Ok(())
 }
 
+/// `poc-a2-oracle` / `poc-a2-drop-page`: PoC-A2 batches for a few epochs,
+/// then the full-state oracle at the last cut (the supervisor leaves the
+/// guest stopped there). RAM: primary's file vs standby's file, before
+/// the standby loads anything (a load writes kvmclock's page). Device
+/// state: the primary's last stream vs the one the standby keeps in its
+/// batch. Then the oracle must bite on real streams: one taken after the
+/// guest ran a little differs by named fields. Writes `oracle`.
+pub fn oracle(out: &Path, planted: bool) -> Result<()> {
+    let mut rig = Rig::build(out)?;
+    let primary_ram = rig.mount_tmpfs("primary-ram")?;
+    let standby_ram = rig.mount_tmpfs("standby-ram")?;
+    let (primary_file, standby_file) = (primary_ram.join(RAM), standby_ram.join(RAM));
+    rig.boot_vm(PRIMARY, GUEST_IP, GUEST_MAC, None, Some(&primary_file))?;
+    rig.gate_install(PRIMARY, gate::LIMIT_BYTES)?;
+    rig.gate_hand_over()?;
+    start_resident(&mut rig, out, &standby_file)?;
+    let mut recv = start_receiver(&mut rig, out, &standby_ram, Some(&standby_file))?;
+    let mut sup = start_supervisor(
+        &mut rig,
+        out,
+        &primary_ram,
+        &SupArgs {
+            ram: Some(&primary_file),
+            plant: planted.then_some("drop-page"),
+            epochs: Some(ORACLE_EPOCHS),
+        },
+    )?;
+    let dropped = if planted {
+        let l = sup.wait_line("dropped-page", SUPERVISOR_TIMEOUT)?;
+        Some(l.rsplit(' ').next().unwrap_or_default().to_string())
+    } else {
+        None
+    };
+    let done = sup.wait_line("done", SUPERVISOR_TIMEOUT)?;
+    stop_receiver(&mut recv)?;
+    let read_ram = |p: &Path| fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
+    let ram_diff = oracle::ram_diff(&read_ram(&primary_file)?, &read_ram(&standby_file)?)?;
+    let ram_report = oracle::render_ram(&ram_diff, 20);
+    // The standby's kept device state (redo also re-applies the pages:
+    // idempotent, and the RAM was compared already).
+    let (epoch, kept) = receiver::redo_latest(&standby_ram, &standby_file)?;
+    let primary_dev = primary_ram.join(DEVSTATE);
+    let state = |p: &Path| oracle::dev_state(p);
+    let dev_same = oracle::dev_diff(&state(&primary_dev)?, &state(&kept)?)?;
+    // Bite on real streams: let the guest run, cut again from the rig's
+    // own monitor (x-ignore-shared is set already), compare.
+    let later = primary_ram.join("devstate-later");
+    rig.qmp(PRIMARY, r#"{"execute": "cont"}"#)?;
+    thread::sleep(Duration::from_millis(200));
+    rig.qmp(PRIMARY, r#"{"execute": "stop"}"#)?;
+    rig.qmp(
+        PRIMARY,
+        &format!(
+            r#"{{"execute": "migrate", "arguments": {{"uri": "file:{}"}}}}"#,
+            later.display()
+        ),
+    )?;
+    let deadline = Instant::now() + LOAD_TIMEOUT;
+    loop {
+        let q = rig.qmp(PRIMARY, r#"{"execute": "query-migrate"}"#)?;
+        match qmp::field(&q, "status")? {
+            "completed" => break,
+            "failed" | "cancelled" => return Err(format!("device save: {q}")),
+            _ if Instant::now() > deadline => return Err(format!("device save: {q}")),
+            _ => thread::sleep(POLL),
+        }
+    }
+    let dev_later = oracle::dev_diff(&state(&primary_dev)?, &state(&later)?)?;
+    let text = format!(
+        "remus-oracle 1\nsupervisor {done}\nbatch-epoch {epoch}\ndropped-page {}\n\
+         # primary RAM file vs standby RAM file at the last cut\n{ram_report}\
+         # primary device state vs the standby's kept one, same cut\n{}\
+         # same cut vs a cut 200 ms of guest time later (must differ)\n{}",
+        dropped.as_deref().unwrap_or("none"),
+        oracle::render_dev(&dev_same),
+        oracle::render_dev(&dev_later),
+    );
+    write_new(&out.join("oracle"), &text)?;
+    say(&format!(
+        "oracle: {}",
+        ram_report.trim_end().replace('\n', "; ")
+    ));
+    ensure(dev_same.is_empty(), || {
+        format!("device state differs at the same cut:\n{text}")
+    })?;
+    ensure(!dev_later.is_empty(), || {
+        format!("oracle blind: device state of two different cuts compares equal\n{text}")
+    })?;
+    say(&format!(
+        "oracle: a later cut differs in {} device fields, e.g. {}",
+        dev_later.len(),
+        dev_later[0].path
+    ));
+    match dropped {
+        None => ensure(ram_diff.is_empty(), || {
+            format!("standby RAM differs from the primary's at the same cut:\n{text}")
+        }),
+        Some(gpa) => {
+            let want = format!("ram-differs {gpa} ");
+            ensure(ram_diff.len() == 1 && ram_report.starts_with(&want), || {
+                format!("want exactly the dropped page {gpa} reported:\n{text}")
+            })?;
+            say(&format!("oracle names the dropped page {gpa}"));
+            Ok(())
+        }
+    }
+}
+
 fn read(out: &Path, f: &str) -> Result<String> {
     fs::read_to_string(out.join(f)).map_err(|e| format!("{f}: {e}"))
 }
 
-fn start_receiver(rig: &mut Rig, out: &Path, store: &Path) -> Result<Child> {
+/// Start the receiver in the standby's namespace, committing into
+/// `store`; with `ram`, the PoC-A2 receiver applying batches to that file.
+fn start_receiver(rig: &mut Rig, out: &Path, store: &Path, ram: Option<&Path>) -> Result<Child> {
     let exe = rig.exe().to_string_lossy().into_owned();
     let listen = format!("{}:{RECEIVER_PORT}", repl_addr());
     let (dir, log) = (
         store.to_string_lossy().into_owned(),
         out.join("receiver.log").to_string_lossy().into_owned(),
     );
-    let mut c = rig.spawn_logged(
-        STANDBY,
-        &[
-            &exe, "receive", "--listen", &listen, "--dir", &dir, "--log", &log,
-        ],
-        &out.join("receiver.stderr"),
-    )?;
+    let ram = ram.map(|r| r.to_string_lossy().into_owned());
+    let mut argv = vec![
+        exe.as_str(),
+        "receive",
+        "--listen",
+        &listen,
+        "--dir",
+        &dir,
+        "--log",
+        &log,
+    ];
+    if let Some(r) = &ram {
+        argv.extend(["--ram", r]);
+    }
+    let mut c = rig.spawn_logged(STANDBY, &argv, &out.join("receiver.stderr"))?;
     let mut first = String::new();
     BufReader::new(c.stdout.take().expect("piped"))
         .read_line(&mut first)
@@ -241,6 +460,29 @@ fn start_receiver(rig: &mut Rig, out: &Path, store: &Path) -> Result<Child> {
     Ok(c)
 }
 
+/// PoC-A2: start the standby's QEMU now, resident and paused (`-S
+/// -incoming defer`) on the shared RAM file `ram`, which the receiver
+/// keeps current; it loads only at promotion. Announce is off (QEMU
+/// announces at the end of a load even while paused) and RAM stays out of
+/// the stream it will load. Returns when QEMU was started.
+fn start_resident(rig: &mut Rig, out: &Path, ram: &Path) -> Result<u64> {
+    let t = now_ns();
+    rig.start_incoming(STANDBY, GUEST_IP, GUEST_MAC, None, Some(ram))?;
+    check_target_cmdline(out)?;
+    rig.qmp(STANDBY, X_IGNORE_SHARED)?;
+    rig.qmp(STANDBY, ANNOUNCE_OFF)?;
+    Ok(t)
+}
+
+/// The standby's command line is the primary's plus `-S -incoming defer`.
+fn check_target_cmdline(out: &Path) -> Result<()> {
+    let cmdline = |n: &str| read(out, &format!("vm-{n}/qemu.cmdline"));
+    let (p, s) = (cmdline(PRIMARY)?, cmdline(STANDBY)?);
+    ensure(s == p.replace('\n', " -S -incoming defer\n"), || {
+        format!("standby command line is not the primary's plus -S -incoming defer:\n{p}{s}")
+    })
+}
+
 fn repl_addr() -> std::net::Ipv4Addr {
     topo::addr(STANDBY, topo::Segment::Repl).expect("standby has a replication address")
 }
@@ -254,17 +496,32 @@ struct Supervisor {
     stderr: PathBuf,
 }
 
-fn start_supervisor(rig: &mut Rig, out: &Path, ram: &Path, planted: bool) -> Result<Supervisor> {
+/// Supervisor options beyond the fixed ones.
+struct SupArgs<'a> {
+    /// PoC-A2: the primary's shared RAM file (delta batches).
+    ram: Option<&'a Path>,
+    plant: Option<&'a str>,
+    epochs: Option<u64>,
+}
+
+fn start_supervisor(rig: &mut Rig, out: &Path, store: &Path, a: &SupArgs) -> Result<Supervisor> {
     let exe = rig.exe().to_string_lossy().into_owned();
     let s = |p: PathBuf| p.to_string_lossy().into_owned();
+    let file = if a.ram.is_some() {
+        store.join(DEVSTATE)
+    } else {
+        store.join("checkpoint")
+    };
     let (vm_dir, gate_log, file, log) = (
         s(out.join(format!("vm-{PRIMARY}"))),
         s(rig.gate_log_path()),
-        s(ram.join("checkpoint")),
+        s(file),
         s(out.join("supervisor.log")),
     );
     let standby = format!("{}:{RECEIVER_PORT}", repl_addr());
     let period = PERIOD_MS.to_string();
+    let ram = a.ram.map(|r| r.to_string_lossy().into_owned());
+    let epochs = a.epochs.map(|n| n.to_string());
     let mut argv = vec![
         exe.as_str(),
         "supervise",
@@ -281,8 +538,14 @@ fn start_supervisor(rig: &mut Rig, out: &Path, ram: &Path, planted: bool) -> Res
         "--log",
         &log,
     ];
-    if planted {
-        argv.extend(["--plant", "early-release"]);
+    if let Some(r) = &ram {
+        argv.extend(["--ram", r]);
+    }
+    if let Some(p) = a.plant {
+        argv.extend(["--plant", p]);
+    }
+    if let Some(n) = &epochs {
+        argv.extend(["--epochs", n]);
     }
     let stderr = out.join("supervisor.stderr");
     let mut child = rig.spawn_piped(PRIMARY, &argv, &stderr)?;
@@ -335,11 +598,11 @@ impl Supervisor {
 
     /// Planted: tell the supervisor to release every later epoch early;
     /// returns once it confirmed (`armed <t>`), with that stamp.
-    fn arm(&mut self) -> Result<u64> {
+    fn arm(&mut self, word: &str) -> Result<u64> {
         self.stdin
             .as_mut()
             .expect("piped")
-            .write_all(b"early-release\n")
+            .write_all(format!("{word}\n").as_bytes())
             .map_err(|e| format!("supervisor stdin: {e}"))?;
         let line = self.wait_line("armed", SUPERVISOR_TIMEOUT)?;
         stamp(&line)
@@ -360,11 +623,12 @@ impl Supervisor {
 struct Promotion {
     epoch: u64,
     bytes: u64,
-    /// The rig began promoting: the receiver stopped, the checkpoint read.
+    /// The rig began promoting: the receiver stopped.
     start: u64,
-    /// QEMU spawned, and its QMP monitor answered.
-    qemu_start: u64,
-    qmp_up: u64,
+    /// The standby made ready to load, as contiguous `(split key, end
+    /// stamp)` steps from `start`: PoC-A spawns QEMU and waits for its
+    /// QMP monitor; PoC-A2 redoes the newest batch into the RAM file.
+    prepare: Vec<(&'static str, u64)>,
     /// `migrate-incoming` sent; the VM `paused` with the state loaded.
     incoming: u64,
     loaded: u64,
@@ -380,26 +644,62 @@ struct Promotion {
 /// `cont`, log `promoted`, announce. Announce rounds are 0 while loading,
 /// so the announce comes after `promoted`, as in the migration journey.
 fn promote(rig: &mut Rig, out: &Path, recv: &mut Child, store: &Path) -> Result<Promotion> {
-    recv.kill()
-        .and_then(|()| recv.wait().map(drop))
-        .map_err(|e| format!("stop receiver: {e}"))?;
+    stop_receiver(recv)?;
     let start = now_ns();
     let (epoch, file) = receiver::current(store)?;
-    let bytes = fs::metadata(&file)
-        .map_err(|e| format!("{}: {e}", file.display()))?
-        .len();
+    let bytes = file_len(&file)?;
     let qemu_start = now_ns();
-    rig.start_incoming(STANDBY, GUEST_IP, GUEST_MAC, None)?;
+    rig.start_incoming(STANDBY, GUEST_IP, GUEST_MAC, None, None)?;
     let qmp_up = now_ns();
-    let cmdline = |n: &str| read(out, &format!("vm-{n}/qemu.cmdline"));
-    let (p, s) = (cmdline(PRIMARY)?, cmdline(STANDBY)?);
-    ensure(s == p.replace('\n', " -S -incoming defer\n"), || {
-        format!("standby command line is not the primary's plus -S -incoming defer:\n{p}{s}")
-    })?;
-    rig.qmp(
-        STANDBY,
-        r#"{"execute": "migrate-set-parameters", "arguments": {"announce-rounds": 0}}"#,
-    )?;
+    check_target_cmdline(out)?;
+    rig.qmp(STANDBY, ANNOUNCE_OFF)?;
+    let prepare = vec![
+        ("split-promote-cmd-ms", qemu_start),
+        ("split-qemu-start-ms", qmp_up),
+    ];
+    load_and_cont(rig, epoch, bytes, &file, start, prepare)
+}
+
+/// PoC-A2: promote the resident standby. Stop the receiver, redo the
+/// newest committed batch into the RAM file (finishing an apply a kill
+/// interrupted; idempotent), then load that batch's device state, `cont`,
+/// `promoted`, announce.
+fn promote_resident(
+    rig: &mut Rig,
+    recv: &mut Child,
+    store: &Path,
+    ram: &Path,
+) -> Result<Promotion> {
+    stop_receiver(recv)?;
+    let start = now_ns();
+    let (epoch, dev) = receiver::redo_latest(store, ram)?;
+    let redone = now_ns();
+    let bytes = file_len(&store.join(crate::delta::batch_name(epoch)))?;
+    let prepare = vec![("split-promote-cmd-ms", start), ("split-redo-ms", redone)];
+    load_and_cont(rig, epoch, bytes, &dev, start, prepare)
+}
+
+fn stop_receiver(recv: &mut Child) -> Result<()> {
+    recv.kill()
+        .and_then(|()| recv.wait().map(drop))
+        .map_err(|e| format!("stop receiver: {e}"))
+}
+
+fn file_len(p: &Path) -> Result<u64> {
+    Ok(fs::metadata(p)
+        .map_err(|e| format!("{}: {e}", p.display()))?
+        .len())
+}
+
+/// Load `file` into the paused standby, `cont`, log `promoted`, announce.
+fn load_and_cont(
+    rig: &mut Rig,
+    epoch: u64,
+    bytes: u64,
+    file: &Path,
+    start: u64,
+    prepare: Vec<(&'static str, u64)>,
+) -> Result<Promotion> {
     let incoming = now_ns();
     rig.qmp(
         STANDBY,
@@ -435,8 +735,7 @@ fn promote(rig: &mut Rig, out: &Path, recv: &mut Child, store: &Path) -> Result<
         epoch,
         bytes,
         start,
-        qemu_start,
-        qmp_up,
+        prepare,
         incoming,
         loaded,
         cont,
@@ -446,6 +745,8 @@ fn promote(rig: &mut Rig, out: &Path, recv: &mut Child, store: &Path) -> Result<
 }
 
 struct Times {
+    /// PoC-A2: the resident standby QEMU started (before the kill).
+    resident: Option<u64>,
     /// Ack K, the kill trigger.
     trigger: trigger::Ack,
     /// Planted: the supervisor armed, and its first early release.
@@ -466,20 +767,35 @@ fn render(t: &Times, p: &Promotion, tk: &capture::Takeover) -> String {
             format!("{:.3}", b.saturating_sub(a) as f64 / 1e6)
         })
     };
-    format!(
+    let mut s = format!(
         "remus-poc 1\n\
          checkpoint-epoch {}\n\
          checkpoint-bytes {}\n\
+         resident-standby-start-t {}\n\
          trigger-ack {}\n\
          trigger-ack-t {}\n\
          armed-t {}\n\
          early-release-t {}\n\
          kill-t {}\n\
          dead-t {}\n\
-         promote-t {}\n\
-         qemu-start-t {}\n\
-         qmp-up-t {}\n\
-         incoming-t {}\n\
+         promote-t {}\n",
+        p.epoch,
+        p.bytes,
+        opt(t.resident),
+        t.trigger.seq,
+        t.trigger.t,
+        opt(t.armed),
+        opt(t.early_release),
+        t.kill,
+        t.dead,
+        p.start,
+    );
+    for (k, v) in &p.prepare {
+        let name = k.trim_start_matches("split-").trim_end_matches("-ms");
+        s.push_str(&format!("{name}-done-t {v}\n"));
+    }
+    s.push_str(&format!(
+        "incoming-t {}\n\
          loaded-t {}\n\
          cont-t {}\n\
          promoted-t {}\n\
@@ -491,27 +807,7 @@ fn render(t: &Times, p: &Promotion, tk: &capture::Takeover) -> String {
          takeover-rarp-before-reply {}\n\
          takeover-arp-before-reply {}\n\
          takeover-other-before-reply {}\n\
-         kill-latency-ms {}\n\
-         split-kill-ms {}\n\
-         split-promote-cmd-ms {}\n\
-         split-qemu-start-ms {}\n\
-         split-load-ms {}\n\
-         split-to-cont-ms {}\n\
-         split-first-packet-ms {}\n\
-         split-next-reply-ms {}\n\
-         failover-ms {}\n\
-         first-client-frame-after-cont-ms {}\n",
-        p.epoch,
-        p.bytes,
-        t.trigger.seq,
-        t.trigger.t,
-        opt(t.armed),
-        opt(t.early_release),
-        t.kill,
-        t.dead,
-        p.start,
-        p.qemu_start,
-        p.qmp_up,
+         kill-latency-ms {}\n",
         p.incoming,
         p.loaded,
         p.cont,
@@ -527,27 +823,36 @@ fn render(t: &Times, p: &Promotion, tk: &capture::Takeover) -> String {
         // Ack K -> the kill's stamp (supervisor killed, links cut). Not
         // part of the failover: it stands in for the failure itself.
         ms(t.trigger.t, Some(t.kill)),
-        // The split, contiguous from the kill to the client's next ack, so
-        // its parts add up to failover-ms. kill -> primary reaped:
-        ms(t.kill, Some(t.dead)),
-        // -> QEMU spawned on the standby (receiver stopped, file found):
-        // the promote command; failure detection is not modelled.
-        ms(t.dead, Some(p.qemu_start)),
-        // -> its QMP monitor answers: QEMU start
-        ms(p.qemu_start, Some(p.qmp_up)),
-        // -> loaded and paused (parameters, migrate-incoming, load)
-        ms(p.qmp_up, Some(p.loaded)),
-        // -> cont sent
-        ms(p.loaded, Some(p.cont)),
-        // -> first standby frame at the switch: first guest packet
-        ms(p.cont, tk.first_frame_t),
-        // -> the client's next ack: next reply (TCP retransmit steps)
-        ms(tk.first_frame_t.unwrap_or(p.cont), t.client_next_ack),
+    ));
+    // The split, contiguous from the kill to the client's next ack, so its
+    // parts add up to failover-ms. kill -> primary reaped; -> the standby
+    // ready to load (PoC-A: promote command, QEMU start; PoC-A2: promote
+    // command, redo; failure detection is not modelled); -> loaded and
+    // paused; -> cont sent; -> first standby frame at the switch; -> the
+    // client's next ack (TCP retransmit steps).
+    let mut steps: Vec<(&str, Option<u64>)> = vec![("split-kill-ms", Some(t.dead))];
+    steps.extend(p.prepare.iter().map(|(k, v)| (*k, Some(*v))));
+    steps.extend([
+        ("split-load-ms", Some(p.loaded)),
+        ("split-to-cont-ms", Some(p.cont)),
+        ("split-first-packet-ms", tk.first_frame_t),
+        ("split-next-reply-ms", t.client_next_ack),
+    ]);
+    let mut from = t.kill;
+    for (k, end) in steps {
+        s.push_str(&format!("{k} {}\n", ms(from, end)));
+        // A missing first frame: the next reply is timed from cont.
+        from = end.unwrap_or(from);
+    }
+    s.push_str(&format!(
+        "failover-ms {}\n\
+         first-client-frame-after-cont-ms {}\n",
         ms(t.kill, t.client_next_ack),
         // Informational: cont -> first frame to the client (a retransmit
         // or a reply, whichever came first)
         ms(p.cont, tk.first_reply_t),
-    )
+    ));
+    s
 }
 
 fn split_lines(text: &str) -> String {
@@ -575,6 +880,14 @@ fn first_early_release(gate_log: &Path) -> Result<Option<u64>> {
         .and_then(|e| e.release))
 }
 
+/// The epoch of a `stalled <epoch> <sent> <of>` line.
+fn stalled_epoch(line: &str) -> Result<u64> {
+    line.split(' ')
+        .nth(1)
+        .and_then(|e| e.parse().ok())
+        .ok_or_else(|| format!("supervisor: no epoch in '{line}'"))
+}
+
 /// The stamp ending a supervisor line (`armed <t>`).
 fn stamp(line: &str) -> Result<u64> {
     line.rsplit(' ')
@@ -600,6 +913,7 @@ mod tests {
     fn failover_split_adds_up() {
         let ms = 1_000_000;
         let t = Times {
+            resident: None,
             trigger: trigger::Ack { t: 0, seq: 12 },
             armed: None,
             early_release: None,
@@ -611,8 +925,10 @@ mod tests {
             epoch: 16,
             bytes: 22_000_000,
             start: 60 * ms,
-            qemu_start: 61 * ms,
-            qmp_up: 1061 * ms,
+            prepare: vec![
+                ("split-promote-cmd-ms", 61 * ms),
+                ("split-qemu-start-ms", 1061 * ms),
+            ],
             incoming: 1062 * ms,
             loaded: 1112 * ms,
             cont: 1113 * ms,
@@ -641,6 +957,50 @@ mod tests {
         assert_eq!(value(&text, "failover-ms"), 1870.0);
         assert_eq!(value(&text, "kill-latency-ms"), 30.0);
         assert_eq!(value(&text, "split-qemu-start-ms"), 1000.0);
+    }
+
+    /// PoC-A2: the redo replaces QEMU's start; the split still adds up.
+    #[test]
+    fn resident_failover_split_adds_up() {
+        let ms = 1_000_000;
+        let t = Times {
+            resident: Some(ms),
+            trigger: trigger::Ack { t: 0, seq: 12 },
+            armed: None,
+            early_release: None,
+            kill: 30 * ms,
+            dead: 60 * ms,
+            client_next_ack: Some(400 * ms),
+        };
+        let p = Promotion {
+            epoch: 16,
+            bytes: 500_000,
+            start: 61 * ms,
+            prepare: vec![
+                ("split-promote-cmd-ms", 61 * ms),
+                ("split-redo-ms", 63 * ms),
+            ],
+            incoming: 63 * ms,
+            loaded: 80 * ms,
+            cont: 81 * ms,
+            promoted: 82 * ms,
+            announced: 83 * ms,
+        };
+        let tk = capture::Takeover {
+            first_frame_t: Some(90 * ms),
+            ..capture::Takeover::default()
+        };
+        let text = render(&t, &p, &tk);
+        let parts: f64 = text
+            .lines()
+            .filter(|l| l.starts_with("split-"))
+            .map(|l| l.split(' ').nth(1).unwrap().parse::<f64>().unwrap())
+            .sum();
+        assert_eq!(value(&text, "failover-ms"), 370.0);
+        assert!((parts - 370.0).abs() < 1e-6, "{text}");
+        assert_eq!(value(&text, "split-redo-ms"), 2.0);
+        assert!(!text.contains("split-qemu-start-ms"), "{text}");
+        assert_eq!(value(&text, "resident-standby-start-t"), 1e6);
     }
 
     #[test]

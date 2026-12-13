@@ -5,3 +5,9 @@ members = ["crates/*"]
 [workspace.package]
 edition = "2024"
 publish = false
+
+# The checkpoint path checksums every batch (remus-wire's CRC, a byte
+# loop): unoptimised it costs about 40 ms per MB, which the PoC journeys in
+# `just e2e` (a dev build) would measure as ship and hold time.
+[profile.dev.package.remus-wire]
+opt-level = 3
