@@ -5,7 +5,7 @@ status: In Progress
 assignee:
   - '@claude'
 created_date: '2026-12-12T22:35:04Z'
-updated_date: '2026-12-13T03:20:23Z'
+updated_date: '2026-12-13T04:01:07Z'
 labels:
   - infra
   - wave-1
@@ -47,6 +47,13 @@ Rejected: a HELLO handshake (stateful; a version byte per frame is enough); acce
 Known gaps (FORMATS.md): checker trusts the rig's capture summary and query target; shared realtime clock assumed. Filed TASK-0027 (pre-commit hook; HEAD check is after the fact).
 
 Reopened by orchestrator: deep gate (mped-architect) returned NO-GO to freeze; must-fixes pending (client-log order validation false PASS, query timing, emitted-after-kill per node, TESTING.md INVALID/FAIL). QA deep review pending.
+
+Deep-gate fix batch (formats v2), merged with --no-ff: branch task-0006-formats-v2 = 567452f (acceptance only, red alone), 0152a39 (TESTING.md + PRD decision 11, docs only), 241bd64 (code); merge adbf310 on master. Gate: just e2e exit 0 on the full working tree and again on the pending merge before the merge commit (rule's staged check judged the pending merge via --cc: ok); nix build .#checks.{lint,test} exit 0 on the merge.
+Item 6 decision: header lines count, payload-bytes, interval-ns, reply-timeout-ns added (payloads regenerable; also enables done-all-acked and the MAX_RECORDS check).
+Consistency rules report a stable rule id in the detail ('<rule> line <n>: ...') under codes client-log-inconsistent / rig-log-inconsistent, reported alone. Two kills of the primary: INVALID (unique-per-key).
+Mutants killed: client accepting any ACK (misack-seq/misack-checksum fakes), staged diff without --no-renames (staged move test), merge treated as --root (evil merge test), acks-before-kill with '<' (ack-at-kill-instant), query-too-early dropping the client-end bound, primary emitted threshold.
+Gotchas: perl in-place edits with '|' delimiters mangled code twice (caught by review/compile); the build dir lock is shared with other projects' cargo runs, so test runs can stall for minutes.
+Filed TASK-0030..0033 (hardening). TASK-0028 absorbed and closed. Left In Progress for the orchestrator's deep gate.
 <!-- SECTION:NOTES:END -->
 
 ## Final Summary

@@ -4,7 +4,7 @@ title: 'Journey: unprotected failover through the full rig'
 status: To Do
 assignee: []
 created_date: '2026-12-12T22:35:04Z'
-updated_date: '2026-12-13T01:52:40Z'
+updated_date: '2026-12-13T04:01:13Z'
 labels:
   - journey
   - wave-1
@@ -37,4 +37,6 @@ forward-carried from TASK-0001: e2e currently is 'e2e: lint test' with no body; 
 forward-carried from TASK-0006: unprotected run gives FAIL with reasons 'reply-timeout' (client ends timeout; its --reply-timeout-ms bounds the run) and 'no-promoted-node'; see acceptance/fixtures/unprotected-no-promoted-node for the exact evidence shape (no standby lines in manifest, no promoted event, no query file). Replay = 'remus-harness check' on the artifact dir's files; exit 0/1/2 = PASS/FAIL/INVALID. failover-latency-ns includes up to one client interval of idle time.
 
 forward-carried from TASK-0005: the 'rehearsal' scenario in crates/remus-rig/src/scenarios.rs is this journey with a plain endpoint instead of QEMU (schedule, manifest, client, ack-triggered faults and kill, captures, Rig::log_capture_evidence, remus-harness check -> FAIL reply-timeout + no-promoted-node); swap Rig::place_guest's veth+serve for QEMU's tap and reuse the rest. With real QEMU remove the detach_guest call in Rig::kill_node (it exists only because the stand-in's kernel TCP stack outlives its process). Artifacts already land in one --out dir (commands.log, capture/*.pcap, capture/summary, schedule, manifest, rig.log, client.log, verdict); QEMU identity, guest image hash and kernel version are still missing. Rig::append refuses decreasing stamps, so first-reply-after-kill (frame time) can abort a run: TASK-0028.
+
+forward-carried from TASK-0006 (formats v2): rig.log v2 and query v2 (acceptance/FORMATS.md). The checker now needs: 'kill <primary> after-ack <seq>' with that ack in the client log at or before the kill; 'dead <primary>'; links cut before the kill; the query run after the client's end (its start stamp must be later than the end and the kill); 'emitted-after-kill' for EVERY manifest node, written after the query's done; a non-promoted standby emitting is FAIL unpromoted-node-emitted. Rig log lines are stamped when written; a captured frame's time goes in the first-reply-after-kill field. An ack at exactly the kill instant counts as before the kill.
 <!-- SECTION:NOTES:END -->
