@@ -4,7 +4,7 @@ title: 'Journey: unprotected failover through the full rig'
 status: To Do
 assignee: []
 created_date: '2026-12-12T22:35:04Z'
-updated_date: '2026-12-12T23:19:21Z'
+updated_date: '2026-12-13T01:03:47Z'
 labels:
   - journey
   - wave-1
@@ -33,4 +33,6 @@ Negative control through the whole rig before any checkpoint code exists. Boot t
 
 <!-- SECTION:NOTES:BEGIN -->
 forward-carried from TASK-0001: e2e currently is 'e2e: lint test' with no body; the rig journey goes in its body. The 10-minute budget comment in the Justfile is not enforced yet.
+
+forward-carried from TASK-0006: unprotected run gives FAIL with reasons 'reply-timeout' (client ends timeout; its --reply-timeout-ms bounds the run) and 'no-promoted-node'; see acceptance/fixtures/unprotected-no-promoted-node for the exact evidence shape (no standby lines in manifest, no promoted event, no query file). Replay = 'remus-harness check' on the artifact dir's files; exit 0/1/2 = PASS/FAIL/INVALID. failover-latency-ns includes up to one client interval of idle time.
 <!-- SECTION:NOTES:END -->

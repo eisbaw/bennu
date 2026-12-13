@@ -4,7 +4,7 @@ title: 'Local namespace rig: nodes, separate links, kill, seed'
 status: To Do
 assignee: []
 created_date: '2026-12-12T22:35:03Z'
-updated_date: '2026-12-12T23:43:25Z'
+updated_date: '2026-12-13T01:03:47Z'
 labels:
   - infra
   - wave-1
@@ -33,6 +33,8 @@ PRD 'Two rigs' local rig, Rust driver. Everything runs under one unprivileged ho
 
 <!-- SECTION:NOTES:BEGIN -->
 forward-carried from TASK-0001: crates/workspace-anchor is a placeholder (cargo rejects an empty workspace); delete it when the first real crate lands. Workspace members = crates/*, edition/publish via [workspace.package]. Cargo deps are vendored for nix flake check via importCargoLock on Cargo.lock: keep Cargo.lock committed, git deps need outputHashes. Add the rig run as the body of the e2e recipe; the Justfile records a 10-minute budget that nothing enforces yet.
+
+forward-carried from TASK-0006: the rig writes 'manifest' (remus_harness::manifest::Manifest::render) before starting the client and appends 'rig.log' (rig_log::header() then RigEvent::line(), flush per line). Nonce: 'remus-harness nonce' per run, never from the seed. Kill trigger: tail client.log for the K-th 'ack' line. Checker needs: kill <primary>, pid-gone <primary> at/after the kill, link-down for every manifest link of the primary (last event of each link must be down), promoted <node>, emitted-after-kill <primary> <n> and first-reply-after-kill <node> from the switch capture. Timestamps CLOCK_REALTIME ns (SystemTime), same as the client. Justfile recipes run by nix flake check must not use a shebang (no /usr/bin/env in the sandbox).
 <!-- SECTION:NOTES:END -->
 
 ## Comments

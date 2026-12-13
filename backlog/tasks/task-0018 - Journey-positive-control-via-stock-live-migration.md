@@ -4,7 +4,7 @@ title: 'Journey: positive control via stock live migration'
 status: To Do
 assignee: []
 created_date: '2026-12-12T22:42:20Z'
-updated_date: '2026-12-12T23:43:26Z'
+updated_date: '2026-12-13T01:03:47Z'
 labels:
   - journey
   - wave-1
@@ -25,6 +25,12 @@ TESTING.md 'Prove the check bites': the rig must be shown capable of a PASS befo
 - [ ] #2 Switch capture shows replies after migration coming from the standby uplink
 - [ ] #3 Failure to relearn the MAC (announce-self disabled) is shown to produce FAIL, not PASS
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+forward-carried from TASK-0006: the checker requires every manifest link of the primary to end the rig log down (else INVALID kill-incomplete). The AC3 idea of keeping the primary uplink up (announce test) conflicts: list only the links the scenario takes down in the manifest, or propose a format v2 (acceptance/ commit). PASS also needs 'first-reply-after-kill <promoted>' from the switch capture and 'emitted-after-kill <primary> 0'.
+<!-- SECTION:NOTES:END -->
 
 ## Comments
 
