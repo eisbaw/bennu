@@ -24,3 +24,42 @@ test:
 # The local namespace rig steps are added here by the rig journey task.
 # Commit gate: lint and test, then the local namespace rig
 e2e: lint test
+
+# QEMU binary every recipe runs; defaults to the incremental dev build.
+# Point it at `nix build .#qemu` output for parity runs.
+export QEMU_BIN := env("QEMU_BIN", justfile_directory() / "build/qemu/qemu-system-x86_64")
+
+# Fail unless the qemu submodule is checked out; note an unrecorded commit
+qemu-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    status=$(git submodule status qemu)
+    case "$status" in
+        -*) echo "error: qemu/ submodule not initialised: run 'git submodule update --init qemu'" >&2; exit 1 ;;
+        U*) echo "error: qemu/ submodule has merge conflicts: $status" >&2; exit 1 ;;
+        +*) echo "note: qemu/ HEAD differs from the commit recorded here; builds use the qemu/ working tree: $status" >&2 ;;
+    esac
+
+# QEMU revision for run artifacts (untracked files are not reported)
+qemu-describe: qemu-check
+    @git -C qemu describe --dirty --always --abbrev=12
+
+# Incremental QEMU build in build/qemu, same flags and subprojects as .#qemu
+qemu-build: qemu-check
+    #!/usr/bin/env bash
+    set -euo pipefail
+    : "${QEMU_CONFIGURE_FLAGS:?not set: run inside 'nix develop'}"
+    : "${QEMU_SUBPROJECTS:?not set: run inside 'nix develop'}"
+    build=build/qemu
+    mkdir -p "$build"
+    # Copy only when the pinned set changes: fresh mtimes would force a rebuild.
+    if [ "$(cat "$build/.subprojects" 2>/dev/null)" != "$QEMU_SUBPROJECTS" ]; then
+        cp -r --no-preserve=mode "$QEMU_SUBPROJECTS"/. qemu/subprojects/
+        echo "$QEMU_SUBPROJECTS" > "$build/.subprojects"
+    fi
+    if [ "$(cat "$build/.configure-flags" 2>/dev/null)" != "$QEMU_CONFIGURE_FLAGS" ]; then
+        eval "set -- $QEMU_CONFIGURE_FLAGS"
+        (cd "$build" && ../../qemu/configure "$@")
+        echo "$QEMU_CONFIGURE_FLAGS" > "$build/.configure-flags"
+    fi
+    ninja -C "$build" qemu-system-x86_64

@@ -2,6 +2,8 @@
   description = "Remus-style checkpoint failover for QEMU/KVM";
 
   inputs = {
+    # Include the QEMU submodule in the flake source (Nix >= 2.27).
+    self.submodules = true;
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
     hyp = {
       url = "github:eisbaw/hyp";
@@ -14,13 +16,13 @@
 
   outputs =
     {
-      self,
       nixpkgs,
       hyp,
       backlog,
+      ...
     }:
     let
-      # inputs.self.submodules (QEMU submodule, TASK-0003) needs Nix 2.27.
+      # inputs.self.submodules (the QEMU submodule) needs Nix 2.27.
       minNix = "2.27";
       # The rig needs KVM and Linux namespaces; the lab is x86-64.
       system = "x86_64-linux";
@@ -40,13 +42,25 @@
         clippy
       ];
 
+      # Without an initialised submodule ./qemu is an empty directory.
+      qemu =
+        assert lib.assertMsg (builtins.pathExists ./qemu/VERSION)
+          "qemu/ submodule is not initialised: run `git submodule update --init qemu`";
+        pkgs.callPackage ./nix/qemu.nix { qemuDir = ./qemu; };
+
       # Runs a Justfile recipe on the tracked sources inside the sandbox, so
       # `nix flake check` and the dev shell share one definition of each gate.
       justCheck =
         recipe:
         pkgs.stdenv.mkDerivation {
           name = "remus-${recipe}";
-          src = self;
+          # The QEMU submodule is excluded: recipes never lint it (and inside the
+          # sandbox it would be one big untracked tree), and QEMU edits must
+          # not rerun these checks.
+          src = lib.fileset.toSource {
+            root = ./.;
+            fileset = lib.fileset.difference ./. ./qemu;
+          };
           cargoDeps = pkgs.rustPlatform.importCargoLock { lockFile = ./Cargo.lock; };
           nativeBuildInputs = [
             pkgs.just
@@ -69,7 +83,16 @@
     assert lib.assertMsg (lib.versionAtLeast builtins.nixVersion minNix)
       "remus needs Nix >= ${minNix}, found ${builtins.nixVersion}";
     {
+      packages.${system} = {
+        inherit qemu;
+      };
+
       devShells.${system}.default = pkgs.mkShell {
+        # QEMU's build inputs, so `just qemu-build` uses the same toolchain.
+        inputsFrom = [ qemu ];
+        # Read by `just qemu-build`: one definition for both QEMU builds.
+        QEMU_CONFIGURE_FLAGS = lib.escapeShellArgs qemu.configureFlags;
+        QEMU_SUBPROJECTS = qemu.subprojects;
         packages = [
           pkgs.just
           pkgs.git

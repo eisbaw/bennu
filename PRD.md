@@ -192,7 +192,12 @@ returning after promotion.
   meson/ninja build for development (`just qemu-build`), and `nix build .#qemu`
   for parity and lab deployment. Recipes pick the binary via `QEMU_BIN`.
   QEMU's meson subprojects are not in the git tree and are pre-fetched by Nix
-  so the sandboxed build needs no network.
+  so the sandboxed build needs no network. The derivation is `nix/qemu.nix`;
+  its configure flags and subprojects reach `just qemu-build` through the dev
+  shell, so both builds share one definition.
+- The `remus` branch exists only in this machine's `.git/modules/qemu` until
+  a fork is published (owner's approval). `.gitmodules` points at upstream,
+  so a fresh clone cannot fetch commits on `remus` yet.
 - Lab hosts get QEMU as a built Nix closure (`nix copy`), not by cloning the
   fork.
 
@@ -303,13 +308,18 @@ weaken the test that caught the bug; `just lint` rejects a commit that mixes
   covered at the cut, or the checkpoint silently loses pages. The full-RAM
   comparison oracle exists to catch this.
 - **Flakes and submodules.** Flakes ignore submodule contents unless told
-  otherwise (`inputs.self.submodules = true`, Nix 2.27+). When enabled on a
-  local checkout, Nix copies the submodule's *tracked working-tree files*,
-  dirty edits included, not the recorded commit, and silently drops untracked
-  files. The flake asserts the tree is present; the Justfile checks
-  `git submodule status` (uninitialised fails) and records
-  `git -C qemu describe --dirty` in run artifacts. (Unverified on our Nix
-  version; TASK-0003 confirms.)
+  otherwise (`inputs.self.submodules = true`, Nix 2.27+). Verified on Nix
+  2.34.8 for a local checkout: Nix copies the submodule's working tree, not
+  the commit recorded in this repo. Tracked files with dirty edits and staged
+  new files are included; untracked and gitignored files are silently
+  dropped; if `qemu/` HEAD has moved past the recorded commit (`+` in
+  `git submodule status`), the moved HEAD's tree is built. Nix also recurses
+  into the submodule's own `.gitmodules` and fails on any nested submodule
+  that is not checked out, so the `remus` branch drops QEMU's `roms/*` and
+  `libvirt-ci` gitlinks. The Justfile checks `git submodule status`
+  (uninitialised fails) and `just qemu-describe` gives
+  `git -C qemu describe --dirty` for run artifacts; it does not see
+  untracked files, which neither build should depend on.
 - **QEMU git tree vs tarball.** Meson subprojects (`subprojects/*.wrap`) are
   fetched at configure time and are absent from a git checkout; the Nix
   sandbox has no network. They must be pre-fetched.
@@ -335,10 +345,17 @@ weaken the test that caught the bug; `just lint` rejects a commit that mixes
 3. **Guest: x86-64 on `q35`.** A versioned machine type (`pc-q35-X.Y`, not the
    `q35` alias), a named `-cpu` model (not `host`), `-nodefaults` with an
    explicit device list (virtio-net, serial; no block devices in the PoCs); all
-   pinned in TASK-0003/0004. Guest is a small kernel + static init on an
-   immutable initramfs, RAM kept small (128–256 MiB) since checkpoint cost
-   scales with it. The workload keeps acknowledged records in RAM and answers
-   an ID query.
+   pinned in TASK-0003/0004. Pinned: QEMU `v11.1.4` (upstream
+   `d82d183997549b1c62836a19621dad1cb48fbaf5`, the latest stable release when
+   pinned; 11.2 was at rc4), machine `pc-q35-11.1`, `-cpu IvyBridge-v2`. The
+   CPU model is versioned, like the machine type, so its feature set cannot
+   drift. It is the newest named Intel model the dev host (Xeon E5-2697 v2,
+   Ivy Bridge EP) runs with `enforce` under KVM; `Haswell-v1` fails there (no
+   AVX2/FMA/BMI). Primary and standby must both support the model, so lab
+   CPUs may force a lower one; revisit when the lab is chosen. Guest is a
+   small kernel + static init on an immutable initramfs, RAM kept small
+   (128–256 MiB) since checkpoint cost scales with it. The workload keeps
+   acknowledged records in RAM and answers an ID query.
 4. **Tooling: Nix flakes and a Justfile.** `flake.nix` / `flake.lock` pin
    nixpkgs, the patched QEMU build, the guest image and all test tooling, so
    every host and the test rig run identical bits. Common commands (build,

@@ -1,10 +1,11 @@
 ---
 id: TASK-0003
 title: QEMU submodule built by the flake
-status: To Do
-assignee: []
+status: In Progress
+assignee:
+  - '@claude'
 created_date: '2026-12-12T22:35:03Z'
-updated_date: '2026-12-12T23:19:20Z'
+updated_date: '2026-12-12T23:23:24Z'
 labels:
   - infra
   - wave-1
@@ -27,6 +28,12 @@ PRD Decisions 3 and 5, 'Source layout'. Add QEMU as a git submodule on a project
 - [ ] #4 git -C qemu describe --dirty is exposed for run artifacts
 - [ ] #5 Pinned upstream revision, versioned machine type (pc-q35-X.Y) and named -cpu model recorded in PRD Decision 3
 <!-- AC:END -->
+
+## Implementation Plan
+
+<!-- SECTION:PLAN:BEGIN -->
+1. Find latest stable QEMU tag upstream; add submodule (local branch remus). 2. Derivation in nix/qemu.nix: cleanSource, subprojects pre-fetched from wraps, configure flags in one list shared with just qemu-build. 3. Flake: packages.qemu, eval assert for submodule presence, devShell inputsFrom. 4. Justfile: qemu-check (submodule status), qemu-build, qemu-describe, QEMU_BIN. 5. Verify dirty/untracked behaviour, fix PRD pitfall. 6. Record pin/machine/cpu in PRD Decision 3.
+<!-- SECTION:PLAN:END -->
 
 ## Implementation Notes
 
