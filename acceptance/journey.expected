@@ -151,3 +151,13 @@ poc-c-reboot PASS
 # serial (<id>)/state/scr, nothing else. The guest never reads that
 # register after boot, so the failover passes.
 poc-c-dev-field PASS
+#
+# Crash points (crashpoint.expected says how each is reached and what the
+# standby must activate). Every reached point fails over with every
+# acknowledged ID; a point never reached gives INVALID, never PASS.
+crash-mid-cut PASS
+crash-mid-transfer PASS
+crash-after-commit PASS
+crash-after-ack PASS
+crash-mid-apply PASS
+crash-unreached INVALID crash-point-not-reached

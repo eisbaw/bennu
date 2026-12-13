@@ -82,6 +82,7 @@ reason_codes! {
     NoQueryEvidence = "no-query-evidence", Invalid;
     QueryWrongNode = "query-wrong-node", Invalid;
     QueryTooEarly = "query-too-early", Invalid;
+    CrashPointNotReached = "crash-point-not-reached", Invalid;
     // FAIL: preconditions held and the system broke a rule.
     ConnectionReset = "connection-reset", Fail;
     ConnectionClosed = "connection-closed", Fail;

@@ -16,7 +16,8 @@ use remus_harness::verdict::{Code, Kind, Verdict};
 
 use crate::artifacts;
 use crate::capture::{self, Seen};
-use crate::poc::{Mode, OraclePlant, Tracking, Variant as Pc};
+use crate::crashpoint::CrashPoint;
+use crate::poc::{CrashMode, Mode, OraclePlant, Tracking, Variant as Pc};
 use crate::qmp;
 use crate::rig::{Result, Rig, write_new};
 use crate::schedule::{self, Action};
@@ -26,7 +27,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 36] = [
+pub const NAMES: [&str; 43] = [
     "gate-kernel",
     "gate",
     "gate-early-release",
@@ -63,6 +64,13 @@ pub const NAMES: [&str; 36] = [
     "poc-d-idle",
     "poc-d-output",
     "poc-d-output-blind-trigger",
+    "crash-mid-cut",
+    "crash-mid-transfer",
+    "crash-after-commit",
+    "crash-after-ack",
+    "crash-mid-apply",
+    "crash-mid-apply-no-redo",
+    "crash-unreached",
 ];
 
 /// PoC-C with the page compare as a cross-check on every cut.
@@ -115,6 +123,20 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
             Mode::BlindTrigger,
             Pc::D { policy: "output" },
         ),
+        "crash-mid-apply-no-redo" => {
+            crate::poc::crash_point(out, seed, name, CrashPoint::MidApply, CrashMode::NoRedo)
+        }
+        "crash-unreached" => crate::poc::crash_point(
+            out,
+            seed,
+            name,
+            CrashPoint::AfterCommit,
+            CrashMode::Unreached,
+        ),
+        n if n.starts_with("crash-") => {
+            let p = CrashPoint::parse(&n["crash-".len()..])?;
+            crate::poc::crash_point(out, seed, n, p, CrashMode::Clean)
+        }
         n if n.starts_with("measure-") => crate::poc::measure(out, seed, n),
         "gate-kernel" => crate::gate_scenarios::kernel(out),
         "gate" => crate::gate_scenarios::run(out, name, false),
@@ -670,6 +692,7 @@ pub(crate) fn journey_manifest(
     harness: &Path,
     sched: &schedule::Schedule,
     standbys: &[&str],
+    crash_point: Option<&str>,
 ) -> Result<Manifest> {
     let manifest = Manifest {
         nonce: fresh_nonce(harness)?,
@@ -680,6 +703,7 @@ pub(crate) fn journey_manifest(
             .into_iter()
             .map(|l| (l, PRIMARY.to_string()))
             .collect(),
+        crash_point: crash_point.map(str::to_string),
     };
     write_new(&out.join("manifest"), &manifest.render())?;
     Ok(manifest)
@@ -846,7 +870,7 @@ fn unprotected(out: &Path, seed: u64, scenario: &str, kill: Kill) -> Result<()> 
         crate::qemu::Knobs::default(),
         None,
     )?;
-    let manifest = journey_manifest(out, &harness, &sched, &[])?;
+    let manifest = journey_manifest(out, &harness, &sched, &[], None)?;
     rig.event(|t| RigEvent::Note {
         t,
         text: format!(
@@ -1179,7 +1203,7 @@ fn migration(out: &Path, seed: u64, scenario: &str, variant: Variant) -> Result<
         STANDBY,
         &format!(r#"{{"execute": "migrate-incoming", "arguments": {{"uri": "{uri}"}}}}"#),
     )?;
-    let manifest = journey_manifest(out, &harness, &sched, &[STANDBY])?;
+    let manifest = journey_manifest(out, &harness, &sched, &[STANDBY], None)?;
     rig.event(|t| RigEvent::Note {
         t,
         text: format!(

@@ -158,11 +158,24 @@ min-acks-before-kill <K>            K >= 1
 primary <node>                      the node that is killed
 standby <node>                      zero or more
 link <link> <node>                  one or more; the primary needs at least one
+crash-point <name>                  optional, at most once: the run kills at
+                                    this named crash point
 ```
 
-The first five lines are in this order; `standby` and `link` lines follow
-in any order. Node and link names are unique; every link names a declared
-node.
+The first five lines are in this order; `standby`, `link` and
+`crash-point` lines follow in any order. Node and link names are unique;
+every link names a declared node.
+
+Crash points (the process is parked there by a test-only hook, and the
+primary is killed while it is held):
+
+| name | where | generation the standby must activate |
+|------|-------|--------------------------------------|
+| `mid-cut` | supervisor: `x-remus-cut` of epoch E returned, guest still stopped, nothing sent | E-1 (old) |
+| `mid-transfer` | supervisor: half of batch E sent | E-1 (old) |
+| `after-commit` | receiver: batch E committed and applied, its ACK not sent | E (new) |
+| `after-ack` | supervisor: ACK of E received and marked, epoch E not released | E (new) |
+| `mid-apply` | receiver: batch E committed, half of its pages written to the RAM file; promotion redoes it | E (new) |
 
 ## Rig log (`rig.log`), version 2
 
@@ -181,7 +194,11 @@ clock realtime
                                      kill, and that frame's time
 <t> emitted-after-kill <node> <n>    capture summary: guest frames the node
                                      emitted after the kill
-<t> note <text>                      for humans; ignored by the checker
+<t> note <text>                      for humans; ignored by the checker,
+                                     except a crash-point note:
+<t> note crash-point <name> epoch <E>
+                                     the rig saw the named crash point held
+                                     in the cut of epoch E
 ```
 
 Every line is stamped when the rig writes it; times observed earlier (a
@@ -289,6 +306,7 @@ INVALID (a precondition failed; the run proves nothing):
 | `query-wrong-node` | the query file names another node than the promoted one |
 | `query-too-early` | the query started at or before the client's `end` or the kill |
 | `capture-too-early` | an `emitted-after-kill` or `first-reply-after-kill` line is stamped before the query's `done` |
+| `crash-point-not-reached` | the manifest names a crash point and no `note crash-point <name> epoch <E>` for that name is stamped at or before the kill; detail is the name. A kill that did not land at the point tests another point, so the run proves nothing about this one (never PASS) |
 
 FAIL (preconditions held, the system broke a rule):
 

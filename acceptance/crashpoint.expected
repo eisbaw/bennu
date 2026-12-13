@@ -1,0 +1,46 @@
+# Crash points on the composed system (PoC-C with the cross-check, cut on
+# output, the resident standby, the netlink gate): what the standby
+# activates when the primary is killed at each named point
+# (FORMATS.md "Rig manifest", crash points; remus-rig scenario crash-*).
+# Format: <scenario> <point> <generation> <outcome>
+#
+# How every run reaches its point: the client holds after ack K (the guest
+# is then quiet, and under the output policy a quiet guest is never cut);
+# the rig arms the point's hook in the supervisor or the receiver, then
+# releases the client. Its transaction K+1 leaves a reply in the gate,
+# which triggers cut E; that cut reaches the point and parks there
+# (`held <point> epoch <E>`). The rig notes `crash-point <point> epoch <E>`
+# and kills the primary (after-ack K) while the point is held. The client
+# is never pinned to periodic: releasing it is what produces the cut.
+#
+# generation: old = E-1, the parent of the held cut (nothing of E is
+# committed on the standby); new = E.
+# outcome:
+#   whole        the receiver logs `activated <gen>` equal to the
+#                generation; the promoted RAM file (after redo, before the
+#                device-state load, which writes the kvmclock page) equals
+#                the supervisor's plain copy of RAM at that cut (the RAM
+#                oracle names every differing guest address); the standby's
+#                device state after its load equals the supervisor's kept
+#                device state of that epoch, modulo devstate.ignore. The
+#                checker's verdict is in journey.expected.
+#   torn         planted: activated equals the generation but the RAM
+#                oracle names at least one guest address; the run ends at
+#                the oracle (a torn guest's verdict is not deterministic,
+#                so it has none).
+#   not-reached  the point was not held within its timeout; the primary is
+#                killed anyway and the checker must say INVALID
+#                crash-point-not-reached (journey.expected).
+crash-mid-cut mid-cut old whole
+crash-mid-transfer mid-transfer old whole
+crash-after-commit after-commit new whole
+crash-after-ack after-ack new whole
+crash-mid-apply mid-apply new whole
+# crash-mid-apply-no-redo: planted promote-without-redo. As crash-mid-apply,
+# but promotion activates the newest committed batch without re-applying
+# its pages, so the half the kill interrupted is missing from RAM.
+crash-mid-apply-no-redo mid-apply new torn
+# crash-unreached: the point is armed but the client is never released
+# before the kill, so under the output policy no cut comes and the point
+# is never reached (released after promotion, so the run completes).
+crash-unreached after-commit none not-reached

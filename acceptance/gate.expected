@@ -54,3 +54,10 @@ poc-c-migrate-refused PASS
 poc-c-reboot PASS
 # poc-c-dev-field: as poc-c (the plant is in the device state only).
 poc-c-dev-field PASS
+crash-mid-cut PASS
+crash-mid-transfer PASS
+crash-after-commit PASS
+crash-after-ack PASS
+crash-mid-apply PASS
+crash-mid-apply-no-redo PASS
+crash-unreached PASS

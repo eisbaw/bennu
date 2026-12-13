@@ -219,3 +219,29 @@ poc-policies n="3" first="1": qemu-bin guest
     target/debug/remus-rig policy-report $runs | tee "$dir/report"
     echo "runs in $dir; $bad failed"
     [ "$bad" -eq 0 ]
+
+# Crash-point sweep (acceptance/crashpoint.expected): every crash-* scenario for
+# seeds FIRST..FIRST+N-1, one run at a time; prints each run's summary line
+# (point, expected and activated generation, outcome) and checker verdict
+crash-sweep n="3" first="1": qemu-bin guest
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build --workspace --locked
+    dir="target/crash-sweep/$(date +%Y%m%dT%H%M%S)-$$"
+    mkdir -p "$dir"
+    bad=0
+    for seed in $(seq {{ first }} $(({{ first }} + {{ n }} - 1))); do
+        for s in crash-{mid-cut,mid-transfer,after-commit,after-ack,mid-apply,mid-apply-no-redo,unreached}; do
+            if ! target/debug/remus-rig scenario "$s" --out "$dir/$s-$seed" --seed "$seed" >"$dir/$s-$seed.log" 2>&1; then
+                bad=$((bad + 1))
+                echo "$s seed $seed: not as expected, see $dir/$s-$seed.log" >&2
+            fi
+        done
+    done
+    for r in "$dir"/*/; do
+        summary=$(sed -n 's/^summary //p' "$r/crashpoint" 2>/dev/null || true)
+        verdict=$(sed -n 's/^verdict //p' "$r/verdict" 2>/dev/null || true)
+        echo "$(basename "$r") ${summary:-no-summary} verdict ${verdict:-none}"
+    done | tee "$dir/report"
+    echo "runs in $dir; $bad not as expected"
+    [ "$bad" -eq 0 ]

@@ -37,6 +37,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use remus_harness::text::now_ns;
 
 use crate::checkpoint;
+use crate::crashpoint::{self, CrashPoint};
 use crate::delta;
 use crate::rig::Result;
 
@@ -145,16 +146,34 @@ pub fn current(dir: &Path) -> Result<(u64, PathBuf)> {
 /// `armed <t>`), every later batch is acknowledged as soon as its header
 /// arrives, then read and thrown away: the primary releases output whose
 /// state no standby holds (TESTING.md "Guest server / PoC").
+///
+/// `crash_point` (test-only hook, `crashpoint.rs`): once stdin says
+/// [`crashpoint::ARM`] (`<t> armed`), the next batch parks at the point and
+/// logs `<t> held <point> epoch <E> parent <P>` until killed: after-commit
+/// with the batch committed and applied and its ACK not sent; mid-apply
+/// with the batch committed and the first half of its pages written
+/// (`pages <written> of <n>` follows).
 pub fn run_delta(
     listen: SocketAddr,
     dir: &Path,
     ram: &Path,
     log: &Path,
     plant: bool,
+    crash_point: Option<CrashPoint>,
 ) -> Result<()> {
+    if crash_point.is_some_and(|p| p.side() != crashpoint::Side::Receiver) {
+        return Err("--crash-point: that point is the supervisor's".into());
+    }
     let armed = Arc::new(AtomicBool::new(false));
     if plant {
-        watch_stdin(Arc::clone(&armed), log.to_path_buf());
+        watch_stdin(
+            Arc::clone(&armed),
+            log.to_path_buf(),
+            "ack-before-publication",
+        );
+    }
+    if crash_point.is_some() {
+        watch_stdin(Arc::clone(&armed), log.to_path_buf(), crashpoint::ARM);
     }
     let listener = TcpListener::bind(listen).map_err(|e| format!("bind {listen}: {e}"))?;
     let mut log = OpenOptions::new()
@@ -189,7 +208,8 @@ pub fn run_delta(
         }
         let recv_t = now_ns();
         let h = delta::Header::parse(&line)?;
-        if armed.load(Ordering::SeqCst) {
+        let hold = crash_point.filter(|_| armed.load(Ordering::SeqCst));
+        if plant && armed.load(Ordering::SeqCst) {
             // Planted: ACK first, publish never.
             reply
                 .write_all(delta::ack(h.epoch).as_bytes())
@@ -224,9 +244,27 @@ pub fn run_delta(
         }
         commit(dir, &h, &payload)?;
         let committed_t = now_ns();
+        if hold == Some(CrashPoint::MidApply) {
+            let n = batch.pages.len();
+            apply_writes(&batch, &ram_file, n / 2)?;
+            hold_at(
+                &mut log,
+                &format!(
+                    "{} pages {} of {n}",
+                    crashpoint::held_line(CrashPoint::MidApply, h.epoch, h.parent),
+                    n / 2
+                ),
+            );
+        }
         apply_file(&batch, &ram_file)?;
         drop_older(dir, h.epoch)?;
         held = h.epoch;
+        if hold == Some(CrashPoint::AfterCommit) {
+            hold_at(
+                &mut log,
+                &crashpoint::held_line(CrashPoint::AfterCommit, h.epoch, h.parent),
+            );
+        }
         let applied_t = now_ns();
         reply
             .write_all(delta::ack(h.epoch).as_bytes())
@@ -242,13 +280,23 @@ pub fn run_delta(
     }
 }
 
-/// Set `armed` once stdin says `ack-before-publication` and append
-/// `<t> armed` to `log` (the rig waits for that line). Anything else on
-/// stdin is reported and ignored.
-fn watch_stdin(armed: Arc<AtomicBool>, log: PathBuf) {
+/// Crash-point hook: log `<t> <line>` and park until killed. A log that
+/// cannot be written still parks: the rig then sees no `held` line and
+/// reports the point not reached.
+fn hold_at(log: &mut File, line: &str) -> ! {
+    if let Err(e) = writeln!(log, "{} {line}", now_ns()).and_then(|()| log.flush()) {
+        eprintln!("remus-rig receive: receiver log: {e}");
+    }
+    crashpoint::park()
+}
+
+/// Set `armed` once stdin says `word` and append `<t> armed` to `log` (the
+/// rig waits for that line). Anything else on stdin is reported and
+/// ignored.
+fn watch_stdin(armed: Arc<AtomicBool>, log: PathBuf, word: &'static str) {
     std::thread::spawn(move || {
         for line in io::stdin().lock().lines().map_while(|l| l.ok()) {
-            if line.trim() != "ack-before-publication" {
+            if line.trim() != word {
                 eprintln!("remus-rig receive: ignoring stdin line '{line}'");
                 continue;
             }
@@ -313,9 +361,14 @@ fn fits(batch: &delta::Batch, ram: &File) -> Result<()> {
 }
 
 fn apply_file(batch: &delta::Batch, ram: &File) -> Result<()> {
+    apply_writes(batch, ram, batch.pages.len())
+}
+
+/// Write the first `n` pages of `batch` into the RAM file.
+fn apply_writes(batch: &delta::Batch, ram: &File, n: usize) -> Result<()> {
     use std::os::unix::fs::FileExt;
     fits(batch, ram)?;
-    for (off, data) in batch.writes() {
+    for (off, data) in batch.writes().take(n) {
         ram.write_all_at(data, off)
             .map_err(|e| format!("batch {}: write {off:#x}: {e}", batch.header.epoch))?;
     }
@@ -345,6 +398,26 @@ fn drop_older(dir: &Path, epoch: u64) -> Result<()> {
 /// `dev-<epoch>` in `dir`. Returns that epoch and file; an error if no
 /// batch was ever committed.
 pub fn redo_latest(dir: &Path, ram: &Path) -> Result<(u64, PathBuf)> {
+    latest(dir, ram, true)
+}
+
+/// Promotion as [`redo_latest`], logging `<t> activated <E>` to the
+/// receiver's `log`: the generation the standby goes live with. `redo`
+/// false is the planted promote-without-redo: the newest committed batch
+/// is activated without re-applying its pages (logged as
+/// `activated <E> planted-without-redo`).
+pub fn activate(dir: &Path, ram: &Path, log: &Path, redo: bool) -> Result<(u64, PathBuf)> {
+    let (epoch, dev) = latest(dir, ram, redo)?;
+    let plant = if redo { "" } else { " planted-without-redo" };
+    OpenOptions::new()
+        .append(true)
+        .open(log)
+        .and_then(|mut f| writeln!(f, "{} activated {epoch}{plant}", now_ns()))
+        .map_err(|e| format!("{}: {e}", log.display()))?;
+    Ok((epoch, dev))
+}
+
+fn latest(dir: &Path, ram: &Path, redo: bool) -> Result<(u64, PathBuf)> {
     let epoch = *committed(dir)?
         .last()
         .ok_or_else(|| format!("{}: no committed batch", dir.display()))?;
@@ -361,7 +434,9 @@ pub fn redo_latest(dir: &Path, ram: &Path) -> Result<(u64, PathBuf)> {
         .write(true)
         .open(ram)
         .map_err(|e| format!("{}: {e}", ram.display()))?;
-    apply_file(&batch, &ram_file)?;
+    if redo {
+        apply_file(&batch, &ram_file)?;
+    }
     let dev = dir.join(format!("dev-{epoch}"));
     fs::write(&dev, batch.blob).map_err(|e| format!("{}: {e}", dev.display()))?;
     Ok((epoch, dev))
@@ -460,5 +535,35 @@ mod tests {
         let (e, dev) = redo_latest(&d, &ram).unwrap();
         assert_eq!((e, fs::read(&dev).unwrap()), (2, b"dev2".to_vec()));
         assert_eq!(fs::read(&ram).unwrap(), live);
+    }
+
+    /// Activation logs the generation; the planted promote-without-redo
+    /// leaves a half-applied batch torn, which redo would have finished.
+    #[test]
+    fn activate_logs_the_generation_and_without_redo_leaves_ram_torn() {
+        use crate::delta::{self, PAGE};
+        let d = scratch("activate");
+        let (ram, log) = (d.join("guest.ram"), d.join("receiver.log"));
+        fs::write(&log, "").unwrap();
+        let mut live = vec![0u8; 4 * PAGE];
+        let mut shadow = live.clone();
+        live[..PAGE].fill(1);
+        live[3 * PAGE..].fill(3);
+        let pages = delta::sync_changed(&live, &mut shadow, 1);
+        let (h, payload) = delta::encode(1, 0, &pages, &shadow, b"dev1");
+        commit(&d, &h, &payload).unwrap();
+        let mut half = vec![0u8; 4 * PAGE];
+        half[..PAGE].fill(1);
+        fs::write(&ram, &half).unwrap();
+        assert_eq!(activate(&d, &ram, &log, false).unwrap().0, 1);
+        assert_eq!(fs::read(&ram).unwrap(), half);
+        assert_eq!(activate(&d, &ram, &log, true).unwrap().0, 1);
+        assert_eq!(fs::read(&ram).unwrap(), live);
+        let logged: Vec<String> = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|l| l.split_once(' ').unwrap().1.to_string())
+            .collect();
+        assert_eq!(logged, ["activated 1 planted-without-redo", "activated 1"]);
     }
 }

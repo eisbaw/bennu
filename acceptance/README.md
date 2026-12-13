@@ -39,6 +39,11 @@ fix cannot quietly weaken the test that caught the bug.
   `devstate/<case>/` holds real captured pairs showing each entry differs
   without it, and a planted field off the list still failing
   (`crates/remus-rig/tests/devstate_ignore.rs`, in `just test`).
+- `crashpoint.expected`: per crash-point run (`remus-rig scenario
+  crash-*`), the named point, the generation the standby must activate
+  and the outcome (whole, torn for the planted promote-without-redo, or
+  not-reached). `crash-after-commit` and `crash-mid-apply-no-redo` are in
+  `just e2e`; the other points are a sweep outside the gate.
 - `BLINDSPOTS.md`: state no oracle path sees, and what backs each.
 - `guest.expected`: the `remus-harness ids` result of each guest run of
   `remus-rig scenario guest` (a real KVM guest, honest and with a planted

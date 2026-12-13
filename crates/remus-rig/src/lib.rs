@@ -13,6 +13,7 @@
 pub mod artifacts;
 pub mod capture;
 pub mod checkpoint;
+pub mod crashpoint;
 pub mod delta;
 pub mod gate;
 pub mod gate_io;

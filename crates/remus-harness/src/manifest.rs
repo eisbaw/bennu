@@ -22,6 +22,9 @@ pub struct Manifest {
     /// (link, node): every link a node owns. The kill must take down all of
     /// the primary's links.
     pub links: Vec<(String, String)>,
+    /// The named crash point the run kills at (`crash-point <name>`): the
+    /// rig log must note it held at or before the kill.
+    pub crash_point: Option<String>,
 }
 
 impl Manifest {
@@ -37,6 +40,9 @@ impl Manifest {
         }
         for (l, n) in &self.links {
             s.push_str(&format!("link {l} {n}\n"));
+        }
+        if let Some(c) = &self.crash_point {
+            s.push_str(&format!("crash-point {c}\n"));
         }
         s
     }
@@ -72,6 +78,7 @@ impl Manifest {
             primary,
             standbys: vec![],
             links: vec![],
+            crash_point: None,
         };
         let mut nodes: BTreeSet<String> = [m.primary.clone()].into();
         let mut link_names = BTreeSet::new();
@@ -89,10 +96,15 @@ impl Manifest {
                     return Err(doc.err(no, format!("link '{l}' declared twice")));
                 }
                 m.links.push((l, n));
+            } else if let Some(p) = text::tokens(line, 2, false).filter(|p| p[0] == "crash-point") {
+                let c = text::parse_name(p[1]).map_err(|e| doc.err(no, e))?;
+                if m.crash_point.replace(c).is_some() {
+                    return Err(doc.err(no, "crash-point given twice"));
+                }
             } else {
                 return Err(doc.err(
                     no,
-                    format!("expected 'standby <node>' or 'link <link> <node>', found '{line}'"),
+                    format!("expected 'standby <node>', 'link <link> <node>' or 'crash-point <name>', found '{line}'"),
                 ));
             }
         }
@@ -128,6 +140,7 @@ mod tests {
                 ("primary-repl".into(), "primary".into()),
                 ("standby-up".into(), "standby".into()),
             ],
+            crash_point: None,
         }
     }
 
@@ -135,6 +148,18 @@ mod tests {
     fn round_trips() {
         let m = sample();
         assert_eq!(Manifest::parse(&m.render(), "m").unwrap(), m);
+        let crash = Manifest {
+            crash_point: Some("after-commit".into()),
+            ..m.clone()
+        };
+        assert_eq!(Manifest::parse(&crash.render(), "m").unwrap(), crash);
+        let twice = format!("{}crash-point mid-cut\n", crash.render());
+        assert!(
+            Manifest::parse(&twice, "m")
+                .unwrap_err()
+                .msg
+                .contains("twice")
+        );
         let unprotected = Manifest {
             standbys: vec![],
             links: vec![("primary-up".into(), "primary".into())],
