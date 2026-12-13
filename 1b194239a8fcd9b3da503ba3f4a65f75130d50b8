@@ -1,0 +1,3 @@
+gate: FAST | 2026-12-13 | exit=0 (implementer-reported; qa-test-runner + mped-architect reviewed in-cycle, run by implementer)
+ran: nix develop -c just e2e on merge tree: selftest 26/26, 170 unit+integration tests; just lint exit 0 per branch commit
+skipped: BROAD (none defined); orchestrator did not re-run
