@@ -1,0 +1,16 @@
+{
+  "serial (22)": {
+    "state": {
+      "divider": "0x000c",
+      "rbr": "0x00",
+      "ier": "0x05",
+      "iir": "0xc1",
+      "lcr": "0x13",
+      "mcr": "0x0b",
+      "lsr": "0x60",
+      "msr": "0xb0",
+      "scr": "0x5a",
+      "fcr_vmstate": "0x81"
+    }
+  }
+}

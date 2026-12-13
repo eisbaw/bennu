@@ -33,6 +33,13 @@ fix cannot quietly weaken the test that caught the bug.
 - `ramblocks.expected`: the non-shared RAM blocks of the reference
   machine, each `static` or `mutable` and the non-migration path the
   PoC-C oracle reads it through; an unlisted block fails the run.
+- `devstate.ignore`: the device-state fields that may differ between the
+  primary's state at a cut and the standby's after loading it (compared
+  at promotion in every PoC journey), one field per entry with its reason;
+  `devstate/<case>/` holds real captured pairs showing each entry differs
+  without it, and a planted field off the list still failing
+  (`crates/remus-rig/tests/devstate_ignore.rs`, in `just test`).
+- `BLINDSPOTS.md`: state no oracle path sees, and what backs each.
 - `guest.expected`: the `remus-harness ids` result of each guest run of
   `remus-rig scenario guest` (a real KVM guest, honest and with a planted
   bug), in `just e2e`.

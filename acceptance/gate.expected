@@ -52,3 +52,5 @@ poc-c-fail-after-clear PASS
 poc-c-migrate-refused PASS
 # poc-c-reboot: as poc-c (the gate is judged on the failover).
 poc-c-reboot PASS
+# poc-c-dev-field: as poc-c (the plant is in the device state only).
+poc-c-dev-field PASS
