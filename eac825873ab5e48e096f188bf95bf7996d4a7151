@@ -1,0 +1,1 @@
+gate: FAST | 2026-12-13 | exit=0 (implementer-reported) e2e 48 checks on eac8258; earlier merges 8ab86a7 and aeaf41a FAILED their gates (fixed later); crash sweep 24/24
