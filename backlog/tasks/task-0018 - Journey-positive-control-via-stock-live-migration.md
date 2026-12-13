@@ -1,11 +1,11 @@
 ---
 id: TASK-0018
 title: 'Journey: positive control via stock live migration'
-status: Done
+status: In Progress
 assignee:
   - '@claude'
 created_date: '2026-12-12T22:42:20Z'
-updated_date: '2026-12-13T06:29:00Z'
+updated_date: '2026-12-13T07:23:36Z'
 labels:
   - journey
   - wave-1
@@ -67,6 +67,8 @@ Gotchas: (1) A full-size capture of the ~1 Gbit/s migration stream on primary-re
 Baseline (stock migration, 128 MiB guest, default parameters: max-bandwidth 128 MiB/s, downtime-limit 300 ms, 21 honest runs): QEMU downtime 4-60 ms (mostly 4-12), total 133-227 ms, about 22.4 MB transferred of 134.75 MB RAM. Gate run: downtime 24 ms, total 186 ms, 22408055 bytes, failover latency 35 ms. Each run's 'migration' artifact has these numbers plus the raw query-migrate / migrate-parameters replies.
 
 Limitations: the takeover counters and the 'migration' artifact are rig evidence, not checker input (formats untouched). The 'migration' artifact is not in artifacts::fields (scenario-specific). No independent review subagents were run by the implementer.
+
+Reopened by orchestrator: QA NO-GO, gate step migration-no-announce flaky (~5-10% wrong verdict over 200 seeds); honest migration INVALID 3/10 under load (ack-before-reply-frame race: standby serves before kill). Fix dispatched.
 <!-- SECTION:NOTES:END -->
 
 ## Comments
