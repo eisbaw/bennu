@@ -4,7 +4,7 @@ title: 'Hardening: QEMU build and submodule robustness'
 status: To Do
 assignee: []
 created_date: '2026-12-13T00:45:48Z'
-updated_date: '2026-12-13T17:54:27Z'
+updated_date: '2026-12-13T17:55:28Z'
 labels:
   - hardening
   - wave-1
@@ -39,4 +39,6 @@ merged from TASK-0025 (TASK-0051 triage): (1) nix build .#qemu runs make all (~2
 TASK-0051 triage (owner steer: rapid R&D, no hardening): carry to wave 3. Priority high for the lab, AC3 first: the nine fork commits on qemu branch 'remus' exist only in this checkout's qemu/.git (.gitmodules url ./qemu, origin is upstream, no remote branch contains HEAD), so a lost checkout loses the fork and lab hosts cannot build from a clone; a format-patch export into the superproject fixes both. AC4 (pkgversion) lets lab hosts prove which fork commit they run. The rest (absorbed TASK-0025 build trim, markers, wrap urls) is low.
 
 Correction to the triage note: the fork is every commit in qemu d82d183997..remus (b846f4f64e through f0ae815502 today), not nine; list with git -C qemu log --oneline d82d183997..remus.
+
+Orchestrator 2026-12-13: stopgap for AC3. The fork's remus branch is exported to qemu-patches/ (format-patch d82d183997..remus) in the superproject. It must be regenerated whenever the fork changes; nothing enforces that yet.
 <!-- SECTION:NOTES:END -->
