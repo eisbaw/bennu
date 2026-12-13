@@ -212,3 +212,20 @@ poc-detect PASS
 # follows the standby's, hence no two-emitters, and every acknowledged ID
 # is on the standby. Exactly promoted-before-kill.
 poc-detect-early-detector FAIL promoted-before-kill
+#
+# poc-c-production (TASK-0083): the path that ships, locked in. PoC-C
+# without the cross-check and without --keep-dev, so every cut is one
+# fused x-bennu-cut (stop, cut, cont inside QEMU) asking for no vmdesc;
+# the device state ships as a delta; default policy (output-bg); the
+# standby's detector promotes on lost heartbeats (as poc-detect: the rig
+# only pulls the power and reads the RARP). Planted fault, not a bug:
+# the client holds after ack K-1, the rig arms the supervisor, then
+# releases the client; the next cut is fused and fails inside QEMU right
+# after the dirty bitmap was cleared (planted-fail-fused <E>), which
+# leaves the VM stopped; the supervisor retries unfused in the same
+# stopped window, then conts. The kill fires on ack K. Checked in the
+# run: the plant fired on a fused cut, the standby promoted epoch E or
+# later, and the standby QEMU loaded a stream without vmdesc (its
+# "Expected vmdescription section" line). Every acknowledged ID survives
+# on the same connection: a retry that lost the cleared pages loses K.
+poc-c-production PASS
