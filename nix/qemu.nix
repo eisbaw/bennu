@@ -94,8 +94,10 @@ in
 stdenv.mkDerivation {
   pname = "qemu-remus";
   version = lib.fileContents (qemuDir + "/VERSION");
-  # cleanSource: edits outside qemu/ (and VCS metadata) never rebuild QEMU.
-  src = lib.cleanSource qemuDir;
+  # qemuDir is only the qemu/ subtree, so edits elsewhere never rebuild QEMU.
+  # (Not cleanSource: Nix already passes only tracked files, and cleanSource
+  # would silently drop tracked *.so files such as linux-user vdso images.)
+  src = qemuDir;
   inherit configureFlags;
 
   nativeBuildInputs = [

@@ -114,8 +114,8 @@ change that blinds an oracle fails loudly.
 
 ## Failure artifacts
 
-Every e2e run writes one directory: seed, schedule, QEMU commit and
-`describe --dirty`, guest image hash, kernel version, rig parameters, client
+Every e2e run writes one directory: seed, schedule, QEMU binary identity
+(`$QEMU_BIN --version`, resolved path), guest image hash, kernel version, rig parameters, client
 log, rig log, switch captures and verdict. A recipe replays a run from that
 directory alone.
 

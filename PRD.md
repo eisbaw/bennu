@@ -182,8 +182,13 @@ returning after promotion.
 ### Source layout
 
 - **QEMU fork as a git submodule** of this repo, on a project branch off a pinned
-  upstream release. The flake builds QEMU from the submodule, so the commit
-  recorded in this repo is the QEMU that gets tested.
+  upstream release. `just qemu-nix` builds the commit recorded in this repo;
+  the default dev build (`QEMU_BIN`) tests whatever is checked out in `qemu/`.
+  The commit gate must therefore rebuild and check that `qemu/` matches the
+  gitlink being committed (TASK-0004).
+- Build features are deliberately minimal (`--without-default-features`): no
+  vhost-net (one fewer RAM writer outside KVM's dirty log), no `qemu-img`, no
+  zstd. Fine for RAM-only PoCs; revisit when disks return.
 - This repo holds everything else: flake, Justfile, supervisor/witness, test
   harness, rig scripts, guest image definition.
 - QEMU changes are kept as a clean, rebasable commit series on the fork branch,
@@ -332,8 +337,9 @@ weaken the test that caught the bug; `just lint` rejects a commit that mixes
   recorded in HEAD, where both cases build the same source; uncommitted
   QEMU work goes through `just qemu-build`. The flake asserts `qemu/` is
   populated (reachable via `path:` flake refs), `just qemu-check` fails on
-  an uninitialised submodule, and `just qemu-describe` gives
-  `git -C qemu describe --dirty` for run artifacts.
+  an uninitialised submodule. `just qemu-describe` describes the `qemu/`
+  *source tree*, not the binary in use; run artifacts record the binary's
+  own identity (`"$QEMU_BIN" --version` and `readlink -f "$QEMU_BIN"`).
 - **QEMU git tree vs tarball.** Meson subprojects (`subprojects/*.wrap`) are
   fetched at configure time and are absent from a git checkout; the Nix
   sandbox has no network. They must be pre-fetched.
