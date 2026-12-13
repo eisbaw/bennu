@@ -1,11 +1,11 @@
 ---
 id: TASK-0006
 title: 'Acceptance harness: transaction client and survival checker'
-status: Done
+status: In Progress
 assignee:
   - '@claude'
 created_date: '2026-12-12T22:35:04Z'
-updated_date: '2026-12-13T01:04:04Z'
+updated_date: '2026-12-13T03:20:23Z'
 labels:
   - infra
   - wave-1
@@ -45,6 +45,8 @@ Decisions: wire = u32 BE length | u8 version | u8 kind | body, kinds TXN/ACK/QUE
 Gotchas: (1) Justfile recipes run in the nix sandbox cannot use a shebang (no /usr/bin/env). (2) Merge commits would mix both sides against the first parent, so the rule skips them explicitly. (3) A mutation (K boundary off by one) survived the first fixture set; added one-ack-short-of-k. Also mutation-checked: nonce ignored -> stale fake fails; reset ignored -> resetting fake fails. (4) Test scratch dirs accumulate in target/tmp (cargo clean removes them). (5) Fixture rig/capture lines in fakes.rs are written by the test, not observed: fakes prove the checker and client, not the rig.
 Rejected: a HELLO handshake (stateful; a version byte per frame is enough); acceptance/ as a cargo crate (workspace globs reject non-crate dirs and members outside it would mix commits); a separate clock-mismatch reason (v1 has one clock, parser rejects others).
 Known gaps (FORMATS.md): checker trusts the rig's capture summary and query target; shared realtime clock assumed. Filed TASK-0027 (pre-commit hook; HEAD check is after the fact).
+
+Reopened by orchestrator: deep gate (mped-architect) returned NO-GO to freeze; must-fixes pending (client-log order validation false PASS, query timing, emitted-after-kill per node, TESTING.md INVALID/FAIL). QA deep review pending.
 <!-- SECTION:NOTES:END -->
 
 ## Final Summary
