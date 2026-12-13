@@ -1,0 +1,16 @@
+# Expected outcome of each full-state oracle scenario of PoC-A2
+# (crates/remus-rig/src/poc.rs `oracle`, in `just e2e`).
+# Format: <scenario> <outcome>
+# Outcomes: equal (no RAM page differs), names-dropped-page (exactly one
+# page differs and it is the one the supervisor dropped), anything else is
+# reported as differs-<n>-pages.
+#
+# poc-a2-oracle: a few delta batches; at the last cut the supervisor copies
+# the whole RAM file (plain copy, guest stopped), resumes and ships as on
+# any cut; once that batch is applied the standby's RAM file must equal
+# the copy.
+# poc-a2-drop-page: planted, the last batch leaves out its highest changed
+# page while the shadow believes it shipped; the oracle must name exactly
+# that page's guest address.
+poc-a2-oracle equal
+poc-a2-drop-page names-dropped-page
