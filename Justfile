@@ -49,12 +49,13 @@ e2e: lint test qemu-gitlink-check qemu-bin guest
         exit 1; \
     fi
     cargo build --workspace --locked
-    timeout --kill-after=10s 10m cargo run -q --locked -p remus-rig -- selftest --out "target/e2e/$(date +%Y%m%dT%H%M%S)-$$"
+    timeout --kill-after=10s 10m cargo run -q --locked -p remus-rig -- selftest --out "target/e2e/$(date +%Y%m%dT%H%M%S)-$$" \
+        || { st=$?; [ "$st" -ne 124 ] || echo "error: the rig run exceeded the 10 min e2e budget" >&2; exit "$st"; }
 
 # Re-judge a run from its artifact directory alone (e.g. target/e2e/<run>/unprotected);
 # exit 0 if the recorded verdict is reproduced byte for byte
 replay dir:
-    cargo run -q --locked -p remus-harness -- replay --run "{{ dir }}"
+    cd "{{ invocation_directory() }}" && cargo run -q --locked --manifest-path "{{ justfile_directory() }}/Cargo.toml" -p remus-harness -- replay --run "{{ dir }}"
 
 # QEMU binary every recipe runs; defaults to the incremental dev build.
 # For parity runs: `just qemu-nix` and QEMU_BIN=result-qemu/bin/qemu-system-x86_64.

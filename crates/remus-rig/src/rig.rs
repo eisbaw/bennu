@@ -594,10 +594,7 @@ impl Rig {
     /// `node`'s bridge, without waiting for the guest. Writes `vm-<node>/`
     /// (qemu.cmdline, console.log, qemu.stderr) and, once per run, the
     /// `qemu` and `guest` identity files. Returns when QEMU was started.
-    ///
-    /// One VM per node, fresh boot only: a migration target (`-incoming`,
-    /// with QMP) would be a second start mode here, and a second VM on a
-    /// node needs its own vm dir and the tap reused.
+    /// One VM per node: the vm dir and the tap are per node.
     fn start_vm(
         &mut self,
         node: &str,

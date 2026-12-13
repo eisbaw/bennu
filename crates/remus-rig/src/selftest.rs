@@ -97,28 +97,18 @@ fn expect_refusal(out: &std::process::Output, want: &str) -> Result<()> {
     Ok(())
 }
 
-/// AC: a run is re-judged from its artifact directory alone. Each journey
-/// directory is copied elsewhere first, so a verdict that depended on where
-/// the run was written would differ; `remus-harness replay` reads only the
-/// copy and must reproduce the recorded verdict byte for byte.
+/// AC: a run is re-judged from its artifact directory alone:
+/// `remus-harness replay` re-reads each journey directory after the run
+/// finished and must reproduce the recorded verdict byte for byte (so no
+/// evidence was written after judging, and judging is deterministic).
+/// Location independence is `tests/replay.rs`'s job.
 fn replay_journeys(out: &Path) -> Result<()> {
     let harness = exe()?.with_file_name("remus-harness");
-    let copies = out.join("replayed");
-    fs::create_dir(&copies).map_err(|e| format!("{}: {e}", copies.display()))?;
     for name in ["unprotected", "unprotected-noop-kill"] {
-        let to = copies.join(name);
-        let st = Command::new("cp")
-            .arg("-r")
-            .arg(out.join(name))
-            .arg(&to)
-            .status()
-            .map_err(|e| format!("cp {name}: {e}"))?;
-        if !st.success() {
-            return Err(format!("cp -r {name}: {st}"));
-        }
+        let dir = out.join(name);
         let r = Command::new(&harness)
             .args(["replay", "--run"])
-            .arg(&to)
+            .arg(&dir)
             .output()
             .map_err(|e| format!("{}: {e}", harness.display()))?;
         let text = String::from_utf8_lossy(&r.stdout);
@@ -129,11 +119,11 @@ fn replay_journeys(out: &Path) -> Result<()> {
                 String::from_utf8_lossy(&r.stderr)
             ));
         }
-        let verdict = text.lines().nth(2).unwrap_or("");
-        eprintln!(
-            "remus-rig: replay of {name} from {}: {verdict}",
-            to.display()
-        );
+        let verdict = text
+            .lines()
+            .find(|l| l.starts_with("verdict "))
+            .unwrap_or("no verdict line");
+        eprintln!("remus-rig: replay of {name}: {verdict} reproduced");
     }
     Ok(())
 }
@@ -354,7 +344,7 @@ pub fn selftest(out: &Path, seed: u64) -> Result<()> {
             Box::new(|| scenario(out, "unprotected-noop-kill", seed)),
         ),
         (
-            "journeys replayed from their directories alone",
+            "journeys re-judged from their directories alone",
             Box::new(|| replay_journeys(out)),
         ),
         (

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use remus_harness::manifest::Manifest;
 use remus_harness::rig_log::RigEvent;
 use remus_harness::text::{self, now_ns};
+use remus_harness::verdict::{Code, Kind, Verdict};
 
 use crate::artifacts;
 use crate::capture::{self, Seen};
@@ -415,8 +416,9 @@ const JOURNEY_EXPECTED: &str = include_str!("../../../acceptance/journey.expecte
 #[derive(Debug, PartialEq, Eq)]
 struct JourneyCase {
     scenario: String,
-    verdict: String,
-    reasons: Vec<String>,
+    kind: Kind,
+    /// The verdict's reason codes, in the checker's order.
+    codes: Vec<Code>,
 }
 
 fn journey_case(text: &str, scenario: &str) -> Result<JourneyCase> {
@@ -425,24 +427,28 @@ fn journey_case(text: &str, scenario: &str) -> Result<JourneyCase> {
         .lines()
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
     {
+        let bad = |why: &str| format!("acceptance/journey.expected: {why}: '{l}'");
         let mut w = l.split(' ');
         let (Some(s), Some(v)) = (w.next(), w.next()) else {
-            return Err(format!("acceptance/journey.expected: bad line '{l}'"));
+            return Err(bad("want <scenario> <verdict> <reason code>..."));
         };
-        if !["PASS", "FAIL", "INVALID"].contains(&v) {
-            return Err(format!("acceptance/journey.expected: bad verdict in '{l}'"));
-        }
-        let reasons: Vec<String> = w.map(str::to_string).collect();
-        if (v == "PASS") != reasons.is_empty() {
-            return Err(format!(
-                "acceptance/journey.expected: PASS has no reasons, other verdicts some: '{l}'"
-            ));
+        let kind = [Kind::Pass, Kind::Fail, Kind::Invalid]
+            .into_iter()
+            .find(|k| k.as_str() == v)
+            .ok_or_else(|| bad("unknown verdict"))?;
+        let codes = w
+            .map(|c| Code::parse(c).ok_or_else(|| bad(&format!("unknown reason code '{c}'"))))
+            .collect::<Result<Vec<Code>>>()?;
+        // The checker derives the verdict from the reasons; so does this file.
+        let derived = codes.first().map_or(Kind::Pass, |c| c.kind());
+        if derived != kind || codes.iter().any(|c| c.kind() != kind) {
+            return Err(bad("the reason codes do not give this verdict"));
         }
         if s == scenario {
             found.push(JourneyCase {
                 scenario: s.to_string(),
-                verdict: v.to_string(),
-                reasons,
+                kind,
+                codes,
             });
         }
     }
@@ -455,36 +461,61 @@ fn journey_case(text: &str, scenario: &str) -> Result<JourneyCase> {
 }
 
 /// Why the checker's output (`verdict` text, exit code) is not what `want`
-/// says, or `None` if it is: the verdict, every reason code in order, and
-/// the exit code that goes with the verdict.
+/// says, or `None` if it is: a well-formed verdict of that kind, every
+/// reason code in order, and the exit code that goes with the kind.
 fn journey_mismatch(want: &JourneyCase, exit: Option<i32>, verdict: &str) -> Option<String> {
-    let got_verdict = verdict.lines().find_map(|l| l.strip_prefix("verdict "));
-    let got_reasons: Vec<&str> = verdict
-        .lines()
-        .filter_map(|l| l.strip_prefix("reason "))
-        .map(|r| r.split(' ').next().unwrap_or(r))
-        .collect();
-    let want_exit = match want.verdict.as_str() {
-        "PASS" => 0,
-        "FAIL" => 1,
-        _ => 2,
+    let wanted = format!(
+        "{} {} {:?} (exit {})",
+        want.scenario,
+        want.kind,
+        want.codes.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
+        want.kind.exit_code()
+    );
+    let got = match Verdict::parse(verdict, "verdict") {
+        Ok(v) => v,
+        Err(e) => {
+            return Some(format!(
+                "{wanted}: verdict does not parse ({e}), exit {exit:?}"
+            ));
+        }
     };
-    let same = got_verdict == Some(want.verdict.as_str())
-        && got_reasons == want.reasons
-        && exit == Some(want_exit);
+    let codes: Vec<Code> = got.reasons().iter().map(|r| r.code).collect();
+    let same =
+        got.kind() == want.kind && codes == want.codes && exit == Some(want.kind.exit_code());
     (!same).then(|| {
         format!(
-            "{}: want {} {:?} (exit {want_exit}), got {} {got_reasons:?} (exit {exit:?})",
-            want.scenario,
-            want.verdict,
-            want.reasons,
-            got_verdict.unwrap_or("no verdict line"),
+            "want {wanted}, got {} {:?} (exit {exit:?})",
+            got.kind(),
+            codes.iter().map(|c| c.as_str()).collect::<Vec<_>>()
         )
     })
 }
 
+/// `git describe --always --dirty` of the repo this rig was built from.
+fn remus_commit() -> Result<String> {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["describe", "--always", "--dirty", "--abbrev=12"])
+        .output()
+        .map_err(|e| format!("git describe in {}: {e}", repo.display()))?;
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !out.status.success() || s.is_empty() {
+        return Err(format!(
+            "git describe in {} failed ({}): {}",
+            repo.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(s)
+}
+
 /// Planted rig bug for [`Kill::Noop`]: the rig log says `node`'s links went
-/// down and it was killed and died, but nothing was done.
+/// down and it was killed and died, but nothing was done. Mirrors the
+/// events of `Rig::kill_node`; if that gains an event, so must this, or
+/// the plant becomes a weaker lie than intended.
 fn noop_kill(rig: &mut Rig, node: &str, after_ack: u64) -> Result<u64> {
     for link in topo::links_of(node) {
         rig.event(|t| RigEvent::LinkDown { t, link })?;
@@ -519,6 +550,7 @@ fn unprotected(out: &Path, seed: u64, scenario: &str, kill: Kill) -> Result<()> 
     let params = artifacts::Params {
         scenario,
         host_kernel: &host_kernel,
+        remus_commit: &remus_commit()?,
         client_interval_ms: CLIENT_INTERVAL_MS,
         client_reply_timeout_ms: REPLY_TIMEOUT_MS,
     };
@@ -644,27 +676,31 @@ fn unprotected(out: &Path, seed: u64, scenario: &str, kill: Kill) -> Result<()> 
         .map_err(|e| format!("remus-harness check: {e}"))?;
     let verdict = String::from_utf8_lossy(&checked.stdout).into_owned();
     write_new(&out.join("verdict"), &verdict)?;
-    if let Some(why) = journey_mismatch(&want, checked.status.code(), &verdict) {
+    // Both checks are reported together: an incomplete directory matters
+    // most on a run whose verdict is wrong.
+    let gaps = artifacts::gaps(
+        |f| fs::read_to_string(out.join(f)).ok(),
+        |f| out.join(f).is_file(),
+    );
+    let mismatch = journey_mismatch(&want, checked.status.code(), &verdict);
+    let mut problems: Vec<String> = mismatch.into_iter().collect();
+    if !gaps.is_empty() {
+        problems.push(format!(
+            "run directory lacks TESTING.md artifact fields:\n  {}",
+            gaps.join("\n  ")
+        ));
+    }
+    if !problems.is_empty() {
         return Err(format!(
-            "{why}\n{verdict}{}",
+            "{scenario}: {}\n{verdict}{}",
+            problems.join("\n"),
             String::from_utf8_lossy(&checked.stderr)
         ));
     }
-    // Lossy: the captures are binary; only their presence is checked.
-    let gaps = artifacts::gaps(|f| {
-        let bytes = fs::read(out.join(f)).ok()?;
-        Some(String::from_utf8_lossy(&bytes).into_owned())
-    });
-    ensure(gaps.is_empty(), || {
-        format!(
-            "{scenario}: run directory lacks TESTING.md artifact fields:\n  {}",
-            gaps.join("\n  ")
-        )
-    })?;
     say(&format!(
-        "{scenario}: checker says {} ({}), as acceptance/journey.expected wants; artifacts complete",
-        want.verdict,
-        want.reasons.join(", ")
+        "{scenario}: checker says {} {:?}, as acceptance/journey.expected wants; artifacts complete",
+        want.kind,
+        want.codes.iter().map(|c| c.as_str()).collect::<Vec<_>>()
     ));
     Ok(())
 }
@@ -956,21 +992,27 @@ mod tests {
     #[test]
     fn journey_expectations_cover_both_scenarios() {
         let real = journey_case(JOURNEY_EXPECTED, "unprotected").unwrap();
-        assert_eq!(real.verdict, "FAIL");
-        assert_eq!(real.reasons, ["reply-timeout", "no-promoted-node"]);
+        assert_eq!(real.kind, Kind::Fail);
+        assert_eq!(real.codes, [Code::ReplyTimeout, Code::NoPromotedNode]);
         let noop = journey_case(JOURNEY_EXPECTED, "unprotected-noop-kill").unwrap();
-        assert_eq!(noop.verdict, "INVALID");
+        assert_eq!(noop.kind, Kind::Invalid);
+        assert_eq!(noop.codes, [Code::PrimaryEmittedAfterKill]);
         assert!(NAMES.contains(&"unprotected") && NAMES.contains(&"unprotected-noop-kill"));
     }
 
     #[test]
     fn journey_expectations_reject_bad_lines() {
-        assert!(journey_case("", "a").is_err());
-        assert!(journey_case("a FAIL x\na FAIL x\n", "a").is_err());
-        assert!(journey_case("a MAYBE x\n", "a").is_err());
-        assert!(journey_case("a FAIL\n", "a").is_err());
-        assert!(journey_case("a PASS x\n", "a").is_err());
-        assert!(journey_case("a\n", "a").is_err());
+        let err = |text: &str| journey_case(text, "a").unwrap_err();
+        assert!(err("").contains("0 lines"));
+        assert!(err("a FAIL no-promoted-node\na FAIL no-promoted-node\n").contains("2 lines"));
+        assert!(err("a MAYBE no-promoted-node\n").contains("unknown verdict"));
+        assert!(err("a FAIL no-promoted-nodes\n").contains("unknown reason code"));
+        assert!(err("a FAIL\n").contains("do not give"));
+        assert!(err("a PASS no-promoted-node\n").contains("do not give"));
+        assert!(err("a INVALID no-promoted-node\n").contains("do not give"));
+        assert!(err("a FAIL no-promoted-node no-kill\n").contains("do not give"));
+        assert!(err("a\n").contains("want <scenario>"));
+        assert_eq!(journey_case("a PASS\n", "a").unwrap().kind, Kind::Pass);
     }
 
     const UNPROTECTED_VERDICT: &str = "remus-verdict 2\nverdict FAIL\n\
@@ -1006,6 +1048,13 @@ mod tests {
         assert!(journey_mismatch(&want, Some(70), UNPROTECTED_VERDICT).is_some());
         assert!(journey_mismatch(&want, None, UNPROTECTED_VERDICT).is_some());
         let e = journey_mismatch(&want, Some(70), "").unwrap();
-        assert!(e.contains("no verdict line"), "{e}");
+        assert!(e.contains("does not parse"), "{e}");
+        // Mixed classes do not parse as a verdict at all.
+        let mixed = UNPROTECTED_VERDICT.replace(
+            "reason no-promoted-node\n",
+            "reason no-promoted-node\nreason no-kill\n",
+        );
+        let e = journey_mismatch(&want, Some(1), &mixed).unwrap();
+        assert!(e.contains("does not parse"), "{e}");
     }
 }

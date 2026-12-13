@@ -1,59 +1,104 @@
-//! A run's artifact directory (TESTING.md "Failure artifacts"): what each
-//! listed field is called in it, and the rig parameters file. Pure; the
-//! scenarios read the files and call [`gaps`].
-//!
-//! Re-judging needs only `client.log`, `manifest`, `rig.log` (and `query`
-//! when a node was promoted): `remus-harness replay --run DIR`. The rest
-//! is for reproducing and debugging the run.
+//! A run's artifact directory (TESTING.md "Failure artifacts"): where each
+//! listed field lives in it, and the rig parameters file. Pure; the
+//! scenarios read the files and call [`gaps`]. What re-judging reads is
+//! `remus-harness`'s business (`judge_run`); the rest is for reproducing
+//! and debugging the run.
 
 use std::fmt::Write as _;
+
+use remus_harness::{client_log, manifest, rig_log, verdict};
 
 use crate::qemu;
 use crate::topology as topo;
 
-/// Field of TESTING.md, file in the run directory, and the start of a line
-/// that file must have for the field to be there.
-pub const FIELDS: [(&str, &str, &str); 14] = [
-    ("seed", "schedule", "seed "),
-    ("schedule", "schedule", "kill-after-ack "),
-    ("QEMU binary identity", "qemu", "version "),
-    ("QEMU binary identity", "qemu", "path "),
-    ("guest image hash", "guest", "bzImage-sha256 "),
-    ("guest image hash", "guest", "initrd-sha256 "),
-    ("kernel version (guest)", "guest", "kernel-release "),
-    ("kernel version (host)", "params", "host-kernel "),
-    ("rig parameters", "params", "remus-rig-params 1"),
-    ("client log", "client.log", "remus-client-log 2"),
-    ("rig log", "rig.log", "remus-rig-log 2"),
-    ("rig manifest", "manifest", "remus-manifest 1"),
-    ("captures", "capture/summary", "two-emitters "),
-    ("verdict", "verdict", "remus-verdict 2"),
-];
+/// One TESTING.md field: the file holding it in the run directory, and
+/// the start of a line that file must have.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Field {
+    pub name: &'static str,
+    pub file: &'static str,
+    pub line: String,
+}
 
-/// Every field [`FIELDS`] and the per-link captures ask for that the run
-/// directory lacks, one line each. `read` returns a file's text by its path
-/// relative to the run directory, `None` if it is missing or unreadable.
-pub fn gaps(read: impl Fn(&str) -> Option<String>) -> Vec<String> {
+fn field(name: &'static str, file: &'static str, line: &str) -> Field {
+    Field {
+        name,
+        file,
+        line: line.to_string(),
+    }
+}
+
+/// Evidence headers come from the harness, so a format bump cannot leave
+/// this list asking for the old version.
+fn header(magic: &str, version: u32) -> String {
+    format!("{magic} {version}")
+}
+
+pub fn fields() -> Vec<Field> {
+    vec![
+        field("seed", "schedule", "seed "),
+        field("schedule", "schedule", "kill-after-ack "),
+        field("QEMU binary identity", "qemu", "version "),
+        field("QEMU binary identity", "qemu", "path "),
+        field("QEMU binary identity", "qemu", "sha256 "),
+        field("guest image hash", "guest", "bzImage-sha256 "),
+        field("guest image hash", "guest", "initrd-sha256 "),
+        field("kernel version (guest)", "guest", "kernel-release "),
+        field("kernel version (host)", "params", "host-kernel "),
+        field("rig parameters", "params", PARAMS_HEADER),
+        field("rig and checker build", "params", "remus-commit "),
+        field(
+            "client log",
+            "client.log",
+            &header(client_log::MAGIC, client_log::VERSION),
+        ),
+        field(
+            "rig log",
+            "rig.log",
+            &header(rig_log::MAGIC, rig_log::VERSION),
+        ),
+        field(
+            "rig manifest",
+            "manifest",
+            &header(manifest::MAGIC, manifest::VERSION),
+        ),
+        field("captures", "capture/summary", "two-emitters "),
+        field(
+            "verdict",
+            "verdict",
+            &header(verdict::MAGIC, verdict::VERSION),
+        ),
+    ]
+}
+
+/// Every field of [`fields`], and every per-link capture, that the run
+/// directory lacks, one line each. `read` returns a text file by its path
+/// relative to the run directory (`None` if missing or unreadable);
+/// `exists` says whether a (binary) capture file is there.
+pub fn gaps(read: impl Fn(&str) -> Option<String>, exists: impl Fn(&str) -> bool) -> Vec<String> {
     let mut out = Vec::new();
-    for (field, file, prefix) in FIELDS {
-        match read(file) {
-            None => out.push(format!("{field}: no {file}")),
-            Some(t) if !t.lines().any(|l| l.starts_with(prefix)) => {
-                out.push(format!("{field}: {file} has no line '{prefix}...'"))
-            }
+    for f in fields() {
+        match read(f.file) {
+            None => out.push(format!("{}: no {}", f.name, f.file)),
+            Some(t) if !t.lines().any(|l| l.starts_with(&f.line)) => out.push(format!(
+                "{}: {} has no line '{}...'",
+                f.name, f.file, f.line
+            )),
             Some(_) => {}
         }
     }
     for l in topo::links() {
         let f = format!("capture/{}.pcap", l.name);
-        if read(&f).is_none() {
+        if !exists(&f) {
             out.push(format!("captures: no {f}"));
         }
     }
     out
 }
 
-/// The `params` file: what the run was configured with, beyond the seed's
+const PARAMS_HEADER: &str = "remus-rig-params 1";
+
+/// The `params` file: what the run was configured with beyond the seed's
 /// schedule, so a reader can tell two runs' setups apart.
 #[derive(Debug, Clone)]
 pub struct Params<'a> {
@@ -61,6 +106,9 @@ pub struct Params<'a> {
     /// `/proc/sys/kernel/osrelease` of the host: KVM, tc and namespaces
     /// are the host kernel's.
     pub host_kernel: &'a str,
+    /// `git describe --always --dirty` of this repo: the rig, the checker
+    /// and the compiled-in expectations that judged the run.
+    pub remus_commit: &'a str,
     pub client_interval_ms: u64,
     pub client_reply_timeout_ms: u64,
 }
@@ -68,12 +116,13 @@ pub struct Params<'a> {
 impl Params<'_> {
     pub fn render(&self) -> String {
         let mut s = format!(
-            "remus-rig-params 1\nscenario {}\nhost-kernel {}\n\
+            "{PARAMS_HEADER}\nscenario {}\nhost-kernel {}\nremus-commit {}\n\
              client-interval-ms {}\nclient-reply-timeout-ms {}\n\
              guest-ip {}\nguest-mac {}\nguest-port {}\n\
              qemu-machine {}\nqemu-cpu {}\nqemu-ram-mib {}\n",
             self.scenario,
             self.host_kernel.trim(),
+            self.remus_commit.trim(),
             self.client_interval_ms,
             self.client_reply_timeout_ms,
             topo::GUEST_IP,
@@ -99,13 +148,17 @@ mod tests {
         let params = Params {
             scenario: "unprotected",
             host_kernel: "6.18.0\n",
+            remus_commit: "f074720-dirty\n",
             client_interval_ms: 10,
             client_reply_timeout_ms: 1500,
         }
         .render();
         let mut m: BTreeMap<String, String> = [
             ("schedule", "remus-schedule 1\nseed 1\nkill-after-ack 12\n"),
-            ("qemu", "path /q\nversion QEMU emulator version 11.1.4\n"),
+            (
+                "qemu",
+                "path /q\nversion QEMU emulator version 11.1.4\nsha256 ef\n",
+            ),
             (
                 "guest",
                 "path /g\nkernel-release 6.18.67\nbzImage-sha256 ab\ninitrd-sha256 cd\n",
@@ -127,7 +180,7 @@ mod tests {
     }
 
     fn gaps_of(m: &BTreeMap<String, String>) -> Vec<String> {
-        gaps(|f| m.get(f).cloned())
+        gaps(|f| m.get(f).cloned(), |f| m.contains_key(f))
     }
 
     #[test]
@@ -160,9 +213,20 @@ mod tests {
     }
 
     #[test]
-    fn params_name_the_host_kernel_and_every_link() {
+    fn an_old_evidence_version_is_a_gap() {
+        let mut m = complete();
+        m.insert("rig.log".into(), "remus-rig-log 1\n".into());
+        assert_eq!(
+            gaps_of(&m),
+            ["rig log: rig.log has no line 'remus-rig-log 2...'"]
+        );
+    }
+
+    #[test]
+    fn params_name_the_builds_and_every_link() {
         let p = complete()["params"].clone();
         assert!(p.contains("\nhost-kernel 6.18.0\n"), "{p}");
+        assert!(p.contains("\nremus-commit f074720-dirty\n"), "{p}");
         assert!(p.contains("\nlink primary-up primary up\n"), "{p}");
         assert!(p.contains("\nqemu-machine pc-q35-11.1\n"), "{p}");
     }

@@ -118,7 +118,7 @@ fn sha256(file: &Path) -> Result<String> {
     }
 }
 
-/// The `qemu` artifact: the binary's resolved path and `--version` (not
+/// The `qemu` artifact: the binary's resolved path, `--version` and hash (not
 /// the source tree's description: the binary in use is what ran).
 pub fn qemu_identity(bin: &Path) -> Result<String> {
     let resolved = fs::canonicalize(bin).map_err(|e| format!("{}: {e}", bin.display()))?;
@@ -137,7 +137,13 @@ pub fn qemu_identity(bin: &Path) -> Result<String> {
             String::from_utf8_lossy(&out.stderr)
         ));
     }
-    Ok(format!("path {}\nversion {first}\n", resolved.display()))
+    // The hash tells apart dev builds of one submodule commit with
+    // different uncommitted patches, which --version does not.
+    Ok(format!(
+        "path {}\nversion {first}\nsha256 {}\n",
+        resolved.display(),
+        sha256(&resolved)?
+    ))
 }
 
 /// QMP replies the smoke check expects, in order, for the commands it sends.

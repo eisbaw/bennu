@@ -1,8 +1,8 @@
 //! Runs the checker binary on every hand-written evidence set under
 //! `acceptance/fixtures/` and requires its output to equal the fixture's
 //! `expected.verdict` byte for byte (verdict, every reason with its detail,
-//! and the numbers). Paths are passed relative to the fixture directory, so
-//! file names in `bad-evidence` details are stable.
+//! and the numbers). Files are named relative to the fixture directory
+//! (`check --run`), so file names in `bad-evidence` details are stable.
 //!
 //! Every reason code must be produced by at least one fixture: a code no
 //! fixture triggers is a check never shown to bite.
@@ -28,21 +28,14 @@ fn fixture_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+/// Judged as a rig run directory (`check --run`), the way the rig and
+/// `replay` judge one: same file names, query if present.
 fn run_check(dir: &Path) -> (String, i32) {
-    let mut cmd = Command::new(BIN);
-    cmd.current_dir(dir).args([
-        "check",
-        "--client-log",
-        "client.log",
-        "--manifest",
-        "manifest",
-        "--rig-log",
-        "rig.log",
-    ]);
-    if dir.join("query").exists() {
-        cmd.args(["--query", "query"]);
-    }
-    let out = cmd.output().unwrap();
+    let out = Command::new(BIN)
+        .args(["check", "--run"])
+        .arg(dir)
+        .output()
+        .unwrap();
     (
         String::from_utf8(out.stdout).unwrap(),
         out.status.code().unwrap(),

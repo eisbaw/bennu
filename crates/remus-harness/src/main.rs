@@ -198,7 +198,7 @@ fn cmd_query(args: &[String]) -> Result<u8, CliError> {
 fn cmd_check(args: &[String]) -> Result<u8, CliError> {
     let verdict = if args.first().is_some_and(|a| a == "--run") {
         let o = options(args, &["run"])?;
-        judge_run(Path::new(required(&o, "run")?))
+        judge_run(run_dir(&o)?)
     } else {
         let o = options(args, &["client-log", "manifest", "rig-log", "query"])?;
         judge(
@@ -218,7 +218,7 @@ fn cmd_check(args: &[String]) -> Result<u8, CliError> {
 /// Re-judge a run directory and compare with the verdict recorded in it.
 fn cmd_replay(args: &[String]) -> Result<u8, CliError> {
     let o = options(args, &["run"])?;
-    let dir = Path::new(required(&o, "run")?);
+    let dir = run_dir(&o)?;
     let recorded_path = dir.join("verdict");
     let recorded = fs::read_to_string(&recorded_path)
         .map_err(|e| CliError::Harness(format!("{}: {e}", recorded_path.display())))?;
@@ -241,6 +241,19 @@ struct EvidencePaths<'a> {
     manifest: &'a str,
     rig: &'a str,
     query: Option<&'a str>,
+}
+
+/// `--run DIR`: a directory, or a harness error naming it. A mistyped path
+/// is the caller's mistake, not a run that proves nothing.
+fn run_dir(o: &HashMap<String, String>) -> Result<&Path, CliError> {
+    let dir = Path::new(required(o, "run")?);
+    if !dir.is_dir() {
+        return Err(CliError::Harness(format!(
+            "--run {}: not a directory",
+            dir.display()
+        )));
+    }
+    Ok(dir)
 }
 
 /// The evidence files of a run directory. A run that promoted a node has a

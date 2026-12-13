@@ -117,3 +117,19 @@ fn replay_without_a_recorded_verdict_is_a_harness_error() {
     let (out, code) = replay(&dir);
     assert_eq!(code, 70, "{out}");
 }
+
+#[test]
+fn a_missing_run_directory_is_a_harness_error_naming_it() {
+    for cmd in ["check", "replay"] {
+        let out = Command::new(BIN)
+            .args([cmd, "--run", "/nonexistent/run"])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(70), "{cmd}: {err}");
+        assert!(
+            err.contains("/nonexistent/run: not a directory"),
+            "{cmd}: {err}"
+        );
+    }
+}

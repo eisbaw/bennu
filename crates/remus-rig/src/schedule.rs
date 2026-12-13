@@ -10,7 +10,12 @@ use std::fmt::Write as _;
 /// Bounds of the drawn values. Small, so a journey run stays well inside the
 /// e2e time budget.
 pub const KILL_AFTER_ACK: (u64, u64) = (3, 30);
-pub const EXTRA_TRANSACTIONS: (u64, u64) = (5, 30);
+/// Transactions after the kill ack. The kill must land while the client
+/// still sends, or the run is INVALID (client-idle-after-kill); at the
+/// journey's 10 ms interval the minimum leaves about a second for the
+/// trigger and the cuts, which under host load were seen to take over half
+/// a second. An unprotected run never sends them: it stalls at the kill.
+pub const EXTRA_TRANSACTIONS: (u64, u64) = (100, 130);
 pub const PAYLOAD_BYTES: (u64, u64) = (16, 512);
 /// One-way netem delay on the replication link, microseconds.
 pub const REPL_DELAY_US: (u64, u64) = (0, 2_000);
@@ -217,5 +222,5 @@ mod tests {
         );
     }
 
-    const PINNED_SEED_1: (u64, u64, u64) = (12, 36, 255);
+    const PINNED_SEED_1: (u64, u64, u64) = (12, 135, 255);
 }
