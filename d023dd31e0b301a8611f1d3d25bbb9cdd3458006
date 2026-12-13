@@ -1,0 +1,1 @@
+gate: docs-only | 2026-12-13 | just lint exit 0, just test exit 0 (185 passed); e2e not run (no executable change) (implementer-reported)
