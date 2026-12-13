@@ -4,7 +4,7 @@ title: 'Journey: partition matrix on the composed system'
 status: To Do
 assignee: []
 created_date: '2026-12-13T17:56:04Z'
-updated_date: '2026-12-13T18:01:33Z'
+updated_date: '2026-12-13T18:38:19Z'
 labels:
   - journey
   - wave-3
@@ -26,3 +26,9 @@ Run every single-link partition and node kill on the composed system (fork cut, 
 - [ ] #2 Old primary returns after promotion: it does not emit (fenced, or no ack and no grant); checker PASS
 - [ ] #3 One partition case and its plant are in just e2e
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+forward-carried from TASK-0069: (1) Manifest 2 carries 'expect promoted <node>|none', 'expect emitters <nodes>|none', 'expect serving <node>|none'; the checker gives FAIL outcome-mismatch per differing field, judges the serving node's query, and needs guest-frames (rig log 3). (2) Gap: every run needs an authority change (kill or fence of the primary). Cases where the primary keeps authority (standby killed, witness down, primary-witness link down, primary isolated from clients without takeover) are INVALID no-kill today. They need a checker extension: take the reference instant from the triggered fault (kill of another node or a link-down with after-ack) when no kill/fence of the primary exists, and allow 'expect promoted none' with serving primary. (3) An expected outage (client times out) is not an 'expect' field: record it as FAIL reply-timeout in journey.expected. (4) The old-primary-returns case: heal with Rig::restore (link-up now stamped before tc, so a frame at the restore counts delivered); a returning primary that emits gives FAIL two-emitters primary standby.
+<!-- SECTION:NOTES:END -->

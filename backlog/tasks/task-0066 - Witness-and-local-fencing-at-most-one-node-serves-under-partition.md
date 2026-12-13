@@ -4,7 +4,7 @@ title: 'Witness and local fencing: at most one node serves under partition'
 status: To Do
 assignee: []
 created_date: '2026-12-13T17:56:03Z'
-updated_date: '2026-12-13T18:01:19Z'
+updated_date: '2026-12-13T18:38:19Z'
 labels:
   - poc
   - wave-3
@@ -26,3 +26,9 @@ PRD milestone 4 on the local rig, minimal and correct. No unprotected mode in wa
 - [ ] #3 A primary without a standby ack never releases (the standby is killed and output stops; stated as an outage, with Remus-style degrade parked for wave 4); a standby that cannot reach the witness does not promote
 - [ ] #4 The witness restarts after granting T+1 and refuses a second T+1 (persistence shown), or persistence is dropped and the gap stated
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+forward-carried from TASK-0069: (1) The fence is 'fence <node>' in rig.log, logged after the cut took effect; Rig::fence_node(node) cuts all the node's links then logs it. The fault of a fence run must be a triggered cut: Rig::cut_on_ack(link, K) writes 'link-down <link> after-ack K' (exactly one after-ack per log), at or before the fence, else INVALID kill-trigger-mismatch. A fence agent outside the rig process still has to get its 'fence' line into rig.log. (2) The no-fence delayed-ack plant must log 'fence primary' (so there is an authority change) but no link-down it did not make: delivered frames trust the log's cut windows, so a logged-but-not-done cut would hide the primary's late frames. Then the late frames are delivered and give FAIL two-emitters primary standby (plus outcome-mismatch emitters if the manifest declares an outcome; reply-not-via-promoted if a late frame is the first reply after the fence). (3) Declare each case's outcome in the manifest (Manifest.expect: promoted, emitters, serving); fixtures fence-pass and two-emitters show both shapes. (4) Fenced-primary attempts: 'remus-harness check' prints 'info undelivered-after-kill primary <n>' on stderr; use it to show the plant had something to drop (check::undelivered_after_kill in code). (5) AC3 cases without an authority change (standby killed, witness unreachable) are INVALID no-kill with this checker: see the TASK-0067 note.
+<!-- SECTION:NOTES:END -->
