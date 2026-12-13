@@ -1,0 +1,6 @@
+remus-verdict 2
+verdict INVALID
+reason kill-trigger-mismatch kill after-ack 4, but the client log has no ack 4 by the kill
+acks 5
+acks-before-kill 3
+failover-latency-ns 550

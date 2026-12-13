@@ -1,6 +1,7 @@
-remus-verdict 1
+remus-verdict 2
 verdict INVALID
 reason no-capture-evidence no 'emitted-after-kill primary' in the rig log
+reason no-capture-evidence no 'emitted-after-kill standby' in the rig log
 reason no-capture-evidence client got a reply after the kill but the rig log has no 'first-reply-after-kill'
 acks 5
 acks-before-kill 3

@@ -1,0 +1,12 @@
+remus-rig-log 2
+clock realtime
+1349 link-down primary-up
+1349 link-down primary-repl
+1350 kill primary after-ack 3
+1353 dead primary
+1360 kill primary after-ack 3
+1600 promoted standby
+3100 first-reply-after-kill standby 1900
+3101 emitted-after-kill primary 0
+3102 emitted-after-kill standby 0
+3103 note capture summary taken

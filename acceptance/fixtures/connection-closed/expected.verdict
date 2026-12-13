@@ -1,4 +1,4 @@
-remus-verdict 1
+remus-verdict 2
 verdict FAIL
 reason connection-closed seq 4: peer closed before replying
 acks 3

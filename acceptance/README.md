@@ -5,15 +5,32 @@ with other paths (`just acceptance-commit-rule`, part of `just lint`), so a
 fix cannot quietly weaken the test that caught the bug.
 
 - `FORMATS.md`: wire protocol, ID query, client log, rig manifest, rig log,
-  query result, verdict and reason codes, checker rules. Normative.
+  query result, verdict and reason codes, consistency and checker rules.
+  Normative.
 - `fixtures/<case>/`: hand-written evidence (`client.log`, `manifest`,
   `rig.log`, optional `query`) and the `expected.verdict` the checker must
-  print byte for byte. Expected verdicts are computed by hand, not by
-  running the checker. Every reason code is produced by at least one case.
-  Run by `crates/remus-harness/tests/fixtures.rs` in `just test`.
-- `fakes.expected`: verdict and reason codes for each loopback fake server
-  (honest, lossy, resetting, stale), run by
-  `crates/remus-harness/tests/fakes.rs` in `just test`.
+  print byte for byte. Expected verdicts are computed by hand from
+  FORMATS.md, not by running the checker. Every reason code is produced by
+  at least one case. Run by `crates/remus-harness/tests/fixtures.rs` in
+  `just test`.
+- `fakes.expected`: verdict and reason codes for each loopback fake server,
+  run by `crates/remus-harness/tests/fakes.rs` in `just test`.
+
+## Changing what a verdict is
+
+A change that alters expected verdicts (formats, rules, fixtures) is made on
+a local branch and merged with `git merge --no-ff`:
+
+1. The `acceptance/`-only commit (FORMATS.md, fixtures) comes first. It may
+   fail the gate on its own: the code it describes is not there yet.
+2. The code commit follows.
+3. `git merge --no-ff` brings both onto the main branch. The gate
+   (`just e2e`) must pass on every first-parent commit of the main branch,
+   which the merge commit is; the branch commits are not.
+
+The commit rule judges a merge by its own changes (`git diff-tree --cc`):
+a clean merge of compliant commits passes; a merge that itself edits
+`acceptance/` and other paths fails.
 
 To judge a run by hand:
 

@@ -1,0 +1,20 @@
+remus-client-log 2
+clock realtime
+nonce 00000000c0ffee01
+server 10.0.0.2:7000
+count 5
+payload-bytes 64
+interval-ns 10000000
+reply-timeout-ns 1500000000
+1000 connect
+1100 send 1 00000001
+1110 ack 1 00000001
+1200 send 2 00000002
+1210 ack 2 00000002
+1300 send 3 00000003
+1290 ack 3 00000003
+1400 send 4 00000004
+1900 ack 4 00000004
+2000 send 5 00000005
+2010 ack 5 00000005
+2100 end done

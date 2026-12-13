@@ -1,0 +1,6 @@
+remus-verdict 2
+verdict INVALID
+reason client-log-inconsistent done-all-acked line 20: end done after 5 acks of count 6
+acks 5
+acks-before-kill 3
+failover-latency-ns 550

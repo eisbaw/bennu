@@ -1,3 +1,5 @@
-remus-query 1
+remus-query 2
 node standby
+start 2500
 end 0
+done 2600

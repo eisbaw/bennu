@@ -1,4 +1,4 @@
-remus-verdict 1
+remus-verdict 2
 verdict INVALID
 reason no-query-evidence node standby was promoted but not queried
 acks 5
