@@ -61,8 +61,9 @@ poc-c-migrate-refused equal
 # that byte as pc.bios +<offset>.
 poc-c-drop-rom-byte names-dropped-rom-byte
 #
-# poc-c-dev-delta-base (TASK-0080): planted, from the first batch that has
-# a grandparent on, the supervisor encodes the device state as a delta
+# poc-c-dev-delta-base (TASK-0080): planted, from the first batch whose
+# grandparent's device state differs from the parent's (an equal base
+# would rebuild the right state), the supervisor encodes the device state as a delta
 # against the grandparent's (epoch E-2), while the standby rebuilds it
 # against the parent's, the one it holds. The standby must refuse the
 # first such batch, naming its epoch, by the CRC-32C of the whole device
