@@ -83,3 +83,11 @@ poc-e-queue-passthrough FAIL early-frame
 # log says ack E, release E; only the switch capture shows epoch E+1's
 # frames (the reply to K) leaving before the standby acked E+1.
 poc-e-release-ahead FAIL early-frame
+# silence-bg-none-4s-early-release (TASK-0049): a measurement run under
+# output-bg, no failover. The planted early release is armed when the
+# client falls silent, so the background batches cut during the silence
+# and the reply's batch after it are released without being shipped.
+# The background epochs hold nothing (release-before-ack only); the
+# reply's frames leave before any ack (early-frame): background cuts do
+# not hide an early release.
+silence-bg-none-4s-early-release FAIL release-before-ack early-frame
