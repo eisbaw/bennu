@@ -1,0 +1,239 @@
+//! A minimal QMP client: one command at a time, replies as raw JSON text.
+//! The rig only needs a handful of commands (migration and status), so
+//! there is no JSON library; [`field`] reads a scalar out of a reply.
+//!
+//! QEMU writes one message per line (no pretty printing). A command's
+//! reply is the next `{"return": ...}` or `{"error": ...}` line; `event`
+//! lines in between are kept in the transcript and otherwise skipped.
+//!
+//! The socket path: QEMU binds `qmp.sock` relative to its working
+//! directory (the VM's directory), and the rig connects through
+//! `/proc/self/fd/<dir fd>/qmp.sock`, so neither side is limited by the
+//! 108-byte `sun_path` however deep the run directory is.
+
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::time::Duration;
+
+use crate::rig::Result;
+
+/// File name of the QMP socket in a VM's directory.
+pub const SOCKET: &str = "qmp.sock";
+/// Bounds one command's reply. Migration commands return at once (the
+/// migration runs in the background), so this only catches a hung QEMU.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What one line from QMP is.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Line<'a> {
+    Greeting,
+    Event,
+    /// The whole `{"return": ...}` line.
+    Return(&'a str),
+    /// The whole `{"error": ...}` line.
+    Error(&'a str),
+}
+
+/// Classify one QMP line. Pure.
+pub fn classify(line: &str) -> Result<Line<'_>> {
+    let l = line.trim();
+    let key = l
+        .strip_prefix('{')
+        .map(str::trim_start)
+        .and_then(|r| r.strip_prefix('"'))
+        .and_then(|r| r.split_once('"'))
+        .map(|(k, _)| k)
+        .ok_or_else(|| format!("QMP: not a JSON object: '{l}'"))?;
+    match key {
+        "QMP" => Ok(Line::Greeting),
+        "return" => Ok(Line::Return(l)),
+        "error" => Ok(Line::Error(l)),
+        // Events start with "timestamp" or "event", depending on version.
+        "event" | "timestamp" => Ok(Line::Event),
+        other => Err(format!("QMP: unexpected message '{other}': '{l}'")),
+    }
+}
+
+/// The scalar value of `"key":` in `json`: a number, `true`/`false`, or a
+/// string without escapes (returned without quotes). The key must occur
+/// exactly once, so a reply that nests the same name twice is an error
+/// rather than a silent pick of the first. Pure.
+pub fn field<'a>(json: &'a str, key: &str) -> Result<&'a str> {
+    let pat = format!("\"{key}\":");
+    let mut hits = json.match_indices(&pat);
+    let (i, _) = hits
+        .next()
+        .ok_or_else(|| format!("QMP: no '{key}' in {json}"))?;
+    if hits.next().is_some() {
+        return Err(format!("QMP: '{key}' occurs more than once in {json}"));
+    }
+    let rest = json[i + pat.len()..].trim_start();
+    if let Some(s) = rest.strip_prefix('"') {
+        let end = s
+            .find('"')
+            .ok_or_else(|| format!("QMP: unterminated string for '{key}' in {json}"))?;
+        let v = &s[..end];
+        if v.contains('\\') {
+            return Err(format!("QMP: escaped string for '{key}' in {json}"));
+        }
+        return Ok(v);
+    }
+    let end = rest
+        .find(|c: char| c == ',' || c == '}' || c == ']' || c.is_whitespace())
+        .unwrap_or(rest.len());
+    let v = &rest[..end];
+    if v.is_empty() || v.starts_with('{') || v.starts_with('[') {
+        return Err(format!("QMP: '{key}' is not a scalar in {json}"));
+    }
+    Ok(v)
+}
+
+/// [`field`] as an unsigned number.
+pub fn field_u64(json: &str, key: &str) -> Result<u64> {
+    let v = field(json, key)?;
+    v.parse()
+        .map_err(|_| format!("QMP: '{key}' is '{v}', not an unsigned number"))
+}
+
+/// A connection to one QEMU's QMP monitor, in command mode. Every line in
+/// both directions goes to the transcript file.
+pub struct Qmp {
+    reader: BufReader<UnixStream>,
+    writer: UnixStream,
+    transcript: File,
+    what: String,
+}
+
+impl Qmp {
+    /// Connect to `<dir>/qmp.sock`, read the greeting, enter command mode.
+    /// One attempt: the caller retries while QEMU starts up.
+    pub fn connect(dir: &Path, transcript: &Path, what: &str) -> Result<Qmp> {
+        let d = File::open(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let path = format!("/proc/self/fd/{}/{SOCKET}", d.as_raw_fd());
+        let s = UnixStream::connect(&path)
+            .map_err(|e| format!("{what}: connect {}/{SOCKET}: {e}", dir.display()))?;
+        drop(d);
+        s.set_read_timeout(Some(REPLY_TIMEOUT))
+            .map_err(|e| format!("{what}: {e}"))?;
+        let transcript = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(transcript)
+            .map_err(|e| format!("{}: {e}", transcript.display()))?;
+        let writer = s.try_clone().map_err(|e| format!("{what}: {e}"))?;
+        let mut q = Qmp {
+            reader: BufReader::new(s),
+            writer,
+            transcript,
+            what: what.to_string(),
+        };
+        let greeting = q.read_line()?;
+        if classify(&greeting)? != Line::Greeting {
+            return Err(format!("{what}: QMP greeting expected, got '{greeting}'"));
+        }
+        q.execute(r#"{"execute": "qmp_capabilities"}"#)?;
+        Ok(q)
+    }
+
+    fn log(&mut self, dir: &str, line: &str) {
+        // The transcript is for humans; failing to write it must not hide
+        // the command's result, but must not be silent either.
+        if let Err(e) = writeln!(self.transcript, "{dir} {}", line.trim_end()) {
+            eprintln!("remus-rig: warning: {} QMP transcript: {e}", self.what);
+        }
+    }
+
+    fn read_line(&mut self) -> Result<String> {
+        let mut l = String::new();
+        let n = self
+            .reader
+            .read_line(&mut l)
+            .map_err(|e| format!("{}: QMP read: {e}", self.what))?;
+        if n == 0 {
+            return Err(format!("{}: QMP closed the connection", self.what));
+        }
+        self.log("<-", &l);
+        Ok(l)
+    }
+
+    /// Send one command (a JSON object, one line) and return its
+    /// `{"return": ...}` line; an `{"error": ...}` reply is an error.
+    pub fn execute(&mut self, cmd: &str) -> Result<String> {
+        self.log("->", cmd);
+        self.writer
+            .write_all(format!("{cmd}\n").as_bytes())
+            .map_err(|e| format!("{}: QMP write: {e}", self.what))?;
+        loop {
+            let l = self.read_line()?;
+            match classify(&l)? {
+                Line::Return(r) => return Ok(r.to_string()),
+                Line::Error(e) => return Err(format!("{}: {cmd}: {e}", self.what)),
+                Line::Event | Line::Greeting => {}
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIGRATE: &str = r#"{"return": {"status": "completed", "setup-time": 3, "downtime": 21, "total-time": 512, "ram": {"total": 134807552, "remaining": 0, "transferred": 23861297, "downtime-bytes": 4096, "mbps": 373.1}}}"#;
+
+    #[test]
+    fn classifies_qmp_lines() {
+        assert_eq!(
+            classify(r#"{"QMP": {"version": {}}}"#).unwrap(),
+            Line::Greeting
+        );
+        assert_eq!(
+            classify(r#"{"return": {}}"#).unwrap(),
+            Line::Return(r#"{"return": {}}"#)
+        );
+        assert!(matches!(
+            classify(r#"{"error": {"class": "GenericError"}}"#).unwrap(),
+            Line::Error(_)
+        ));
+        assert_eq!(
+            classify(r#"{"timestamp": {"seconds": 1}, "event": "RESUME"}"#).unwrap(),
+            Line::Event
+        );
+        assert!(classify("garbage").is_err());
+        assert!(classify(r#"{"other": 1}"#).is_err());
+    }
+
+    #[test]
+    fn reads_scalar_fields_exactly() {
+        assert_eq!(field(MIGRATE, "status").unwrap(), "completed");
+        assert_eq!(field_u64(MIGRATE, "downtime").unwrap(), 21);
+        assert_eq!(field_u64(MIGRATE, "total-time").unwrap(), 512);
+        assert_eq!(field_u64(MIGRATE, "transferred").unwrap(), 23861297);
+        // "downtime" does not match "downtime-bytes": the quote is part of
+        // the pattern.
+        assert_eq!(field_u64(MIGRATE, "downtime-bytes").unwrap(), 4096);
+        assert_eq!(field(MIGRATE, "mbps").unwrap(), "373.1");
+        assert!(field_u64(MIGRATE, "mbps").is_err());
+        assert!(
+            field(MIGRATE, "missing")
+                .unwrap_err()
+                .contains("no 'missing'")
+        );
+        assert!(field(MIGRATE, "ram").unwrap_err().contains("not a scalar"));
+    }
+
+    #[test]
+    fn a_key_that_occurs_twice_is_refused() {
+        let j = r#"{"return": {"ram": {"total": 1}, "disk": {"total": 2}}}"#;
+        assert!(field(j, "total").unwrap_err().contains("more than once"));
+    }
+
+    #[test]
+    fn escaped_or_unterminated_strings_are_refused() {
+        assert!(field(r#"{"a": "x\"y"}"#, "a").is_err());
+        assert!(field(r#"{"a": "xy"#, "a").is_err());
+        assert_eq!(field(r#"{"a":true}"#, "a").unwrap(), "true");
+    }
+}

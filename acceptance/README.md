@@ -15,10 +15,11 @@ fix cannot quietly weaken the test that caught the bug.
   `just test`.
 - `fakes.expected`: verdict and reason codes for each loopback fake server,
   run by `crates/remus-harness/tests/fakes.rs` in `just test`.
-- `journey.expected`: verdict and reason codes of each run of the
-  unprotected journey (`remus-rig scenario unprotected` and its planted
-  `unprotected-noop-kill`: the real guest under KVM, no standby), in
-  `just e2e`.
+- `journey.expected`: verdict and reason codes of each journey run
+  (the real guest under KVM): the unprotected journey
+  (`remus-rig scenario unprotected`, no standby) and its planted
+  `unprotected-noop-kill`; the stock live-migration journey
+  (`migration`) and its planted `migration-no-announce`. In `just e2e`.
 - `guest.expected`: the `remus-harness ids` result of each guest run of
   `remus-rig scenario guest` (a real KVM guest, honest and with a planted
   bug), in `just e2e`.

@@ -97,6 +97,15 @@ fn expect_refusal(out: &std::process::Output, want: &str) -> Result<()> {
     Ok(())
 }
 
+/// Every journey scenario of the selftest: each is re-judged by
+/// [`replay_journeys`].
+const JOURNEYS: [&str; 4] = [
+    "unprotected",
+    "unprotected-noop-kill",
+    "migration",
+    "migration-no-announce",
+];
+
 /// AC: a run is re-judged from its artifact directory alone:
 /// `remus-harness replay` re-reads each journey directory after the run
 /// finished and must reproduce the recorded verdict byte for byte (so no
@@ -104,7 +113,7 @@ fn expect_refusal(out: &std::process::Output, want: &str) -> Result<()> {
 /// Location independence is `tests/replay.rs`'s job.
 fn replay_journeys(out: &Path) -> Result<()> {
     let harness = exe()?.with_file_name("remus-harness");
-    for name in ["unprotected", "unprotected-noop-kill"] {
+    for name in JOURNEYS {
         let dir = out.join(name);
         let r = Command::new(&harness)
             .args(["replay", "--run"])
@@ -342,6 +351,14 @@ pub fn selftest(out: &Path, seed: u64) -> Result<()> {
         (
             "unprotected journey, planted no-op kill",
             Box::new(|| scenario(out, "unprotected-noop-kill", seed)),
+        ),
+        (
+            "migration journey (positive control)",
+            Box::new(|| scenario(out, "migration", seed)),
+        ),
+        (
+            "migration journey, planted announce off",
+            Box::new(|| scenario(out, "migration-no-announce", seed)),
         ),
         (
             "journeys re-judged from their directories alone",

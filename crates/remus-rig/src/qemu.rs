@@ -7,6 +7,12 @@
 //! block devices: the guest is RAM only (PRD non-goals), and its kernel has
 //! no block layer. The q35 machine itself always has an ICH9 AHCI
 //! controller; no drive is ever attached to it.
+//!
+//! QEMU runs with its VM directory as working directory: the console file
+//! and the QMP socket are relative to it, so the command line of a VM is
+//! the same on every node and in every run directory (a migration target
+//! differs from its source only by `-incoming`), and the socket path stays
+//! far below the 108-byte `sun_path` limit.
 
 use std::net::Ipv4Addr;
 use std::path::Path;
@@ -26,18 +32,31 @@ pub struct GuestImage<'a> {
     pub initrd: &'a Path,
 }
 
-/// One VM: the guest's identity on the network and where its console goes.
+/// Serial console file, relative to the VM directory.
+pub const CONSOLE: &str = "console.log";
+
+/// One VM: the guest's identity on the network.
 #[derive(Debug, Clone)]
-pub struct Vm<'a> {
+pub struct Vm {
     pub ip: Ipv4Addr,
     pub prefix: u8,
     pub port: u16,
     pub mac: [u8; 6],
-    /// File the serial console is written to.
-    pub console: &'a Path,
     /// Planted bug in the guest server (`remus_forget_seq`), for negative
     /// controls only.
     pub forget_seq: Option<u64>,
+}
+
+/// How a VM starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Start {
+    /// Boot the guest image.
+    Boot,
+    /// Migration target: waits, paused, for `migrate-incoming` over QMP
+    /// (`-incoming defer`, so migration parameters can be set first). It
+    /// runs the source's RAM, so it never boots and never prints the
+    /// guest's ready line.
+    Incoming,
 }
 
 fn strings(a: &[&str]) -> Vec<String> {
@@ -95,8 +114,9 @@ fn opt_path(p: &Path) -> Result<String, String> {
     Ok(s.to_string())
 }
 
-/// The full argument list (without the binary) of a guest VM.
-pub fn guest_args(image: &GuestImage, vm: &Vm) -> Result<Vec<String>, String> {
+/// The full argument list (without the binary) of a guest VM, to be run in
+/// its VM directory.
+pub fn guest_args(image: &GuestImage, vm: &Vm, start: Start) -> Result<Vec<String>, String> {
     let mac = crate::topology::fmt_mac(vm.mac);
     let mut a = machine_args();
     a.extend(strings(&[
@@ -112,10 +132,15 @@ pub fn guest_args(image: &GuestImage, vm: &Vm) -> Result<Vec<String>, String> {
         "-device",
         &format!("virtio-net-pci,netdev=net0,mac={mac},romfile="),
         "-chardev",
-        &format!("file,id=console,path={}", opt_path(vm.console)?),
+        &format!("file,id=console,path={CONSOLE}"),
         "-serial",
         "chardev:console",
+        "-qmp",
+        &format!("unix:{},server=on,wait=off", crate::qmp::SOCKET),
     ]));
+    if start == Start::Incoming {
+        a.extend(strings(&["-incoming", "defer"]));
+    }
     Ok(a)
 }
 
@@ -179,23 +204,50 @@ pub fn render(argv: &[String]) -> String {
 mod tests {
     use super::*;
 
-    fn vm(console: &Path) -> Vm<'_> {
+    fn vm() -> Vm {
         Vm {
             ip: Ipv4Addr::new(10, 0, 0, 100),
             prefix: 24,
             port: 7000,
             mac: [0x52, 0x54, 0, 0, 0, 0x64],
-            console,
             forget_seq: None,
         }
     }
 
-    fn args() -> Vec<String> {
+    fn args_of(start: Start) -> Vec<String> {
         let image = GuestImage {
             kernel: Path::new("/g/bzImage"),
             initrd: Path::new("/g/initrd"),
         };
-        guest_args(&image, &vm(Path::new("/o/console.log"))).unwrap()
+        guest_args(&image, &vm(), start).unwrap()
+    }
+
+    fn args() -> Vec<String> {
+        args_of(Start::Boot)
+    }
+
+    /// Stock migration needs the target's machine, devices and options to
+    /// match the source's: the only difference allowed is `-incoming`.
+    #[test]
+    fn a_migration_target_differs_from_its_source_only_by_incoming() {
+        let (boot, target) = (args_of(Start::Boot), args_of(Start::Incoming));
+        assert_eq!(target[..boot.len()], boot[..]);
+        assert_eq!(target[boot.len()..], ["-incoming", "defer"]);
+        assert!(!boot.iter().any(|a| a == "-incoming"));
+        // Nothing names a run or a node: the only absolute paths are the
+        // guest image's.
+        let abs: Vec<&String> = boot
+            .iter()
+            .filter(|a| a.starts_with('/') || a.contains("=/"))
+            .collect();
+        assert_eq!(abs, ["/g/bzImage", "/g/initrd"]);
+    }
+
+    #[test]
+    fn qmp_and_console_are_relative_to_the_vm_directory() {
+        let a = args();
+        assert_eq!(value_of(&a, "-qmp"), "unix:qmp.sock,server=on,wait=off");
+        assert_eq!(value_of(&a, "-chardev"), "file,id=console,path=console.log");
     }
 
     fn value_of(args: &[String], opt: &str) -> String {
@@ -250,7 +302,7 @@ mod tests {
 
     #[test]
     fn planted_bug_appears_on_the_kernel_line() {
-        let mut v = vm(Path::new("/c"));
+        let mut v = vm();
         v.forget_seq = Some(5);
         assert!(kernel_cmdline(&v).ends_with(" remus_forget_seq=5"));
     }
@@ -261,7 +313,7 @@ mod tests {
             kernel: Path::new("/g,x/bzImage"),
             initrd: Path::new("/g/initrd"),
         };
-        let e = guest_args(&image, &vm(Path::new("/c"))).unwrap_err();
+        let e = guest_args(&image, &vm(), Start::Boot).unwrap_err();
         assert!(e.contains("must not contain ','"), "{e}");
     }
 

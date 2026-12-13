@@ -145,6 +145,63 @@ pub fn render_summary(seen: &[Seen], mac: [u8; 6]) -> String {
     out
 }
 
+const ETHERTYPE_ARP: u16 = 0x0806;
+/// QEMU's announce-self frame (net/announce.c).
+const ETHERTYPE_RARP: u16 = 0x8035;
+
+/// How the guest's traffic moved to a node that started emitting it after
+/// `since` (e.g. a migration target): what that node emitted before its
+/// first reply to the client (the frames that let the switch relearn the
+/// guest's MAC), and replies to the client from any other node once it
+/// had started.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Takeover {
+    /// RARP frames (QEMU's announce-self) before the first reply.
+    pub rarp_before_reply: u64,
+    /// ARP frames (e.g. the guest's gratuitous ARP) before the first reply.
+    pub arp_before_reply: u64,
+    /// Other guest frames, not to the client, before the first reply.
+    pub other_before_reply: u64,
+    /// Time of the node's first guest frame after `since`, if any.
+    pub first_frame_t: Option<u64>,
+    /// Time of the node's first reply to the client after `since`.
+    pub first_reply_t: Option<u64>,
+    /// Replies to the client from the node after `since`.
+    pub replies: u64,
+    /// Replies to the client from any other node at or after the node's
+    /// first frame (none at all if the node never emitted).
+    pub replies_from_others: u64,
+}
+
+/// The [`Takeover`] of `node` after `since`. A "reply" is any IPv4 frame
+/// from the guest's MAC to `client`; the first one may be the guest's
+/// own TCP retransmit rather than an answer to the client, and it teaches
+/// the switch the new port just as an announce would.
+pub fn takeover(seen: &[Seen], mac: [u8; 6], client: Ipv4Addr, node: &str, since: u64) -> Takeover {
+    let mut t = Takeover::default();
+    for s in guest(seen, mac).filter(|s| s.t >= since) {
+        let to_client = s.headers.ipv4.is_some_and(|(_, dst)| dst == client);
+        if s.node != node {
+            if t.first_frame_t.is_some() {
+                t.replies_from_others += u64::from(to_client);
+            }
+            continue;
+        }
+        t.first_frame_t.get_or_insert(s.t);
+        if to_client {
+            t.replies += 1;
+            t.first_reply_t.get_or_insert(s.t);
+        } else if t.first_reply_t.is_none() {
+            match s.headers.ethertype {
+                ETHERTYPE_RARP => t.rarp_before_reply += 1,
+                ETHERTYPE_ARP => t.arp_before_reply += 1,
+                _ => t.other_before_reply += 1,
+            }
+        }
+    }
+    t
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,6 +272,67 @@ mod tests {
         );
         assert!(first_reply_after(&s, GUEST_MAC, CLIENT_IP, 31).is_none());
         assert!(first_reply_after(&s, GUEST_MAC, Ipv4Addr::new(9, 9, 9, 9), 0).is_none());
+    }
+
+    fn raw(t: u64, ethertype: u16) -> Frame {
+        let mut data = vec![0xff; 6];
+        data.extend(GUEST_MAC);
+        data.extend(ethertype.to_be_bytes());
+        data.extend([0; 46]);
+        Frame { t, data }
+    }
+
+    #[test]
+    fn takeover_counts_what_preceded_the_first_reply() {
+        let mut standby = vec![raw(20, ETHERTYPE_RARP), raw(21, ETHERTYPE_ARP)];
+        standby.extend(frames(&[
+            (25, GUEST_MAC, CLIENT_IP),
+            (30, GUEST_MAC, CLIENT_IP),
+        ]));
+        standby.push(raw(31, ETHERTYPE_RARP));
+        let primary = frames(&[(5, GUEST_MAC, CLIENT_IP), (15, GUEST_MAC, CLIENT_IP)]);
+        let s = attribute(
+            &[
+                ("primary-up".into(), primary),
+                ("standby-up".into(), standby),
+            ],
+            node_of,
+        )
+        .unwrap();
+        let tk = takeover(&s, GUEST_MAC, CLIENT_IP, "standby", 10);
+        assert_eq!(
+            tk,
+            Takeover {
+                rarp_before_reply: 1,
+                arp_before_reply: 1,
+                other_before_reply: 0,
+                first_frame_t: Some(20),
+                first_reply_t: Some(25),
+                replies: 2,
+                // The primary's reply at 15 precedes the standby's first
+                // frame: the live phase of a migration, not a second emitter.
+                replies_from_others: 0,
+            }
+        );
+        // A primary reply after the standby started counts against it.
+        let mut late = s.clone();
+        late.extend(
+            attribute(
+                &[("primary-up".into(), frames(&[(26, GUEST_MAC, CLIENT_IP)]))],
+                node_of,
+            )
+            .unwrap(),
+        );
+        late.sort_by_key(|x| x.t);
+        assert_eq!(
+            takeover(&late, GUEST_MAC, CLIENT_IP, "standby", 10).replies_from_others,
+            1
+        );
+        // A node that never emitted: nothing at all.
+        assert_eq!(
+            takeover(&s, GUEST_MAC, CLIENT_IP, "witness", 0),
+            Takeover::default()
+        );
     }
 
     #[test]

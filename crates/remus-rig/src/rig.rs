@@ -31,7 +31,8 @@ use remus_harness::text::now_ns;
 
 use crate::capture::{self, Seen};
 use crate::pcap;
-use crate::qemu;
+use crate::qemu::{self, Start};
+use crate::qmp::Qmp;
 use crate::topology::{self as topo, GUEST_IF, GUEST_PORT, NODE_BRIDGE, PREFIX_LEN, Segment};
 use crate::vm;
 
@@ -42,6 +43,11 @@ const SETTLE: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(5);
 /// Pause before stopping the captures (see `stop_captures`).
 const CAPTURE_SETTLE: Duration = Duration::from_millis(100);
+/// Bytes kept per captured frame: Ethernet, IPv4 with options, TCP with
+/// options or UDP, and the chatter tag fit easily.
+const CAPTURE_SNAPLEN: u32 = 256;
+/// Kernel capture buffer per link, KiB.
+const CAPTURE_BUFFER_KIB: u32 = 8192;
 /// From QEMU start to the guest server listening. A boot takes about a
 /// second; this only bounds a hung one.
 const BOOT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -53,8 +59,9 @@ const GUEST_READY: &str = "remus-guest: listening";
 enum Guest {
     /// A network namespace running `remus-rig serve`, standing in for a VM.
     StandIn { holder: String, server: Child },
-    /// QEMU running the reference guest on a tap in the node bridge.
-    Vm { qemu: Child },
+    /// QEMU running the reference guest on a tap in the node bridge, and
+    /// its QMP connection once one was needed.
+    Vm { qemu: Child, qmp: Option<Qmp> },
 }
 
 struct Capture {
@@ -287,6 +294,12 @@ impl Rig {
         // --immediate-mode: without it, TPACKET_V3 hands frames over in
         // blocks (1 s timeout) and frames of an unfinished block are lost
         // when tcpdump stops.
+        // -s: the summary reads only headers and the short chatter tag; a
+        // migration's stream (~1 Gbit/s on the replication link) captured
+        // in full overran tcpdump and dropped frames. -B (KiB) gives the
+        // ring room for such a burst.
+        let snaplen = CAPTURE_SNAPLEN.to_string();
+        let buffer = CAPTURE_BUFFER_KIB.to_string();
         let mut child = self.spawn(
             topo::SWITCH,
             &[
@@ -296,6 +309,10 @@ impl Rig {
                 "-Q",
                 "in",
                 "-n",
+                "-s",
+                &snaplen,
+                "-B",
+                &buffer,
                 "-U",
                 "--immediate-mode",
                 "--time-stamp-precision",
@@ -506,13 +523,13 @@ impl Rig {
     }
 
     /// Gratuitous ARP from the guest on `node`, so the switch relearns which
-    /// port the guest's MAC is behind (QEMU's announce-self, later).
+    /// port the guest's MAC is behind (a VM uses QEMU's announce-self instead).
     pub fn announce(&mut self, node: &str) -> Result<()> {
         let holder = match self.guests.get(node) {
             Some(Guest::StandIn { holder, .. }) => holder.clone(),
             Some(Guest::Vm { .. }) => {
                 return Err(format!(
-                    "announce: {node} runs a VM; its announce is QEMU's announce-self, not wired up yet"
+                    "announce: {node} runs a VM; it announces itself after a migration (QEMU announce-self, migration parameters announce-*)"
                 ));
             }
             None => return Err(format!("announce: no guest on {node}")),
@@ -558,7 +575,7 @@ impl Rig {
                 self.remove_namespace(&holder)?;
                 Ok(dead_t)
             }
-            Some(Guest::Vm { mut qemu }) => {
+            Some(Guest::Vm { mut qemu, .. }) => {
                 kill_and_reap(&mut qemu, &format!("QEMU on {node}"))?;
                 Ok(now_ns())
             }
@@ -582,25 +599,76 @@ impl Rig {
         mac: [u8; 6],
         forget_seq: Option<u64>,
     ) -> Result<Duration> {
-        let t0 = self.start_vm(node, ip, mac, forget_seq)?;
+        let t0 = self.start_vm(node, ip, mac, forget_seq, Start::Boot)?;
         self.wait_listening(node, ip, t0)
+    }
+
+    /// Start a migration target on `node` (`-incoming defer`) with the same
+    /// command line [`Rig::boot_vm`] gives the source, and return once its
+    /// QMP monitor answers. The target never prints the ready line; it
+    /// waits for `migrate-incoming` (see [`Rig::qmp`]).
+    pub fn start_incoming(
+        &mut self,
+        node: &str,
+        ip: Ipv4Addr,
+        mac: [u8; 6],
+        forget_seq: Option<u64>,
+    ) -> Result<()> {
+        self.start_vm(node, ip, mac, forget_seq, Start::Incoming)?;
+        self.qmp(node, r#"{"execute": "query-status"}"#).map(drop)
     }
 
     fn vm_dir(&self, node: &str) -> PathBuf {
         self.out.join(format!("vm-{node}"))
     }
 
+    /// Run one QMP command on the VM on `node` and return its
+    /// `{"return": ...}` line. Connects on first use, waiting up to
+    /// [`SETTLE`] for QEMU to create the socket; fails at once if QEMU
+    /// exited. The transcript goes to `vm-<node>/qmp.log`.
+    pub fn qmp(&mut self, node: &str, cmd: &str) -> Result<String> {
+        self.log_command(node, &["qmp", cmd]);
+        let dir = self.vm_dir(node);
+        let Some(Guest::Vm { qemu, qmp }) = self.guests.get_mut(node) else {
+            return Err(format!("qmp: no VM on {node}"));
+        };
+        if qmp.is_none() {
+            let what = format!("QEMU on {node}");
+            let deadline = Instant::now() + SETTLE;
+            *qmp = Some(loop {
+                match Qmp::connect(&dir, &dir.join("qmp.log"), &what) {
+                    Ok(q) => break q,
+                    Err(e) => {
+                        if let Some(st) = qemu.try_wait().map_err(|e| e.to_string())? {
+                            let err =
+                                fs::read_to_string(dir.join("qemu.stderr")).unwrap_or_default();
+                            return Err(format!("{what} exited {st}: {err}"));
+                        }
+                        if Instant::now() > deadline {
+                            return Err(format!("{e} (after {SETTLE:?})"));
+                        }
+                        thread::sleep(POLL);
+                    }
+                }
+            });
+        }
+        qmp.as_mut().expect("connected above").execute(cmd)
+    }
+
     /// Start `$QEMU_BIN` with the command line from `qemu.rs` on a tap in
-    /// `node`'s bridge, without waiting for the guest. Writes `vm-<node>/`
-    /// (qemu.cmdline, console.log, qemu.stderr) and, once per run, the
-    /// `qemu` and `guest` identity files. Returns when QEMU was started.
-    /// One VM per node: the vm dir and the tap are per node.
+    /// `node`'s bridge, without waiting for the guest. QEMU runs in
+    /// `vm-<node>/` (its console and QMP socket are relative to it) and
+    /// writes qemu.cmdline, console.log, qemu.stderr there; once per run
+    /// the `qemu` and `guest` identity files are written too. Returns when
+    /// QEMU was started. One VM per node: the vm dir and the tap are per
+    /// node.
     fn start_vm(
         &mut self,
         node: &str,
         ip: Ipv4Addr,
         mac: [u8; 6],
         forget_seq: Option<u64>,
+        start: Start,
     ) -> Result<Instant> {
         if self.guests.contains_key(node) {
             return Err(format!("{node} already runs a guest"));
@@ -618,19 +686,18 @@ impl Rig {
         }
         let dir = self.vm_dir(node);
         fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let console = dir.join("console.log");
         let spec = qemu::Vm {
             ip,
             prefix: PREFIX_LEN,
             port: topo::GUEST_PORT_TCP,
             mac,
-            console: &console,
             forget_seq,
         };
-        // Resolved, so qemu.cmdline replays from any directory.
+        // Resolved, so qemu.cmdline replays from its own directory (the
+        // working directory QEMU runs in) wherever the run lives.
         let bin = fs::canonicalize(&bin).map_err(|e| format!("{}: {e}", bin.display()))?;
         let mut argv = vec![bin.to_string_lossy().into_owned()];
-        argv.extend(qemu::guest_args(&guest.image(), &spec)?);
+        argv.extend(qemu::guest_args(&guest.image(), &spec, start)?);
         write_new(&dir.join("qemu.cmdline"), &qemu::render(&argv))?;
         self.add_tap(node)?;
 
@@ -643,13 +710,19 @@ impl Rig {
         let t0 = Instant::now();
         let qemu_child = self
             .command(node, &args)?
+            .current_dir(&dir)
             .stdin(Stdio::null())
             .stdout(f)
             .stderr(f2)
             .spawn()
             .map_err(|e| format!("{node}: {}: {e}", argv[0]))?;
-        self.guests
-            .insert(node.to_string(), Guest::Vm { qemu: qemu_child });
+        self.guests.insert(
+            node.to_string(),
+            Guest::Vm {
+                qemu: qemu_child,
+                qmp: None,
+            },
+        );
         Ok(t0)
     }
 
@@ -683,7 +756,7 @@ impl Rig {
                 return Ok(t0.elapsed());
             }
             let exited = match self.guests.get_mut(node) {
-                Some(Guest::Vm { qemu }) => qemu.try_wait().map_err(|e| e.to_string())?,
+                Some(Guest::Vm { qemu, .. }) => qemu.try_wait().map_err(|e| e.to_string())?,
                 _ => return Err(format!("wait_listening: no VM on {node}")),
             };
             if exited.is_some() || Instant::now() > deadline {

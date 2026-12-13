@@ -19,7 +19,7 @@ usage:
   remus-rig scenario NAME --out DIR [--seed N]
       one scenario in its own holder; NAME: links, move, capture, hold, and
       with a VM ($REMUS_GUEST under $QEMU_BIN): guest, unprotected,
-      unprotected-noop-kill
+      unprotected-noop-kill, migration, migration-no-announce
   remus-rig qemu-smoke
       start the pinned machine under KVM with $QEMU_BIN, check KVM is on and
       there are no block devices, quit; exit 1 naming what failed

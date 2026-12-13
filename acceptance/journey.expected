@@ -1,15 +1,30 @@
-# Expected verdict of each run of the unprotected journey: the negative
-# control of TESTING.md "Prove the check bites" (Rig), through the whole
-# rig with the real guest under KVM and no standby
-# (crates/remus-rig/src/scenarios.rs, in `just e2e`).
+# Expected verdict of each journey run through the whole rig with the real
+# guest under KVM (crates/remus-rig/src/scenarios.rs, in `just e2e`): the
+# negative and positive controls of TESTING.md "Prove the check bites"
+# (Rig), and planted variants of each.
 # Format: <scenario> <verdict> <reason code>...
 # The reason codes are the verdict's reasons in order, without details.
 #
-# unprotected: the primary is killed on the K-th ack (links cut, then
-# SIGKILL). Nothing takes over, so the client times out and no node is
-# promoted.
+# unprotected: no standby. The primary is killed on the K-th ack (links
+# cut, then SIGKILL). Nothing takes over, so the client times out and no
+# node is promoted.
 # unprotected-noop-kill: planted rig bug, the kill is logged but not done.
 # The primary keeps serving and the capture sees it: the run proves
 # nothing, so INVALID, never FAIL or PASS.
 unprotected FAIL reply-timeout no-promoted-node
 unprotected-noop-kill INVALID primary-emitted-after-kill
+#
+# migration: a migration target with the same command line waits on the
+# standby. On the K-th ack stock QEMU live-migrates the guest over the
+# replication link; once the target runs, the primary is killed. The
+# target announces the guest (QEMU announce-self), the switch relearns its
+# MAC, and the same connection carries on with every acknowledged ID on
+# the standby.
+# migration-no-announce: planted, announce-rounds 0 on the target and the
+# primary's switch port left up (a cut is a tc drop). Nothing tells the
+# switch the guest moved (the client ACKs every reply at once, so the
+# guest has no TCP retransmit of its own to send), so the client's
+# traffic still goes to the dead primary: it times out, and so does the
+# ID query of the standby.
+migration PASS
+migration-no-announce FAIL reply-timeout query-failed
