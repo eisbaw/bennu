@@ -42,7 +42,7 @@ internal (run by the rig inside its namespaces):
   remus-rig probe --server ADDR [--timeout-ms 1000]
   remus-rig emit --from IP --to ADDR --tag T --count N [--bytes 64]
   remus-rig supervise --vm-dir DIR --gate-log FILE --standby ADDR --period-ms N
-      --file FILE --log FILE [--ram FILE] [--epochs N]
+      --file FILE --log FILE [--ram FILE] [--epochs N --reference FILE]
       [--plant early-release|drop-page|stall-mid-ship]
       checkpoint supervisor, in the primary's namespace; --ram: PoC-A2
       delta batches from that shared RAM file, else PoC-A full checkpoints
@@ -279,6 +279,7 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
             "plant",
             "ram",
             "epochs",
+            "reference",
         ],
     )?;
     let period_ms: u64 = required(&o, "period-ms")?
@@ -313,6 +314,7 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
         plant,
         capture,
         epochs,
+        reference: o.get("reference").map(|r| absolute(r)).transpose()?,
     })
 }
 

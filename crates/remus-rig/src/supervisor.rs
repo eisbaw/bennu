@@ -45,10 +45,12 @@
 //!   `stalled <epoch> <sent> <of>` on stdout and the supervisor hangs until
 //!   killed: the rig kills the primary in the middle of a transfer.
 //!
-//! `--epochs N` (oracle runs): after the N-th epoch is acknowledged the
-//! supervisor prints `done N` and exits, leaving the guest stopped at that
-//! cut (no `cont`), so the primary's RAM file is the state the standby
-//! must hold.
+//! `--epochs N --reference FILE` (oracle runs): at the N-th cut, while the
+//! guest is stopped, the whole RAM file is copied to FILE with a plain
+//! copy (not through the page compare); the cut then goes on as any other
+//! (cont, ship, ack). Once N is acknowledged the supervisor prints `done
+//! N` and exits: FILE is the state the standby must now hold, taken on
+//! the same path as every resumed cut a failover would promote.
 //!
 //! stdout lines for the rig: `ready <epoch>` once the first checkpoint is
 //! stored and released, `armed <t>`, `dropped-page <gpa>`, `done <epoch>`.
@@ -75,6 +77,8 @@ use crate::mapping::Mapped;
 use crate::qmp::{self, Qmp};
 use crate::rig::Result;
 
+/// Leave shared-file RAM blocks out of the migration stream (both sides).
+pub const X_IGNORE_SHARED: &str = r#"{"execute": "migrate-set-capabilities", "arguments": {"capabilities": [{"capability": "x-ignore-shared", "state": true}]}}"#;
 /// Effectively unlimited migration bandwidth (bytes/s; QEMU's own default
 /// is 128 MiB/s). The VM is stopped during the save, so a throttle only
 /// stretches the pause.
@@ -137,12 +141,17 @@ pub struct Config {
     pub log: PathBuf,
     pub plant: Plant,
     pub capture: Capture,
-    /// Stop after this many epochs, the guest left stopped at the last cut.
+    /// Stop after this many epochs; with `reference`, the copy of RAM at
+    /// the last cut.
     pub epochs: Option<u64>,
+    pub reference: Option<PathBuf>,
 }
 
 /// Delta mode: the guest's RAM file and the shadow of the generation the
-/// standby holds once the batch in flight is applied.
+/// standby holds once the batch in flight is applied. The shadow moves to
+/// the new cut at the cut, before the ack: right only because every path
+/// without an ack ends the supervisor (a retry or a skipped epoch would
+/// have to keep the old shadow).
 struct Delta {
     live: Mapped,
     shadow: Vec<u8>,
@@ -152,9 +161,7 @@ struct Delta {
 }
 
 pub fn run(cfg: &Config) -> Result<()> {
-    if cfg.plant == Plant::DropPage && (cfg.epochs.is_none() || cfg.capture == Capture::Full) {
-        return Err("--plant drop-page needs delta capture and --epochs".into());
-    }
+    check_config(cfg)?;
     let mut qmp = connect_qmp(&cfg.vm_dir)?;
     let params = format!(
         r#"{{"execute": "migrate-set-parameters", "arguments": {{"max-bandwidth": {MAX_BANDWIDTH}}}}}"#
@@ -164,9 +171,7 @@ pub fn run(cfg: &Config) -> Result<()> {
         Capture::Full => None,
         Capture::Delta { ram } => {
             // RAM blocks backed by shared files stay out of the stream.
-            qmp.execute(
-                r#"{"execute": "migrate-set-capabilities", "arguments": {"capabilities": [{"capability": "x-ignore-shared", "state": true}]}}"#,
-            )?;
+            qmp.execute(X_IGNORE_SHARED)?;
             let f = File::open(ram).map_err(|e| format!("{}: {e}", ram.display()))?;
             let live = Mapped::read_only(&f).map_err(|e| format!("map {}: {e}", ram.display()))?;
             let shadow = vec![0u8; live.as_slice().len()];
@@ -200,9 +205,6 @@ pub fn run(cfg: &Config) -> Result<()> {
     .map_err(|e| format!("supervisor log: {e}"))?;
     let planted = Arc::new(AtomicBool::new(false));
     if let Some(word) = cfg.plant.stdin_word() {
-        if cfg.plant == Plant::StallMidShip && cfg.capture == Capture::Full {
-            return Err("--plant stall-mid-ship needs delta capture".into());
-        }
         watch_stdin(Arc::clone(&planted), word);
     }
 
@@ -216,7 +218,8 @@ pub fn run(cfg: &Config) -> Result<()> {
         let due = start + cfg.period * u32::try_from(tick).map_err(|e| e.to_string())?;
         thread::sleep(due.saturating_duration_since(Instant::now()));
         let last = cfg.epochs.is_some_and(|n| done + 1 >= n);
-        let (mut r, mut pages) = cut(&mut qmp, &mut gate, &uri, delta.as_mut(), !last)?;
+        let reference = cfg.reference.as_deref().filter(|_| last);
+        let (mut r, mut pages) = cut(&mut qmp, &mut gate, &uri, delta.as_mut(), reference)?;
         // Read once the guest is stopped: a frame produced after arming
         // belongs to this epoch or a later one, so it is never shipped.
         let armed = planted.load(Ordering::SeqCst);
@@ -262,14 +265,15 @@ pub fn run(cfg: &Config) -> Result<()> {
 }
 
 /// Stop, block, save (the whole machine, or device state while the
-/// changed pages are found), and resume unless `resume` is false. Returns
-/// the epoch's record so far and, in delta mode, the changed pages.
+/// changed pages are found), resume. With `reference` (delta), copy the
+/// whole RAM there while the guest is stopped. Returns the epoch's record
+/// so far and, in delta mode, the changed pages.
 fn cut(
     qmp: &mut Qmp,
     gate: &mut Gate,
     uri: &str,
     delta: Option<&mut Delta>,
-    resume: bool,
+    reference: Option<&Path>,
 ) -> Result<(EpochRecord, Vec<u64>)> {
     let epoch = gate.filling();
     let stop_t = now_ns();
@@ -281,6 +285,9 @@ fn cut(
         return Err(format!("gate closed epoch {blocked}, expected {epoch}"));
     }
     let blocked_t = now_ns();
+    if let (Some(p), Some(d)) = (reference, delta.as_deref()) {
+        std::fs::write(p, d.live.as_slice()).map_err(|e| format!("{}: {e}", p.display()))?;
+    }
     let (migrate_t, completed_t, done, compared) = thread::scope(|s| -> Result<_> {
         // The guest is stopped from here to cont: its RAM holds still.
         let compare = delta.map(|d| {
@@ -303,12 +310,8 @@ fn cut(
         Ok((migrate_t, completed_t, done, compared))
     })?;
     let cont_t = gate.mark(Mark::Cont, epoch)?;
-    let resumed_t = if resume {
-        qmp.execute(r#"{"execute": "cont"}"#)?;
-        now_ns()
-    } else {
-        cont_t
-    };
+    qmp.execute(r#"{"execute": "cont"}"#)?;
+    let resumed_t = now_ns();
     let (compare_t, compared_t, pages) = match compared {
         Some((a, b, p)) => (Some(a), Some(b), p),
         None => (None, None, Vec::new()),
@@ -388,6 +391,22 @@ fn ship(
     checkpoint::check_ack(&line, r.epoch)?;
     r.acked_t = Some(now_ns());
     Ok(())
+}
+
+/// Plant and mode combinations that make sense, checked before anything
+/// happens.
+fn check_config(cfg: &Config) -> Result<()> {
+    let delta = matches!(cfg.capture, Capture::Delta { .. });
+    match cfg.plant {
+        Plant::DropPage if !delta || cfg.reference.is_none() => {
+            Err("--plant drop-page needs --ram, --epochs and --reference".into())
+        }
+        Plant::StallMidShip if !delta => Err("--plant stall-mid-ship needs --ram".into()),
+        _ if cfg.reference.is_some() && (!delta || cfg.epochs.is_none()) => {
+            Err("--reference needs --ram and --epochs".into())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Delta mode: send the batch of `pages` (read from the shadow, which holds

@@ -776,7 +776,7 @@ impl Rig {
     /// node.
     ///
     /// With `ram`, guest RAM is a shared `memory-backend-file` on that file
-    /// (created and sized here if missing; put it on a tmpfs), linked as
+    /// (created here, all zero: a delta standby starts from generation 0; put it on a tmpfs), linked as
     /// `vm-<node>/guest.ram`, so every node keeps the same command line.
     fn start_vm(
         &mut self,
@@ -818,8 +818,7 @@ impl Rig {
             Some(file) => {
                 OpenOptions::new()
                     .write(true)
-                    .create(true)
-                    .truncate(false)
+                    .create_new(true)
                     .open(file)
                     .and_then(|f| f.set_len(u64::from(qemu::RAM_MIB) << 20))
                     .map_err(|e| format!("{}: {e}", file.display()))?;

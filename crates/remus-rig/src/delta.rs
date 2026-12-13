@@ -357,6 +357,16 @@ mod tests {
     }
 
     #[test]
+    fn pages_out_of_order_or_repeated_are_refused() {
+        let ram = ram(4);
+        for pages in [[2u64, 1], [1, 1]] {
+            let (h, payload) = encode(1, 0, &pages, &ram, b"");
+            let e = decode(&h, &payload).unwrap_err();
+            assert!(e.contains("not strictly ascending"), "{e}");
+        }
+    }
+
+    #[test]
     fn a_page_past_the_end_is_refused() {
         let mut big = ram(8);
         write(&mut big, 7, 1);
