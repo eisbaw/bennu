@@ -47,6 +47,8 @@ pub struct Vm {
     pub forget_seq: Option<u64>,
     /// RAM-heavy workload in the guest (`bennu_writer`), see [`Writer`].
     pub writer: Option<Writer>,
+    /// Key-value workload in the guest (`bennu_kv`), see [`Kv`].
+    pub kv: Option<Kv>,
     /// The guest's marker page (`bennu_marker=1`, `bennu_wire::marker`).
     pub marker: bool,
 }
@@ -57,6 +59,7 @@ pub struct Vm {
 pub struct Knobs {
     pub forget_seq: Option<u64>,
     pub writer: Option<Writer>,
+    pub kv: Option<Kv>,
     pub marker: bool,
 }
 
@@ -71,6 +74,15 @@ pub struct Writer {
     pub pages: u32,
     pub period_ms: u32,
     pub span: u32,
+}
+
+/// A guest thread that puts `ops` pseudo-random values every `period_ms`
+/// into a key-value store under a Zipf key popularity (crates/bennu-guest
+/// `kv.rs`): a writer closer to a real service than [`Writer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Kv {
+    pub ops: u32,
+    pub period_ms: u32,
 }
 
 /// Where guest RAM lives.
@@ -146,6 +158,9 @@ pub fn kernel_cmdline(vm: &Vm) -> String {
         if w.span != w.pages {
             s.push_str(&format!(":{}", w.span));
         }
+    }
+    if let Some(k) = vm.kv {
+        s.push_str(&format!(" bennu_kv={}:{}", k.ops, k.period_ms));
     }
     if vm.marker {
         s.push_str(" bennu_marker=1");
@@ -285,6 +300,7 @@ mod tests {
             mac: [0x52, 0x54, 0, 0, 0, 0x64],
             forget_seq: None,
             writer: None,
+            kv: None,
             marker: false,
         }
     }

@@ -99,7 +99,7 @@ fn expect_refusal(out: &std::process::Output, want: &str) -> Result<()> {
 
 /// Every journey scenario of the selftest: each is re-judged by
 /// [`replay_journeys`].
-const JOURNEYS: [&str; 19] = [
+const JOURNEYS: [&str; 20] = [
     "unprotected",
     "unprotected-noop-kill",
     "migration",
@@ -119,6 +119,7 @@ const JOURNEYS: [&str; 19] = [
     "crash-after-commit",
     "poc-detect",
     "poc-detect-early-detector",
+    "poc-c-production",
 ];
 
 /// AC: a run is re-judged from its artifact directory alone:
@@ -462,6 +463,10 @@ pub fn selftest(out: &Path, seed: u64) -> Result<()> {
         (
             "failure detection, planted early detector: promoted before the kill",
             Box::new(|| scenario(out, "poc-detect-early-detector", seed)),
+        ),
+        (
+            "production path: fused cuts, no vmdesc, detector promotion; a failed fused cut retried",
+            Box::new(|| scenario(out, "poc-c-production", seed)),
         ),
         (
             "PoC-C, planted BIOS byte not loaded on the standby (ROM oracle)",

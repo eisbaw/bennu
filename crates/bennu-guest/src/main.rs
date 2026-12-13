@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex};
 
 use bennu_wire::Store;
 
+mod kv;
+
 /// Statically linked busybox in the initramfs; only its `ip` applet is used.
 const BUSYBOX: &str = "/bin/busybox";
 /// The guest's one NIC (virtio-net).
@@ -41,6 +43,9 @@ struct Config {
     /// fixed working set; a larger SPAN makes the set dirtied since the
     /// last cut grow with time, up to SPAN. Absent: no such thread.
     writer: Option<Writer>,
+    /// `bennu_kv=OPS:MS`: a key-value store under a skewed write load
+    /// ([`kv`]). Absent: no such thread.
+    kv: Option<kv::Kv>,
     /// `bennu_marker=1`: one page of guest RAM written at boot and once
     /// more on the first accepted connection, nothing else
     /// (`bennu_wire::marker`), for the rig's dirty-tracking checks.
@@ -78,6 +83,12 @@ fn parse_config(get: impl Fn(&str) -> Option<String>) -> Result<Config, String> 
             format!("bennu_writer={s}: want PAGES:MS[:SPAN], all > 0, SPAN >= PAGES")
         })?),
     };
+    let kv = match get("bennu_kv") {
+        None => None,
+        Some(s) => {
+            Some(kv::parse(&s).ok_or_else(|| format!("bennu_kv={s}: want OPS:MS, both > 0"))?)
+        }
+    };
     let marker = match get("bennu_marker").as_deref() {
         None => false,
         Some("1") => true,
@@ -89,6 +100,7 @@ fn parse_config(get: impl Fn(&str) -> Option<String>) -> Result<Config, String> 
         port,
         forget_seq,
         writer,
+        kv,
         marker,
     })
 }
@@ -122,7 +134,15 @@ fn write_pages(w: Writer) {
     const PAGE: usize = 4096;
     let mut buf = vec![0u8; w.span * PAGE];
     let (mut next, mut round) = (0usize, 0u8);
+    let start = std::time::Instant::now();
+    let (mut writes, mut next_report) = (0u64, std::time::Duration::from_secs(1));
     loop {
+        let t = start.elapsed();
+        if t >= next_report {
+            report_work("writer", writes, t);
+            next_report = t + std::time::Duration::from_secs(1);
+        }
+        writes += w.pages as u64;
         for _ in 0..w.pages {
             if next == 0 {
                 round = round.wrapping_add(1);
@@ -133,6 +153,16 @@ fn write_pages(w: Writer) {
         }
         std::thread::sleep(std::time::Duration::from_millis(w.ms));
     }
+}
+
+/// The guest's work so far, on the console for the rig's guest work rate
+/// (`bennu-rig eval-report`): `bennu-guest: work <name> <count> <ms>`, the
+/// ms on the guest's monotonic clock since the workload started.
+fn report_work(name: &str, count: u64, since_start: std::time::Duration) {
+    eprintln!(
+        "bennu-guest: work {name} {count} {}",
+        since_start.as_millis()
+    );
 }
 
 /// The marker page (`bennu_marker=1`): one whole page of its own, never
@@ -225,6 +255,10 @@ fn run() -> Result<(), String> {
         );
         std::thread::spawn(move || write_pages(w));
     }
+    if let Some(k) = c.kv {
+        eprintln!("bennu-guest: kv: {} puts every {} ms", k.ops, k.ms);
+        std::thread::spawn(move || kv::run(k));
+    }
     let mut marker = c.marker.then(|| {
         let m = MarkerPage::new();
         eprintln!("bennu-guest: marker page written");
@@ -280,6 +314,7 @@ mod tests {
                 port: 7000,
                 forget_seq: None,
                 writer: None,
+                kv: None,
                 marker: false
             }
         );
@@ -342,6 +377,12 @@ mod tests {
             ("bennu_forget_seq", "x"),
         ];
         assert!(e(&bad_forget).contains("bennu_forget_seq"));
+        let bad_kv = [
+            ("bennu_ip", "10.0.0.1/24"),
+            ("bennu_port", "1"),
+            ("bennu_kv", "20"),
+        ];
+        assert!(e(&bad_kv).contains("bennu_kv"));
         for w in [
             "1024", "0:10", "1024:0", "x:1", "16:10:8", "16:10:0", "1:1:1:1", "1:1:x",
         ] {

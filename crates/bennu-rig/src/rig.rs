@@ -859,6 +859,7 @@ impl Rig {
             mac,
             forget_seq: knobs.forget_seq,
             writer: knobs.writer,
+            kv: knobs.kv,
             marker: knobs.marker,
         };
         // Resolved, so qemu.cmdline replays from its own directory (the
