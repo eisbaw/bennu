@@ -159,7 +159,9 @@ block; accepted for v1 in exchange for no extent-splitting logic.
 
 Network: egress queue in QEMU before TAP, ordered, tagged by epoch, bounded.
 When replication stalls, apply backpressure rather than grow without bound.
-The PoCs gate with `sch_plug` on the node uplink instead (open decision 1).
+Built in PoC-E as `filter-remus` (decision 14), not yet bounded
+(TASK-0061); the stock-QEMU PoCs (A, A2) still gate with `sch_plug` on the
+node uplink.
 
 ### Deferred and rejected alternatives
 
@@ -392,6 +394,12 @@ weaken the test that caught the bug; `just lint` rejects a commit that mixes
 - **Reset after an `announce-rounds 0` load** crashed stock virtio-net
   (`timer_del` of the freed announce timer); fixed in the fork
   (TASK-0045).
+- **A netfilter's `queue=` is from the netdev's side**: guest output is
+  what the tap netdev *receives*, so the output gate attaches with
+  `queue=rx`; `queue=tx` would gate the client's traffic to the guest.
+  Filters on the rx side run tail to head: the emitter dump is added
+  first, the queue with `position=head`. `filter-dump` stamps with the
+  guest clock unless `x-host-clock` (fork).
 - **`sch_plug` as a gate**: it tracks one epoch only (a second block before
   release breaks the boundary), drops above its byte limit, and the block must
   land while the guest is stopped. A stats read needs a netlink dump; a plain
@@ -521,14 +529,28 @@ weaken the test that caught the bug; `just lint` rejects a commit that mixes
     device stream with stock `migrate-incoming`. Not reused: COLO's receiver
     (decision 12 instead) and `filter-buffer` (rejected table).
 
+14. **The output gate is QEMU's epoch-tagged queue** (PoC-E, TASK-0050;
+    closes former open decision 1). `filter-remus` on the guest's netdev
+    holds every guest packet tagged with the filling epoch; `x-remus-cut`
+    closes the epoch, `x-remus-release` releases epochs up to E in order,
+    nothing is dropped; the first packet held in an epoch emits
+    `X_REMUS_OUTPUT_HELD`, the output policy's trigger (no backlog poll),
+    and the stall watchdog asks `x-remus-queue`. No vmstate, so the
+    device stream is unchanged. `sch_plug` stays on the uplink only to
+    observe. The gate oracle judges the switch capture against the
+    standby's own ack stamps (`acks`), never against QEMU's releases; the
+    emitter capture is `filter-dump` ahead of the queue. Planted
+    passthrough and release-ahead queues both give `early-frame`; the
+    crash points activate whole generations behind it. Cost measured on a
+    heavily loaded host: `x-remus-release` over QMP is 1-2.5 ms slower
+    than a netlink plug release, so transaction hold is a few ms longer,
+    not shorter (hyp H-bc63db94, falsified at confidence 0.7). Chosen for
+    design (one choke point, many epochs, no host qdisc, a path to
+    `sent_cb` backpressure), not speed. Not yet bounded (TASK-0061).
+
 ## Open decisions
 
-1. **Output gate implementation.** The PRD design is an epoch-tagged egress
-   queue inside QEMU (attach point and `NetQueue` of the netfilters). The PoCs
-   use host `sch_plug` with a netlink driver: it works and doubles as an
-   oracle, but it polls its backlog (0.5 ms) to trigger cuts, tracks one epoch
-   only and couples the primary to host qdisc setup. See
-   [Direction after wave 1](#direction-after-wave-1).
+1. *(Closed by decision 14.)*
 2. **Fencing mechanism.** Local failover works (decision 10); fencing needs
    the lab. Candidates: switch-port / SDN cut, BMC power-off, lease-based
    self-fencing.
@@ -553,6 +575,9 @@ bite. Kill to next reply is about 0.25 s, set by the client's retransmit floor.
 - The cost of the first output after a long silence (the dirty set it pays
   for at once) is unmeasured (hyp G-4be7da3c).
 - `checkpatch.pl` runs in `just lint` (TASK-0053) but does not judge the missing Signed-off-by, which is the owner's to add.
+- The output gate is in QEMU (PoC-E, decision 14) for the fork's cut;
+  it is unbounded (TASK-0061), and its release costs a QMP round trip
+  (hyp H-bc63db94).
 - Local rig only: no detection, fencing, real takeover or power loss.
 
 **Options for wave 2:**
@@ -560,7 +585,7 @@ bite. Kill to next reply is about 0.25 s, set by the client's retransmit floor.
 | Option | Gains | Costs and risks |
 |---|---|---|
 | A. Close the correctness gaps on the local rig: ship non-shared RAM once, keep dirty bits on a failed cut, refuse stock `migrate` while tracking, compare device state after load, sweep named crash points, measure first output after silence, checkpatch in lint. | Makes "failover works" true beyond the reference journey; every later measurement rests on it. All local. | No latency gain. Mostly fork and receiver work the owner must review. |
-| B. Epoch-tagged egress queue in QEMU replacing `sch_plug` (open decision 1). | The PRD's own gate: one choke point, an event instead of a 0.5 ms poll, backpressure through `sent_cb`, no host qdisc setup. `sch_plug` stays as its oracle. | More fork code. Hold gains are under 1 ms; the value is design, not speed. |
+| B. Epoch-tagged egress queue in QEMU replacing `sch_plug` (open decision 1; done in PoC-E, decision 14, unbounded so far). | The PRD's own gate: one choke point, an event instead of a 0.5 ms poll, backpressure through `sent_cb`, no host qdisc setup. `sch_plug` stays as its oracle. | More fork code. Hold gains are under 1 ms; the value is design, not speed. |
 | C. Failure detection and fencing on the lab (TASK-0011, TASK-0012). | The only part of the metric not yet measured, and the one that can break the sub-second target (a slow BMC fence alone can). | Needs hardware; slow loop. Local numbers say nothing about it. |
 | D. Faster replication and wider capture coverage: transfer and apply speed (~95 MB/s now, 49 ms for a 4.6 MB batch under the RAM writer), multi-vCPU, dirty ring. | Shorter hold under RAM-heavy guests; removes the 1-vCPU scope. | Optimises a path that does not limit the target today; multi-vCPU is a v1 non-goal. |
 

@@ -4,7 +4,7 @@ title: 'Re-plan: wave 3'
 status: To Do
 assignee: []
 created_date: '2026-12-13T12:35:00Z'
-updated_date: '2026-12-13T12:39:28Z'
+updated_date: '2026-12-13T16:36:23Z'
 labels:
   - replan
   - wave-2
@@ -30,3 +30,9 @@ Re-plan task, not feature code. Re-invoke phase2-backlog-snowball with PRD.md, T
 - [ ] #4 TASK-0010, TASK-0021 and TASK-0012 each closed, carried or re-scoped with a reason; lab status recorded (inventory, or no lab yet)
 - [ ] #5 Decided whether local failure detection (witness heartbeat on the rig) belongs in wave 3, with the reason; PRD 'Direction after wave 1' replaced by 'Direction after wave 2'
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+forward-carried from TASK-0050: (1) the output gate is filter-remus for every fork-cut run; PoC-A/A2 (stock migrate) still on sch_plug, retire them or give them an epoch command. (2) x-remus-release over QMP costs 1-2.5 ms more than a netlink plug release (hyp H-bc63db94 falsified, conf 0.7, loaded host): a faster release path is the hold lever; rerun the measurements on a quiet host. (3) queue unbounded: TASK-0061. (4) gate oracle now judges against the standby's acks file; the PoC journeys write it.
+<!-- SECTION:NOTES:END -->
