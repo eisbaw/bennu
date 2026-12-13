@@ -1,0 +1,7 @@
+remus-verdict 1
+verdict INVALID
+reason bad-evidence promoted node 'primary' is not a standby in the manifest
+reason query-wrong-node queried standby, promoted primary
+acks 5
+acks-before-kill 3
+failover-latency-ns 550

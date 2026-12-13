@@ -1,0 +1,13 @@
+remus-client-log 1
+clock realtime
+nonce 00000000c0ffee01
+server 10.0.0.2:7000
+1000 connect
+1100 send 1 00000001
+1110 ack 1 00000001
+1200 send 2 00000002
+1210 ack 2 00000002
+1300 send 3 00000003
+1310 ack 3 00000003
+1400 send 4 00000004
+1700 end reset seq 4: reply: io: Connection reset by peer (os error 104)

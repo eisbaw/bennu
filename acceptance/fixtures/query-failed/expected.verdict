@@ -1,0 +1,6 @@
+remus-verdict 1
+verdict FAIL
+reason query-failed connect 10.0.0.2:7000: Connection refused (os error 111)
+acks 5
+acks-before-kill 3
+failover-latency-ns 550

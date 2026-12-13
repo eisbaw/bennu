@@ -1,0 +1,5 @@
+remus-client-log 1
+clock realtime
+nonce 00000000c0ffee01
+server 10.0.0.2:7000
+1000 end connect-failed connect 10.0.0.2:7000: Connection refused (os error 111)

@@ -1,0 +1,9 @@
+remus-verdict 1
+verdict INVALID
+reason kill-incomplete no 'pid-gone primary' after the kill
+reason kill-incomplete link primary-up not down at the end of the rig log
+reason kill-incomplete link primary-repl not down at the end of the rig log
+reason primary-emitted-after-kill 4 frames from primary after the kill
+acks 5
+acks-before-kill 3
+failover-latency-ns 550

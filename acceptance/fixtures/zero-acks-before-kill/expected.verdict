@@ -1,0 +1,6 @@
+remus-verdict 1
+verdict INVALID
+reason too-few-acks-before-kill 0 acknowledged before the kill, need 3
+acks 5
+acks-before-kill 0
+failover-latency-ns 60

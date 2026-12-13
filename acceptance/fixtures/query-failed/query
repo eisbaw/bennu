@@ -1,0 +1,3 @@
+remus-query 1
+node standby
+error connect 10.0.0.2:7000: Connection refused (os error 111)

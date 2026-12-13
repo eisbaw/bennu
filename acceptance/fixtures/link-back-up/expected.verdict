@@ -1,0 +1,6 @@
+remus-verdict 1
+verdict INVALID
+reason kill-incomplete link primary-repl not down at the end of the rig log
+acks 5
+acks-before-kill 3
+failover-latency-ns 550

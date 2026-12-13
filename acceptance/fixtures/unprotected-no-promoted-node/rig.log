@@ -1,0 +1,6 @@
+remus-rig-log 1
+clock realtime
+1350 kill primary
+1351 link-down primary-up
+1353 pid-gone primary
+11500 emitted-after-kill primary 0

@@ -1,0 +1,6 @@
+remus-verdict 1
+verdict INVALID
+reason client-log-incomplete no 'end' line: the client did not finish
+acks 4
+acks-before-kill 3
+failover-latency-ns 550

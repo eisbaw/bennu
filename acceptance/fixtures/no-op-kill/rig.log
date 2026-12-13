@@ -1,0 +1,5 @@
+remus-rig-log 1
+clock realtime
+1350 kill primary
+1900 first-reply-after-kill primary
+2200 emitted-after-kill primary 4
