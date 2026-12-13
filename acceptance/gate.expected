@@ -47,3 +47,5 @@ poc-d-output-blind-trigger PASS
 # covers it. poc-c-migrate-refused: as poc-c.
 poc-c-fail-after-clear PASS
 poc-c-migrate-refused PASS
+# poc-c-reboot: as poc-c (the gate is judged on the failover).
+poc-c-reboot PASS

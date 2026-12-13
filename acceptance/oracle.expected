@@ -43,3 +43,15 @@ poc-c-clear-dirty-bit names-dropped-page
 # carries it, the cross-check misses nothing, the standby equals the copy.
 poc-c-fail-after-clear equal
 poc-c-migrate-refused equal
+#
+# Non-shared RAM blocks (TASK-0045; acceptance/ramblocks.expected): in
+# every PoC-C oracle run the standby loads the blocks the seed shipped
+# (x-remus-load-blocks, as at promotion) and each listed block must equal
+# the primary's, read through its listed path. The outcome is the RAM
+# outcome, or, with RAM equal, the blocks' (equal, names-dropped-rom-byte,
+# rom-differs-<n>).
+# poc-c-drop-rom-byte: planted, before the load the first byte of pc.bios
+# whose shipped value differs from the standby's own is set back to the
+# standby's value (a byte never shipped); the oracle must name exactly
+# that byte as pc.bios +<offset>.
+poc-c-drop-rom-byte names-dropped-rom-byte
