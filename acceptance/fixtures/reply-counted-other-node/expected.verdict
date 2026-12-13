@@ -1,0 +1,6 @@
+remus-verdict 2
+verdict INVALID
+reason rig-log-inconsistent reply-counted line 8: the first reply came via standby, but no emitted-after-kill standby counts it
+acks 5
+acks-before-kill 3
+failover-latency-ns 550

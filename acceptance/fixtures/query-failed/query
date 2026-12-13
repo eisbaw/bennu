@@ -1,4 +1,5 @@
 remus-query 2
+clock realtime
 node standby
 start 2500
 error connect 10.0.0.2:7000: Connection refused (os error 111)

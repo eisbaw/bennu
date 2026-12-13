@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use remus_wire::{Frame, RecordSummary, TxnId};
 
-use crate::text::{self, Doc, ParseError, now_ns};
+use crate::text::{self, CLOCK, Doc, ParseError, now_ns};
 
 pub const MAGIC: &str = "remus-query";
 pub const VERSION: u32 = 2;
@@ -36,7 +36,7 @@ pub struct QueryResult {
 impl QueryResult {
     pub fn render(&self) -> String {
         let mut s = format!(
-            "{MAGIC} {VERSION}\nnode {}\nstart {}\n",
+            "{MAGIC} {VERSION}\nclock {CLOCK}\nnode {}\nstart {}\n",
             self.node, self.start
         );
         match &self.outcome {
@@ -59,6 +59,13 @@ impl QueryResult {
 
     pub fn parse(text: &str, file: &str) -> Result<Self, ParseError> {
         let mut doc = Doc::new(text, file, MAGIC, VERSION)?;
+        let (no, clock) = doc.keyed("clock")?;
+        if clock != CLOCK {
+            return Err(doc.err(
+                no,
+                format!("unsupported clock '{clock}' (only '{CLOCK}' is defined)"),
+            ));
+        }
         let (no, node) = doc.keyed("node")?;
         let node = text::parse_name(node).map_err(|e| doc.err(no, e))?;
         let (no, start) = doc.keyed("start")?;
@@ -191,7 +198,7 @@ mod tests {
 
     #[test]
     fn truncation_and_count_mismatch_are_rejected() {
-        let head = format!("{MAGIC} {VERSION}\nnode s\nstart 5\n");
+        let head = format!("{MAGIC} {VERSION}\nclock {CLOCK}\nnode s\nstart 5\n");
         let rec = "record 0000000000000001 1 00000009\n";
         let e = |tail: &str| {
             QueryResult::parse(&format!("{head}{tail}"), "q")

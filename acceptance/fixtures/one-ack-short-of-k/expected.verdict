@@ -1,5 +1,6 @@
 remus-verdict 2
 verdict INVALID
+reason kill-trigger-mismatch kill after-ack 2, but the rig kills on ack 3 (min-acks-before-kill)
 reason too-few-acks-before-kill 2 acknowledged before the kill, need 3
 acks 5
 acks-before-kill 2

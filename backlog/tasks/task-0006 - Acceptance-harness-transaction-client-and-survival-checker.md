@@ -5,7 +5,7 @@ status: In Progress
 assignee:
   - '@claude'
 created_date: '2026-12-12T22:35:04Z'
-updated_date: '2026-12-13T04:01:07Z'
+updated_date: '2026-12-13T04:33:53Z'
 labels:
   - infra
   - wave-1
@@ -54,6 +54,8 @@ Consistency rules report a stable rule id in the detail ('<rule> line <n>: ...')
 Mutants killed: client accepting any ACK (misack-seq/misack-checksum fakes), staged diff without --no-renames (staged move test), merge treated as --root (evil merge test), acks-before-kill with '<' (ack-at-kill-instant), query-too-early dropping the client-end bound, primary emitted threshold.
 Gotchas: perl in-place edits with '|' delimiters mangled code twice (caught by review/compile); the build dir lock is shared with other projects' cargo runs, so test runs can stall for minutes.
 Filed TASK-0030..0033 (hardening). TASK-0028 absorbed and closed. Left In Progress for the orchestrator's deep gate.
+
+Round 3 (branch task-0006-formats-v2b, not merged; worktree): 3fb46a0 acceptance, 127ef9f code. Commit rule also judges each non-merge commit a merge brings in (HEAD^1..HEAD; pending: HEAD..MERGE_HEAD). New INVALID ack-before-reply-frame; rig log rule reply-counted; after-ack must equal K (the rig already kills on seq K: scenarios.rs takes p.acks[K-1] and seqs are contiguous from 1); capture-too-early covers first-reply-after-kill; query duplicates (same checksum bad-evidence, differing checksum-mismatch, sorted); query 'clock realtime' line without a version bump (no artifacts existed). Mutants killed: K tie, trigger tie, reply tie, ack-before-frame, query start == end, reply-counted, unsorted duplicate checksums, after-ack != K. Gotcha: in a worktree the flake needs qemu/ to be a git repo once the tree is dirty; a 'git clone --shared' of the main qemu at the recorded commit works without touching shared .git/config.
 <!-- SECTION:NOTES:END -->
 
 ## Final Summary

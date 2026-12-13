@@ -296,11 +296,13 @@ fn run(name: &str, kind: Fake) -> Outcome {
             frame_t,
         });
     }
-    for node in ["primary", "standby"] {
+    // The standby (the fake) emitted at least its ACK frames after the kill.
+    let replies = log.acks().filter(|a| a.0 > kill_t).count() as u64;
+    for (node, count) in [("primary", 0), ("standby", replies)] {
         log_event(RigEvent::EmittedAfterKill {
             t: now_ns(),
             node: node.into(),
-            count: 0,
+            count,
         });
     }
 

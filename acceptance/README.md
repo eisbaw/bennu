@@ -24,16 +24,20 @@ fix cannot quietly weaken the test that caught the bug.
 A change that alters expected verdicts (formats, rules, fixtures) is made on
 a local branch and merged with `git merge --no-ff`:
 
-1. The `acceptance/`-only commit (FORMATS.md, fixtures) comes first. It may
-   fail the gate on its own: the code it describes is not there yet.
+1. The `acceptance/`-only commit (FORMATS.md, fixtures) comes first. Only
+   its tests may fail on their own (the code they describe is not there
+   yet); every branch commit must still pass `just lint`, the commit rule
+   included.
 2. The code commit follows.
 3. `git merge --no-ff` brings both onto the main branch. The gate
    (`just e2e`) must pass on every first-parent commit of the main branch,
    which the merge commit is; the branch commits are not.
 
-The commit rule judges a merge by its own changes (`git diff-tree --cc`):
-a clean merge of compliant commits passes; a merge that itself edits
-`acceptance/` and other paths fails.
+The commit rule judges a merge by its own changes (`git diff-tree --cc`)
+and by each non-merge commit it brings in (`HEAD^1..HEAD`; for a pending
+merge, `HEAD..MERGE_HEAD`): a clean merge of compliant commits passes; a
+merge that itself edits `acceptance/` and other paths fails, and so does a
+merge of a branch commit that mixed them.
 
 To judge a run by hand:
 

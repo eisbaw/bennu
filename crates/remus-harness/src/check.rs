@@ -8,9 +8,9 @@
 //! either. Within a class every violated rule is reported, not just the
 //! first.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
-use remus_wire::TxnId;
+use remus_wire::{RecordSummary, TxnId};
 
 use crate::client_log::{ClientLog, EndReason};
 use crate::manifest::Manifest;
@@ -37,7 +37,9 @@ pub fn check(ev: &Evidence) -> Verdict {
     let kill = ev.rig.kill_of(primary);
     let kill_t = kill.map(|k| k.0);
     let acks_before_kill = kill_t.map_or(0, |k| acks.iter().filter(|a| a.0 <= k).count() as u64);
-    let first_ack_after_kill = kill_t.and_then(|k| acks.iter().find(|a| a.0 > k).map(|a| a.0 - k));
+    // Time of the first ack after the kill (the reply the failover owes).
+    let first_ack_after = kill_t.and_then(|k| acks.iter().find(|a| a.0 > k).map(|a| a.0));
+    let first_ack_after_kill = first_ack_after.zip(kill_t).map(|(a, k)| a - k);
     let verdict = |reasons| {
         Verdict::new(
             reasons,
@@ -72,7 +74,14 @@ pub fn check(ev: &Evidence) -> Verdict {
         })
         .collect();
 
-    let invalid = preconditions(ev, kill, &acks, first_ack_after_kill.is_some(), &promoted);
+    let invalid = preconditions(
+        ev,
+        kill,
+        &acks,
+        acks_before_kill,
+        first_ack_after,
+        &promoted,
+    );
     if !invalid.is_empty() {
         return verdict(invalid);
     }
@@ -84,9 +93,11 @@ fn preconditions(
     ev: &Evidence,
     kill: Option<(u64, Option<u64>)>,
     acks: &[Ack],
-    ack_after_kill: bool,
+    acks_before_kill: u64,
+    first_ack_after: Option<u64>,
     promoted: &[&str],
 ) -> Vec<Reason> {
+    let ack_after_kill = first_ack_after.is_some();
     let m = ev.manifest;
     let primary = m.primary.as_str();
     let mut r = Vec::new();
@@ -131,6 +142,13 @@ fn preconditions(
             Code::KillTriggerMismatch,
             format!("'kill {primary}' has no after-ack trigger"),
         )),
+        Some(seq) if seq != m.min_acks_before_kill => r.push(Reason::new(
+            Code::KillTriggerMismatch,
+            format!(
+                "kill after-ack {seq}, but the rig kills on ack {} (min-acks-before-kill)",
+                m.min_acks_before_kill
+            ),
+        )),
         Some(seq) if !acks.iter().any(|a| a.1 == seq && a.0 <= kill_t) => r.push(Reason::new(
             Code::KillTriggerMismatch,
             format!("kill after-ack {seq}, but the client log has no ack {seq} by the kill"),
@@ -156,7 +174,6 @@ fn preconditions(
             ));
         }
     }
-    let acks_before_kill = acks.iter().filter(|a| a.0 <= kill_t).count() as u64;
     if acks_before_kill < m.min_acks_before_kill {
         r.push(Reason::new(
             Code::TooFewAcksBeforeKill,
@@ -185,11 +202,22 @@ fn preconditions(
             Some(_) => {}
         }
     }
-    if ack_after_kill && first_reply_node(ev.rig).is_none() {
-        r.push(Reason::new(
+    match (first_ack_after, first_reply(ev.rig)) {
+        (Some(_), None) => r.push(Reason::new(
             Code::NoCaptureEvidence,
             "client got a reply after the kill but the rig log has no 'first-reply-after-kill'",
-        ));
+        )),
+        // The client cannot receive a reply before the switch carried it: an
+        // earlier ack is a reply the capture did not attribute, e.g. one the
+        // primary sent before it died.
+        (Some(ack_t), Some((_, frame_t))) if ack_t < frame_t => r.push(Reason::new(
+            Code::AckBeforeReplyFrame,
+            format!("first ack after the kill at {ack_t}, first reply frame at {frame_t}"),
+        )),
+        _ => {}
+    }
+    if let Some(q) = ev.query {
+        r.extend(duplicate_records(q));
     }
     if let [node] = promoted {
         match ev.query {
@@ -215,13 +243,17 @@ fn preconditions(
                     ));
                 }
                 for e in &ev.rig.events {
-                    if let RigEvent::EmittedAfterKill { t, node, .. } = e
-                        && *t < q.done
-                    {
+                    let summary = matches!(
+                        e,
+                        RigEvent::EmittedAfterKill { .. } | RigEvent::FirstReplyAfterKill { .. }
+                    );
+                    if summary && e.t() < q.done {
+                        let line = e.line();
                         r.push(Reason::new(
                             Code::CaptureTooEarly,
                             format!(
-                                "emitted-after-kill {node} at {t}, before the query was done at {}",
+                                "'{}' before the query was done at {}",
+                                line.trim_end(),
                                 q.done
                             ),
                         ));
@@ -252,11 +284,60 @@ fn emitted_after_kill(rig: &RigLog, node: &str) -> Option<(u64, u64)> {
     })
 }
 
-fn first_reply_node(rig: &RigLog) -> Option<&str> {
+/// (node, frame time) of the first reply after the kill.
+fn first_reply(rig: &RigLog) -> Option<(&str, u64)> {
     rig.events.iter().find_map(|e| match e {
-        RigEvent::FirstReplyAfterKill { node, .. } => Some(node.as_str()),
+        RigEvent::FirstReplyAfterKill { node, frame_t, .. } => Some((node.as_str(), *frame_t)),
         _ => None,
     })
+}
+
+/// Checksums the query reported per ID, in a stable order.
+fn held_by_id(records: &[RecordSummary]) -> BTreeMap<TxnId, Vec<u32>> {
+    let mut held: BTreeMap<TxnId, Vec<u32>> = BTreeMap::new();
+    for s in records {
+        held.entry(s.id).or_default().push(s.checksum);
+    }
+    held
+}
+
+/// IDs reported more than once with one checksum: an honest server stores
+/// an ID once, so the query file is not trustworthy evidence. (Differing
+/// checksums are a FAIL, see [`rules`].)
+fn duplicate_records(q: &QueryResult) -> Vec<Reason> {
+    let QueryOutcome::Records(records) = &q.outcome else {
+        return vec![];
+    };
+    held_by_id(records)
+        .into_iter()
+        .filter(|(_, cs)| cs.len() > 1 && cs.iter().all(|c| *c == cs[0]))
+        .map(|(id, cs)| {
+            Reason::new(
+                Code::BadEvidence,
+                format!(
+                    "query reports {id} {} times with checksum {:08x}",
+                    cs.len(),
+                    cs[0]
+                ),
+            )
+        })
+        .collect()
+}
+
+/// FAIL for an ID the node holds more than once. Checksums are listed
+/// sorted, so the reason does not depend on the order the server reported.
+fn conflicting(id: TxnId, checksums: &[u32], node: &str) -> Reason {
+    let mut cs = checksums.to_vec();
+    cs.sort_unstable();
+    let cs: Vec<String> = cs.iter().map(|c| format!("{c:08x}")).collect();
+    Reason::new(
+        Code::ChecksumMismatch,
+        format!(
+            "{id} held {} times by {node}, checksums {}",
+            checksums.len(),
+            cs.join(" ")
+        ),
+    )
 }
 
 fn rules(ev: &Evidence, kill_t: u64, acks: &[Ack], promoted: &[&str]) -> Vec<Reason> {
@@ -307,25 +388,33 @@ fn rules(ev: &Evidence, kill_t: u64, acks: &[Ack], promoted: &[&str]) -> Vec<Rea
         QueryOutcome::Records(records) => {
             // Records of any other nonce are ignored: leftovers of an earlier
             // run must not count as present.
-            let held: HashMap<TxnId, u32> = records.iter().map(|s| (s.id, s.checksum)).collect();
+            let mut held = held_by_id(records);
             for &(_, seq, acked) in acks {
                 let id = TxnId {
                     nonce: ev.manifest.nonce,
                     seq,
                 };
-                match held.get(&id) {
+                match held.remove(&id).as_deref() {
                     None => r.push(Reason::new(Code::MissingId, id.to_string())),
-                    Some(&c) if c != acked => r.push(Reason::new(
+                    Some([c]) if *c == acked => {}
+                    Some([c]) => r.push(Reason::new(
                         Code::ChecksumMismatch,
                         format!("{id} acknowledged {acked:08x}, {node} holds {c:08x}"),
                     )),
-                    Some(_) => {}
+                    Some(cs) => r.push(conflicting(id, cs, node)),
+                }
+            }
+            // Two versions of one record, acknowledged or not, whatever
+            // their order: the node does not hold a consistent store.
+            for (id, cs) in held {
+                if cs.iter().any(|c| *c != cs[0]) {
+                    r.push(conflicting(id, &cs, node));
                 }
             }
         }
     }
     let replied_after_kill = acks.iter().any(|a| a.0 > kill_t);
-    if let Some(via) = first_reply_node(ev.rig).filter(|_| replied_after_kill)
+    if let Some((via, _)) = first_reply(ev.rig).filter(|_| replied_after_kill)
         && via != node
     {
         r.push(Reason::new(
@@ -394,10 +483,10 @@ mod tests {
     /// A rig log for a clean failover to `s`, killed after ack 1, with the
     /// capture summaries stamped after the query (done at 20_000).
     fn rig(kill_t: u64) -> RigLog {
-        let emitted = |node: &str| RigEvent::EmittedAfterKill {
+        let emitted = |node: &str, count| RigEvent::EmittedAfterKill {
             t: 30_000,
             node: node.into(),
-            count: 0,
+            count,
         };
         RigLog {
             events: vec![
@@ -423,9 +512,9 @@ mod tests {
                     node: "s".into(),
                     frame_t: kill_t + 1,
                 },
-                emitted("p"),
-                emitted("s"),
-                emitted("s2"),
+                emitted("p", 0),
+                emitted("s", 1),
+                emitted("s2", 0),
             ],
         }
     }

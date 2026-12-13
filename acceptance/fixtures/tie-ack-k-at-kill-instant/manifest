@@ -1,0 +1,10 @@
+remus-manifest 1
+clock realtime
+nonce 00000000c0ffee01
+min-acks-before-kill 4
+primary primary
+standby standby
+link primary-up primary
+link primary-repl primary
+link standby-up standby
+link standby-repl standby

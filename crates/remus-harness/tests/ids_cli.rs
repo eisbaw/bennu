@@ -37,7 +37,7 @@ fn client_log(n: u64) -> String {
 }
 
 fn query(seqs: &[u64]) -> String {
-    let mut s = "remus-query 2\nnode primary\nstart 5\n".to_string();
+    let mut s = "remus-query 2\nclock realtime\nnode primary\nstart 5\n".to_string();
     for seq in seqs {
         s.push_str(&format!("record {NONCE} {seq} {:08x}\n", 0x100 + seq));
     }
@@ -90,7 +90,7 @@ fn no_acks_proves_nothing() {
 
 #[test]
 fn a_failed_query_fails() {
-    let q = "remus-query 2\nnode primary\nstart 5\nerror connect refused\ndone 6\n";
+    let q = "remus-query 2\nclock realtime\nnode primary\nstart 5\nerror connect refused\ndone 6\n";
     let (code, out) = ids("query-failed", &client_log(1), q);
     assert_eq!(code, Some(1), "{out}");
     assert!(out.starts_with("query-failed connect refused"), "{out}");

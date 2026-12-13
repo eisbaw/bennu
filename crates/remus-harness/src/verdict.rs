@@ -76,6 +76,7 @@ reason_codes! {
     TooFewAcksBeforeKill = "too-few-acks-before-kill", Invalid;
     ClientIdleAfterKill = "client-idle-after-kill", Invalid;
     NoCaptureEvidence = "no-capture-evidence", Invalid;
+    AckBeforeReplyFrame = "ack-before-reply-frame", Invalid;
     CaptureTooEarly = "capture-too-early", Invalid;
     PrimaryEmittedAfterKill = "primary-emitted-after-kill", Invalid;
     NoQueryEvidence = "no-query-evidence", Invalid;

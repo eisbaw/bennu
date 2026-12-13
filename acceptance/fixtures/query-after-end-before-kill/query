@@ -1,0 +1,9 @@
+remus-query 2
+clock realtime
+node standby
+start 1330
+record 00000000c0ffee01 1 00000001
+record 00000000c0ffee01 2 00000002
+record 00000000c0ffee01 3 00000003
+end 3
+done 1340

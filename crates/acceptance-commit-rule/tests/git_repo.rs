@@ -210,3 +210,48 @@ fn a_staged_move_out_of_acceptance_with_another_edit_is_rejected() {
     git(&dir, &["add", "src/a.rs"]);
     assert_mixed(&rule(&dir, &["--staged"]), "acceptance/y", "src/a.rs y");
 }
+
+#[test]
+fn a_merge_does_not_launder_a_mixed_branch_commit() {
+    let dir = fresh_repo("merge-laundered");
+    commit(&dir, &["src/a.rs"]);
+    git(&dir, &["checkout", "-q", "-b", "side"]);
+    commit(&dir, &["acceptance/x", "src/b.rs"]);
+    commit(&dir, &["src/c.rs"]);
+    git(&dir, &["checkout", "-q", "-"]);
+    commit(&dir, &["src/d.rs"]);
+    git(&dir, &["merge", "-q", "--no-ff", "--no-commit", "side"]);
+    let staged = rule(&dir, &["--staged"]);
+    assert_mixed(&staged, "acceptance/x", "src/b.rs");
+    assert!(String::from_utf8_lossy(&staged.stderr).contains("merged commit"));
+    git(&dir, &["commit", "-q", "-m", "merge"]);
+    assert_mixed(
+        &rule(&dir, &["--commit", "HEAD"]),
+        "acceptance/x",
+        "src/b.rs",
+    );
+}
+
+#[test]
+fn a_merge_does_not_launder_a_nested_evil_merge() {
+    let dir = fresh_repo("merge-nested");
+    commit(&dir, &["src/a.rs"]);
+    git(&dir, &["branch", "-M", "main"]);
+    git(&dir, &["checkout", "-q", "-b", "side"]);
+    commit(&dir, &["src/b.rs"]);
+    git(&dir, &["checkout", "-q", "-b", "inner"]);
+    commit(&dir, &["T"]);
+    git(&dir, &["checkout", "-q", "side"]);
+    // An evil merge on the branch: its own edits mix the two sides.
+    git(&dir, &["merge", "-q", "--no-ff", "--no-commit", "inner"]);
+    write(&dir, "acceptance/F");
+    write(&dir, "src/x");
+    git(&dir, &["add", "acceptance/F", "src/x"]);
+    git(&dir, &["commit", "-q", "-m", "nested evil merge"]);
+    git(&dir, &["checkout", "-q", "main"]);
+    commit(&dir, &["src/c.rs"]);
+    git(&dir, &["merge", "-q", "--no-ff", "--no-commit", "side"]);
+    assert_mixed(&rule(&dir, &["--staged"]), "acceptance/F", "src/x");
+    git(&dir, &["commit", "-q", "-m", "merge"]);
+    assert_mixed(&rule(&dir, &["--commit", "HEAD"]), "acceptance/F", "src/x");
+}

@@ -1,0 +1,7 @@
+remus-verdict 2
+verdict INVALID
+reason capture-too-early '2550 emitted-after-kill primary 0' before the query was done at 2600
+reason capture-too-early '2551 emitted-after-kill standby 3' before the query was done at 2600
+acks 5
+acks-before-kill 3
+failover-latency-ns 550

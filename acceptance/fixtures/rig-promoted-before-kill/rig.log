@@ -7,4 +7,4 @@ clock realtime
 1353 dead primary
 3100 first-reply-after-kill standby 1900
 3101 emitted-after-kill primary 0
-3102 emitted-after-kill standby 0
+3102 emitted-after-kill standby 3
