@@ -4,10 +4,11 @@ title: 'Hardening: rig and oracle robustness'
 status: To Do
 assignee: []
 created_date: '2026-12-12T22:35:30Z'
-updated_date: '2026-12-13T01:52:41Z'
+updated_date: '2026-12-13T08:14:44Z'
 labels:
   - hardening
   - wave-1
+  - parked
 dependencies:
   - TASK-0013
 ordinal: 14000

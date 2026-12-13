@@ -4,9 +4,11 @@ title: 'Hardening: re-judge gate runs from their directory in the selftest'
 status: To Do
 assignee: []
 created_date: '2026-12-13T07:21:16Z'
+updated_date: '2026-12-13T08:14:49Z'
 labels:
   - hardening
   - wave-1
+  - parked
 dependencies: []
 ordinal: 40000
 ---

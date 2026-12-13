@@ -4,11 +4,12 @@ title: Define the physical lab and fencing candidates
 status: To Do
 assignee: []
 created_date: '2026-12-12T22:35:29Z'
-updated_date: '2026-12-12T23:21:07Z'
+updated_date: '2026-12-13T08:14:43Z'
 labels:
   - research
   - needs-human
   - deferred
+  - parked
 dependencies: []
 ordinal: 11000
 ---

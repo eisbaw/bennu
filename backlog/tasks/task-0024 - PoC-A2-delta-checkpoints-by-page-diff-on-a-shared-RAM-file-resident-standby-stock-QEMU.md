@@ -6,7 +6,7 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-12T23:42:14Z'
-updated_date: '2026-12-13T08:11:41Z'
+updated_date: '2026-12-13T08:14:50Z'
 labels:
   - poc
   - wave-1
@@ -42,4 +42,6 @@ CORRECTION from TASK-0018 architect review (orchestrator): the forwarded note 'w
 forward-carried from TASK-0023: reuse the output gate as in TASK-0019's note (Rig::gate_* in crates/remus-rig/src/rig.rs, oracle remus-harness gate-check). Delta cuts shorten the epoch but the gate cost is fixed per epoch: block ~4.5 ms + release with drop check ~8.8 ms (nsenter+tc spawns), so with short epochs the driver dominates; hyp H-4ab51b6f (persistent netlink socket or tc -batch, < 1 ms) is the lever if hold time matters. Node bridges are now built with mcast_snooping 0 (otherwise br0 emits IGMP through the gate).
 
 forward-carried from TASK-0018 (rework): promotion = cont + QMP announce-self after the kill; a resident standby must keep announce-rounds 0 while it loads (QEMU announces at load end even when paused). The planted 'promotion without announce' is deterministic only with a quiet guest (client hold) and a query inside the guest's 5 s ARP-probe window; under real traffic a guest's pending reply or retransmit relearns the switch by itself.
+
+COMPASS: run the resident-standby feasibility probe (-kernel + virtio-net tap, -incoming on v11.1.4, repeated loads while paused) first; result goes in hyp.
 <!-- SECTION:NOTES:END -->

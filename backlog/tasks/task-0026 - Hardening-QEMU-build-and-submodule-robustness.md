@@ -4,9 +4,11 @@ title: 'Hardening: QEMU build and submodule robustness'
 status: To Do
 assignee: []
 created_date: '2026-12-13T00:45:48Z'
+updated_date: '2026-12-13T08:14:44Z'
 labels:
   - hardening
   - wave-1
+  - parked
 dependencies:
   - TASK-0003
 ordinal: 26000

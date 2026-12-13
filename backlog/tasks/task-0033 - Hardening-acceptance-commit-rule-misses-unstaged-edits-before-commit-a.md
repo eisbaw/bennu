@@ -4,9 +4,11 @@ title: 'Hardening: acceptance-commit rule misses unstaged edits before commit -a
 status: To Do
 assignee: []
 created_date: '2026-12-13T04:00:47Z'
+updated_date: '2026-12-13T08:14:47Z'
 labels:
   - hardening
   - wave-1
+  - parked
 dependencies: []
 ordinal: 33000
 ---

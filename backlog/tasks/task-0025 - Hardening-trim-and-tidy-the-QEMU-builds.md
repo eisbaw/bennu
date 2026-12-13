@@ -4,9 +4,11 @@ title: 'Hardening: trim and tidy the QEMU builds'
 status: To Do
 assignee: []
 created_date: '2026-12-13T00:34:41Z'
+updated_date: '2026-12-13T08:14:44Z'
 labels:
   - hardening
   - wave-1
+  - parked
 dependencies: []
 ordinal: 25000
 ---

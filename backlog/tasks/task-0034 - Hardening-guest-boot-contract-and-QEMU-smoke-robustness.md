@@ -4,9 +4,11 @@ title: 'Hardening: guest boot contract and QEMU smoke robustness'
 status: To Do
 assignee: []
 created_date: '2026-12-13T04:44:44Z'
+updated_date: '2026-12-13T08:14:47Z'
 labels:
   - hardening
   - wave-1
+  - parked
 dependencies: []
 ordinal: 34000
 ---

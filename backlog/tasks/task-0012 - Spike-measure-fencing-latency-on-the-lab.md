@@ -4,11 +4,12 @@ title: 'Spike: measure fencing latency on the lab'
 status: To Do
 assignee: []
 created_date: '2026-12-12T22:35:29Z'
-updated_date: '2026-12-12T23:21:07Z'
+updated_date: '2026-12-13T08:14:43Z'
 labels:
   - spike
   - needs-human
   - deferred
+  - parked
 dependencies:
   - TASK-0002
   - TASK-0011

@@ -4,10 +4,11 @@ title: 'Hardening: rig capture artifacts and pure summariser'
 status: To Do
 assignee: []
 created_date: '2026-12-13T04:00:46Z'
-updated_date: '2026-12-13T05:17:11Z'
+updated_date: '2026-12-13T08:14:46Z'
 labels:
   - hardening
   - wave-1
+  - parked
 dependencies: []
 ordinal: 32000
 ---

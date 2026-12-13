@@ -4,10 +4,11 @@ title: 'Hardening: harness client and verdict details'
 status: To Do
 assignee: []
 created_date: '2026-12-13T04:00:45Z'
-updated_date: '2026-12-13T04:00:52Z'
+updated_date: '2026-12-13T08:14:45Z'
 labels:
   - hardening
   - wave-1
+  - parked
 dependencies: []
 ordinal: 30000
 ---

@@ -4,9 +4,11 @@ title: 'Hardening: clock domain of evidence timestamps'
 status: To Do
 assignee: []
 created_date: '2026-12-13T04:00:46Z'
+updated_date: '2026-12-13T08:14:46Z'
 labels:
   - hardening
   - wave-1
+  - parked
 dependencies: []
 ordinal: 31000
 ---
