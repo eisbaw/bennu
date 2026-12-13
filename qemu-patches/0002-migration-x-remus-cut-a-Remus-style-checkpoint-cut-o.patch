@@ -1,0 +1,352 @@
+From 178c3e23acb6fb5d252b3776329e4b3c21c2ea72 Mon Sep 17 00:00:00 2001
+From: Mark Ruvald Pedersen <wabsie@gmail.com>
+Date: Sun, 13 Dec 2026 12:04:27 +0100
+Subject: [PATCH 02/10] migration: x-remus-cut, a Remus-style checkpoint cut of
+ a stopped VM
+
+One QMP command does the whole cut with the VM stopped: device state
+into memory (a migration stream without RAM sections: header,
+configuration, devices, EOF, vmdesc, which stock migrate-incoming
+loads), then the final dirty sync (KVM dirty bitmap and QEMU's own DMA
+writes, both in the DIRTY_MEMORY_MIGRATION client), then the dirty pages
+of the one shared RAM block are copied to a file and their bits cleared.
+No migration state machine, no polling. Dirty tracking starts on the
+first cut (all pages dirty) and is never stopped. Other RAM blocks must
+be read-only and are neither tracked nor saved.
+
+skip-zero leaves out all-zero pages (first cut only); plant-clear-page
+is a planted bug for tests (drops one dirty bit before the copy).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ migration/meson.build |   1 +
+ migration/remus.c     | 234 ++++++++++++++++++++++++++++++++++++++++++
+ qapi/migration.json   |  59 +++++++++++
+ 3 files changed, 294 insertions(+)
+ create mode 100644 migration/remus.c
+
+diff --git a/migration/meson.build b/migration/meson.build
+index 0a9a5d0d37..27a97acf15 100644
+--- a/migration/meson.build
++++ b/migration/meson.build
+@@ -32,6 +32,7 @@ system_ss.add(files(
+   'options.c',
+   'postcopy-ram.c',
+   'ram.c',
++  'remus.c',
+   'savevm.c',
+   'socket.c',
+   'tls.c',
+diff --git a/migration/remus.c b/migration/remus.c
+new file mode 100644
+index 0000000000..934272b84b
+--- /dev/null
++++ b/migration/remus.c
+@@ -0,0 +1,234 @@
++/*
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * Remus-style checkpoint cut (x-remus-cut): device state plus the guest
++ * RAM pages dirtied since the previous cut, taken while the VM is stopped.
++ *
++ * Guest RAM must be one shared memory-backend-file; the standby keeps its
++ * own copy of that file current from the pages written here. Other RAM
++ * blocks must be read-only (ROMs): they are neither tracked nor saved.
++ *
++ * Output file, all integers little endian:
++ *   <pages> x u64   page index within the shared RAM block, ascending
++ *   <pages> x page  page contents, same order
++ *   <blob> bytes    device state: a migration stream without RAM sections
++ *                   (header, configuration, devices, EOF, vmdesc), which a
++ *                   stock "migrate-incoming" loads
++ *
++ * Order at the cut: device state first (saving may dirty RAM), then the
++ * final dirty sync (KVM bitmap and QEMU's own DMA writes, both in the
++ * DIRTY_MEMORY_MIGRATION client), then copy and clear.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/cutils.h"
++#include "qemu/rcu.h"
++#include "qapi/error.h"
++#include "qapi/qapi-commands-migration.h"
++#include "qobject/json-writer.h"
++#include "io/channel-buffer.h"
++#include "exec/target_page.h"
++#include "system/memory.h"
++#include "system/physmem.h"
++#include "system/ramblock.h"
++#include "system/ramlist.h"
++#include "system/runstate.h"
++#include "migration/global_state.h"
++#include "migration/misc.h"
++#include "ram.h"
++#include "migration.h"
++#include "qemu-file.h"
++#include "savevm.h"
++
++/* Dirty tracking runs from the first cut on and is never stopped. */
++static bool remus_tracking;
++
++/*
++ * The one shared RAM block (guest RAM), or NULL with @errp set.  Every
++ * other migratable block must be read-only.
++ */
++static RAMBlock *remus_shared_block(Error **errp)
++{
++    RAMBlock *rb, *shared = NULL;
++
++    RCU_READ_LOCK_GUARD();
++    RAMBLOCK_FOREACH_MIGRATABLE(rb) {
++        if (!qemu_ram_is_shared(rb)) {
++            if (!memory_region_is_rom(rb->mr)) {
++                error_setg(errp, "x-remus-cut: RAM block '%s' is neither "
++                           "shared nor read-only", qemu_ram_get_idstr(rb));
++                return NULL;
++            }
++            continue;
++        }
++        if (shared) {
++            error_setg(errp, "x-remus-cut: more than one shared RAM block "
++                       "('%s', '%s')", qemu_ram_get_idstr(shared),
++                       qemu_ram_get_idstr(rb));
++            return NULL;
++        }
++        shared = rb;
++    }
++    if (!shared) {
++        error_setg(errp, "x-remus-cut: no shared RAM block");
++    }
++    return shared;
++}
++
++/*
++ * Device state as a migration stream without RAM sections, or NULL with
++ * @errp set.  Copied out before the close, which frees the buffer.
++ */
++static GByteArray *remus_save_devices(Error **errp)
++{
++    MigrationState *ms = migrate_get_current();
++    QIOChannelBuffer *bioc = qio_channel_buffer_new(1 << 20);
++    QEMUFile *f = qemu_file_new_output(QIO_CHANNEL(bioc));
++    GByteArray *out = NULL;
++
++    /* The savevm helpers write the vmdesc through the migration state. */
++    ms->vmdesc = json_writer_new(false);
++    global_state_store_running();
++    qemu_savevm_state_header(f);
++    json_writer_int64(ms->vmdesc, "page_size", qemu_target_page_size());
++    json_writer_start_array(ms->vmdesc, "devices");
++    if (qemu_savevm_state_non_iterable_early(f, ms->vmdesc, errp) == 0 &&
++        qemu_savevm_state_non_iterable(f, errp)) {
++        qemu_savevm_state_end_precopy(ms, f);
++        if (qemu_fflush(f) == 0) {
++            out = g_byte_array_sized_new(bioc->usage);
++            g_byte_array_append(out, bioc->data, bioc->usage);
++        } else {
++            error_setg(errp, "x-remus-cut: device state flush failed");
++        }
++    }
++    g_clear_pointer(&ms->vmdesc, json_writer_free);
++    qemu_fclose(f);
++    return out;
++}
++
++static bool remus_write(int fd, const void *buf, size_t len,
++                        const char *what, Error **errp)
++{
++    if (qemu_write_full(fd, buf, len) != len) {
++        error_setg_errno(errp, errno, "x-remus-cut: write %s", what);
++        return false;
++    }
++    return true;
++}
++
++RemusCut *qmp_x_remus_cut(const char *filename,
++                          bool has_skip_zero, bool skip_zero,
++                          bool has_plant_clear_page, uint64_t plant_clear_page,
++                          Error **errp)
++{
++    size_t psize = qemu_target_page_size();
++    g_autoptr(GArray) idx = g_array_new(false, false, sizeof(uint64_t));
++    g_autofree DirtyBitmapSnapshot *snap = NULL;
++    g_autoptr(GByteArray) dev = NULL;
++    RemusCut *ret = NULL;
++    RAMBlock *rb;
++    uint64_t npages, i, t0, t1, t2;
++    uint8_t *host;
++    int fd = -1;
++
++    if (runstate_is_running()) {
++        error_setg(errp, "x-remus-cut: the VM must be stopped");
++        return NULL;
++    }
++    if (migration_is_running()) {
++        error_setg(errp, "x-remus-cut: a migration is running");
++        return NULL;
++    }
++    rb = remus_shared_block(errp);
++    if (!rb) {
++        return NULL;
++    }
++    /* physical_memory_snapshot_and_clear_dirty works on whole words. */
++    if (rb->offset % (psize * BITS_PER_LONG) ||
++        qemu_ram_get_used_length(rb) % (psize * BITS_PER_LONG)) {
++        error_setg(errp, "x-remus-cut: RAM block '%s' is not word aligned",
++                   qemu_ram_get_idstr(rb));
++        return NULL;
++    }
++    if (!remus_tracking) {
++        /* Every page is dirty until the first sync: the first cut is whole. */
++        if (!memory_global_dirty_log_start(GLOBAL_DIRTY_MIGRATION, errp)) {
++            return NULL;
++        }
++        remus_tracking = true;
++    }
++
++    t0 = get_clock_realtime();
++    dev = remus_save_devices(errp);
++    if (!dev) {
++        goto out;
++    }
++    t1 = get_clock_realtime();
++    memory_global_dirty_log_sync(true);
++    npages = qemu_ram_get_used_length(rb) / psize;
++    snap = physical_memory_snapshot_and_clear_dirty(rb->mr, 0,
++                                                    npages * psize,
++                                                    DIRTY_MEMORY_MIGRATION);
++    t2 = get_clock_realtime();
++
++    ret = g_new0(RemusCut, 1);
++    host = qemu_ram_get_host_addr(rb);
++    for (i = 0; i < npages; i++) {
++        if (!physical_memory_snapshot_get_dirty(snap, rb->offset + i * psize,
++                                                psize)) {
++            continue;
++        }
++        ret->dirty++;
++        if (has_plant_clear_page && i * psize == plant_clear_page) {
++            /* Planted bug: the bit is gone before the copy. */
++            ret->has_plant_cleared = true;
++            ret->plant_cleared = true;
++            continue;
++        }
++        if (skip_zero && buffer_is_zero(host + i * psize, psize)) {
++            continue;
++        }
++        g_array_append_val(idx, i);
++    }
++    if (has_plant_clear_page && !ret->has_plant_cleared) {
++        ret->has_plant_cleared = true;
++        ret->plant_cleared = false;
++    }
++
++    fd = qemu_create(filename, O_WRONLY | O_TRUNC, 0600, errp);
++    if (fd < 0) {
++        goto fail;
++    }
++    for (i = 0; i < idx->len; i++) {
++        uint64_t le = cpu_to_le64(g_array_index(idx, uint64_t, i));
++        if (!remus_write(fd, &le, sizeof(le), "index", errp)) {
++            goto fail;
++        }
++    }
++    for (i = 0; i < idx->len; i++) {
++        uint64_t p = g_array_index(idx, uint64_t, i);
++        if (!remus_write(fd, host + p * psize, psize, "page", errp)) {
++            goto fail;
++        }
++    }
++    if (!remus_write(fd, dev->data, dev->len, "device state", errp)) {
++        goto fail;
++    }
++    ret->pages = idx->len;
++    ret->blob = dev->len;
++    ret->ram_block = g_strdup(qemu_ram_get_idstr(rb));
++    ret->save_us = (t1 - t0) / 1000;
++    ret->sync_us = (t2 - t1) / 1000;
++    ret->copy_us = (get_clock_realtime() - t2) / 1000;
++    goto out;
++
++fail:
++    qapi_free_RemusCut(ret);
++    ret = NULL;
++out:
++    if (fd >= 0) {
++        close(fd);
++    }
++    return ret;
++}
+diff --git a/qapi/migration.json b/qapi/migration.json
+index b1eaf7b054..d5c25ed4c9 100644
+--- a/qapi/migration.json
++++ b/qapi/migration.json
+@@ -1558,6 +1558,65 @@
+ { 'command': 'xen-save-devices-state',
+   'data': {'filename': 'str', '*live':'bool' } }
+ 
++##
++# @RemusCut:
++#
++# Result of `x-remus-cut`.
++#
++# @pages: pages written to the file
++#
++# @blob: bytes of device state written after the pages
++#
++# @ram-block: the shared RAM block the pages belong to
++#
++# @dirty: pages reported dirty (written, zero-skipped or planted away)
++#
++# @save-us: device state save, microseconds
++#
++# @sync-us: final dirty sync and bitmap snapshot, microseconds
++#
++# @copy-us: page and device state copy to the file, microseconds
++#
++# @plant-cleared: with @plant-clear-page: whether that page was dirty
++#     (and its bit dropped)
++#
++# Since: 11.1
++##
++{ 'struct': 'RemusCut',
++  'data': { 'pages': 'uint64', 'blob': 'uint64', 'ram-block': 'str',
++            'dirty': 'uint64', 'save-us': 'uint64', 'sync-us': 'uint64',
++            'copy-us': 'uint64', '*plant-cleared': 'bool' } }
++
++##
++# @x-remus-cut:
++#
++# Checkpoint cut of a stopped VM whose guest RAM is one shared
++# memory-backend-file: device state, then the final dirty sync, then
++# the RAM pages dirtied since the previous cut (the first cut: all),
++# written to @filename (see migration/remus.c for the layout).  Starts
++# dirty tracking on first use; it is never stopped.  Any error after
++# the bitmap was cleared loses dirty pages: treat it as fatal.
++#
++# @filename: output file, created or truncated
++#
++# @skip-zero: leave out all-zero pages (only right when the receiver
++#     starts from zeroed RAM, i.e. on the first cut)
++#
++# @plant-clear-page: planted bug for tests: drop the dirty bit of the
++#     page at this byte offset in the RAM block before the copy
++#
++# Features:
++#
++# @unstable: This command is experimental.
++#
++# Since: 11.1
++##
++{ 'command': 'x-remus-cut',
++  'data': { 'filename': 'str', '*skip-zero': 'bool',
++            '*plant-clear-page': 'uint64' },
++  'returns': 'RemusCut',
++  'features': [ 'unstable' ] }
++
+ ##
+ # @xen-set-global-dirty-log:
+ #
+-- 
+2.54.0
+

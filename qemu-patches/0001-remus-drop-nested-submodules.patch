@@ -1,0 +1,209 @@
+From b846f4f64e6d09f38e9e136ca4aa323f35cc1596 Mon Sep 17 00:00:00 2001
+From: Mark Ruvald Pedersen <wabsie@gmail.com>
+Date: Sun, 13 Dec 2026 00:29:28 +0100
+Subject: [PATCH 01/10] remus: drop nested submodules
+
+Nix's flake fetcher (inputs.self.submodules = true) recurses into every
+submodule listed in .gitmodules and fails on any that is not checked out
+locally. None of roms/* or tests/lcitool/libvirt-ci is needed for the
+x86_64-softmmu build: the firmware blobs QEMU loads are committed under
+pc-bios/. Dropping the gitlinks keeps the remus flake source to this tree
+alone.
+
+Not for upstream.
+---
+ .gitmodules              | 47 ----------------------------------------
+ roms/QemuMacDrivers      |  1 -
+ roms/SLOF                |  1 -
+ roms/edk2                |  1 -
+ roms/ipxe                |  1 -
+ roms/openbios            |  1 -
+ roms/opensbi             |  1 -
+ roms/qboot               |  1 -
+ roms/qemu-palcode        |  1 -
+ roms/seabios             |  1 -
+ roms/seabios-hppa        |  1 -
+ roms/skiboot             |  1 -
+ roms/u-boot              |  1 -
+ roms/u-boot-sam460ex     |  1 -
+ roms/vbootrom            |  1 -
+ tests/lcitool/libvirt-ci |  1 -
+ 16 files changed, 62 deletions(-)
+ delete mode 100644 .gitmodules
+ delete mode 160000 roms/QemuMacDrivers
+ delete mode 160000 roms/SLOF
+ delete mode 160000 roms/edk2
+ delete mode 160000 roms/ipxe
+ delete mode 160000 roms/openbios
+ delete mode 160000 roms/opensbi
+ delete mode 160000 roms/qboot
+ delete mode 160000 roms/qemu-palcode
+ delete mode 160000 roms/seabios
+ delete mode 160000 roms/seabios-hppa
+ delete mode 160000 roms/skiboot
+ delete mode 160000 roms/u-boot
+ delete mode 160000 roms/u-boot-sam460ex
+ delete mode 160000 roms/vbootrom
+ delete mode 160000 tests/lcitool/libvirt-ci
+
+diff --git a/.gitmodules b/.gitmodules
+deleted file mode 100644
+index c307216d17..0000000000
+--- a/.gitmodules
++++ /dev/null
+@@ -1,47 +0,0 @@
+-[submodule "roms/seabios"]
+-	path = roms/seabios
+-	url = https://gitlab.com/qemu-project/seabios.git/
+-[submodule "roms/SLOF"]
+-	path = roms/SLOF
+-	url = https://gitlab.com/qemu-project/SLOF.git
+-[submodule "roms/ipxe"]
+-	path = roms/ipxe
+-	url = https://gitlab.com/qemu-project/ipxe.git
+-[submodule "roms/openbios"]
+-	path = roms/openbios
+-	url = https://gitlab.com/qemu-project/openbios.git
+-[submodule "roms/qemu-palcode"]
+-	path = roms/qemu-palcode
+-	url = https://gitlab.com/qemu-project/qemu-palcode.git
+-[submodule "roms/u-boot"]
+-	path = roms/u-boot
+-        # upstream is https://github.com/u-boot/u-boot
+-	url = https://gitlab.com/qemu-project/u-boot.git
+-[submodule "roms/skiboot"]
+-	path = roms/skiboot
+-	url = https://gitlab.com/qemu-project/skiboot.git
+-[submodule "roms/QemuMacDrivers"]
+-	path = roms/QemuMacDrivers
+-	url = https://gitlab.com/qemu-project/QemuMacDrivers.git
+-[submodule "roms/seabios-hppa"]
+-	path = roms/seabios-hppa
+-	url = https://gitlab.com/qemu-project/seabios-hppa.git
+-[submodule "roms/u-boot-sam460ex"]
+-	path = roms/u-boot-sam460ex
+-        # upstream is https://github.com/zbalaton/u-boot-sam460ex
+-	url = https://gitlab.com/qemu-project/u-boot-sam460ex.git
+-[submodule "roms/edk2"]
+-	path = roms/edk2
+-	url = https://gitlab.com/qemu-project/edk2.git
+-[submodule "roms/opensbi"]
+-	path = roms/opensbi
+-	url = 	https://gitlab.com/qemu-project/opensbi.git
+-[submodule "roms/qboot"]
+-	path = roms/qboot
+-	url = https://gitlab.com/qemu-project/qboot.git
+-[submodule "roms/vbootrom"]
+-	path = roms/vbootrom
+-	url = https://gitlab.com/qemu-project/vbootrom.git
+-[submodule "tests/lcitool/libvirt-ci"]
+-	path = tests/lcitool/libvirt-ci
+-	url = https://gitlab.com/libvirt/libvirt-ci.git
+diff --git a/roms/QemuMacDrivers b/roms/QemuMacDrivers
+deleted file mode 160000
+index 90c488d5f4..0000000000
+--- a/roms/QemuMacDrivers
++++ /dev/null
+@@ -1 +0,0 @@
+-Subproject commit 90c488d5f4a407342247b9ea869df1c2d9c8e266
+diff --git a/roms/SLOF b/roms/SLOF
+deleted file mode 160000
+index 47457c9078..0000000000
+--- a/roms/SLOF
++++ /dev/null
+@@ -1 +0,0 @@
+-Subproject commit 47457c9078a217150aa1634f2657e6804fbde467
+diff --git a/roms/edk2 b/roms/edk2
+deleted file mode 160000
+index 4dfdca63a9..0000000000
+--- a/roms/edk2
++++ /dev/null
+@@ -1 +0,0 @@
+-Subproject commit 4dfdca63a93497203f197ec98ba20e2327e4afe4
+diff --git a/roms/ipxe b/roms/ipxe
+deleted file mode 160000
+index 4bd064de23..0000000000
+--- a/roms/ipxe
++++ /dev/null
+@@ -1 +0,0 @@
+-Subproject commit 4bd064de239dab2426b31c9789a1f4d78087dc63
+diff --git a/roms/openbios b/roms/openbios
+deleted file mode 160000
+index e5ac46dd24..0000000000
+--- a/roms/openbios
++++ /dev/null
+@@ -1 +0,0 @@
+-Subproject commit e5ac46dd24e6216c36aa80462af25457e7029440
+diff --git a/roms/opensbi b/roms/opensbi
+deleted file mode 160000
+index 74434f2558..0000000000
+--- a/roms/opensbi
++++ /dev/null
+@@ -1 +0,0 @@
+-Subproject commit 74434f255873d74e56cc50aa762d1caf24c099f8
+diff --git a/roms/qboot b/roms/qboot
+deleted file mode 160000
+index 8ca302e86d..0000000000
+--- a/roms/qboot
++++ /dev/null
+@@ -1 +0,0 @@
+-Subproject commit 8ca302e86d685fa05b16e2b208888243da319941
+diff --git a/roms/qemu-palcode b/roms/qemu-palcode
+deleted file mode 160000
+index 99d9b4dcf2..0000000000
+--- a/roms/qemu-palcode
++++ /dev/null
+@@ -1 +0,0 @@
+-Subproject commit 99d9b4dcf27d7fbcbadab71bdc88ef6531baf6bf
+diff --git a/roms/seabios b/roms/seabios
+deleted file mode 160000
+index b52ca86e09..0000000000
+--- a/roms/seabios
++++ /dev/null
+@@ -1 +0,0 @@
+-Subproject commit b52ca86e094d19b58e2304417787e96b940e39c6
+diff --git a/roms/seabios-hppa b/roms/seabios-hppa
+deleted file mode 160000
+index 6d6a72c218..0000000000
+--- a/roms/seabios-hppa
++++ /dev/null
+@@ -1 +0,0 @@
+-Subproject commit 6d6a72c218f6bf6b0e0b6a8bd26c5c67ba3ad2e0
+diff --git a/roms/skiboot b/roms/skiboot
+deleted file mode 160000
+index 785a5e3070..0000000000
+--- a/roms/skiboot
++++ /dev/null
+@@ -1 +0,0 @@
+-Subproject commit 785a5e3070a86e18521e62fe202b87209de30fa2
+diff --git a/roms/u-boot b/roms/u-boot
+deleted file mode 160000
+index 840658b093..0000000000
+--- a/roms/u-boot
++++ /dev/null
+@@ -1 +0,0 @@
+-Subproject commit 840658b093976390e9537724f802281c9c8439f5
+diff --git a/roms/u-boot-sam460ex b/roms/u-boot-sam460ex
+deleted file mode 160000
+index 1e5f4a1607..0000000000
+--- a/roms/u-boot-sam460ex
++++ /dev/null
+@@ -1 +0,0 @@
+-Subproject commit 1e5f4a1607cc6713d27ffe48dd9de84e69cfc1c2
+diff --git a/roms/vbootrom b/roms/vbootrom
+deleted file mode 160000
+index 1c8e9510b2..0000000000
+--- a/roms/vbootrom
++++ /dev/null
+@@ -1 +0,0 @@
+-Subproject commit 1c8e9510b22c5b0fd7d7753f08042a4bcbd2939d
+diff --git a/tests/lcitool/libvirt-ci b/tests/lcitool/libvirt-ci
+deleted file mode 160000
+index 5176e136ab..0000000000
+--- a/tests/lcitool/libvirt-ci
++++ /dev/null
+@@ -1 +0,0 @@
+-Subproject commit 5176e136ab11e275eb9f57c3d5c80e77af6507cb
+-- 
+2.54.0
+
