@@ -708,8 +708,9 @@ impl Rig {
         ip: Ipv4Addr,
         mac: [u8; 6],
         forget_seq: Option<u64>,
+        ram: Option<&Path>,
     ) -> Result<Duration> {
-        let t0 = self.start_vm(node, ip, mac, forget_seq, Start::Boot)?;
+        let t0 = self.start_vm(node, ip, mac, forget_seq, Start::Boot, ram)?;
         self.wait_listening(node, ip, t0)
     }
 
@@ -723,8 +724,9 @@ impl Rig {
         ip: Ipv4Addr,
         mac: [u8; 6],
         forget_seq: Option<u64>,
+        ram: Option<&Path>,
     ) -> Result<()> {
-        self.start_vm(node, ip, mac, forget_seq, Start::Incoming)?;
+        self.start_vm(node, ip, mac, forget_seq, Start::Incoming, ram)?;
         self.qmp(node, r#"{"execute": "query-status"}"#).map(drop)
     }
 
@@ -772,6 +774,10 @@ impl Rig {
     /// the `qemu` and `guest` identity files are written too. Returns when
     /// QEMU was started. One VM per node: the vm dir and the tap are per
     /// node.
+    ///
+    /// With `ram`, guest RAM is a shared `memory-backend-file` on that file
+    /// (created and sized here if missing; put it on a tmpfs), linked as
+    /// `vm-<node>/guest.ram`, so every node keeps the same command line.
     fn start_vm(
         &mut self,
         node: &str,
@@ -779,6 +785,7 @@ impl Rig {
         mac: [u8; 6],
         forget_seq: Option<u64>,
         start: Start,
+        ram: Option<&Path>,
     ) -> Result<Instant> {
         if self.guests.contains_key(node) {
             return Err(format!("{node} already runs a guest"));
@@ -807,7 +814,22 @@ impl Rig {
         // working directory QEMU runs in) wherever the run lives.
         let bin = fs::canonicalize(&bin).map_err(|e| format!("{}: {e}", bin.display()))?;
         let mut argv = vec![bin.to_string_lossy().into_owned()];
-        argv.extend(qemu::guest_args(&guest.image(), &spec, start)?);
+        let backing = match ram {
+            Some(file) => {
+                OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(file)
+                    .and_then(|f| f.set_len(u64::from(qemu::RAM_MIB) << 20))
+                    .map_err(|e| format!("{}: {e}", file.display()))?;
+                std::os::unix::fs::symlink(file, dir.join(qemu::RAM_FILE))
+                    .map_err(|e| format!("{}: {e}", dir.display()))?;
+                qemu::Ram::SharedFile
+            }
+            None => qemu::Ram::Private,
+        };
+        argv.extend(qemu::guest_args(&guest.image(), &spec, start, backing)?);
         write_new(&dir.join("qemu.cmdline"), &qemu::render(&argv))?;
         self.add_tap(node)?;
 

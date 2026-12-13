@@ -19,3 +19,11 @@ gate-early-release FAIL release-before-ack early-frame
 # epochs released before (without) their ack.
 poc PASS
 poc-early-release FAIL release-before-ack early-frame
+#
+# poc-a2: the same with PoC-A2 delta batches; the ack means the standby
+# staged the whole batch and applied it to its RAM file.
+# poc-a2-early-release: planted as poc-early-release.
+# poc-a2-kill-mid-ship: the half-sent epoch is never released.
+poc-a2 PASS
+poc-a2-early-release FAIL release-before-ack early-frame
+poc-a2-kill-mid-ship PASS

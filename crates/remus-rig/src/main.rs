@@ -29,16 +29,26 @@ usage:
   remus-rig schedule --seed N
       print the schedule a seed gives
   remus-rig poc-report DIR...
-      PoC-A measurements (pause, size, hold, failover split) over run dirs
+      PoC-A/A2 measurements (pause, size, hold, failover split) over run dirs
+  remus-rig ram-diff A B [--limit N]
+      full-state oracle, RAM: every differing page of two RAM images by
+      guest physical address (q35, RAM below 4 GiB); exit 1 if any differ
+  remus-rig dev-diff A B
+      full-state oracle, device state: every differing field of two
+      device-state migration streams (QEMU's analyze-migration.py parses
+      them); exit 1 if any differ
 internal (run by the rig inside its namespaces):
   remus-rig serve --listen ADDR [--chatter ADDR --tag NODE]
   remus-rig probe --server ADDR [--timeout-ms 1000]
   remus-rig emit --from IP --to ADDR --tag T --count N [--bytes 64]
   remus-rig supervise --vm-dir DIR --gate-log FILE --standby ADDR --period-ms N
-      --file FILE --log FILE [--plant early-release]
-      PoC-A checkpoint supervisor, in the primary's namespace
-  remus-rig receive --listen ADDR --dir DIR --log FILE
-      PoC-A checkpoint receiver, in the standby's namespace
+      --file FILE --log FILE [--ram FILE] [--epochs N]
+      [--plant early-release|drop-page|stall-mid-ship]
+      checkpoint supervisor, in the primary's namespace; --ram: PoC-A2
+      delta batches from that shared RAM file, else PoC-A full checkpoints
+  remus-rig receive --listen ADDR --dir DIR --log FILE [--ram FILE]
+      checkpoint receiver, in the standby's namespace; --ram: PoC-A2, apply
+      delta batches to that shared RAM file
 Output directories must not exist yet: evidence is never overwritten.";
 
 fn main() -> ExitCode {
@@ -58,6 +68,8 @@ fn main() -> ExitCode {
         "supervise" => cmd_supervise(rest),
         "receive" => cmd_receive(rest),
         "poc-report" => cmd_poc_report(rest),
+        "ram-diff" => cmd_ram_diff(rest),
+        "dev-diff" => cmd_dev_diff(rest),
         "__inner" => cmd_inner(rest),
         "__exhaust-userns" => Err(holder::exhaust_userns_then_exec(rest)),
         "-h" | "--help" | "help" => {
@@ -265,6 +277,8 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
             "file",
             "log",
             "plant",
+            "ram",
+            "epochs",
         ],
     )?;
     let period_ms: u64 = required(&o, "period-ms")?
@@ -273,8 +287,22 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
     let plant = match o.get("plant").map(String::as_str) {
         None => remus_rig::supervisor::Plant::None,
         Some("early-release") => remus_rig::supervisor::Plant::EarlyRelease,
-        Some(p) => return Err(format!("--plant {p}: known: early-release")),
+        Some("drop-page") => remus_rig::supervisor::Plant::DropPage,
+        Some("stall-mid-ship") => remus_rig::supervisor::Plant::StallMidShip,
+        Some(p) => {
+            return Err(format!(
+                "--plant {p}: known: early-release, drop-page, stall-mid-ship"
+            ));
+        }
     };
+    let capture = match o.get("ram") {
+        None => remus_rig::supervisor::Capture::Full,
+        Some(r) => remus_rig::supervisor::Capture::Delta { ram: absolute(r)? },
+    };
+    let epochs = o
+        .get("epochs")
+        .map(|s| s.parse().map_err(|e| format!("--epochs {s}: {e}")))
+        .transpose()?;
     remus_rig::supervisor::run(&remus_rig::supervisor::Config {
         vm_dir: absolute(&required(&o, "vm-dir")?)?,
         gate_log: absolute(&required(&o, "gate-log")?)?,
@@ -283,17 +311,57 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
         file: absolute(&required(&o, "file")?)?,
         log: absolute(&required(&o, "log")?)?,
         plant,
+        capture,
+        epochs,
     })
 }
 
 /// PoC-A receiver (see `receiver.rs`).
 fn cmd_receive(args: &[String]) -> Result<(), String> {
-    let o = options(args, &["listen", "dir", "log"])?;
-    remus_rig::receiver::run(
+    let o = options(args, &["listen", "dir", "log", "ram"])?;
+    let (listen, dir, log) = (
         addr(&required(&o, "listen")?)?,
-        &absolute(&required(&o, "dir")?)?,
-        &absolute(&required(&o, "log")?)?,
-    )
+        absolute(&required(&o, "dir")?)?,
+        absolute(&required(&o, "log")?)?,
+    );
+    match o.get("ram") {
+        None => remus_rig::receiver::run(listen, &dir, &log),
+        Some(r) => remus_rig::receiver::run_delta(listen, &dir, &absolute(r)?, &log),
+    }
+}
+
+/// Oracle, RAM (see `oracle.rs`): prints the report; exit 1 on a difference.
+fn cmd_ram_diff(args: &[String]) -> Result<(), String> {
+    let [a, b, rest @ ..] = args else {
+        return Err("ram-diff A B [--limit N]".into());
+    };
+    let o = options(rest, &["limit"])?;
+    let limit = o.get("limit").map_or(Ok(20), |s| {
+        s.parse().map_err(|e| format!("--limit {s}: {e}"))
+    })?;
+    let read = |p: &String| std::fs::read(p).map_err(|e| format!("{p}: {e}"));
+    let d = remus_rig::oracle::ram_diff(&read(a)?, &read(b)?)?;
+    print!("{}", remus_rig::oracle::render_ram(&d, limit));
+    if d.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("{} pages differ", d.len()))
+    }
+}
+
+/// Oracle, device state (see `oracle.rs`); exit 1 on a difference.
+fn cmd_dev_diff(args: &[String]) -> Result<(), String> {
+    let [a, b] = args else {
+        return Err("dev-diff A B".into());
+    };
+    let state = |p: &String| remus_rig::oracle::dev_state(Path::new(p));
+    let d = remus_rig::oracle::dev_diff(&state(a)?, &state(b)?)?;
+    print!("{}", remus_rig::oracle::render_dev(&d));
+    if d.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("{} device fields differ", d.len()))
+    }
 }
 
 /// PoC-A measurements over run directories (see `poc_report.rs`).

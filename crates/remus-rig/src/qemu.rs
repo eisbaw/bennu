@@ -47,6 +47,21 @@ pub struct Vm {
     pub forget_seq: Option<u64>,
 }
 
+/// Where guest RAM lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ram {
+    /// QEMU's own anonymous memory.
+    Private,
+    /// A shared `memory-backend-file` on [`RAM_FILE`] in the VM directory
+    /// (PoC-A2): the host reads and writes guest RAM through the file, and
+    /// migration with `x-ignore-shared` leaves it out of the stream.
+    SharedFile,
+}
+
+/// The shared RAM file, relative to the VM directory (a link the rig
+/// points at a tmpfs).
+pub const RAM_FILE: &str = "guest.ram";
+
 /// How a VM starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Start {
@@ -117,9 +132,25 @@ fn opt_path(p: &Path) -> Result<String, String> {
 
 /// The full argument list (without the binary) of a guest VM, to be run in
 /// its VM directory.
-pub fn guest_args(image: &GuestImage, vm: &Vm, start: Start) -> Result<Vec<String>, String> {
+pub fn guest_args(
+    image: &GuestImage,
+    vm: &Vm,
+    start: Start,
+    ram: Ram,
+) -> Result<Vec<String>, String> {
     let mac = crate::topology::fmt_mac(vm.mac);
     let mut a = machine_args();
+    if ram == Ram::SharedFile {
+        let m = a
+            .iter()
+            .position(|x| x == MACHINE)
+            .expect("machine_args names the machine");
+        a[m] = format!("{MACHINE},memory-backend=ram0");
+        a.extend([
+            "-object".to_string(),
+            format!("memory-backend-file,id=ram0,size={RAM_MIB}M,mem-path={RAM_FILE},share=on"),
+        ]);
+    }
     a.extend(strings(&[
         "-kernel",
         &opt_path(image.kernel)?,
@@ -223,7 +254,7 @@ mod tests {
             kernel: Path::new("/g/bzImage"),
             initrd: Path::new("/g/initrd"),
         };
-        guest_args(&image, &vm(), start).unwrap()
+        guest_args(&image, &vm(), start, Ram::Private).unwrap()
     }
 
     fn args() -> Vec<String> {
@@ -317,6 +348,29 @@ mod tests {
         assert_eq!(with(&["-name", "nvme"]), None);
     }
 
+    /// PoC-A2: RAM in a shared file, the same relative path on every node,
+    /// and a target still differs from its source only by its start mode.
+    #[test]
+    fn shared_ram_is_a_relative_memory_backend_file() {
+        let image = GuestImage {
+            kernel: Path::new("/g/bzImage"),
+            initrd: Path::new("/g/initrd"),
+        };
+        let shared = |s| guest_args(&image, &vm(), s, Ram::SharedFile).unwrap();
+        let (boot, target) = (shared(Start::Boot), shared(Start::Incoming));
+        assert_eq!(
+            value_of(&boot, "-machine"),
+            "pc-q35-11.1,memory-backend=ram0"
+        );
+        assert_eq!(
+            value_of(&boot, "-object"),
+            "memory-backend-file,id=ram0,size=128M,mem-path=guest.ram,share=on"
+        );
+        assert_eq!(target[..boot.len()], boot[..]);
+        assert_eq!(target[boot.len()..], ["-S", "-incoming", "defer"]);
+        assert!(!args().iter().any(|a| a == "-object"));
+    }
+
     #[test]
     fn planted_bug_appears_on_the_kernel_line() {
         let mut v = vm();
@@ -330,7 +384,7 @@ mod tests {
             kernel: Path::new("/g,x/bzImage"),
             initrd: Path::new("/g/initrd"),
         };
-        let e = guest_args(&image, &vm(), Start::Boot).unwrap_err();
+        let e = guest_args(&image, &vm(), Start::Boot, Ram::Private).unwrap_err();
         assert!(e.contains("must not contain ','"), "{e}");
     }
 

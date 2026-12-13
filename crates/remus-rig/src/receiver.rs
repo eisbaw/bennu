@@ -12,6 +12,19 @@
 //!
 //! The store is a tmpfs in the rig (PRD decision 2: ACK means held in the
 //! standby's memory); the fsyncs keep the code right on a real disk.
+//!
+//! PoC-A2 (`remus-rig receive --ram FILE`, [`run_delta`]): delta batches
+//! (`delta.rs`) for a resident standby QEMU whose guest RAM is the shared
+//! file FILE. Per batch of epoch E: receive it whole into memory, check
+//! length, CRC and that its parent is the generation held; commit it as
+//! `batch-E` (staging file, fsync, rename: the redo record); write its
+//! pages into the RAM file; drop older batches; send `applied E`. The ACK
+//! means "the whole batch is staged in the standby's memory and applied to
+//! its RAM file". A kill anywhere leaves the newest committed batch on
+//! disk, and the RAM file holds either its parent with part of it applied
+//! or all of it: [`redo_latest`] re-applies it (idempotent), which gives
+//! exactly generation E. The device state stays in the batch file until
+//! promotion loads it.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -22,6 +35,7 @@ use std::path::{Path, PathBuf};
 use remus_harness::text::now_ns;
 
 use crate::checkpoint;
+use crate::delta;
 use crate::rig::Result;
 
 /// Name of the symlink naming the promotable checkpoint.
@@ -122,6 +136,158 @@ pub fn current(dir: &Path) -> Result<(u64, PathBuf)> {
     Ok((checkpoint::epoch_of_name(name)?, dir.join(name)))
 }
 
+/// PoC-A2: serve one supervisor connection of delta batches, applying
+/// them to the RAM file `ram`, committing into `dir`. Prints `listening`
+/// once bound; returns when the supervisor closes the connection.
+pub fn run_delta(listen: SocketAddr, dir: &Path, ram: &Path, log: &Path) -> Result<()> {
+    let listener = TcpListener::bind(listen).map_err(|e| format!("bind {listen}: {e}"))?;
+    let mut log = OpenOptions::new()
+        .append(true)
+        .create_new(true)
+        .open(log)
+        .map_err(|e| format!("{}: {e}", log.display()))?;
+    writeln!(
+        log,
+        "remus-receiver-log 1\nclock realtime\nmode delta\nlisten {listen}\nram {}",
+        ram.display()
+    )
+    .map_err(|e| format!("receiver log: {e}"))?;
+    let ram_file = OpenOptions::new()
+        .write(true)
+        .open(ram)
+        .map_err(|e| format!("{}: {e}", ram.display()))?;
+    println!("listening {listen}");
+    io::stdout().flush().map_err(|e| e.to_string())?;
+    let (stream, peer) = listener.accept().map_err(|e| format!("accept: {e}"))?;
+    let mut reply = stream.try_clone().map_err(|e| format!("{peer}: {e}"))?;
+    let mut input = BufReader::new(stream);
+    let mut held = 0u64;
+    loop {
+        let mut line = String::new();
+        let n = input
+            .read_line(&mut line)
+            .map_err(|e| format!("{peer}: read header: {e}"))?;
+        if n == 0 {
+            writeln!(log, "{} closed {peer}", now_ns()).map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+        let recv_t = now_ns();
+        let h = delta::Header::parse(&line)?;
+        if h.parent != held || h.epoch <= held {
+            return Err(format!(
+                "batch {} with parent {}: this standby holds generation {held}",
+                h.epoch, h.parent
+            ));
+        }
+        let mut payload = vec![0u8; h.payload_len()?];
+        input
+            .read_exact(&mut payload)
+            .map_err(|e| format!("batch {}: receive: {e}", h.epoch))?;
+        let received_t = now_ns();
+        let batch = delta::decode(&h, &payload)?;
+        commit(dir, &h, &payload)?;
+        let committed_t = now_ns();
+        apply_file(&batch, &ram_file)?;
+        drop_older(dir, h.epoch)?;
+        held = h.epoch;
+        let applied_t = now_ns();
+        reply
+            .write_all(delta::ack(h.epoch).as_bytes())
+            .map_err(|e| format!("{peer}: ack {}: {e}", h.epoch))?;
+        writeln!(
+            log,
+            "{applied_t} applied {} pages {} blob {} recv-t {recv_t} received-t {received_t} \
+             committed-t {committed_t}",
+            h.epoch, h.pages, h.blob
+        )
+        .and_then(|()| log.flush())
+        .map_err(|e| format!("receiver log: {e}"))?;
+    }
+}
+
+/// Write the batch (header line and payload) as `batch-<epoch>`, whole:
+/// staging file, fsync, rename, fsync the directory.
+fn commit(dir: &Path, h: &delta::Header, payload: &[u8]) -> Result<PathBuf> {
+    let name = delta::batch_name(h.epoch);
+    let staging = dir.join(format!("{name}.staging"));
+    let committed = dir.join(&name);
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staging)
+        .map_err(|e| format!("{}: {e}", staging.display()))?;
+    f.write_all(h.line().as_bytes())
+        .and_then(|()| f.write_all(payload))
+        .and_then(|()| f.sync_all())
+        .map_err(|e| format!("{}: {e}", staging.display()))?;
+    fs::rename(&staging, &committed).map_err(|e| format!("{}: {e}", committed.display()))?;
+    File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| format!("{}: fsync: {e}", dir.display()))?;
+    Ok(committed)
+}
+
+fn apply_file(batch: &delta::Batch, ram: &File) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    let size = ram.metadata().map_err(|e| e.to_string())?.len();
+    for (off, data) in batch.writes() {
+        if off + data.len() as u64 > size {
+            return Err(format!(
+                "batch {}: page at {off:#x} is past the RAM file ({size:#x})",
+                batch.header.epoch
+            ));
+        }
+        ram.write_all_at(data, off)
+            .map_err(|e| format!("batch {}: write {off:#x}: {e}", batch.header.epoch))?;
+    }
+    Ok(())
+}
+
+/// Committed batches in `dir`, ascending by epoch.
+fn committed(dir: &Path) -> Result<Vec<u64>> {
+    let mut v: Vec<u64> = fs::read_dir(dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+        .filter_map(|e| delta::epoch_of_batch_name(e.ok()?.file_name().to_str()?))
+        .collect();
+    v.sort_unstable();
+    Ok(v)
+}
+
+fn drop_older(dir: &Path, epoch: u64) -> Result<()> {
+    for e in committed(dir)?.into_iter().filter(|&e| e < epoch) {
+        let p = dir.join(delta::batch_name(e));
+        fs::remove_file(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    }
+    Ok(())
+}
+
+/// Promotion (the receiver is stopped): re-apply the newest committed
+/// batch to the RAM file `ram` and write its device state to
+/// `dev-<epoch>` in `dir`. Returns that epoch and file; an error if no
+/// batch was ever committed.
+pub fn redo_latest(dir: &Path, ram: &Path) -> Result<(u64, PathBuf)> {
+    let epoch = *committed(dir)?
+        .last()
+        .ok_or_else(|| format!("{}: no committed batch", dir.display()))?;
+    let path = dir.join(delta::batch_name(epoch));
+    let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let nl = bytes
+        .iter()
+        .position(|&b| b == b'\n')
+        .ok_or_else(|| format!("{}: no header line", path.display()))?;
+    let line = std::str::from_utf8(&bytes[..=nl]).map_err(|e| e.to_string())?;
+    let h = delta::Header::parse(line)?;
+    let batch = delta::decode(&h, &bytes[nl + 1..])?;
+    let ram_file = OpenOptions::new()
+        .write(true)
+        .open(ram)
+        .map_err(|e| format!("{}: {e}", ram.display()))?;
+    apply_file(&batch, &ram_file)?;
+    let dev = dir.join(format!("dev-{epoch}"));
+    fs::write(&dev, batch.blob).map_err(|e| format!("{}: {e}", dev.display()))?;
+    Ok((epoch, dev))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,5 +321,40 @@ mod tests {
         assert!(e.contains("3 of 10 bytes"), "{e}");
         assert_eq!(current(&d).unwrap(), (1, d.join("ckpt-1")));
         assert!(!d.join("ckpt-2").exists());
+    }
+
+    /// Invariant 3 for delta batches: a kill after commit, mid-apply, leaves
+    /// the RAM file mixed; redo of the newest committed batch gives exactly
+    /// its generation, and doing it twice changes nothing.
+    #[test]
+    fn redo_finishes_a_half_applied_batch() {
+        use crate::delta::{self, PAGE};
+        let d = scratch("redo");
+        let ram = d.join("guest.ram");
+        let mut live = vec![0u8; 8 * PAGE];
+        let mut shadow = live.clone();
+        live[PAGE..2 * PAGE].fill(1);
+        live[5 * PAGE..6 * PAGE].fill(2);
+        let pages = delta::sync_changed(&live, &mut shadow, 2);
+        let (h, payload) = delta::encode(1, 0, &pages, &shadow, b"dev1");
+        commit(&d, &h, &payload).unwrap();
+        // Killed after the first page was written.
+        let mut half = vec![0u8; 8 * PAGE];
+        half[PAGE..2 * PAGE].fill(1);
+        fs::write(&ram, &half).unwrap();
+        let (e, dev) = redo_latest(&d, &ram).unwrap();
+        assert_eq!((e, fs::read(&dev).unwrap()), (1, b"dev1".to_vec()));
+        assert_eq!(fs::read(&ram).unwrap(), live);
+        redo_latest(&d, &ram).unwrap();
+        assert_eq!(fs::read(&ram).unwrap(), live);
+        // A staging file (killed mid-receive) is never redone.
+        fs::write(d.join("batch-2.staging"), b"partial").unwrap();
+        assert_eq!(redo_latest(&d, &ram).unwrap().0, 1);
+        let empty = scratch("redo-empty");
+        assert!(
+            redo_latest(&empty, &ram)
+                .unwrap_err()
+                .contains("no committed batch")
+        );
     }
 }

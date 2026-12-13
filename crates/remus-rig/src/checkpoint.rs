@@ -115,6 +115,13 @@ pub struct EpochRecord {
     pub acked_t: Option<u64>,
     /// The gate's release mark.
     pub released_t: u64,
+    /// Delta mode (PoC-A2): page compare started and finished (it runs
+    /// while QEMU saves device state), the changed pages found, and the
+    /// batch encoded (after cont). `None` in full mode.
+    pub compare_t: Option<u64>,
+    pub compared_t: Option<u64>,
+    pub pages: Option<u64>,
+    pub encoded_t: Option<u64>,
 }
 
 impl EpochRecord {
@@ -126,7 +133,7 @@ impl EpochRecord {
             s,
             "epoch {} skipped {} stop-t {} stopped-t {} blocked-t {} migrate-t {} completed-t {} \
              cont-t {} resumed-t {} bytes {} qemu-total-ms {} qemu-downtime-ms {} shipped-t {} \
-             acked-t {} released-t {}",
+             acked-t {} released-t {} compare-t {} compared-t {} pages {} encoded-t {}",
             self.epoch,
             self.skipped,
             self.stop_t,
@@ -141,7 +148,11 @@ impl EpochRecord {
             self.qemu_downtime_ms,
             opt(self.shipped_t),
             opt(self.acked_t),
-            self.released_t
+            self.released_t,
+            opt(self.compare_t),
+            opt(self.compared_t),
+            opt(self.pages),
+            opt(self.encoded_t)
         );
         s
     }
@@ -165,6 +176,13 @@ impl EpochRecord {
                 v => num(v, line).map(Some),
             }
         };
+        // Keys added for PoC-A2 are absent from PoC-A logs: absent is none.
+        let new = |k: &str| -> Result<Option<u64>, String> {
+            match w.chunks(2).find(|p| p[0] == k).map(|p| p[1]) {
+                None | Some("none") => Ok(None),
+                Some(v) => num(v, line).map(Some),
+            }
+        };
         Ok(EpochRecord {
             epoch: n("epoch")?,
             skipped: n("skipped")?,
@@ -181,6 +199,10 @@ impl EpochRecord {
             shipped_t: opt("shipped-t")?,
             acked_t: opt("acked-t")?,
             released_t: n("released-t")?,
+            compare_t: new("compare-t")?,
+            compared_t: new("compared-t")?,
+            pages: new("pages")?,
+            encoded_t: new("encoded-t")?,
         })
     }
 
@@ -253,6 +275,10 @@ mod tests {
             shipped_t: Some(250),
             acked_t: Some(260),
             released_t: 261,
+            compare_t: Some(122),
+            compared_t: Some(150),
+            pages: Some(3),
+            encoded_t: Some(200),
         };
         assert_eq!(EpochRecord::parse(r.line().trim_end()), Ok(r.clone()));
         assert_eq!((r.pause_ns(), r.pause_min_ns()), (90, 71));
@@ -263,6 +289,13 @@ mod tests {
         };
         let back = EpochRecord::parse(&planted.line()).unwrap();
         assert_eq!((back.shipped_t, back.acked_t), (None, None));
+        // A PoC-A line, written before the delta keys existed.
+        let old = r.line().split(" compare-t").next().unwrap().to_string();
+        let back = EpochRecord::parse(&old).unwrap();
+        assert_eq!(
+            (back.compare_t, back.pages, back.encoded_t),
+            (None, None, None)
+        );
         assert!(EpochRecord::parse("epoch 1 skipped").is_err());
         assert!(
             EpochRecord::parse("epoch 1")
