@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 660" width="960" height="660" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#57606a"/>
+    </marker>
+    <style>
+      .t  { font-size: 13px; fill: #1f2328; }
+      .s  { font-size: 12px; fill: #1f2328; }
+      .m  { font-size: 11px; fill: #57606a; }
+      .h  { font-size: 14px; font-weight: bold; fill: #1f2328; }
+      .host { fill: #f6f8fa; stroke: #8c959f; stroke-width: 1.5; }
+      .qemu { fill: #ddf4ff; stroke: #0969da; stroke-width: 1.5; }
+      .fork { fill: #dafbe1; stroke: #1a7f37; stroke-width: 1.5; }
+      .ours { fill: #fff8c5; stroke: #9a6700; stroke-width: 1.5; }
+      .kern { fill: #fbefff; stroke: #8250df; stroke-width: 1.5; stroke-dasharray: 5 4; }
+      .pkt  { fill: #ffffff; stroke: #1a7f37; stroke-width: 1.2; }
+      .rel  { fill: #ffffff; stroke: #8c959f; stroke-width: 1.2; }
+      .net  { fill: #ffffff; stroke: #57606a; stroke-width: 1.5; }
+      .ln   { stroke: #57606a; stroke-width: 1.6; fill: none; }
+      .ev   { stroke: #1a7f37; stroke-width: 1.8; fill: none; }
+      .rep  { stroke: #9a6700; stroke-width: 2.2; fill: none; }
+    </style>
+  </defs>
+  <rect width="960" height="660" fill="#ffffff"/>
+
+  <text x="20" y="30" class="h" style="font-size:18px">PoC-E: the packet gate moves inside QEMU (filter-remus)</text>
+  <text x="20" y="52" class="m">Same cut and standby as PoC-C. The host kernel's sch_plug is replaced by an epoch-tagged queue on the guest's transmit path in our fork.</text>
+
+  <rect x="20" y="72" width="920" height="370" rx="10" class="host"/>
+  <text x="34" y="94" class="h">Primary host</text>
+
+  <rect x="40" y="108" width="880" height="190" rx="6" class="qemu"/>
+  <text x="56" y="128" class="t" font-weight="bold">QEMU + our fork patch</text>
+
+  <rect x="60" y="150" width="120" height="70" rx="6" class="qemu" style="fill:#ffffff"/>
+  <text x="120" y="176" class="s" text-anchor="middle">guest's virtio</text>
+  <text x="120" y="194" class="s" text-anchor="middle">network card</text>
+  <text x="120" y="210" class="m" text-anchor="middle">transmits</text>
+  <path d="M180,185 L220,185" class="ln" marker-end="url(#ar)"/>
+
+  <rect x="220" y="140" width="430" height="140" rx="6" class="fork"/>
+  <text x="435" y="160" class="t" text-anchor="middle" font-weight="bold">filter-remus queue</text>
+  <text x="435" y="176" class="m" text-anchor="middle">each packet is tagged with the epoch it was sent in, and held</text>
+  <rect x="240" y="190" width="120" height="56" rx="4" class="rel"/>
+  <text x="300" y="212" class="s" text-anchor="middle">epoch E-1</text>
+  <text x="300" y="230" class="m" text-anchor="middle">ACKed: released</text>
+  <rect x="375" y="190" width="120" height="56" rx="4" class="pkt"/>
+  <text x="435" y="212" class="s" text-anchor="middle">epoch E</text>
+  <text x="435" y="230" class="m" text-anchor="middle">cut taken, wait ACK</text>
+  <rect x="510" y="190" width="120" height="56" rx="4" class="pkt"/>
+  <text x="570" y="212" class="s" text-anchor="middle">epoch E+1</text>
+  <text x="570" y="230" class="m" text-anchor="middle">being written</text>
+  <text x="435" y="268" class="m" text-anchor="middle">never drops a packet; releases only epochs ≤ the one the standby ACKed</text>
+
+  <path d="M650,210 L700,210" class="ln" marker-end="url(#ar)"/>
+  <rect x="700" y="150" width="200" height="120" rx="6" class="fork" style="fill:#ffffff"/>
+  <text x="800" y="192" class="s" text-anchor="middle" font-weight="bold">tap → switch</text>
+  <text x="800" y="214" class="m" text-anchor="middle">only released packets leave</text><text x="800" y="232" class="m" text-anchor="middle">the host</text>
+  <text x="675" y="203" class="m" text-anchor="middle">out</text>
+
+  <rect x="40" y="320" width="560" height="108" rx="6" class="ours"/>
+  <text x="56" y="342" class="t" font-weight="bold">Supervisor (our Rust code):</text>
+  <text x="56" y="362" class="s">1  QEMU event OUTPUT_HELD (a packet is waiting in epoch E)</text>
+  <text x="56" y="380" class="s">2  stop → x-remus-cut (closes E) → cont → ship batch</text>
+  <text x="56" y="398" class="s">3  standby ACKs E → x-remus-release ≤ E → packets leave</text>
+  <text x="56" y="418" class="m">No polling of a kernel queue: QEMU tells the supervisor when output is waiting.</text>
+  <path d="M435,280 L435,320" class="ev" marker-end="url(#ar)"/>
+  <text x="442" y="304" class="m" style="fill:#1a7f37">event</text>
+  <path d="M300,320 L300,280" class="ln" marker-end="url(#ar)"/>
+  <text x="306" y="304" class="m">release ≤ E</text>
+
+  <rect x="630" y="320" width="270" height="56" rx="6" class="kern"/>
+  <text x="765" y="342" class="s" text-anchor="middle" font-weight="bold">sch_plug: observe only</text>
+  <text x="765" y="360" class="m" text-anchor="middle">kept as a cross-check, never blocks</text>
+
+  <path d="M600,400 L700,400 L700,470" class="rep" marker-end="url(#ar)"/>
+  <rect x="560" y="470" width="380" height="60" rx="10" class="host"/>
+  <text x="750" y="494" class="t" text-anchor="middle" font-weight="bold">Standby host (unchanged from PoC-C)</text>
+  <text x="750" y="514" class="m" text-anchor="middle">receiver applies the batch, then ACKs E</text>
+  <path d="M560,500 L520,500 L520,428" class="rep" marker-end="url(#ar)"/>
+  <text x="526" y="460" class="m">ACK E</text>
+
+  <text x="20" y="480" class="t" font-weight="bold">Checked, with planted bugs:</text>
+  <text x="20" y="500" class="s">a pass-through queue is caught as an early packet</text>
+  <text x="20" y="518" class="s">releasing E+1 on ACK E names the lost transaction</text>
+  <text x="20" y="536" class="s">a blind trigger is caught by the stall watchdog</text>
+
+  <text x="20" y="572" class="t" font-weight="bold">Measured (loaded host):</text>
+  <text x="20" y="592" class="s">packets held about the same as the kernel gate, a few ms longer: the release call over QMP costs 1-2.5 ms more than a netlink release.</text>
+  <text x="20" y="610" class="s">Chosen for its design (one choke point in QEMU, no host qdisc setup), not for speed. Crash sweep with this gate: 21/21 as expected.</text>
+  <text x="20" y="628" class="m">Open: the queue is unbounded and does not yet push back on the guest (TASK-0061, wave 3).</text>
+
+  <rect x="20" y="640" width="14" height="14" class="qemu"/><text x="40" y="652" class="m">stock QEMU</text>
+  <rect x="130" y="640" width="14" height="14" class="fork"/><text x="150" y="652" class="m">our QEMU fork code</text>
+  <rect x="270" y="640" width="14" height="14" class="ours"/><text x="290" y="652" class="m">our Rust code</text>
+  <line x1="390" y1="647" x2="422" y2="647" class="rep"/><text x="428" y="652" class="m">replication</text>
+</svg>
