@@ -35,3 +35,10 @@ poc-c-unchecked PASS
 # poc-c-ack-before-publication: planted on the standby; every release
 # follows an ack, so the gate oracle cannot see it (only the checker can).
 poc-c-ack-before-publication PASS
+# poc-d-*: PoC-D, PoC-C under a cut policy; as poc-c whatever the policy.
+# poc-d-output-blind-trigger: the stalled epoch is never released.
+poc-d-periodic PASS
+poc-d-sense PASS
+poc-d-idle PASS
+poc-d-output PASS
+poc-d-output-blind-trigger PASS
