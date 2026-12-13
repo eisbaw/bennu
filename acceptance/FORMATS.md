@@ -283,7 +283,7 @@ INVALID (a precondition failed; the run proves nothing):
 | `too-few-acks-before-kill` | fewer than K acks at or before the kill |
 | `client-idle-after-kill` | client ended `done` with no ack after the kill |
 | `no-capture-evidence` | no `emitted-after-kill` for some manifest node; or an ack after the kill but no `first-reply-after-kill` |
-| `ack-before-reply-frame` | the first ack after the kill is stamped before the first reply's frame time: the client cannot receive a reply before the switch carried it, so that ack was a reply the capture did not attribute (e.g. one the primary sent before it died) |
+| `ack-before-reply-frame` | the first ack after the kill is stamped before the first reply's frame time: the client cannot receive a reply before the switch carried it, so that ack was a reply the capture did not attribute (e.g. one the primary sent before it died). Assumes the capture point is close to the client with no added delay on the path from it to the client, so a frame is captured before the client logs its ack; see Known gaps |
 | `primary-emitted-after-kill` | the primary emitted frames after the kill: the kill did not take, whatever the frames were (a reply from the primary's node is this case) |
 | `no-query-evidence` | exactly one node promoted, no query file |
 | `query-wrong-node` | the query file names another node than the promoted one |
@@ -307,6 +307,11 @@ PASS: no reason at all.
 
 ## Known gaps
 
+- `ack-before-reply-frame` compares a client stamp with a capture stamp and
+  assumes the capture point sits close to the client, with no added uplink
+  delay (e.g. netem) between the capture and the client. The local rig
+  meets this; the lab, with real links and a separate capture point, must
+  revisit the rule (tolerance or capture placement).
 - A `promoted` line before the kill is INVALID (`after-kill`): today the rig
   decides promotion itself. Once a supervisor decides promotion, promoting
   before the primary is dead is a system bug and must become a FAIL rule.

@@ -1,0 +1,7 @@
+remus-verdict 2
+verdict FAIL
+reason reply-timeout seq 5: reply: io: Resource temporarily unavailable (os error 11)
+reason unpromoted-node-emitted standby2 emitted 1 frames after the kill
+acks 4
+acks-before-kill 4
+failover-latency-ns none

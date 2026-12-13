@@ -1,0 +1,6 @@
+remus-verdict 2
+verdict INVALID
+reason bad-evidence query:2: unsupported clock 'monotonic' (only 'realtime' is defined)
+acks 0
+acks-before-kill 0
+failover-latency-ns none

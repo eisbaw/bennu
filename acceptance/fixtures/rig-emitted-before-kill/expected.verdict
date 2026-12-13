@@ -1,0 +1,6 @@
+remus-verdict 2
+verdict INVALID
+reason rig-log-inconsistent after-kill line 3: 1345 emitted-after-kill primary 0 at 1345 is before the kill at 1350
+acks 5
+acks-before-kill 3
+failover-latency-ns 550

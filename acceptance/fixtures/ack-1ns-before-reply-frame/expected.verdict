@@ -1,0 +1,6 @@
+remus-verdict 2
+verdict INVALID
+reason ack-before-reply-frame first ack after the kill at 1899, first reply frame at 1900
+acks 5
+acks-before-kill 3
+failover-latency-ns 549
