@@ -123,7 +123,7 @@ qemu-check:
     set -euo pipefail
     status=$(git submodule status qemu)
     case "$status" in
-        -*) echo "error: qemu/ submodule not initialised: run 'git -c protocol.file.allow=always submodule update --init qemu' (the URL is local, PRD pitfalls)" >&2; exit 1 ;;
+        -*) echo "error: qemu/ submodule not initialised: run 'git submodule update --init qemu' (fetches the fork from qemu-bennu.git beside origin)" >&2; exit 1 ;;
         U*) echo "error: qemu/ submodule has merge conflicts: $status" >&2; exit 1 ;;
     esac
 

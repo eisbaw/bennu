@@ -1,7 +1,8 @@
-# url is relative so that, on a clean checkout, Nix fetches the recorded
-# commit from this checkout's own qemu/ (or from <origin>/qemu in a clone)
-# instead of from upstream, which lacks the remus branch. Upstream is
-# https://gitlab.com/qemu-project/qemu.git (the `origin` remote inside qemu/).
+# The fork lives next to this repo on its host (qemu-bennu.git beside
+# bennu.git); the relative url resolves against this repo's origin, and Nix
+# fetches the recorded commit from there on a clean checkout. Fork commits
+# must be pushed there before this repo records them. Upstream QEMU is
+# https://gitlab.com/qemu-project/qemu.git (`old-origin` inside qemu/).
 [submodule "qemu"]
 	path = qemu
-	url = ./qemu
+	url = ../qemu-bennu.git

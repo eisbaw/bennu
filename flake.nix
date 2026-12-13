@@ -55,7 +55,7 @@
       # Without an initialised submodule ./qemu is an empty directory.
       qemu =
         assert lib.assertMsg (builtins.pathExists ./qemu/VERSION)
-          "qemu/ submodule is not initialised: run `git -c protocol.file.allow=always submodule update --init qemu`";
+          "qemu/ submodule is not initialised: run `git submodule update --init qemu`";
         pkgs.callPackage ./nix/qemu.nix { qemuDir = ./qemu; };
 
       # The RAM-only reference guest: kernel + initramfs with the static

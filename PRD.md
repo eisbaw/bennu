@@ -245,11 +245,12 @@ returning after promotion.
   so the sandboxed build needs no network. The derivation is `nix/qemu.nix`;
   its configure flags and subprojects reach `just qemu-build` through the dev
   shell, so both builds share one definition.
-- The `remus` branch exists only in this machine's `.git/modules/qemu` until
-  a fork is published (owner's approval). `.gitmodules` uses the relative
-  URL `./qemu` (see pitfalls), so a local clone initialises it with
-  `git -c protocol.file.allow=always submodule update --init`; a hosted
-  remus needs the URL revisited when the fork is published.
+- The fork is published as `qemu-bennu.git` beside this repo on its host.
+  `.gitmodules` uses the relative URL `../qemu-bennu.git`, resolved against
+  this repo's `origin`, so a clone initialises it with `git submodule update
+  --init` and a clean-checkout Nix build fetches the recorded commit from
+  there. A fork commit must be pushed to `qemu-bennu.git` before this repo
+  records it; otherwise a clean checkout cannot build.
 - Lab hosts get QEMU as a built Nix closure (`nix copy`), not by cloning the
   fork.
 
@@ -423,8 +424,9 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
     …/qemu".
   - Otherwise: Nix fetches the commit recorded in HEAD from the
     `.gitmodules` URL and silently ignores `qemu/`'s checkout, including
-    uncommitted edits. The URL is relative (`./qemu`) because upstream does
-    not have the `remus` branch.
+    uncommitted edits. The URL is the fork's (`../qemu-bennu.git`), not
+    upstream's, which lacks the fork branch; a commit not yet pushed there
+    fails with "Failed to fetch git repository".
   - Nix recurses into nested submodules and fails on any that is not checked
     out, so the `remus` branch drops QEMU's `roms/*` and `libvirt-ci`
     gitlinks.

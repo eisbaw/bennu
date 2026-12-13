@@ -23,5 +23,9 @@ invariants, decisions, and the development and test workflow. Then read
 - `just e2e` (which runs lint and test first) must pass before every commit.
 - QEMU is a git submodule (see PRD pitfalls on flakes and submodules). Use
   `just qemu-build` for incremental development builds.
+- The fork is `qemu-bennu.git` beside this repo's origin (`.gitmodules`
+  URL `../qemu-bennu.git`). Push a fork commit to qemu-bennu before this
+  repo records it in the gitlink: a clean checkout fetches the recorded
+  commit from there and fails without it.
 - Acceptance tests live in `acceptance/` and change only in their own commits.
 - Rust for all project code outside the QEMU patches.
