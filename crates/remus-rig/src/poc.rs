@@ -38,6 +38,11 @@
 //!   once armed, the receiver acks each batch on its header and never
 //!   publishes it; ID K must be reported lost.
 //!
+//! - `crash-<point>`, `crash-mid-apply-no-redo`, `crash-unreached`
+//!   ([`crash_point`], acceptance/crashpoint.expected): PoC-C killed while
+//!   a test-only hook holds the supervisor or the receiver at a named
+//!   crash point; the standby must activate the whole expected generation.
+//!
 //! Each run writes `poc` (failover split), `supervisor.log` (per-epoch
 //! raw data), `receiver.log`, `gate.log`, `frames`, `gate-verdict` next
 //! to the journey evidence.
@@ -56,6 +61,7 @@ use remus_harness::text::now_ns;
 
 use crate::capture;
 use crate::checkpoint::EpochRecord;
+use crate::crashpoint::{self, CrashPoint, Side};
 use crate::gate;
 use crate::gate_scenarios::{expect_gate, gate_verdict};
 use crate::oracle;
@@ -192,7 +198,7 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
     let emit_label = rig.start_node_capture(PRIMARY, GUEST_PORT)?;
     let install_t = rig.gate_install(PRIMARY, gate::LIMIT_BYTES)?;
     rig.gate_hand_over()?;
-    let manifest = journey_manifest(out, &harness, &sched, &[STANDBY])?;
+    let manifest = journey_manifest(out, &harness, &sched, &[STANDBY], None)?;
     if sched.repl_netem.delay_us > 0 {
         rig.netem("primary-repl", sched.repl_netem.delay_us)?;
     }
@@ -210,7 +216,11 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
         out,
         &standby_ram,
         standby_shared,
-        mode == Mode::AckBeforePublication,
+        if mode == Mode::AckBeforePublication {
+            &["--plant", "ack-before-publication"]
+        } else {
+            &[]
+        },
     )?;
     // The primary's side of the device-state compare at promotion.
     let keep_dir = primary_ram.join("dev");
@@ -236,6 +246,8 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
         reference: None,
         victim: None,
         keep_dev: shared.then_some(keep_dir.as_path()),
+        keep_ram: None,
+        crash_point: None,
     };
     let mut sup = start_supervisor(&mut rig, out, &primary_ram, &sup_args)?;
     let first = sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
@@ -276,7 +288,7 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
             return Err(sup.explain(e));
         }
         let armed = if mode == Mode::AckBeforePublication {
-            arm_receiver(&mut recv, out)?
+            arm_receiver(&mut recv, out, "ack-before-publication")?
         } else {
             sup.arm("early-release")?
         };
@@ -367,6 +379,8 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
             &standby_ram,
             &standby_file,
             variant != Variant::A2,
+            &out.join("receiver.log"),
+            None,
         )?,
     };
     if let Some(e) = blind {
@@ -730,9 +744,9 @@ pub fn measure(out: &Path, seed: u64, scenario: &str) -> Result<()> {
     let emit_label = rig.start_node_capture(PRIMARY, GUEST_PORT)?;
     let install_t = rig.gate_install(PRIMARY, gate::LIMIT_BYTES)?;
     rig.gate_hand_over()?;
-    let manifest = journey_manifest(out, &harness, &sched, &[STANDBY])?;
+    let manifest = journey_manifest(out, &harness, &sched, &[STANDBY], None)?;
     start_resident(&mut rig, out, &standby_file, knobs)?;
-    let mut recv = start_receiver(&mut rig, out, &standby_ram, Some(&standby_file), false)?;
+    let mut recv = start_receiver(&mut rig, out, &standby_ram, Some(&standby_file), &[])?;
     let mut sup = start_supervisor(
         &mut rig,
         out,
@@ -747,6 +761,8 @@ pub fn measure(out: &Path, seed: u64, scenario: &str) -> Result<()> {
             reference: None,
             victim: None,
             keep_dev: None,
+            keep_ram: None,
+            crash_point: None,
         },
     )?;
     sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
@@ -872,7 +888,7 @@ pub fn oracle(out: &Path, scenario: &str, variant: Variant, plant_kind: OraclePl
     rig.gate_install(PRIMARY, gate::LIMIT_BYTES)?;
     rig.gate_hand_over()?;
     start_resident(&mut rig, out, &standby_file, crate::qemu::Knobs::default())?;
-    let mut recv = start_receiver(&mut rig, out, &standby_ram, Some(&standby_file), false)?;
+    let mut recv = start_receiver(&mut rig, out, &standby_ram, Some(&standby_file), &[])?;
     let mut sup = start_supervisor(
         &mut rig,
         out,
@@ -888,6 +904,8 @@ pub fn oracle(out: &Path, scenario: &str, variant: Variant, plant_kind: OraclePl
             reference: Some(&reference),
             victim: None,
             keep_dev: None,
+            keep_ram: None,
+            crash_point: None,
         },
     )?;
     let dropped = if planted {
@@ -1077,7 +1095,7 @@ pub fn tracking(out: &Path, scenario: &str, case: Tracking) -> Result<()> {
     drop(ram);
     say(&format!("{scenario}: marker page at {victim:#x}"));
     start_resident(&mut rig, out, &standby_file, knobs)?;
-    let mut recv = start_receiver(&mut rig, out, &standby_ram, Some(&standby_file), false)?;
+    let mut recv = start_receiver(&mut rig, out, &standby_ram, Some(&standby_file), &[])?;
     let mut sup = start_supervisor(
         &mut rig,
         out,
@@ -1092,6 +1110,8 @@ pub fn tracking(out: &Path, scenario: &str, case: Tracking) -> Result<()> {
             reference: Some(&reference),
             victim: Some(victim),
             keep_dev: None,
+            keep_ram: None,
+            crash_point: None,
         },
     )?;
     sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
@@ -1523,13 +1543,14 @@ fn read(out: &Path, f: &str) -> Result<String> {
 
 /// Start the receiver in the standby's namespace, committing into
 /// `store`; with `ram`, the PoC-A2 receiver applying batches to that file.
-/// `plant`: armed later through stdin ([`arm_receiver`]).
+/// `armed`: extra arguments of a plant or hook armed later through stdin
+/// ([`arm_receiver`]).
 fn start_receiver(
     rig: &mut Rig,
     out: &Path,
     store: &Path,
     ram: Option<&Path>,
-    plant: bool,
+    armed: &[&str],
 ) -> Result<Child> {
     let exe = rig.exe().to_string_lossy().into_owned();
     let listen = format!("{}:{RECEIVER_PORT}", repl_addr());
@@ -1551,11 +1572,9 @@ fn start_receiver(
     if let Some(r) = &ram {
         argv.extend(["--ram", r]);
     }
-    if plant {
-        argv.extend(["--plant", "ack-before-publication"]);
-    }
+    argv.extend(armed);
     let stderr = out.join("receiver.stderr");
-    let mut c = if plant {
+    let mut c = if !armed.is_empty() {
         rig.spawn_piped(STANDBY, &argv, &stderr)?
     } else {
         rig.spawn_logged(STANDBY, &argv, &stderr)?
@@ -1575,13 +1594,13 @@ fn start_receiver(
     Ok(c)
 }
 
-/// Arm the receiver's planted ACK before publication; returns once it
-/// logged `<t> armed`, with that stamp.
-fn arm_receiver(recv: &mut Child, out: &Path) -> Result<u64> {
+/// Arm the receiver's plant or crash-point hook with `word`; returns once
+/// it logged `<t> armed`, with that stamp.
+fn arm_receiver(recv: &mut Child, out: &Path, word: &str) -> Result<u64> {
     recv.stdin
         .as_mut()
-        .ok_or("receiver started without the plant")?
-        .write_all(b"ack-before-publication\n")
+        .ok_or("receiver started without a plant or hook")?
+        .write_all(format!("{word}\n").as_bytes())
         .map_err(|e| format!("receiver stdin: {e}"))?;
     let deadline = Instant::now() + SUPERVISOR_TIMEOUT;
     loop {
@@ -1665,6 +1684,10 @@ struct SupArgs<'a> {
     victim: Option<u64>,
     /// `--keep-dev`: the device state of each epoch, as cut.
     keep_dev: Option<&'a Path>,
+    /// `--keep-ram`: a plain copy of RAM at each cut (crash points).
+    keep_ram: Option<&'a Path>,
+    /// `--crash-point`: a supervisor-side hook, armed through stdin.
+    crash_point: Option<&'a str>,
 }
 
 fn start_supervisor(rig: &mut Rig, out: &Path, store: &Path, a: &SupArgs) -> Result<Supervisor> {
@@ -1732,6 +1755,13 @@ fn start_supervisor(rig: &mut Rig, out: &Path, store: &Path, a: &SupArgs) -> Res
     let keep_dev = a.keep_dev.map(|d| d.to_string_lossy().into_owned());
     if let Some(d) = &keep_dev {
         argv.extend(["--keep-dev", d]);
+    }
+    let keep_ram = a.keep_ram.map(|d| d.to_string_lossy().into_owned());
+    if let Some(d) = &keep_ram {
+        argv.extend(["--keep-ram", d]);
+    }
+    if let Some(p) = a.crash_point {
+        argv.extend(["--crash-point", p]);
     }
     let stderr = out.join("supervisor.stderr");
     let mut child = rig.spawn_piped(PRIMARY, &argv, &stderr)?;
@@ -1888,20 +1918,29 @@ fn promote(rig: &mut Rig, out: &Path, recv: &mut Child, store: &Path) -> Result<
 /// newest committed batch into the RAM file (finishing an apply a kill
 /// interrupted; idempotent), with `blocks` (PoC-C) load the non-shared
 /// RAM blocks the seed shipped, then load that batch's device state,
-/// `cont`, `promoted`, announce.
+/// `cont`, `promoted`, announce. The activated generation goes to the
+/// receiver's `log`; with `snapshot`, the RAM file right after the redo is
+/// copied there (a test step with its own split).
 fn promote_resident(
     rig: &mut Rig,
     recv: &mut Child,
     store: &Path,
     ram: &Path,
     blocks: bool,
+    log: &Path,
+    snapshot: Option<&Path>,
 ) -> Result<Promotion> {
     stop_receiver(recv)?;
     let start = now_ns();
-    let (epoch, dev) = receiver::redo_latest(store, ram)?;
+    let (epoch, dev) = receiver::activate(store, ram, log, true)?;
     let redone = now_ns();
     let bytes = file_len(&store.join(crate::delta::batch_name(epoch)))?;
     let mut prepare = vec![("split-promote-cmd-ms", start), ("split-redo-ms", redone)];
+    if let Some(s) = snapshot {
+        // Before the device-state load, which writes the kvmclock page.
+        fs::copy(ram, s).map_err(|e| format!("snapshot {}: {e}", s.display()))?;
+        prepare.push(("split-ram-snapshot-ms", now_ns()));
+    }
     if blocks {
         load_blocks(rig, &store.join(receiver::BLOCKS))?;
         prepare.push(("split-blocks-ms", now_ns()));
@@ -2169,6 +2208,407 @@ fn stamp(line: &str) -> Result<u64> {
         .next()
         .and_then(|t| t.parse().ok())
         .ok_or_else(|| format!("supervisor: no stamp in '{line}'"))
+}
+
+/// What a crash-point journey does besides killing at its point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrashMode {
+    Clean,
+    /// Planted promote-without-redo: the standby activates the newest
+    /// committed batch without re-applying its pages. The run ends at the
+    /// RAM oracle, which must name a guest address.
+    NoRedo,
+    /// The point is armed but the client is not released before the kill,
+    /// so no cut reaches it: the checker must say INVALID
+    /// crash-point-not-reached.
+    Unreached,
+}
+
+const CRASHPOINT_EXPECTED: &str = include_str!("../../../acceptance/crashpoint.expected");
+/// Bounds the wait for an armed point to be held: a cut follows the
+/// released client's next transaction within milliseconds.
+const CRASH_POINT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Differing pages the crash-point RAM report lists by address.
+const RAM_REPORT_PAGES: usize = 20;
+
+/// Crash-point journeys (`crash-<point>`, acceptance/crashpoint.expected):
+/// PoC-C with the cross-check, cut on output (the default), the resident
+/// standby. The client holds after ack K; the rig arms the point's hook in
+/// the supervisor or the receiver and releases the client, whose next
+/// reply triggers the cut that reaches the point and parks there. The rig
+/// notes `crash-point <point> epoch <E>` and kills the primary (after-ack
+/// K) while it is held. The standby activates a generation (`activated
+/// <gen>` in receiver.log), which must be the one the acceptance file
+/// names; its RAM right after the redo must equal the supervisor's plain
+/// copy of RAM at that cut (`--keep-ram`), and its device state after the
+/// load the kept device state of that epoch. Writes `crashpoint`.
+pub fn crash_point(
+    out: &Path,
+    seed: u64,
+    scenario: &str,
+    point: CrashPoint,
+    mode: CrashMode,
+) -> Result<()> {
+    let case = crashpoint::case(CRASHPOINT_EXPECTED, scenario)?;
+    ensure(case.point == point, || {
+        format!(
+            "{scenario} kills at {}, acceptance/crashpoint.expected says {}",
+            point.name(),
+            case.point.name()
+        )
+    })?;
+    // A torn guest has no deterministic verdict: the plant ends at the oracle.
+    let want = match mode {
+        CrashMode::NoRedo => None,
+        _ => Some(journey_case(JOURNEY_EXPECTED, scenario)?),
+    };
+    let reply_timeout_ms = POSITIVE_REPLY_TIMEOUT_MS;
+    let hold = HoldAt::KillAck;
+    let sched = journey_setup(out, seed, scenario, reply_timeout_ms, hold)?;
+    let mut rig = Rig::build(out)?;
+    let harness = harness(&rig)?;
+    let primary_ram = rig.mount_tmpfs("primary-ram")?;
+    let standby_ram = rig.mount_tmpfs("standby-ram")?;
+    let (primary_file, standby_file) = (primary_ram.join(RAM), standby_ram.join(RAM));
+    rig.boot_vm(
+        PRIMARY,
+        GUEST_IP,
+        GUEST_MAC,
+        crate::qemu::Knobs::default(),
+        Some(&primary_file),
+    )?;
+    let emit_label = rig.start_node_capture(PRIMARY, GUEST_PORT)?;
+    let install_t = rig.gate_install(PRIMARY, gate::LIMIT_BYTES)?;
+    rig.gate_hand_over()?;
+    let manifest = journey_manifest(out, &harness, &sched, &[STANDBY], Some(point.name()))?;
+    if sched.repl_netem.delay_us > 0 {
+        rig.netem("primary-repl", sched.repl_netem.delay_us)?;
+    }
+    let resident_t = start_resident(&mut rig, out, &standby_file, crate::qemu::Knobs::default())?;
+    let side = point.side();
+    let recv_hook = ["--crash-point", point.name()];
+    let mut recv = start_receiver(
+        &mut rig,
+        out,
+        &standby_ram,
+        Some(&standby_file),
+        if side == Side::Receiver {
+            &recv_hook
+        } else {
+            &[]
+        },
+    )?;
+    let (keep_dir, ram_dir) = (primary_ram.join("dev"), primary_ram.join("ram"));
+    let sup_args = SupArgs {
+        ram: Some(&primary_file),
+        capture: Some("cut-checked"),
+        plant: None,
+        // The default, output: releasing the client produces the cut.
+        policy: None,
+        gate: None,
+        epochs: None,
+        reference: None,
+        victim: None,
+        keep_dev: Some(&keep_dir),
+        keep_ram: Some(&ram_dir),
+        crash_point: (side == Side::Supervisor).then_some(point.name()),
+    };
+    let mut sup = start_supervisor(&mut rig, out, &primary_ram, &sup_args)?;
+    let first = sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
+    rig.event(|t| RigEvent::Note {
+        t,
+        text: format!(
+            "seed {seed}, {scenario}: crash point {}, supervisor policy {} (default), first \
+             checkpoint stored: {first}",
+            point.name(),
+            crate::policy::DEFAULT
+        ),
+    })?;
+    let release = out.join("client-release");
+    let mut client = spawn_journey_client(
+        &mut rig,
+        &harness,
+        out,
+        &manifest,
+        &sched,
+        reply_timeout_ms,
+        hold.ack(&sched).map(|a| (a, release.as_path())),
+    )?;
+    let trigger = match wait_kill_ack(&mut rig, &mut client, out, &sched) {
+        Ok(a) => a,
+        Err(e) => return Err(sup.explain(e)),
+    };
+    // The client holds after ack K: the guest is quiet and nothing is cut.
+    let armed_t = match side {
+        Side::Supervisor => sup.arm(crashpoint::ARM)?,
+        Side::Receiver => arm_receiver(&mut recv, out, crashpoint::ARM)?,
+    };
+    if mode != CrashMode::Unreached {
+        write_new(&release, "released\n")?;
+    }
+    let held = match side {
+        Side::Supervisor => match sup.wait_line("held", CRASH_POINT_TIMEOUT) {
+            Ok(l) => Some(crashpoint::parse_held(&l)?),
+            Err(e) if sup.child.try_wait().map_err(|e| e.to_string())?.is_some() => {
+                return Err(e);
+            }
+            Err(_) => None,
+        },
+        Side::Receiver => receiver_held(out, CRASH_POINT_TIMEOUT)?,
+    };
+    if let Some(h) = &held {
+        ensure(h.point == point, || {
+            format!("armed {}, held {}", point.name(), h.point.name())
+        })?;
+        rig.event(|t| RigEvent::Note {
+            t,
+            text: format!("crash-point {} epoch {}", point.name(), h.epoch),
+        })?;
+        say(&format!(
+            "{scenario}: {} held in the cut of epoch {} (parent {}); killing the primary now",
+            point.name(),
+            h.epoch,
+            h.parent
+        ));
+    } else {
+        say(&format!(
+            "{scenario}: {} not held within {CRASH_POINT_TIMEOUT:?} of arming; killing the \
+             primary anyway",
+            point.name()
+        ));
+    }
+    sup.kill()?;
+    let kill_t = rig.kill_node(PRIMARY, Some(trigger.seq))?;
+    let dead_t = now_ns();
+    note_kill_latency(&mut rig, trigger, kill_t)?;
+    let expected = held.as_ref().and_then(|h| case.generation.epoch(h));
+    let reference = |e: u64| ram_dir.join(format!("{e}.ram"));
+    let receiver_log = out.join("receiver.log");
+    if mode == CrashMode::NoRedo {
+        stop_receiver(&mut recv)?;
+        let (activated, _) = receiver::activate(&standby_ram, &standby_file, &receiver_log, false)?;
+        let e = expected.ok_or("plant void: the mid-apply point was never held")?;
+        let diff = ram_compare(&reference(e), &standby_file)?;
+        let outcome = if activated == e && !diff.is_empty() {
+            "torn"
+        } else if activated == e {
+            "whole"
+        } else {
+            "wrong-generation"
+        };
+        write_crash_report(
+            out,
+            scenario,
+            point,
+            held.as_ref(),
+            expected,
+            Some(activated),
+            &diff,
+            "not compared (planted: the run ends at the RAM oracle)",
+            outcome,
+        )?;
+        rig.stop_captures()?;
+        let (_, gate_text, gate_exit) = gate_verdict(&rig, &harness, out, &emit_label, install_t)?;
+        expect_gate(scenario, &gate_text, gate_exit)?;
+        ensure(outcome == case.outcome, || {
+            format!(
+                "{scenario}: outcome {outcome} (activated {activated}, expected {e}), \
+                 acceptance/crashpoint.expected wants {}",
+                case.outcome
+            )
+        })?;
+        say(&format!(
+            "{scenario}: promotion without redo activated {activated}; the RAM oracle names {} \
+             page(s), first {:#x}",
+            diff.len(),
+            diff[0].gpa
+        ));
+        return Ok(());
+    }
+    let snapshot = standby_ram.join("promoted.ram");
+    let p = promote_resident(
+        &mut rig,
+        &mut recv,
+        &standby_ram,
+        &standby_file,
+        true,
+        &receiver_log,
+        Some(&snapshot),
+    )?;
+    if mode == CrashMode::Unreached {
+        write_new(&release, "released\n")?;
+    }
+    ensure(resident_t < kill_t, || {
+        format!("resident standby started at {resident_t}, not before the kill at {kill_t}")
+    })?;
+    let status = client.wait().map_err(|e| format!("client wait: {e}"))?;
+    say(&format!(
+        "{scenario}: seed {seed}: killed after ack {} of {}, {STANDBY} activated {}; client \
+         {status}",
+        trigger.seq, sched.transactions, p.epoch
+    ));
+    query_node(&mut rig, &harness, out, STANDBY, None)?;
+    let seen = rig.stop_captures()?;
+    rig.log_capture_evidence(&seen, &[PRIMARY, STANDBY], kill_t)?;
+    let tk = capture::takeover(&seen, GUEST_MAC, CLIENT_IP, STANDBY, kill_t);
+    let client_ack = trigger::scan(&read(out, "client.log")?)
+        .acks
+        .iter()
+        .find(|a| a.t > kill_t)
+        .map(|a| a.t);
+    let times = Times {
+        resident: Some(resident_t),
+        trigger,
+        armed: Some(armed_t),
+        early_release: None,
+        kill: kill_t,
+        dead: dead_t,
+        client_next_ack: client_ack,
+    };
+    let text = render(&times, &p, &tk);
+    write_new(&out.join("poc"), &text)?;
+    say(&format!(
+        "{scenario}: failover split\n{}",
+        split_lines(&text)
+    ));
+    let (_, gate_text, gate_exit) = gate_verdict(&rig, &harness, out, &emit_label, install_t)?;
+    single_emitter(&seen)?;
+    expect_gate(scenario, &gate_text, gate_exit)?;
+    // The whole generation: activated, RAM and device state of that cut.
+    let outcome = match expected {
+        None => {
+            write_crash_report(
+                out,
+                scenario,
+                point,
+                None,
+                None,
+                Some(p.epoch),
+                &[],
+                "not compared (point not reached)",
+                "not-reached",
+            )?;
+            "not-reached"
+        }
+        Some(e) => {
+            let diff = ram_compare(&reference(e), &snapshot)?;
+            let dev = promoted_dev_check(
+                out,
+                scenario,
+                &keep_dir.join(format!("{e}.dev")),
+                &p.resave,
+                false,
+            );
+            let dev_text = match &dev {
+                Ok(()) => "equal".to_string(),
+                Err(err) => err.replace('\n', "; "),
+            };
+            let outcome = if p.epoch == e && diff.is_empty() && dev.is_ok() {
+                "whole"
+            } else if p.epoch != e {
+                "wrong-generation"
+            } else {
+                "torn"
+            };
+            write_crash_report(
+                out,
+                scenario,
+                point,
+                held.as_ref(),
+                expected,
+                Some(p.epoch),
+                &diff,
+                &dev_text,
+                outcome,
+            )?;
+            outcome
+        }
+    };
+    judge_journey(
+        out,
+        &harness,
+        want.as_ref().expect("clean runs have a verdict"),
+        true,
+    )?;
+    ensure(outcome == case.outcome, || {
+        format!(
+            "{scenario}: outcome {outcome}, acceptance/crashpoint.expected wants {}:\n{}",
+            case.outcome,
+            fs::read_to_string(out.join("crashpoint")).unwrap_or_default()
+        )
+    })?;
+    say(&format!(
+        "{scenario}: activated {} as expected, outcome {outcome}, as acceptance/crashpoint.expected wants",
+        p.epoch
+    ));
+    Ok(())
+}
+
+/// The receiver's `held` line in receiver.log, waiting up to `timeout`.
+fn receiver_held(out: &Path, timeout: Duration) -> Result<Option<crashpoint::Held>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let log = read(out, "receiver.log")?;
+        if let Some(l) = log.lines().find_map(|l| {
+            l.split_once(' ')
+                .map(|(_, r)| r)
+                .filter(|r| r.starts_with("held "))
+        }) {
+            return crashpoint::parse_held(l).map(Some);
+        }
+        if Instant::now() > deadline {
+            return Ok(None);
+        }
+        thread::sleep(POLL);
+    }
+}
+
+/// RAM oracle of a crash point: the kept copy of the expected cut against
+/// the standby's RAM.
+fn ram_compare(reference: &Path, standby: &Path) -> Result<Vec<oracle::PageDiff>> {
+    let r = |p: &Path| fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
+    oracle::ram_diff(&r(reference)?, &r(standby)?)
+}
+
+/// The `crashpoint` report; its `summary` line is what the sweep tabulates.
+#[allow(clippy::too_many_arguments)]
+fn write_crash_report(
+    out: &Path,
+    scenario: &str,
+    point: CrashPoint,
+    held: Option<&crashpoint::Held>,
+    expected: Option<u64>,
+    activated: Option<u64>,
+    ram: &[oracle::PageDiff],
+    dev: &str,
+    outcome: &str,
+) -> Result<()> {
+    let opt = |v: Option<u64>| v.map_or("none".to_string(), |x| x.to_string());
+    let text = format!(
+        "remus-crashpoint 1\npoint {}\nheld-epoch {}\nheld-parent {}\nexpected {}\nactivated {}\n\
+         # RAM: the supervisor's copy at the expected cut vs the standby after redo\n{}\
+         device-state {dev}\noutcome {outcome}\n\
+         summary {scenario} {} expected {} activated {} outcome {outcome}\n",
+        point.name(),
+        opt(held.map(|h| h.epoch)),
+        opt(held.map(|h| h.parent)),
+        opt(expected),
+        opt(activated),
+        if expected.is_some() {
+            oracle::render_ram(ram, RAM_REPORT_PAGES)
+        } else {
+            "ram not compared\n".to_string()
+        },
+        point.name(),
+        opt(expected),
+        opt(activated),
+    );
+    write_new(&out.join("crashpoint"), &text)?;
+    say(&format!(
+        "{scenario}: {}",
+        text.lines().last().unwrap_or_default()
+    ));
+    Ok(())
 }
 
 #[cfg(test)]

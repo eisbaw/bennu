@@ -207,6 +207,7 @@ fn run(name: &str, kind: Fake) -> Outcome {
             ("primary-up".into(), "primary".into()),
             ("standby-up".into(), "standby".into()),
         ],
+        crash_point: None,
     };
     fs::write(dir.join("manifest"), manifest.render()).unwrap();
     fs::write(dir.join("rig.log"), rig_log::header()).unwrap();

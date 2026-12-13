@@ -545,8 +545,11 @@ bite. Kill to next reply is about 0.25 s, set by the client's retransmit floor.
   tracking (TASK-0045, TASK-0046).
 - Device state is compared after the standby loads it at promotion only
   (TASK-0047); other cuts are checked in transport (TASK-0059).
-- Crash points mid-apply and after commit are unit-tested, not swept on the
-  rig (milestone 2).
+- Crash points are swept on the composed system (TASK-0048): mid-cut,
+  mid-transfer, after-commit, after-ack and mid-apply each activate the
+  whole expected generation (`just crash-sweep`); the gate runs
+  after-commit and the planted promote-without-redo. Not swept: a kill
+  between a failed `x-remus-cut` and its retry, and kills on the standby.
 - The cost of the first output after a long silence (the dirty set it pays
   for at once) is unmeasured (hyp G-4be7da3c).
 - `checkpatch.pl` runs in `just lint` (TASK-0053) but does not judge the missing Signed-off-by, which is the owner's to add.

@@ -155,6 +155,11 @@ fn preconditions(
         )),
         Some(_) => {}
     }
+    if let Some(name) = &m.crash_point
+        && !crash_point_noted(ev.rig, name, kill_t)
+    {
+        r.push(Reason::new(Code::CrashPointNotReached, name.clone()));
+    }
     let dead = ev
         .rig
         .events
@@ -263,6 +268,18 @@ fn preconditions(
         }
     }
     r
+}
+
+/// A `note crash-point <name> epoch <E>` stamped at or before the kill: the
+/// kill landed while the point was held.
+fn crash_point_noted(rig: &RigLog, name: &str, kill_t: u64) -> bool {
+    rig.events.iter().any(|e| match e {
+        RigEvent::Note { t, text } if *t <= kill_t => matches!(
+            text.split(' ').collect::<Vec<_>>()[..],
+            ["crash-point", n, "epoch", epoch] if n == name && epoch.parse::<u64>().is_ok()
+        ),
+        _ => false,
+    })
 }
 
 /// The link's last event is link-down. The rig cuts links just before the
@@ -477,6 +494,7 @@ mod tests {
             primary: "p".into(),
             standbys: vec!["s".into(), "s2".into()],
             links: vec![("p-up".into(), "p".into())],
+            crash_point: None,
         }
     }
 

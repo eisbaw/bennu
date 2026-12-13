@@ -77,6 +77,18 @@
 //!   <field> epoch <E>`), so its CRC holds; the standby loads it at
 //!   promotion, where the rig's device-state compare must name it.
 //!
+//! `--keep-ram DIR` (cut): a plain copy of the whole RAM at each cut, taken
+//! while the guest is stopped, as `DIR/<epoch>.ram`; the newest two stay.
+//! The reference for a crash point's generation (the held cut or its
+//! parent). Costs a 128 MiB copy per cut, so only crash-point runs use it.
+//!
+//! `--crash-point mid-cut|mid-transfer|after-ack` (cut; `crashpoint.rs`):
+//! a test-only hook. Once armed by `crash-point` on stdin (`armed <t>`),
+//! the next cut parks at the point, prints `held <point> epoch <E> parent
+//! <P>` and hangs until killed: mid-cut once `x-remus-cut` returned (guest
+//! stopped, nothing sent), mid-transfer with half the batch sent,
+//! after-ack with the ACK marked and the epoch not released.
+//!
 //! `--keep-dev DIR` (delta, cut): each epoch's device state as cut, before
 //! any plant, in `DIR/<epoch>.dev`: the primary's side of the rig's
 //! device-state compare at promotion.
@@ -108,6 +120,7 @@ use remus_harness::gate::Mark;
 use remus_harness::text::now_ns;
 
 use crate::checkpoint::{self, EpochRecord};
+use crate::crashpoint::{self, CrashPoint};
 use crate::delta;
 use crate::gate_io::{Driver, Gate};
 use crate::mapping::Mapped;
@@ -239,6 +252,13 @@ pub struct Config {
     /// any plant, goes to `<dir>/<epoch>.dev` (the primary's side of the
     /// device-state compare at promotion).
     pub keep_dev: Option<PathBuf>,
+    /// Cut mode: a plain copy of the whole RAM at each cut, taken while the
+    /// guest is stopped, as `<dir>/<epoch>.ram`; only the newest two are
+    /// kept (a crash point activates the held cut or its parent).
+    pub keep_ram: Option<PathBuf>,
+    /// Test-only hook: once armed by [`crashpoint::ARM`] on stdin, the next
+    /// cut parks at this point (`held ...` on stdout) until killed.
+    pub crash_point: Option<CrashPoint>,
 }
 
 /// Delta mode: the guest's RAM file and the shadow of the generation the
@@ -275,6 +295,41 @@ struct ForkPlants {
     dev_field: bool,
 }
 
+/// What a PoC-C cut keeps for the rig, besides the batch.
+#[derive(Debug, Clone, Copy)]
+struct Keep<'a> {
+    /// Oracle runs: the whole RAM, and the device state as `<file>.dev`.
+    reference: Option<&'a Path>,
+    /// `--keep-dev`.
+    dev: Option<&'a Path>,
+    /// `--keep-ram`.
+    ram: Option<&'a Path>,
+}
+
+/// `--keep-ram`: RAM at the cut of `epoch` as `<dir>/<epoch>.ram`; the copy
+/// of `epoch - 2` goes first (the tmpfs holds two copies beside the guest
+/// RAM, not three), so the held cut and its parent stay.
+fn keep_ram_copy(dir: &Path, epoch: u64, live: &[u8]) -> Result<()> {
+    if let Some(old) = epoch.checked_sub(2) {
+        let o = dir.join(format!("{old}.ram"));
+        match std::fs::remove_file(&o) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                return Err(format!("keep RAM: {}: {e}", o.display()));
+            }
+            _ => {}
+        }
+    }
+    let p = dir.join(format!("{epoch}.ram"));
+    std::fs::write(&p, live).map_err(|e| format!("keep RAM: {}: {e}", p.display()))?;
+    Ok(())
+}
+
+/// Crash-point hook: say `held ...` and park until killed.
+fn hold_at(p: CrashPoint, epoch: u64, parent: u64) -> Result<()> {
+    say(&crashpoint::held_line(p, epoch, parent))?;
+    crashpoint::park()
+}
+
 /// `--keep-dev`: the device state of `epoch` as cut.
 fn keep_dev_state(dir: Option<&Path>, epoch: u64, blob: &[u8]) -> Result<()> {
     let Some(dir) = dir else { return Ok(()) };
@@ -303,7 +358,7 @@ struct ForkBatch {
 
 pub fn run(cfg: &Config) -> Result<()> {
     check_config(cfg)?;
-    if let Some(d) = &cfg.keep_dev {
+    for d in [&cfg.keep_dev, &cfg.keep_ram].into_iter().flatten() {
         std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
     }
     let mut qmp = connect_qmp(&cfg.vm_dir)?;
@@ -386,6 +441,10 @@ pub fn run(cfg: &Config) -> Result<()> {
     if let Some(word) = cfg.plant.stdin_word() {
         watch_stdin(Arc::clone(&planted), word);
     }
+    let crash_armed = Arc::new(AtomicBool::new(false));
+    if cfg.crash_point.is_some() {
+        watch_stdin(Arc::clone(&crash_armed), crashpoint::ARM);
+    }
 
     let start = Instant::now();
     let mut tick = 0;
@@ -416,6 +475,10 @@ pub fn run(cfg: &Config) -> Result<()> {
         };
         let trigger_t = now_ns();
         last_cut = Instant::now();
+        // Latched before the stop: the cut that follows arming holds.
+        let hold = cfg
+            .crash_point
+            .filter(|_| crash_armed.load(Ordering::SeqCst));
         let last = cfg.epochs.is_some_and(|n| done + 1 >= n);
         let reference = cfg.reference.as_deref().filter(|_| last);
         let plant_page = last && cfg.plant == Plant::ClearDirtyBit;
@@ -429,8 +492,12 @@ pub fn run(cfg: &Config) -> Result<()> {
                     clear_page: plant_page,
                     dev_field: cfg.plant == Plant::DevField,
                 };
-                let keep = cfg.keep_dev.as_deref();
-                let (r, b) = cut_fork(&mut qmp, &mut gate, &cfg.file, f, reference, plants, keep)?;
+                let keep = Keep {
+                    reference,
+                    dev: cfg.keep_dev.as_deref(),
+                    ram: cfg.keep_ram.as_deref(),
+                };
+                let (r, b) = cut_fork(&mut qmp, &mut gate, &cfg.file, f, plants, keep, hold)?;
                 (r, Vec::new(), Some(b))
             }
         };
@@ -469,12 +536,17 @@ pub fn run(cfg: &Config) -> Result<()> {
                 (None, Some(f), Some(b)) => {
                     r.bytes = (b.header.line().len() + b.payload.len()) as u64;
                     r.encoded_t = Some(now_ns());
-                    send_batch(&mut link, &mut acks, &b.header, &b.payload, &mut r, stall)?;
+                    send_batch(
+                        &mut link, &mut acks, &b.header, &b.payload, &mut r, stall, hold,
+                    )?;
                     f.parent = r.epoch;
                 }
                 _ => ship(&mut link, &mut acks, &cfg.file, &mut r)?,
             }
             gate.mark(Mark::Ack, r.epoch)?;
+            if let (Some(CrashPoint::AfterAck), Some(b)) = (hold, &batch) {
+                hold_at(CrashPoint::AfterAck, r.epoch, b.header.parent)?;
+            }
             r.released_t = now_ns();
             gate.release(r.epoch)?;
             r.release_us = Some((now_ns() - r.released_t) / 1000);
@@ -683,7 +755,10 @@ fn cut(
 /// goes to `<reference>.dev`. `plants.clear_page`: QEMU drops the dirty
 /// bit of the highest changed page (`planted-clear <gpa>`);
 /// `plants.dev_field`: [`DEV_FIELD`] is changed after `keep_dev` kept the
-/// device state and before the seal.
+/// device state and before the seal. `keep.ram`: a plain copy of RAM as
+/// `<dir>/<epoch>.ram`, dropping the one two epochs back. `hold`
+/// ([`CrashPoint::MidCut`]): park once the cut is in memory, the guest
+/// still stopped and nothing sent.
 ///
 /// A failed `x-remus-cut` is retried once in the same stopped window, so
 /// the batch of epoch E covers E and the gate keeps one closed epoch (a
@@ -697,10 +772,11 @@ fn cut_fork(
     gate: &mut Gate,
     file: &Path,
     f: &mut Fork,
-    reference: Option<&Path>,
     plants: ForkPlants,
-    keep_dev: Option<&Path>,
+    keep: Keep,
+    hold: Option<CrashPoint>,
 ) -> Result<(EpochRecord, ForkBatch)> {
+    let reference = keep.reference;
     let plant = plants.clear_page;
     let epoch = gate.filling();
     let stop_t = now_ns();
@@ -714,6 +790,9 @@ fn cut_fork(
     let blocked_t = now_ns();
     if let Some(p) = reference {
         std::fs::write(p, f.live.as_slice()).map_err(|e| format!("{}: {e}", p.display()))?;
+    }
+    if let Some(dir) = keep.ram {
+        keep_ram_copy(dir, epoch, f.live.as_slice())?;
     }
     let plant_page = if plant {
         let shadow = f
@@ -795,6 +874,9 @@ fn cut_fork(
             (r, now_ns())
         }
     };
+    if hold == Some(CrashPoint::MidCut) {
+        hold_at(CrashPoint::MidCut, epoch, f.parent)?;
+    }
     let cont_t = gate.mark(Mark::Cont, epoch)?;
     qmp.execute(r#"{"execute": "cont"}"#)?;
     let resumed_t = now_ns();
@@ -813,7 +895,7 @@ fn cut_fork(
         .ok()
         .and_then(|b| payload.len().checked_sub(b))
         .ok_or("x-remus-cut: payload shorter than its device state")?;
-    keep_dev_state(keep_dev, epoch, &payload[blob_at..])?;
+    keep_dev_state(keep.dev, epoch, &payload[blob_at..])?;
     if plants.dev_field {
         let at = blob_at + dev_field_offset(&payload[blob_at..])?;
         payload[at] ^= DEV_FIELD_XOR;
@@ -960,6 +1042,18 @@ fn check_config(cfg: &Config) -> Result<()> {
         Plant::DevField if !fork || cfg.keep_dev.is_none() => {
             Err("--plant dev-field needs --capture cut or cut-checked and --keep-dev".into())
         }
+        _ if (cfg.crash_point.is_some() || cfg.keep_ram.is_some()) && !fork => {
+            Err("--crash-point and --keep-ram need --capture cut or cut-checked".into())
+        }
+        _ if cfg.crash_point.is_some() && cfg.plant.stdin_word().is_some() => Err(
+            "--crash-point is armed through stdin, as is this --plant: give one of them".into(),
+        ),
+        _ if cfg
+            .crash_point
+            .is_some_and(|p| p.side() != crashpoint::Side::Supervisor) =>
+        {
+            Err("--crash-point: that point is the receiver's".into())
+        }
         _ if cfg.keep_dev.is_some() && !(delta || fork) => {
             Err("--keep-dev needs --ram (full checkpoints carry all of RAM)".into())
         }
@@ -986,13 +1080,14 @@ fn ship_delta(
     let (h, payload) = delta::encode(r.epoch, d.parent, pages, &d.shadow, blob);
     r.bytes = (h.line().len() + payload.len()) as u64;
     r.encoded_t = Some(now_ns());
-    send_batch(link, acks, &h, &payload, r, stall)?;
+    send_batch(link, acks, &h, &payload, r, stall, None)?;
     d.parent = r.epoch;
     Ok(())
 }
 
-/// Send one batch and wait until the standby applied it. `stall`: send
-/// half of it, say `stalled`, and hang until killed.
+/// Send one batch and wait until the standby applied it. `stall`, or
+/// `hold` at [`CrashPoint::MidTransfer`]: send half of it, say `stalled`
+/// (or `held`), and hang until killed.
 fn send_batch(
     link: &mut TcpStream,
     acks: &mut BufReader<TcpStream>,
@@ -1000,14 +1095,19 @@ fn send_batch(
     payload: &[u8],
     r: &mut EpochRecord,
     stall: bool,
+    hold: Option<CrashPoint>,
 ) -> Result<()> {
     let line = h.line();
-    if stall {
+    let mid_transfer = hold == Some(CrashPoint::MidTransfer);
+    if stall || mid_transfer {
         let half = &payload[..payload.len() / 2];
         link.write_all(line.as_bytes())
             .and_then(|()| link.write_all(half))
             .and_then(|()| link.flush())
             .map_err(|e| format!("ship batch {} (stalling): {e}", r.epoch))?;
+        if mid_transfer {
+            hold_at(CrashPoint::MidTransfer, r.epoch, h.parent)?;
+        }
         say(&format!(
             "stalled {} {} of {}",
             r.epoch,

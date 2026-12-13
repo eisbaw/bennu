@@ -99,7 +99,7 @@ fn expect_refusal(out: &std::process::Output, want: &str) -> Result<()> {
 
 /// Every journey scenario of the selftest: each is re-judged by
 /// [`replay_journeys`].
-const JOURNEYS: [&str; 14] = [
+const JOURNEYS: [&str; 15] = [
     "unprotected",
     "unprotected-noop-kill",
     "migration",
@@ -114,6 +114,7 @@ const JOURNEYS: [&str; 14] = [
     "poc-c-ack-before-publication",
     "poc-d-output",
     "poc-d-output-blind-trigger",
+    "crash-after-commit",
 ];
 
 /// AC: a run is re-judged from its artifact directory alone:
@@ -461,6 +462,14 @@ pub fn selftest(out: &Path, seed: u64) -> Result<()> {
         (
             "PoC-D, planted output trigger blind to the gate: stalled epoch reported",
             Box::new(|| scenario(out, "poc-d-output-blind-trigger", seed)),
+        ),
+        (
+            "crash point after-commit, killed while held: the new generation, whole",
+            Box::new(|| scenario(out, "crash-after-commit", seed)),
+        ),
+        (
+            "planted promote-without-redo at mid-apply: the RAM oracle names a page",
+            Box::new(|| scenario(out, "crash-mid-apply-no-redo", seed)),
         ),
         (
             "journeys re-judged from their directories alone",

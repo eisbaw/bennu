@@ -52,12 +52,13 @@ internal (run by the rig inside its namespaces):
       [--gate netlink|tc] [--epochs N --reference FILE]
       [--plant early-release|drop-page|stall-mid-ship|clear-dirty-bit|blind-trigger
                |fail-after-clear|dev-field] [--victim GPA] [--keep-dev DIR]
+      [--keep-ram DIR] [--crash-point mid-cut|mid-transfer|after-ack]
       checkpoint supervisor, in the primary's namespace; --ram: PoC-A2
       delta batches from that shared RAM file (cut: PoC-C, the fork's
       x-remus-cut; cut-checked: plus the page compare as a cross-check),
       else PoC-A full checkpoints
   remus-rig receive --listen ADDR --dir DIR --log FILE [--ram FILE]
-      [--plant ack-before-publication]
+      [--plant ack-before-publication] [--crash-point after-commit|mid-apply]
       checkpoint receiver, in the standby's namespace; --ram: PoC-A2, apply
       delta batches to that shared RAM file
 Output directories must not exist yet: evidence is never overwritten.";
@@ -105,6 +106,15 @@ fn usage(msg: &str) -> ExitCode {
 }
 
 /// `--key value` pairs, each key in `allowed`, at most once.
+/// `--crash-point NAME`, if given.
+fn crash_point(
+    o: &HashMap<String, String>,
+) -> Result<Option<remus_rig::crashpoint::CrashPoint>, String> {
+    o.get("crash-point")
+        .map(|s| remus_rig::crashpoint::CrashPoint::parse(s))
+        .transpose()
+}
+
 fn options(args: &[String], allowed: &[&str]) -> Result<HashMap<String, String>, String> {
     let mut out = HashMap::new();
     let mut it = args.iter();
@@ -298,6 +308,8 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
             "gate",
             "victim",
             "keep-dev",
+            "keep-ram",
+            "crash-point",
         ],
     )?;
     let ms = |k: &str| -> Result<Option<Duration>, String> {
@@ -359,12 +371,17 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
             .map(|s| remus_rig::supervisor::parse_gpa(s))
             .transpose()?,
         keep_dev: o.get("keep-dev").map(|d| absolute(d)).transpose()?,
+        keep_ram: o.get("keep-ram").map(|d| absolute(d)).transpose()?,
+        crash_point: crash_point(&o)?,
     })
 }
 
 /// PoC-A receiver (see `receiver.rs`).
 fn cmd_receive(args: &[String]) -> Result<(), String> {
-    let o = options(args, &["listen", "dir", "log", "ram", "plant"])?;
+    let o = options(
+        args,
+        &["listen", "dir", "log", "ram", "plant", "crash-point"],
+    )?;
     let (listen, dir, log) = (
         addr(&required(&o, "listen")?)?,
         absolute(&required(&o, "dir")?)?,
@@ -375,10 +392,16 @@ fn cmd_receive(args: &[String]) -> Result<(), String> {
         Some("ack-before-publication") => true,
         Some(p) => return Err(format!("--plant {p}: known: ack-before-publication")),
     };
+    let hook = crash_point(&o)?;
+    if plant && hook.is_some() {
+        return Err("--plant and --crash-point are both armed through stdin: give one".into());
+    }
     match o.get("ram") {
-        None if plant => Err("--plant ack-before-publication needs --ram".into()),
+        None if plant || hook.is_some() => {
+            Err("--plant ack-before-publication and --crash-point need --ram".into())
+        }
         None => remus_rig::receiver::run(listen, &dir, &log),
-        Some(r) => remus_rig::receiver::run_delta(listen, &dir, &absolute(r)?, &log, plant),
+        Some(r) => remus_rig::receiver::run_delta(listen, &dir, &absolute(r)?, &log, plant, hook),
     }
 }
 
