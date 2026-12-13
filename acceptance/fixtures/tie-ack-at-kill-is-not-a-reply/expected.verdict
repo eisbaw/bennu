@@ -1,0 +1,6 @@
+remus-verdict 2
+verdict INVALID
+reason client-idle-after-kill client finished without a transaction after the kill
+acks 4
+acks-before-kill 4
+failover-latency-ns none

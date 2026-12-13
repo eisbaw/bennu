@@ -211,6 +211,7 @@ A log that breaks one is INVALID `rig-log-inconsistent`, detail
 | `time-order` | stamps never decrease |
 | `unique-per-key` | at most one `kill`, `dead`, `promoted` and `emitted-after-kill` per node, and one `first-reply-after-kill`; a duplicate is never resolved by "first wins" |
 | `after-kill` | `promoted`, `dead <primary>`, `emitted-after-kill` and the first reply's frame time are not before the kill of the primary |
+| `reply-counted` | the node named in `first-reply-after-kill` has an `emitted-after-kill` of at least 1: it emitted at least that frame |
 
 ## Query result (`query`), version 2
 
@@ -218,6 +219,7 @@ Written by `remus-harness query`, which sends QUERY to the promoted node.
 
 ```
 remus-query 2
+clock realtime
 node <node>                           node the query was sent to
 start <t>                             before connecting
 record <nonce> <seq> <checksum>       zero or more, as the server reported
@@ -244,9 +246,16 @@ failover-latency-ns <n>|none          first ack with t > kill t, minus kill t
 The verdict is derived from the reasons: none is PASS, otherwise all
 reasons have the same class and that class is the verdict.
 
-Tie rule: an ack stamped exactly at the kill counts as **before** the kill.
-It cannot be a reply from the node that took over, so it never counts as
-the reply after the kill, and it does count toward K.
+Tie rules, one per side:
+
+- Client side: an ack stamped exactly at the kill counts as **before** the
+  kill. It cannot be a reply from the node that took over, so it is never
+  the reply after the kill, it counts toward K, and it satisfies
+  `after-ack`.
+- Capture side: a frame at the kill instant counts as **after** the kill
+  (`>=`), for `emitted-after-kill` and for the first reply's frame time.
+  This is the strict direction for the primary: a frame it emits at the
+  kill instant makes the run INVALID.
 
 `failover-latency-ns` is recorded on every run; it includes up to one
 client interval of idle time, so keep the interval small where latency
@@ -262,23 +271,24 @@ INVALID (a precondition failed; the run proves nothing):
 
 | code | when |
 |------|------|
-| `bad-evidence` | a file is missing, unreadable or malformed; or a `promoted` node is not a manifest standby |
+| `bad-evidence` | a file is missing, unreadable or malformed; a `promoted` node is not a manifest standby; or the query reports one ID more than once with one checksum (an honest server stores an ID once) |
 | `client-log-inconsistent` | a client log rule is broken |
 | `rig-log-inconsistent` | a rig log rule is broken |
 | `nonce-mismatch` | client log nonce differs from the manifest's |
 | `client-log-incomplete` | no `end` line |
 | `client-connect-failed` | client ended `connect-failed` |
 | `no-kill` | no `kill <primary>` |
-| `kill-trigger-mismatch` | the kill has no `after-ack <seq>`, or the client log has no `ack <seq>` at or before the kill |
+| `kill-trigger-mismatch` | the kill has no `after-ack <seq>`; or `<seq>` is not K (the rig kills on the K-th ack, and seqs start at 1, so that ack is seq K); or the client log has no `ack <seq>` at or before the kill |
 | `kill-incomplete` | no `dead <primary>`; or one of the primary's links does not end the log down |
 | `too-few-acks-before-kill` | fewer than K acks at or before the kill |
 | `client-idle-after-kill` | client ended `done` with no ack after the kill |
 | `no-capture-evidence` | no `emitted-after-kill` for some manifest node; or an ack after the kill but no `first-reply-after-kill` |
+| `ack-before-reply-frame` | the first ack after the kill is stamped before the first reply's frame time: the client cannot receive a reply before the switch carried it, so that ack was a reply the capture did not attribute (e.g. one the primary sent before it died) |
 | `primary-emitted-after-kill` | the primary emitted frames after the kill: the kill did not take, whatever the frames were (a reply from the primary's node is this case) |
 | `no-query-evidence` | exactly one node promoted, no query file |
 | `query-wrong-node` | the query file names another node than the promoted one |
 | `query-too-early` | the query started at or before the client's `end` or the kill |
-| `capture-too-early` | an `emitted-after-kill` line is stamped before the query's `done` |
+| `capture-too-early` | an `emitted-after-kill` or `first-reply-after-kill` line is stamped before the query's `done` |
 
 FAIL (preconditions held, the system broke a rule):
 
@@ -290,13 +300,16 @@ FAIL (preconditions held, the system broke a rule):
 | `unpromoted-node-emitted` | a standby other than the promoted node emitted frames after the kill (single authority) |
 | `query-failed` | the query result is `error` |
 | `missing-id` | an acknowledged ID (this run's nonce) is not among the records; detail is the ID. Records of other nonces never count |
-| `checksum-mismatch` | the promoted node holds the ID with another checksum |
+| `checksum-mismatch` | the promoted node holds an acknowledged ID with another checksum; or it holds any ID more than once with differing checksums (reported with the checksums sorted, whatever their order) |
 | `reply-not-via-promoted` | the first reply after the kill came via another node than the promoted one |
 
 PASS: no reason at all.
 
 ## Known gaps
 
+- A `promoted` line before the kill is INVALID (`after-kill`): today the rig
+  decides promotion itself. Once a supervisor decides promotion, promoting
+  before the primary is dead is a system bug and must become a FAIL rule.
 - The checker trusts the rig's capture summaries and its choice of the node
   to query; on the local rig the guest keeps one IP on either node, so only
   the switch capture shows which node answered the query.

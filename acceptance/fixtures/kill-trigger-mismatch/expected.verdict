@@ -1,6 +1,7 @@
 remus-verdict 2
 verdict INVALID
-reason kill-trigger-mismatch kill after-ack 4, but the client log has no ack 4 by the kill
+reason kill-trigger-mismatch kill after-ack 3, but the client log has no ack 3 by the kill
+reason too-few-acks-before-kill 2 acknowledged before the kill, need 3
 acks 5
-acks-before-kill 3
-failover-latency-ns 550
+acks-before-kill 2
+failover-latency-ns 10

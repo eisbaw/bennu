@@ -7,4 +7,4 @@ clock realtime
 1600 promoted standby
 2400 first-reply-after-kill standby 1900
 2401 emitted-after-kill primary 0
-2402 emitted-after-kill standby 0
+2402 emitted-after-kill standby 3

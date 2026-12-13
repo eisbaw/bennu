@@ -1,0 +1,6 @@
+remus-verdict 2
+verdict INVALID
+reason capture-too-early '2550 first-reply-after-kill standby 1900' before the query was done at 2600
+acks 5
+acks-before-kill 3
+failover-latency-ns 550
