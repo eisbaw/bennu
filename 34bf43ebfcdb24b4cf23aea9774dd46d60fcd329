@@ -1,0 +1,1 @@
+gate: LIGHT (implementer-reported) TASK-0023 | e2e run1 exit=1 (real bug: br0 IGMP through gate, fixed; plus known migration-no-announce flake), run2 exit=0: 18 checks, 139 tests. Not re-run by orchestrator.
