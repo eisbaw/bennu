@@ -1,0 +1,1 @@
+gate: LIGHT (implementer-reported) TASK-0018 fix | e2e exit=0 19 checks 2m06s; soaks: no-announce 230/230 FAIL, migration 30/30 PASS under load, source-resumed plant 10/10 flagged
