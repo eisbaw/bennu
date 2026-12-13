@@ -4,7 +4,7 @@ title: 'Journey: partition matrix on the composed system'
 status: To Do
 assignee: []
 created_date: '2026-12-13T17:56:04Z'
-updated_date: '2026-12-13T18:38:19Z'
+updated_date: '2026-12-13T18:44:15Z'
 labels:
   - journey
   - wave-3
@@ -25,6 +25,7 @@ Run every single-link partition and node kill on the composed system (fork cut, 
 - [ ] #1 Each case's manifest declares {promoted node | none, delivered emitters, serving node queried}, and the checker (from TASK-0069) matches it; about 3 runs per case, outside the gate
 - [ ] #2 Old primary returns after promotion: it does not emit (fenced, or no ack and no grant); checker PASS
 - [ ] #3 One partition case and its plant are in just e2e
+- [ ] #4 Checker extension for cases where the primary keeps authority (standby killed, witness down, primary-witness cut, primary cut from clients without takeover): today they are INVALID no-kill; the manifest's expect lines judge them, with fixtures asserting the reason
 <!-- AC:END -->
 
 ## Implementation Notes
