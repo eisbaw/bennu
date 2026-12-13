@@ -65,7 +65,7 @@ use crate::rig::{Result, Rig, write_new};
 use crate::scenarios::{
     ANNOUNCE_SELF, HoldAt, JOURNEY_EXPECTED, POSITIVE_REPLY_TIMEOUT_MS, ensure, harness,
     journey_case, journey_manifest, journey_setup, judge_journey, note_kill_latency, query_node,
-    say, single_emitter, spawn_journey_client, wait_kill_ack,
+    query_node_to, say, single_emitter, spawn_journey_client, wait_kill_ack,
 };
 use crate::topology::{self as topo, CLIENT_IP, GUEST_IP, GUEST_MAC, GUEST_PORT, PRIMARY, STANDBY};
 use crate::trigger;
@@ -213,6 +213,7 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
         gate: None,
         epochs: None,
         reference: None,
+        victim: None,
     };
     let mut sup = start_supervisor(&mut rig, out, &primary_ram, &sup_args)?;
     let first = sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
@@ -536,6 +537,7 @@ pub fn measure(out: &Path, seed: u64, scenario: &str) -> Result<()> {
             gate: gate_tc.then_some("tc"),
             epochs: None,
             reference: None,
+            victim: None,
         },
     )?;
     sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
@@ -663,6 +665,7 @@ pub fn oracle(out: &Path, scenario: &str, variant: Variant, planted: bool) -> Re
             gate: None,
             epochs: Some(ORACLE_EPOCHS),
             reference: Some(&reference),
+            victim: None,
         },
     )?;
     let dropped = if planted {
@@ -767,6 +770,268 @@ pub fn oracle(out: &Path, scenario: &str, variant: Variant, planted: bool) -> Re
         "{scenario}: outcome {outcome}, as acceptance/oracle.expected wants"
     ));
     Ok(())
+}
+
+/// What a dirty-tracking run (`tracking`) provokes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tracking {
+    /// The cut of the epoch that wrote the marker page fails in QEMU right
+    /// after the bitmap was cleared (`--plant fail-after-clear`); the
+    /// supervisor retries it with the guest still stopped.
+    FailAfterClear,
+    /// After the seed the rig runs a stock `migrate` on the primary, which
+    /// must be refused while x-remus-cut tracks dirty pages.
+    MigrateRefused,
+}
+
+/// Cuts of a tracking run before the supervisor stops: the marker is
+/// written about the third, so several later batches follow (and would
+/// repair a tear in any page the guest writes again).
+const TRACKING_EPOCHS: u64 = 10;
+/// Bounds one ID query of a tracking run (the last one can be left held
+/// in the gate when the supervisor stops).
+const TRACKING_QUERY_MS: u64 = 3000;
+/// Queries before a tracking run gives up waiting for `done`.
+const TRACKING_QUERIES: usize = 20;
+
+/// `poc-c-fail-after-clear`, `poc-c-migrate-refused` (TASK-0046): PoC-C
+/// batches, cross-check on, cut on output (`--policy output`, so the stall
+/// watchdog runs). The guest has a marker page (`remus_marker=1`) it
+/// writes only on the first connection it accepts; the rig finds it in the
+/// RAM file and hands its address to the supervisor (`--victim`). Output
+/// comes from ID queries the rig sends until the supervisor is done; the
+/// first one writes the marker. At the last cut the RAM is copied to a
+/// reference (as `oracle`). Judged: the plant fired or the migrate was
+/// refused; a batch carried the marker (for the plant, the batch of the
+/// failed epoch); the cross-check missed nothing; no stalled epoch; the
+/// RAM outcome `acceptance/oracle.expected` names; the gate oracle as
+/// `acceptance/gate.expected` says. Writes `oracle`.
+pub fn tracking(out: &Path, scenario: &str, case: Tracking) -> Result<()> {
+    let want = oracle_case(ORACLE_EXPECTED, scenario)?;
+    let mut rig = Rig::build(out)?;
+    let harness = harness(&rig)?;
+    let primary_ram = rig.mount_tmpfs("primary-ram")?;
+    let standby_ram = rig.mount_tmpfs("standby-ram")?;
+    let (primary_file, standby_file) = (primary_ram.join(RAM), standby_ram.join(RAM));
+    let reference = primary_ram.join("reference.ram");
+    let knobs = crate::qemu::Knobs {
+        marker: true,
+        ..crate::qemu::Knobs::default()
+    };
+    rig.boot_vm(PRIMARY, GUEST_IP, GUEST_MAC, knobs, Some(&primary_file))?;
+    let emit_label = rig.start_node_capture(PRIMARY, GUEST_PORT)?;
+    let install_t = rig.gate_install(PRIMARY, gate::LIMIT_BYTES)?;
+    rig.gate_hand_over()?;
+    let ram = fs::read(&primary_file).map_err(|e| format!("{}: {e}", primary_file.display()))?;
+    let victim = match remus_wire::marker::find(&ram, remus_wire::marker::BOOT)[..] {
+        [off] => oracle::gpa(off, ram.len() as u64)?,
+        ref found => {
+            return Err(format!(
+                "want one marker page in the guest's RAM after boot, found {}",
+                found.len()
+            ));
+        }
+    };
+    drop(ram);
+    say(&format!("{scenario}: marker page at {victim:#x}"));
+    start_resident(&mut rig, out, &standby_file, knobs)?;
+    let mut recv = start_receiver(&mut rig, out, &standby_ram, Some(&standby_file), false)?;
+    let mut sup = start_supervisor(
+        &mut rig,
+        out,
+        &primary_ram,
+        &SupArgs {
+            ram: Some(&primary_file),
+            capture: Some("cut-checked"),
+            plant: (case == Tracking::FailAfterClear).then_some("fail-after-clear"),
+            policy: Some("output"),
+            gate: None,
+            epochs: Some(TRACKING_EPOCHS),
+            reference: Some(&reference),
+            victim: Some(victim),
+        },
+    )?;
+    sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
+    let refusal = if case == Tracking::MigrateRefused {
+        Some(stock_migrate(&mut rig, &primary_ram.join("stock-migrate"))?)
+    } else {
+        None
+    };
+    let mut lines = Vec::new();
+    for i in 0.. {
+        if i == TRACKING_QUERIES {
+            return Err(sup.explain(format!(
+                "supervisor not done after {i} queries: {}",
+                lines.join("; ")
+            )));
+        }
+        query_node_to(
+            &mut rig,
+            &harness,
+            &out.join(format!("query-{i}")),
+            PRIMARY,
+            Some(TRACKING_QUERY_MS),
+        )?;
+        lines.extend(sup.drain());
+        if lines.iter().any(|l| l.starts_with("done ")) {
+            break;
+        }
+        if let Some(st) = sup.child.try_wait().map_err(|e| e.to_string())? {
+            return Err(format!(
+                "supervisor exited {st} before done: {}\n{}",
+                lines.join("; "),
+                fs::read_to_string(&sup.stderr).unwrap_or_default()
+            ));
+        }
+    }
+    let st = sup.wait_exit(SUPERVISOR_TIMEOUT)?;
+    stop_receiver(&mut recv)?;
+    rig.stop_captures()?;
+    let (_, gate_text, gate_exit) = gate_verdict(&rig, &harness, out, &emit_label, install_t)?;
+    let report = TrackReport::parse(&lines);
+    let read_ram = |p: &Path| fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
+    let ram_diff = oracle::ram_diff(&read_ram(&reference)?, &read_ram(&standby_file)?)?;
+    let ram_report = oracle::render_ram(&ram_diff, 20);
+    let (epoch, kept) = receiver::redo_latest(&standby_ram, &standby_file)?;
+    let primary_state = oracle::dev_state(&reference.with_extension("dev"))?;
+    let dev_same = oracle::dev_diff(&primary_state, &oracle::dev_state(&kept)?)?;
+    let outcome = ram_outcome(&ram_diff, None);
+    let opt = |v: Option<u64>| v.map_or("none".to_string(), |e| e.to_string());
+    let text = format!(
+        "remus-oracle 1\nsupervisor {st}\nbatch-epoch {epoch}\nvictim {victim:#x}\n\
+         planted-fail {}\nmigrate {}\nvictim-shipped {}\ncross-check-missed {}\n\
+         stalled {}\noutcome {outcome}\n\
+         # RAM at the last cut (reference copy) vs the standby's RAM file\n{ram_report}\
+         # transport: primary device state vs the copy the standby keeps\n{}",
+        opt(report.planted_fail),
+        refusal.as_deref().unwrap_or("not run"),
+        report
+            .victim_shipped
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(" "),
+        if report.missed.is_empty() {
+            "none".to_string()
+        } else {
+            report.missed.join(" ")
+        },
+        report.stalled.as_deref().unwrap_or("none"),
+        oracle::render_dev(&dev_same),
+    );
+    write_new(&out.join("oracle"), &text)?;
+    say(&format!(
+        "{scenario}: {}",
+        text.lines().skip(1).take(9).collect::<Vec<_>>().join("; ")
+    ));
+    match case {
+        Tracking::FailAfterClear => {
+            let e = report
+                .planted_fail
+                .ok_or_else(|| format!("plant void: no planted-fail line\n{text}"))?;
+            ensure(e + 2 <= TRACKING_EPOCHS, || {
+                format!("plant fired at epoch {e}: too late for later batches\n{text}")
+            })?;
+            ensure(report.victim_shipped.contains(&e), || {
+                format!(
+                    "the batch of the failed epoch {e} lacks the marker page {victim:#x}\n{text}"
+                )
+            })?;
+        }
+        Tracking::MigrateRefused => {
+            let r = refusal.as_deref().unwrap_or_default();
+            ensure(
+                r.starts_with("refused") && r.contains(REMUS_BLOCKER),
+                || format!("stock migrate not refused with '{REMUS_BLOCKER}'\n{text}"),
+            )?;
+            ensure(!report.victim_shipped.is_empty(), || {
+                format!("no batch carried the marker page written after the refusal\n{text}")
+            })?;
+        }
+    }
+    ensure(report.missed.is_empty(), || {
+        format!("the cross-check reported missed pages\n{text}")
+    })?;
+    ensure(report.stalled.is_none() && st.success(), || {
+        format!(
+            "supervisor {st}, stall watchdog: {:?}\n{text}",
+            report.stalled
+        )
+    })?;
+    ensure(dev_same.is_empty(), || {
+        format!("device state differs from the standby's copy at the same cut:\n{text}")
+    })?;
+    expect_gate(scenario, &gate_text, gate_exit)?;
+    ensure(outcome == want, || {
+        format!("oracle outcome '{outcome}', acceptance/oracle.expected wants '{want}':\n{text}")
+    })?;
+    say(&format!(
+        "{scenario}: outcome {outcome}, gate {}, as acceptance/ wants",
+        gate_text
+            .lines()
+            .find_map(|l| l.strip_prefix("verdict "))
+            .unwrap_or("none")
+    ));
+    Ok(())
+}
+
+/// The fork's refusal of a stock migrate while x-remus-cut tracks pages
+/// (its migration blocker); `poc-c-migrate-refused` requires it verbatim.
+const REMUS_BLOCKER: &str = "x-remus-cut tracks dirty pages";
+
+/// Stock `migrate` of the primary to `file` (device state only: the
+/// shared RAM is ignored), from the rig's own monitor. Returns `refused
+/// <error>`, or, when QEMU took it, `accepted` once it completed and the
+/// guest runs again (the run then goes on, so the cross-check can show
+/// what an accepted migrate did to the tracking).
+fn stock_migrate(rig: &mut Rig, file: &Path) -> Result<String> {
+    let cmd = format!(
+        r#"{{"execute": "migrate", "arguments": {{"uri": "file:{}"}}}}"#,
+        file.display()
+    );
+    if let Err(e) = rig.qmp(PRIMARY, &cmd) {
+        say(&format!("stock migrate refused: {e}"));
+        return Ok(format!("refused {e}"));
+    }
+    say("stock migrate ACCEPTED");
+    let deadline = Instant::now() + LOAD_TIMEOUT;
+    loop {
+        let s = rig.qmp(PRIMARY, r#"{"execute": "query-status"}"#)?;
+        match qmp::field(&s, "status")? {
+            "postmigrate" => break,
+            _ if Instant::now() > deadline => return Err(format!("stock migrate: {s}")),
+            _ => thread::sleep(POLL),
+        }
+    }
+    rig.qmp(PRIMARY, r#"{"execute": "cont"}"#)?;
+    Ok("accepted".into())
+}
+
+/// What a tracking run's supervisor said on stdout. Pure.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct TrackReport {
+    planted_fail: Option<u64>,
+    victim_shipped: Vec<u64>,
+    /// `missed-page` addresses, in order.
+    missed: Vec<String>,
+    stalled: Option<String>,
+}
+
+impl TrackReport {
+    fn parse(lines: &[String]) -> TrackReport {
+        let mut r = TrackReport::default();
+        for l in lines {
+            let (word, rest) = l.split_once(' ').unwrap_or((l, ""));
+            match word {
+                "planted-fail" => r.planted_fail = rest.parse().ok(),
+                "victim-shipped" => r.victim_shipped.extend(rest.parse::<u64>().ok()),
+                "missed-page" => r.missed.push(rest.to_string()),
+                "stalled-epoch" => r.stalled = Some(rest.to_string()),
+                _ => {}
+            }
+        }
+        r
+    }
 }
 
 /// Stock device-only save of the stopped primary to `file`.
@@ -980,6 +1245,8 @@ struct SupArgs<'a> {
     epochs: Option<u64>,
     /// Oracle runs: the copy of RAM at the last cut.
     reference: Option<&'a Path>,
+    /// `--victim`: the guest address of the marker page.
+    victim: Option<u64>,
 }
 
 fn start_supervisor(rig: &mut Rig, out: &Path, store: &Path, a: &SupArgs) -> Result<Supervisor> {
@@ -1003,6 +1270,7 @@ fn start_supervisor(rig: &mut Rig, out: &Path, store: &Path, a: &SupArgs) -> Res
     let ram = a.ram.map(|r| r.to_string_lossy().into_owned());
     let epochs = a.epochs.map(|n| n.to_string());
     let reference = a.reference.map(|r| r.to_string_lossy().into_owned());
+    let victim = a.victim.map(|v| format!("{v:#x}"));
     let mut argv = vec![
         exe.as_str(),
         "supervise",
@@ -1039,6 +1307,9 @@ fn start_supervisor(rig: &mut Rig, out: &Path, store: &Path, a: &SupArgs) -> Res
     }
     if let Some(r) = &reference {
         argv.extend(["--reference", r]);
+    }
+    if let Some(v) = &victim {
+        argv.extend(["--victim", v]);
     }
     let stderr = out.join("supervisor.stderr");
     let mut child = rig.spawn_piped(PRIMARY, &argv, &stderr)?;
@@ -1099,6 +1370,11 @@ impl Supervisor {
             .map_err(|e| format!("supervisor stdin: {e}"))?;
         let line = self.wait_line("armed", SUPERVISOR_TIMEOUT)?;
         stamp(&line)
+    }
+
+    /// Every stdout line received so far, without waiting.
+    fn drain(&mut self) -> Vec<String> {
+        self.lines.try_iter().collect()
     }
 
     /// Wait until the supervisor exits on its own.
@@ -1424,6 +1700,28 @@ fn stamp(line: &str) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn track_report_reads_the_supervisor_lines() {
+        let lines: Vec<String> = [
+            "ready 1",
+            "victim-shipped 1",
+            "planted-fail 3",
+            "missed-page 0x1000",
+            "missed-page 0x2000",
+            "victim-shipped 3",
+            "done 10",
+        ]
+        .map(String::from)
+        .to_vec();
+        let r = TrackReport::parse(&lines);
+        assert_eq!(r.planted_fail, Some(3));
+        assert_eq!(r.victim_shipped, [1, 3]);
+        assert_eq!(r.missed, ["0x1000", "0x2000"]);
+        assert_eq!(r.stalled, None);
+        let s = TrackReport::parse(&["stalled-epoch 4 frames 2 held-ms 1000".to_string()]);
+        assert_eq!(s.stalled.as_deref(), Some("4 frames 2 held-ms 1000"));
+    }
 
     fn value(text: &str, key: &str) -> f64 {
         text.lines()

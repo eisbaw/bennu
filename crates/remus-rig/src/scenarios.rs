@@ -16,7 +16,7 @@ use remus_harness::verdict::{Code, Kind, Verdict};
 
 use crate::artifacts;
 use crate::capture::{self, Seen};
-use crate::poc::{Mode, Variant as Pc};
+use crate::poc::{Mode, Tracking, Variant as Pc};
 use crate::qmp;
 use crate::rig::{Result, Rig, write_new};
 use crate::schedule::{self, Action};
@@ -26,7 +26,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 31] = [
+pub const NAMES: [&str; 33] = [
     "gate-kernel",
     "gate",
     "gate-early-release",
@@ -53,6 +53,8 @@ pub const NAMES: [&str; 31] = [
     "poc-c-unchecked",
     "poc-c-oracle",
     "poc-c-clear-dirty-bit",
+    "poc-c-fail-after-clear",
+    "poc-c-migrate-refused",
     "poc-d-periodic",
     "poc-d-sense",
     "poc-d-idle",
@@ -92,6 +94,8 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
         }
         "poc-c-oracle" => crate::poc::oracle(out, name, C_CHECKED, false),
         "poc-c-clear-dirty-bit" => crate::poc::oracle(out, name, C_CHECKED, true),
+        "poc-c-fail-after-clear" => crate::poc::tracking(out, name, Tracking::FailAfterClear),
+        "poc-c-migrate-refused" => crate::poc::tracking(out, name, Tracking::MigrateRefused),
         "poc-d-periodic" => {
             crate::poc::run(out, seed, name, Mode::Clean, Pc::D { policy: "periodic" })
         }
@@ -1360,9 +1364,20 @@ pub(crate) fn query_node(
     node: &str,
     timeout_ms: Option<u64>,
 ) -> Result<()> {
+    query_node_to(rig, harness, &out.join("query"), node, timeout_ms)
+}
+
+/// [`query_node`] with the query result written to `path`.
+pub(crate) fn query_node_to(
+    rig: &mut Rig,
+    harness: &Path,
+    path: &Path,
+    node: &str,
+    timeout_ms: Option<u64>,
+) -> Result<()> {
     let exe = harness.to_string_lossy().into_owned();
     let server = format!("{GUEST_IP}:{}", topo::GUEST_PORT_TCP);
-    let path = out.join("query").to_string_lossy().into_owned();
+    let path = path.to_string_lossy().into_owned();
     let timeout = timeout_ms.map(|t| t.to_string());
     let mut argv = vec![
         exe.as_str(),

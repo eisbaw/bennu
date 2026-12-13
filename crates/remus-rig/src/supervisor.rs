@@ -56,6 +56,13 @@
 //!   last cut QEMU drops the dirty bit of the highest changed page before
 //!   the copy (`planted-clear <gpa>`); the cross-check reports it as
 //!   `missed-page <gpa>` without ending the run, so the oracle can run.
+//! - `--plant fail-after-clear` (cut-checked, with `--victim GPA`,
+//!   `--epochs`): the first cut whose compare shows the victim page changed
+//!   fails inside QEMU right after the dirty bitmap was cleared
+//!   (`planted-fail <E>`); the cut is retried once with the guest still
+//!   stopped. Without QEMU re-marking the cleared bits the retried batch
+//!   lacks every page of epoch E, which the cross-check reports
+//!   (`missed-page`) without ending the run, so the oracle can run.
 //! - `--plant blind-trigger` (`--policy output`): once armed by
 //!   `blind-trigger` on stdin, the output trigger reads no held frames, so
 //!   a held frame never causes a cut; the stall watchdog (real backlog)
@@ -73,7 +80,8 @@
 //! the same path as every resumed cut a failover would promote.
 //!
 //! stdout lines for the rig: `ready <epoch>` once the first checkpoint is
-//! stored and released, `armed <t>`, `dropped-page <gpa>`, `done <epoch>`.
+//! stored and released, `armed <t>`, `dropped-page <gpa>`, `done <epoch>`;
+//! with `--victim`, `victim-shipped <epoch>` for each batch carrying it.
 //! Raw data: `supervisor.log` (one `checkpoint::EpochRecord` line per
 //! epoch). Runs until killed (the rig kills it with the primary) or done;
 //! any error ends it.
@@ -136,6 +144,13 @@ pub enum Plant {
     /// watchdog, which reads the real backlog, must report the stalled
     /// epoch (`stalled-epoch <E> frames <n> held-ms <t>`) and end the run.
     BlindTrigger,
+    /// PoC-C fault, with the cross-check, `--victim`, `--epochs` and
+    /// `--reference`: the first cut whose compare shows the victim page
+    /// changed fails in QEMU right after the dirty bitmap was cleared
+    /// (`planted-fail <E>`); the supervisor retries it once. QEMU must have
+    /// re-marked the cleared bits, so the retried batch carries the victim.
+    /// A missed page does not end the run, so the oracle can name it.
+    FailAfterClear,
 }
 
 impl Plant {
@@ -145,7 +160,7 @@ impl Plant {
             Plant::EarlyRelease => Some("early-release"),
             Plant::StallMidShip => Some("stall-mid-ship"),
             Plant::BlindTrigger => Some("blind-trigger"),
-            Plant::None | Plant::DropPage | Plant::ClearDirtyBit => None,
+            Plant::None | Plant::DropPage | Plant::ClearDirtyBit | Plant::FailAfterClear => None,
         }
     }
 }
@@ -187,6 +202,10 @@ pub struct Config {
     /// the last cut.
     pub epochs: Option<u64>,
     pub reference: Option<PathBuf>,
+    /// PoC-C, cross-check: the guest address of a page the rig watches.
+    /// Each batch carrying it prints `victim-shipped <E>`; it is also the
+    /// page `--plant fail-after-clear` waits for.
+    pub victim: Option<u64>,
 }
 
 /// Delta mode: the guest's RAM file and the shadow of the generation the
@@ -204,11 +223,16 @@ struct Delta {
 
 /// Cut mode (PoC-C): QEMU finds and copies the dirty pages; the RAM file
 /// is mapped only for the reference copy and the cross-check, whose
-/// shadow (`Some` with the cross-check) follows the live RAM at each cut.
+/// shadow (`Some` with the cross-check) models the standby: it moves only
+/// by applying a sealed batch, so a page a batch lacks stays visible.
 struct Fork {
     live: Mapped,
     shadow: Option<Vec<u8>>,
     parent: u64,
+    /// `--victim`, as a page index.
+    victim: Option<u64>,
+    /// The planted fault, until it fired: the victim page it waits for.
+    fail_victim: Option<u64>,
 }
 
 /// A sealed PoC-C batch and the changed pages it lacks (cross-check).
@@ -216,6 +240,7 @@ struct ForkBatch {
     header: delta::Header,
     payload: Vec<u8>,
     missed: Vec<u64>,
+    carries_victim: bool,
 }
 
 pub fn run(cfg: &Config) -> Result<()> {
@@ -253,6 +278,11 @@ pub fn run(cfg: &Config) -> Result<()> {
                 live,
                 shadow,
                 parent: 0,
+                victim: cfg.victim.map(|g| g / delta::PAGE as u64),
+                fail_victim: cfg
+                    .victim
+                    .filter(|_| cfg.plant == Plant::FailAfterClear)
+                    .map(|g| g / delta::PAGE as u64),
             })
         }
         _ => None,
@@ -384,15 +414,18 @@ pub fn run(cfg: &Config) -> Result<()> {
         log.write_all(r.line().as_bytes())
             .and_then(|()| log.flush())
             .map_err(|e| format!("supervisor log: {e}"))?;
+        if batch.as_ref().is_some_and(|b| b.carries_victim) && !early {
+            say(&format!("victim-shipped {}", r.epoch))?;
+        }
         if let Some(b) = &batch
             && !b.missed.is_empty()
         {
             // The batch is shipped and logged, so the oracle can still
-            // compare the standby; outside the plant this ends the run.
+            // compare the standby; outside the plants this ends the run.
             for &p in &b.missed {
                 say(&format!("missed-page {:#x}", p * delta::PAGE as u64))?;
             }
-            if cfg.plant != Plant::ClearDirtyBit {
+            if !matches!(cfg.plant, Plant::ClearDirtyBit | Plant::FailAfterClear) {
                 return Err(format!(
                     "cross-check: epoch {}: {} page(s) changed since the last cut but not \
                      reported dirty: {}",
@@ -574,11 +607,20 @@ fn cut(
 }
 /// PoC-C cut: stop, block, `x-remus-cut` (device state, then the final
 /// dirty sync, then the dirty pages, all into `file`), cont. With the
-/// cross-check the page compare runs while QEMU cuts (both only read guest
-/// RAM, which holds still until cont). The batch is sealed from `file`
-/// after cont. With `reference`, the whole RAM is copied there first and
-/// the device state goes to `<reference>.dev`. `plant`: QEMU drops the
-/// dirty bit of the highest changed page (`planted-clear <gpa>`).
+/// cross-check the page compare (read-only) runs while QEMU cuts (both
+/// only read guest RAM, which holds still until cont); once the batch is
+/// sealed it is applied to the shadow, which so models the standby. With
+/// `reference`, the whole RAM is copied there first and the device state
+/// goes to `<reference>.dev`. `plant`: QEMU drops the dirty bit of the
+/// highest changed page (`planted-clear <gpa>`).
+///
+/// A failed `x-remus-cut` is retried once in the same stopped window, so
+/// the batch of epoch E covers E and the gate keeps one closed epoch (a
+/// second `block` before the release would break `sch_plug`'s count).
+/// QEMU re-marks the dirty bits a failed cut had cleared. The planted
+/// fault (`--plant fail-after-clear`) fails the first cut after the seed
+/// whose compare shows the victim page changed (`planted-fail <E>`); the compare then
+/// runs before the cut instead of beside it.
 fn cut_fork(
     qmp: &mut Qmp,
     gate: &mut Gate,
@@ -623,25 +665,62 @@ fn cut_fork(
             p * delta::PAGE as u64
         ));
     }
+    let cut_cmd =
+        |extra: &str| format!(r#"{{"execute": "x-remus-cut", "arguments": {{{args}{extra}}}}}"#);
     let live = f.live.as_slice();
-    let (migrate_t, completed_t, reply, compared) = thread::scope(|s| -> Result<_> {
-        let compare = f.shadow.as_mut().map(|sh| {
-            s.spawn(move || {
-                let t0 = now_ns();
-                let pages = delta::sync_changed(live, sh, COMPARE_THREADS);
-                (t0, now_ns(), pages)
-            })
-        });
+    let compare = |sh: &[u8]| {
+        let t0 = now_ns();
+        let pages = delta::changed(live, sh, COMPARE_THREADS);
+        (t0, now_ns(), pages)
+    };
+    // The planted fault waits for the cut whose epoch wrote the victim,
+    // after the seed (which carries every page the guest wrote at boot).
+    let (early, fail) = match (f.fail_victim, f.shadow.as_deref()) {
+        (Some(v), Some(sh)) if f.parent != 0 => {
+            let c = compare(sh);
+            let hit = c.2.binary_search(&v).is_ok();
+            (Some(c), hit)
+        }
+        _ => (None, false),
+    };
+    let (migrate_t, completed_t, first, compared) = thread::scope(|s| -> Result<_> {
+        let concurrent = match (&early, f.shadow.as_deref()) {
+            (None, Some(sh)) => Some(s.spawn(move || compare(sh))),
+            _ => None,
+        };
         let migrate_t = now_ns();
-        let reply = qmp.execute(&format!(
-            r#"{{"execute": "x-remus-cut", "arguments": {{{args}}}}}"#
-        ));
+        let extra = if fail {
+            r#", "plant-fail-after-clear": true"#
+        } else {
+            ""
+        };
+        let first = qmp.execute(&cut_cmd(extra));
         let completed_t = now_ns();
-        let compared = compare
-            .map(|h| h.join().map_err(|_| "page compare panicked".to_string()))
-            .transpose()?;
-        Ok((migrate_t, completed_t, reply?, compared))
+        let compared = match concurrent {
+            Some(h) => Some(h.join().map_err(|_| "page compare panicked".to_string())?),
+            None => early,
+        };
+        Ok((migrate_t, completed_t, first, compared))
     })?;
+    let (reply, completed_t) = match first {
+        Ok(r) if !fail => (r, completed_t),
+        Ok(r) => {
+            return Err(format!(
+                "plant void: x-remus-cut did not fail as planted: {r}"
+            ));
+        }
+        Err(e) => {
+            if fail {
+                f.fail_victim = None;
+                say(&format!("planted-fail {epoch}"))?;
+            }
+            eprintln!("remus-rig supervise: epoch {epoch}: x-remus-cut failed, retrying once: {e}");
+            let r = qmp
+                .execute(&cut_cmd(""))
+                .map_err(|e2| format!("epoch {epoch}: x-remus-cut failed twice: {e}; then {e2}"))?;
+            (r, now_ns())
+        }
+    };
     let cont_t = gate.mark(Mark::Cont, epoch)?;
     qmp.execute(r#"{"execute": "cont"}"#)?;
     let resumed_t = now_ns();
@@ -661,6 +740,13 @@ fn cut_fork(
     let missed = compared.as_ref().map_or_else(Vec::new, |(_, _, changed)| {
         delta::missed(changed, &shipped.pages)
     });
+    if let Some(sh) = f.shadow.as_mut() {
+        // Sealed: the shadow takes exactly what the standby will hold.
+        shipped.apply(sh)?;
+    }
+    let carries_victim = f
+        .victim
+        .is_some_and(|v| shipped.pages.binary_search(&v).is_ok());
     if let Some(p) = reference {
         let dev = p.with_extension("dev");
         std::fs::write(&dev, shipped.blob).map_err(|e| format!("{}: {e}", dev.display()))?;
@@ -691,6 +777,7 @@ fn cut_fork(
             header,
             payload,
             missed,
+            carries_victim,
         },
     ))
 }
@@ -775,6 +862,11 @@ fn check_config(cfg: &Config) -> Result<()> {
         Plant::BlindTrigger if !matches!(cfg.policy, Policy::Output { .. }) => {
             Err("--plant blind-trigger needs --policy output".into())
         }
+        Plant::FailAfterClear if !checked || cfg.victim.is_none() || cfg.reference.is_none() => Err(
+            "--plant fail-after-clear needs --capture cut-checked, --victim, --epochs and --reference"
+                .into(),
+        ),
+        _ if cfg.victim.is_some() && !checked => Err("--victim needs --capture cut-checked".into()),
         _ if cfg.reference.is_some() && (!(delta || fork) || cfg.epochs.is_none()) => {
             Err("--reference needs --ram and --epochs".into())
         }
@@ -916,6 +1008,19 @@ fn opt_path(p: &Path) -> Result<String> {
     Ok(s.to_string())
 }
 
+/// A guest address as `0x<hex>` or decimal, page aligned. Pure.
+pub fn parse_gpa(s: &str) -> Result<u64> {
+    let v = match s.strip_prefix("0x") {
+        Some(h) => u64::from_str_radix(h, 16),
+        None => s.parse(),
+    }
+    .map_err(|e| format!("guest address {s}: {e}"))?;
+    if !v.is_multiple_of(delta::PAGE as u64) {
+        return Err(format!("guest address {s}: not page aligned"));
+    }
+    Ok(v)
+}
+
 /// The host thread id of the one vCPU from a `query-cpus-fast` reply: the
 /// first `thread-id` (the CPU's `props` carry a topology `thread-id` too).
 /// Pure.
@@ -947,5 +1052,13 @@ mod tests {
             r#"{"return": [{"thread-id": 1, "cpu-index": 0}, {"thread-id": 2, "cpu-index": 1}]}"#;
         assert!(vcpu_thread(two).unwrap_err().contains("one vCPU"));
         assert!(vcpu_thread(r#"{"return": []}"#).is_err());
+    }
+
+    #[test]
+    fn gpa_is_hex_or_decimal_and_page_aligned() {
+        assert_eq!(parse_gpa("0x198a000"), Ok(0x198a000));
+        assert_eq!(parse_gpa("8192"), Ok(8192));
+        assert!(parse_gpa("0x198a001").unwrap_err().contains("page aligned"));
+        assert!(parse_gpa("0xzz").is_err());
     }
 }

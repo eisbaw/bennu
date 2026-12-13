@@ -52,6 +52,40 @@ pub fn sync_changed(live: &[u8], shadow: &mut [u8], threads: usize) -> Vec<u64> 
     })
 }
 
+/// The pages of `live` that differ from `shadow`, ascending, leaving both
+/// alone (PoC-C's cross-check: its shadow models the standby and moves
+/// only by applying a sealed batch). Same contract as [`sync_changed`].
+pub fn changed(live: &[u8], shadow: &[u8], threads: usize) -> Vec<u64> {
+    assert_eq!(live.len(), shadow.len(), "live and shadow RAM sizes");
+    assert!(live.len().is_multiple_of(PAGE), "RAM is whole pages");
+    let pages = live.len() / PAGE;
+    let per = pages.div_ceil(threads.max(1)).max(1);
+    thread::scope(|s| {
+        let workers: Vec<_> = shadow
+            .chunks(per * PAGE)
+            .zip(live.chunks(per * PAGE))
+            .enumerate()
+            .map(|(i, (sh, lv))| {
+                s.spawn(move || {
+                    let first = (i * per) as u64;
+                    lv.as_chunks::<PAGE>()
+                        .0
+                        .iter()
+                        .zip(sh.as_chunks::<PAGE>().0)
+                        .enumerate()
+                        .filter(|(_, (a, b))| a != b)
+                        .map(|(j, _)| first + j as u64)
+                        .collect::<Vec<u64>>()
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().expect("compare thread panicked"))
+            .collect()
+    })
+}
+
 fn sync_range(live: &[u8], shadow: &mut [u8], first: u64) -> Vec<u64> {
     let mut out = Vec::new();
     for (i, (lv, sh)) in live
@@ -362,6 +396,27 @@ mod tests {
         assert_eq!(b.blob, b"dev");
         // Nothing changed since: an empty batch.
         assert!(sync_changed(&live, &mut shadow, 4).is_empty());
+    }
+
+    /// The cross-check's shadow moves only by a sealed batch: a page the
+    /// batch lacks stays different from live, so it is reported again at
+    /// the next cut instead of being forgotten with a failed one.
+    #[test]
+    fn changed_leaves_the_shadow_and_a_missed_page_stays_missed() {
+        let mut live = ram(16);
+        let mut shadow = ram(16);
+        write(&mut live, 2, 7);
+        write(&mut live, 9, 8);
+        for t in [1, 3, 16, 32] {
+            assert_eq!(changed(&live, &shadow, t), [2, 9], "{t}");
+        }
+        assert_eq!(shadow, ram(16));
+        // The batch ships page 2 only (page 9's dirty bit was lost).
+        let (h, payload) = encode(1, 0, &[2], &live, b"");
+        decode(&h, &payload).unwrap().apply(&mut shadow).unwrap();
+        let again = changed(&live, &shadow, 4);
+        assert_eq!(again, [9]);
+        assert_eq!(missed(&again, &[]), [9]);
     }
 
     #[test]

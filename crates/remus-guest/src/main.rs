@@ -38,6 +38,10 @@ struct Config {
     /// measurements. A thread writes one byte into each of PAGES pages of
     /// its own buffer every MS milliseconds. Absent: no such thread.
     writer: Option<(usize, u64)>,
+    /// `remus_marker=1`: one page of guest RAM written at boot and once
+    /// more on the first accepted connection, nothing else
+    /// (`remus_wire::marker`), for the rig's dirty-tracking checks.
+    marker: bool,
 }
 
 fn parse_config(get: impl Fn(&str) -> Option<String>) -> Result<Config, String> {
@@ -71,12 +75,18 @@ fn parse_config(get: impl Fn(&str) -> Option<String>) -> Result<Config, String> 
             parse_writer(&s).ok_or_else(|| format!("remus_writer={s}: want PAGES:MS, both > 0"))?,
         ),
     };
+    let marker = match get("remus_marker").as_deref() {
+        None => false,
+        Some("1") => true,
+        Some(s) => return Err(format!("remus_marker={s}: want 1")),
+    };
     Ok(Config {
         ip: ip_addr,
         prefix,
         port,
         forget_seq,
         writer,
+        marker,
     })
 }
 
@@ -99,6 +109,31 @@ fn write_pages(pages: usize, ms: u64) {
             unsafe { std::ptr::write_volatile(buf.as_mut_ptr().add(p * PAGE), round) };
         }
         std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+}
+
+/// The marker page (`remus_marker=1`): one whole page of its own, never
+/// freed, written only through [`MarkerPage::fill`].
+struct MarkerPage(*mut u64);
+
+impl MarkerPage {
+    fn new() -> MarkerPage {
+        use remus_wire::marker::PAGE;
+        let layout = std::alloc::Layout::from_size_align(PAGE, PAGE).expect("page layout");
+        // SAFETY: non-zero size; checked for null below.
+        let p = unsafe { std::alloc::alloc(layout) }.cast::<u64>();
+        assert!(!p.is_null(), "marker page allocation failed");
+        let m = MarkerPage(p);
+        m.fill(remus_wire::marker::BOOT);
+        m
+    }
+
+    /// Every word of the page to `word`. Volatile, so each store happens.
+    fn fill(&self, word: u64) {
+        for i in 0..remus_wire::marker::PAGE / 8 {
+            // SAFETY: the page is ours, PAGE bytes, aligned to it.
+            unsafe { std::ptr::write_volatile(self.0.add(i), word) };
+        }
     }
 }
 
@@ -164,12 +199,21 @@ fn run() -> Result<(), String> {
         eprintln!("remus-guest: writer: {pages} pages every {ms} ms");
         std::thread::spawn(move || write_pages(pages, ms));
     }
+    let mut marker = c.marker.then(|| {
+        let m = MarkerPage::new();
+        eprintln!("remus-guest: marker page written");
+        m
+    });
     eprintln!("{READY} {listen}");
     let store = Arc::new(Mutex::new(Store::new()));
     loop {
         let (mut stream, _) = listener
             .accept()
             .map_err(|e| format!("accept on {listen}: {e}"))?;
+        if let Some(m) = marker.take() {
+            m.fill(remus_wire::marker::HIT);
+            eprintln!("remus-guest: marker page hit");
+        }
         let store = Arc::clone(&store);
         let forget = c.forget_seq;
         std::thread::spawn(move || serve_connection(&mut stream, &store, forget));
@@ -209,7 +253,8 @@ mod tests {
                 prefix: 24,
                 port: 7000,
                 forget_seq: None,
-                writer: None
+                writer: None,
+                marker: false
             }
         );
         let c = cfg(&[
@@ -226,6 +271,19 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(c.writer, Some((1024, 10)));
+        let c = cfg(&[
+            ("remus_ip", "10.0.0.100/24"),
+            ("remus_port", "7000"),
+            ("remus_marker", "1"),
+        ])
+        .unwrap();
+        assert!(c.marker);
+        let bad = [
+            ("remus_ip", "10.0.0.1/24"),
+            ("remus_port", "1"),
+            ("remus_marker", "yes"),
+        ];
+        assert!(cfg(&bad).unwrap_err().contains("remus_marker"));
     }
 
     #[test]

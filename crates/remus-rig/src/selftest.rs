@@ -435,6 +435,14 @@ pub fn selftest(out: &Path, seed: u64) -> Result<()> {
             Box::new(|| scenario(out, "poc-c-clear-dirty-bit", seed)),
         ),
         (
+            "PoC-C, cut failed after the bitmap was cleared: dirty bits kept, retried (oracle, gate)",
+            Box::new(|| scenario(out, "poc-c-fail-after-clear", seed)),
+        ),
+        (
+            "PoC-C, stock migrate refused while tracking; later writes still shipped (oracle, gate)",
+            Box::new(|| scenario(out, "poc-c-migrate-refused", seed)),
+        ),
+        (
             "PoC-D: cut only on output waiting at the gate (checker and gate oracle)",
             Box::new(|| scenario(out, "poc-d-output", seed)),
         ),

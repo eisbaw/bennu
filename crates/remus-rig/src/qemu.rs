@@ -47,6 +47,8 @@ pub struct Vm {
     pub forget_seq: Option<u64>,
     /// RAM-heavy workload in the guest (`remus_writer`), see [`Writer`].
     pub writer: Option<Writer>,
+    /// The guest's marker page (`remus_marker=1`, `remus_wire::marker`).
+    pub marker: bool,
 }
 
 /// Guest knobs set on the kernel line; [`Knobs::default`] is the plain
@@ -55,6 +57,7 @@ pub struct Vm {
 pub struct Knobs {
     pub forget_seq: Option<u64>,
     pub writer: Option<Writer>,
+    pub marker: bool,
 }
 
 /// A guest thread that writes one byte into each of `pages` pages of its
@@ -137,6 +140,9 @@ pub fn kernel_cmdline(vm: &Vm) -> String {
     }
     if let Some(w) = vm.writer {
         s.push_str(&format!(" remus_writer={}:{}", w.pages, w.period_ms));
+    }
+    if vm.marker {
+        s.push_str(" remus_marker=1");
     }
     s
 }
@@ -270,6 +276,7 @@ mod tests {
             mac: [0x52, 0x54, 0, 0, 0, 0x64],
             forget_seq: None,
             writer: None,
+            marker: false,
         }
     }
 
@@ -405,6 +412,8 @@ mod tests {
             period_ms: 10,
         });
         assert!(kernel_cmdline(&v).ends_with(" remus_forget_seq=5 remus_writer=1024:10"));
+        v.marker = true;
+        assert!(kernel_cmdline(&v).ends_with(" remus_writer=1024:10 remus_marker=1"));
     }
 
     #[test]
