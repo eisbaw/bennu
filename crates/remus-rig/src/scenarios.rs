@@ -26,7 +26,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 35] = [
+pub const NAMES: [&str; 36] = [
     "gate-kernel",
     "gate",
     "gate-early-release",
@@ -56,6 +56,7 @@ pub const NAMES: [&str; 35] = [
     "poc-c-fail-after-clear",
     "poc-c-migrate-refused",
     "poc-c-reboot",
+    "poc-c-dev-field",
     "poc-c-drop-rom-byte",
     "poc-d-periodic",
     "poc-d-sense",
@@ -99,6 +100,7 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
         "poc-c-fail-after-clear" => crate::poc::tracking(out, name, Tracking::FailAfterClear),
         "poc-c-migrate-refused" => crate::poc::tracking(out, name, Tracking::MigrateRefused),
         "poc-c-reboot" => crate::poc::run(out, seed, name, Mode::Reboot, C_CHECKED),
+        "poc-c-dev-field" => crate::poc::run(out, seed, name, Mode::DevField, C_CHECKED),
         "poc-c-drop-rom-byte" => crate::poc::oracle(out, name, C_CHECKED, OraclePlant::RomByte),
         "poc-d-periodic" => {
             crate::poc::run(out, seed, name, Mode::Clean, Pc::D { policy: "periodic" })

@@ -14,10 +14,15 @@
 //!   block read per its listed path (`pmemsave` where the guest maps it,
 //!   else QEMU's memory at the block's HVA), never through migration.
 //!
-//! Known gaps (not checked here): there is no ignore-list yet (kvmclock/TSC fields differ between
-//! any two cuts, so compare device state only between captures of the same
-//! cut); a device-only load writes one guest page (kvmclock, 0x198a000 on
-//! the reference guest), so compare a standby's RAM before it loads.
+//! - Device state at promotion: the primary's state at a cut against the
+//!   standby's after loading it ([`dev_compare`]), modulo the single-field
+//!   entries of `acceptance/devstate.ignore`, skipping only the stock
+//!   save's RAM section; it reports the sections and fields it compared
+//!   and requires cpu and kvmclock among them.
+//!
+//! Known gaps: `acceptance/BLINDSPOTS.md`. A device-only load writes one
+//! guest page (kvmclock, 0x198a000 on the reference guest), so compare a
+//! standby's RAM before it loads.
 
 use std::path::Path;
 use std::process::Command;
@@ -96,14 +101,17 @@ pub struct FieldDiff {
 /// Every field whose value differs between two `analyze-migration.py -d
 /// state` outputs, in the order of `a` (then fields only `b` has).
 pub fn dev_diff(a_json: &str, b_json: &str) -> Result<Vec<FieldDiff>, String> {
-    let a = flatten(a_json)?;
-    let b = flatten(b_json)?;
+    Ok(diff_fields(&flatten(a_json)?, &flatten(b_json)?))
+}
+
+/// [`dev_diff`] of flattened fields. Pure.
+fn diff_fields(a: &[(String, String)], b: &[(String, String)]) -> Vec<FieldDiff> {
     let bmap: std::collections::HashMap<&str, &str> =
         b.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     let amap: std::collections::HashMap<&str, &str> =
         a.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     let mut out = Vec::new();
-    for (k, v) in &a {
+    for (k, v) in a {
         match bmap.get(k.as_str()) {
             Some(w) if w == v => {}
             w => out.push(FieldDiff {
@@ -113,7 +121,7 @@ pub fn dev_diff(a_json: &str, b_json: &str) -> Result<Vec<FieldDiff>, String> {
             }),
         }
     }
-    for (k, v) in &b {
+    for (k, v) in b {
         if !amap.contains_key(k.as_str()) {
             out.push(FieldDiff {
                 path: k.clone(),
@@ -122,7 +130,7 @@ pub fn dev_diff(a_json: &str, b_json: &str) -> Result<Vec<FieldDiff>, String> {
             });
         }
     }
-    Ok(out)
+    out
 }
 
 pub fn render_dev(d: &[FieldDiff]) -> String {
@@ -133,6 +141,205 @@ pub fn render_dev(d: &[FieldDiff]) -> String {
     d.iter()
         .map(|f| format!("dev-differs {} {} {}\n", f.path, opt(&f.a), opt(&f.b)))
         .collect()
+}
+
+/// One entry of `acceptance/devstate.ignore`: a single field, by its full
+/// path, and why it may differ.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IgnoreEntry {
+    pub path: String,
+    pub reason: String,
+}
+
+/// `<section (id)>/<field> | <reason>` lines; `#` comments. Every entry
+/// names one field of one section: no wildcards, no bare sections, no
+/// duplicates. Pure.
+pub fn parse_ignore_list(text: &str) -> Result<Vec<IgnoreEntry>, String> {
+    let mut out: Vec<IgnoreEntry> = Vec::new();
+    for l in text
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+    {
+        let (path, reason) = l
+            .split_once(" | ")
+            .map(|(p, r)| (p.trim(), r.trim()))
+            .ok_or_else(|| format!("devstate.ignore: want '<field path> | <reason>', got '{l}'"))?;
+        let field = section_of(path).and_then(|s| path.get(s.len() + 1..));
+        if reason.is_empty() || path.contains('*') || field.is_none_or(str::is_empty) {
+            return Err(format!(
+                "devstate.ignore: '{l}': want one field '<section (id)>/<field>' and a reason, no wildcards"
+            ));
+        }
+        if out.iter().any(|e| e.path == path) {
+            return Err(format!("devstate.ignore: '{path}' listed twice"));
+        }
+        out.push(IgnoreEntry {
+            path: path.to_string(),
+            reason: reason.to_string(),
+        });
+    }
+    Ok(out)
+}
+
+/// The section of a flattened path: up to the first `<name> (<id>)`
+/// followed by `/` or the end (section names may contain `/`). Pure.
+pub fn section_of(path: &str) -> Option<&str> {
+    let mut from = 0;
+    while let Some(i) = path[from..].find(" (").map(|i| i + from) {
+        let rest = &path[i + 2..];
+        let digits = rest.chars().take_while(char::is_ascii_digit).count();
+        let end = i + 2 + digits;
+        if digits > 0 && path[end..].starts_with(')') {
+            let after = &path[end + 1..];
+            if after.is_empty() || after.starts_with('/') {
+                return Some(&path[..end + 1]);
+            }
+        }
+        from = i + 2;
+    }
+    None
+}
+
+/// The stock save's RAM section. A device-state compare skips it: it
+/// lists RAM blocks (x-remus-cut's device state has none), and RAM and
+/// the non-shared blocks have their own oracles.
+const RAM_SECTION: &str = "ram";
+/// Sections a device-state compare must include, or it compared nothing
+/// that matters.
+pub const REQUIRED_SECTIONS: [&str; 2] = ["cpu", "kvmclock"];
+
+/// A device-state compare: what it covered, what differs, and what
+/// differs only in ignore-listed fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DevCompare {
+    pub sections: usize,
+    pub fields: usize,
+    pub diffs: Vec<FieldDiff>,
+    pub ignored: Vec<FieldDiff>,
+}
+
+/// Compare two flattened device states modulo `ignore`. Fails if either
+/// side lacks a [`REQUIRED_SECTIONS`] section. Pure.
+pub fn dev_compare_fields(
+    a: &[(String, String)],
+    b: &[(String, String)],
+    ignore: &[IgnoreEntry],
+) -> Result<DevCompare, String> {
+    let keep = |fields: &[(String, String)]| -> Vec<(String, String)> {
+        fields
+            .iter()
+            .filter(|(p, _)| section_of(p).is_none_or(|s| section_name(s) != RAM_SECTION))
+            .cloned()
+            .collect()
+    };
+    let (a, b) = (keep(a), keep(b));
+    require_sections(&a, &b)?;
+    let paths: std::collections::BTreeSet<&str> =
+        a.iter().chain(&b).map(|(p, _)| p.as_str()).collect();
+    let sections: std::collections::BTreeSet<&str> =
+        paths.iter().map(|p| section_of(p).unwrap_or(p)).collect();
+    let (ignored, diffs) = split_ignored(diff_fields(&a, &b), ignore);
+    Ok(DevCompare {
+        sections: sections.len(),
+        fields: paths.len(),
+        diffs,
+        ignored,
+    })
+}
+
+/// `(ignored, differing)`: differences on an ignore-listed path, and the
+/// rest. Pure.
+fn split_ignored(d: Vec<FieldDiff>, ignore: &[IgnoreEntry]) -> (Vec<FieldDiff>, Vec<FieldDiff>) {
+    d.into_iter()
+        .partition(|d| ignore.iter().any(|e| e.path == d.path))
+}
+
+/// The fields of two `-d state` outputs that differ modulo `ignore`,
+/// without the vacuity check: for fixtures holding a single section.
+pub fn differing_modulo(
+    a_json: &str,
+    b_json: &str,
+    ignore: &[IgnoreEntry],
+) -> Result<Vec<FieldDiff>, String> {
+    let d = diff_fields(&flatten(a_json)?, &flatten(b_json)?);
+    Ok(split_ignored(d, ignore).1)
+}
+
+/// `serial (22)` -> `serial`. Pure.
+pub fn section_name(s: &str) -> &str {
+    s.rsplit_once(" (").map_or(s, |(n, _)| n)
+}
+
+fn require_sections(a: &[(String, String)], b: &[(String, String)]) -> Result<(), String> {
+    for (side, f) in [("a", a), ("b", b)] {
+        for want in REQUIRED_SECTIONS {
+            if !f
+                .iter()
+                .any(|(p, _)| section_of(p).is_some_and(|s| section_name(s) == want))
+            {
+                return Err(format!(
+                    "device-state compare vacuous: side {side} has no '{want}' section"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// [`dev_compare_fields`] of two `analyze-migration.py -d state` outputs.
+pub fn dev_compare(
+    a_json: &str,
+    b_json: &str,
+    ignore: &[IgnoreEntry],
+) -> Result<DevCompare, String> {
+    dev_compare_fields(&flatten(a_json)?, &flatten(b_json)?, ignore)
+}
+
+/// The report: `dev-compared sections <n> fields <m>`, one
+/// `dev-ignored <path> <a> <b>` per ignore-listed difference, then
+/// `dev-equal` or the `dev-differs` lines. Pure.
+pub fn render_compare(c: &DevCompare) -> String {
+    let opt = |v: &Option<String>| v.clone().unwrap_or_else(|| "absent".into());
+    let mut s = format!(
+        "dev-compared sections {} fields {} (ram section skipped; includes {})\n",
+        c.sections,
+        c.fields,
+        REQUIRED_SECTIONS.join(", ")
+    );
+    for f in &c.ignored {
+        s.push_str(&format!(
+            "dev-ignored {} {} {}\n",
+            f.path,
+            opt(&f.a),
+            opt(&f.b)
+        ));
+    }
+    s.push_str(&render_dev(&c.diffs));
+    s
+}
+
+/// Offset of the first field of device section `name` in a migration
+/// stream: after its `QEMU_VM_SECTION_FULL` header (type, section id,
+/// name length and name, instance id, version id). The section must occur
+/// exactly once. Pure.
+pub fn section_fields_at(stream: &[u8], name: &str) -> Result<usize, String> {
+    const SECTION_FULL: u8 = 0x04;
+    let n = name.len();
+    let len = u8::try_from(n).map_err(|_| format!("section name '{name}' too long"))?;
+    let hits: Vec<usize> = (0..stream.len().saturating_sub(6 + n + 8))
+        .filter(|&i| {
+            stream[i] == SECTION_FULL
+                && stream[i + 5] == len
+                && &stream[i + 6..i + 6 + n] == name.as_bytes()
+        })
+        .collect();
+    match hits[..] {
+        [i] => Ok(i + 6 + n + 8),
+        _ => Err(format!(
+            "section '{name}' found {} times in the device state, want once",
+            hits.len()
+        )),
+    }
 }
 
 /// QEMU's parser in the submodule this binary was built from.
@@ -576,5 +783,93 @@ mod tests {
         assert_eq!(render_dev(&d), "dev-differs timer (2)/n 12 absent\n");
         let d = dev_diff(&missing, STATE).unwrap();
         assert_eq!(render_dev(&d), "dev-differs timer (2)/n absent 12\n");
+    }
+
+    #[test]
+    fn sections_are_found_by_their_id_suffix() {
+        assert_eq!(section_of("cpu (4)/env.tsc"), Some("cpu (4)"));
+        assert_eq!(section_of("kvmclock (7)"), Some("kvmclock (7)"));
+        assert_eq!(
+            section_of("0000:00:02.0/virtio-net (30)/vq[0]"),
+            Some("0000:00:02.0/virtio-net (30)")
+        );
+        assert_eq!(
+            section_of("i8254 (20)/channels[0] (x)/a"),
+            Some("i8254 (20)")
+        );
+        assert_eq!(section_of("no section/x"), None);
+        assert_eq!(section_name("serial (22)"), "serial");
+    }
+
+    #[test]
+    fn ignore_entries_name_one_field_with_a_reason() {
+        let l = parse_ignore_list("# c\nglobalstate (41)/size | the length\n").unwrap();
+        assert_eq!(l[0].path, "globalstate (41)/size");
+        assert_eq!(l[0].reason, "the length");
+        for bad in [
+            "globalstate (41) | a whole section",
+            "globalstate (41)/* | wildcard",
+            "cpu (4)/env.tsc |",
+            "cpu (4)/env.tsc",
+            "x/y | no section id",
+        ] {
+            assert!(parse_ignore_list(bad).is_err(), "{bad}");
+        }
+        assert!(parse_ignore_list("a (1)/b | r\na (1)/b | r\n").is_err());
+    }
+
+    const CUT: &str = r#"{
+    "timer (0)": { "cpu_ticks_offset": "0x1" },
+    "cpu (4)": { "env.tsc": "0x10", "env.eip": "0x20" },
+    "kvmclock (7)": { "clock": "0x30" },
+    "globalstate (41)": { "size": "0x00000008" }
+}"#;
+
+    #[test]
+    fn compare_counts_skips_ram_and_honours_the_list() {
+        let resaved = CUT
+            .replace("\"0x20\"", "\"0x21\"")
+            .replace("0x00000008", "0x00000007")
+            .replacen(
+                '{',
+                r#"{ "ram (1)": { "section sizes": { "pc.bios": "0x40000" } },"#,
+                1,
+            );
+        let ignore = parse_ignore_list("globalstate (41)/size | why\n").unwrap();
+        let c = dev_compare(CUT, &resaved, &ignore).unwrap();
+        assert_eq!((c.sections, c.fields), (4, 5));
+        assert_eq!(
+            render_dev(&c.diffs),
+            "dev-differs cpu (4)/env.eip 0x20 0x21\n"
+        );
+        assert_eq!(c.ignored.len(), 1);
+        let r = render_compare(&c);
+        assert!(r.starts_with("dev-compared sections 4 fields 5 "), "{r}");
+        assert!(r.contains("dev-ignored globalstate (41)/size"), "{r}");
+        // Vacuous without kvmclock (or cpu) on either side.
+        let no_clock = CUT.replace(r#""kvmclock (7)": { "clock": "0x30" },"#, "");
+        let e = dev_compare(CUT, &no_clock, &ignore).unwrap_err();
+        assert!(e.contains("no 'kvmclock' section"), "{e}");
+    }
+
+    /// The `dev-field` plant's locator: a SECTION_FULL header by name,
+    /// exactly once.
+    #[test]
+    fn section_fields_are_located_after_the_header() {
+        let mut s = vec![0xaa, 0x04, 0, 0, 0, 22, 6];
+        s.extend_from_slice(b"serial");
+        s.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 3]);
+        s.extend_from_slice(&[0x00, 0x0c, 1, 2, 3, 4, 5, 6, 7, 0x5a, 0x81, 0x7e]);
+        let at = section_fields_at(&s, "serial").unwrap();
+        assert_eq!(at, 1 + 6 + 6 + 8);
+        assert_eq!(s[at + 9], 0x5a);
+        assert!(section_fields_at(&s, "serial2").is_err());
+        let mut twice = s.clone();
+        twice.extend_from_slice(&s);
+        assert!(
+            section_fields_at(&twice, "serial")
+                .unwrap_err()
+                .contains("2 times")
+        );
     }
 }
