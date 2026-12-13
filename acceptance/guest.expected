@@ -1,0 +1,8 @@
+# Expected `remus-harness ids` result of each run of the rig's guest scenario
+# (crates/remus-rig/src/scenarios.rs, `remus-rig scenario guest`, in
+# `just e2e`). Format: <run> <forget-seq|-> <exit> <stdout line>.
+# <forget-seq> is the planted bug the run's guest boots with (it ACKs that
+# seq, then drops it); in the stdout line <nonce> is the run's nonce and
+# <count> the number of transactions the client sent.
+honest - 0 ids-match <nonce> <count>
+planted 17 1 missing-id <nonce>:17

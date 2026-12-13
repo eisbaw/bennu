@@ -15,6 +15,9 @@ fix cannot quietly weaken the test that caught the bug.
   `just test`.
 - `fakes.expected`: verdict and reason codes for each loopback fake server,
   run by `crates/remus-harness/tests/fakes.rs` in `just test`.
+- `guest.expected`: the `remus-harness ids` result of each guest run of
+  `remus-rig scenario guest` (a real KVM guest, honest and with a planted
+  bug), in `just e2e`.
 
 ## Changing what a verdict is
 
