@@ -1,0 +1,2 @@
+gate: implementer-reported (TASK-0006), not re-run by orchestrator; deep review pending
+reported: nix develop -c just e2e exit=0, 50 tests (wire 11, harness unit 21, fakes 5, fixtures 1, commit-rule 1+6); nix build checks lint,test exit=0 (commit rule reports NOT RUN in sandbox)
