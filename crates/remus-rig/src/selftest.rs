@@ -361,6 +361,10 @@ pub fn selftest(out: &Path, seed: u64) -> Result<()> {
             Box::new(|| scenario(out, "migration-no-announce", seed)),
         ),
         (
+            "migration journey, planted resumed source (single-emitter check)",
+            Box::new(|| scenario(out, "migration-source-resumed", seed)),
+        ),
+        (
             "output gate: sch_plug holds, limit, second block",
             Box::new(|| scenario(out, "gate-kernel", seed)),
         ),

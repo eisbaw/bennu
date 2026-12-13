@@ -203,6 +203,37 @@ impl Rig {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
+    /// Like [`Rig::run`], with `input` on stdin.
+    pub fn run_stdin(&mut self, ns: &str, argv: &[&str], input: &str) -> Result<String> {
+        let what = || format!("{ns}: {}", argv.join(" "));
+        let mut child = self
+            .command(ns, argv)?
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("{}: {e}", what()))?;
+        // Dropped once written, so the child sees the end of its input.
+        child
+            .stdin
+            .take()
+            .expect("piped")
+            .write_all(input.as_bytes())
+            .map_err(|e| format!("{}: stdin: {e}", what()))?;
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("{}: {e}", what()))?;
+        if !out.status.success() {
+            return Err(format!(
+                "{}: failed ({}): {}\ninput:\n{input}",
+                what(),
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
     /// Start `argv` in `ns` without waiting. stdout/stderr are piped.
     pub fn spawn(&mut self, ns: &str, argv: &[&str]) -> Result<Child> {
         self.command(ns, argv)?
@@ -439,20 +470,22 @@ impl Rig {
     // ---- links ----------------------------------------------------------
 
     pub fn cut(&mut self, link: &str) -> Result<u64> {
-        topo::link(link).ok_or_else(|| format!("cut: unknown link '{link}'"))?;
-        self.run(topo::SWITCH, &["tc", "qdisc", "add", "dev", link, "clsact"])?;
-        for dir in ["ingress", "egress"] {
-            self.run(
-                topo::SWITCH,
-                &[
-                    "tc", "filter", "add", "dev", link, dir, "matchall", "action", "drop",
-                ],
-            )?;
+        self.cut_all(&[link.to_string()])
+    }
+
+    /// Cut every link in `links` with one `tc -batch` (one process, so a
+    /// loaded host delays the whole cut once rather than once per tc
+    /// command), then log a `link-down` for each. Returns the last stamp.
+    pub fn cut_all(&mut self, links: &[String]) -> Result<u64> {
+        for l in links {
+            topo::link(l).ok_or_else(|| format!("cut: unknown link '{l}'"))?;
         }
-        self.event(|t| RigEvent::LinkDown {
-            t,
-            link: link.to_string(),
-        })
+        self.run_stdin(topo::SWITCH, &["tc", "-batch", "-"], &cut_batch(links))?;
+        let mut last = 0;
+        for l in links {
+            last = self.event(|t| RigEvent::LinkDown { t, link: l.clone() })?;
+        }
+        Ok(last)
     }
 
     pub fn restore(&mut self, link: &str) -> Result<u64> {
@@ -642,7 +675,7 @@ impl Rig {
         self.wait_listening(node, ip, t0)
     }
 
-    /// Start a migration target on `node` (`-incoming defer`) with the same
+    /// Start a migration target on `node` (`-S -incoming defer`) with the same
     /// command line [`Rig::boot_vm`] gives the source, and return once its
     /// QMP monitor answers. The target never prints the ready line; it
     /// waits for `migrate-incoming` (see [`Rig::qmp`]).
@@ -819,9 +852,7 @@ impl Rig {
     /// the switch after the kill. `after_ack` is the client ack that
     /// triggered the kill, if one did. Returns the kill's stamp.
     pub fn kill_node(&mut self, node: &str, after_ack: Option<u64>) -> Result<u64> {
-        for l in topo::links_of(node) {
-            self.cut(&l)?;
-        }
+        self.cut_all(&topo::links_of(node))?;
         // A no-op for a VM (see detach_guest).
         self.detach_guest(node)?;
         let kill_t = self.event(|t| RigEvent::Kill {
@@ -1063,6 +1094,19 @@ impl Rig {
     }
 }
 
+/// The `tc -batch` input that cuts `links`: per link a clsact qdisc and a
+/// drop-everything filter in each direction. Pure.
+fn cut_batch(links: &[String]) -> String {
+    let mut s = String::new();
+    for l in links {
+        s.push_str(&format!("qdisc add dev {l} clsact\n"));
+        for dir in ["ingress", "egress"] {
+            s.push_str(&format!("filter add dev {l} {dir} matchall action drop\n"));
+        }
+    }
+    s
+}
+
 /// Create `rig.log` with its header.
 fn open_rig_log(path: &Path) -> Result<File> {
     let mut f = OpenOptions::new()
@@ -1144,6 +1188,20 @@ pub fn write_new(path: &Path, text: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cuts_are_one_batch_in_both_directions() {
+        let b = cut_batch(&["primary-up".into(), "primary-wit".into()]);
+        assert_eq!(
+            b,
+            "qdisc add dev primary-up clsact\n\
+             filter add dev primary-up ingress matchall action drop\n\
+             filter add dev primary-up egress matchall action drop\n\
+             qdisc add dev primary-wit clsact\n\
+             filter add dev primary-wit ingress matchall action drop\n\
+             filter add dev primary-wit egress matchall action drop\n"
+        );
+    }
 
     #[test]
     fn reads_tcpdump_drop_counter() {

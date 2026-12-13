@@ -24,7 +24,9 @@ usage:
   remus-harness client --server ADDR --nonce HEX16 --count N --log PATH
                        [--interval-ms 10] [--payload-bytes 64]
                        [--reply-timeout-ms 10000] [--connect-timeout-ms 5000]
-      exit 0 if every transaction was acknowledged, 1 otherwise
+                       [--hold-after-ack N --hold-file PATH]
+      exit 0 if every transaction was acknowledged, 1 otherwise; with a hold,
+      after ack N send nothing until PATH exists (a rig sets up a quiet guest)
   remus-harness query --server ADDR --node NAME --out PATH [--timeout-ms 5000]
       exit 0 if the node answered, 1 otherwise (PATH is written either way)
   remus-harness ids --client-log PATH --query PATH
@@ -142,8 +144,23 @@ fn cmd_client(args: &[String]) -> Result<u8, CliError> {
             "payload-bytes",
             "reply-timeout-ms",
             "connect-timeout-ms",
+            "hold-after-ack",
+            "hold-file",
         ],
     )?;
+    let hold = match (o.get("hold-after-ack"), o.get("hold-file")) {
+        (None, None) => None,
+        (Some(n), Some(f)) => Some(client::Hold {
+            after_ack: text::parse_u64(n)
+                .map_err(|e| CliError::Usage(format!("--hold-after-ack: {e}")))?,
+            release: f.into(),
+        }),
+        _ => {
+            return Err(CliError::Usage(
+                "--hold-after-ack and --hold-file go together".into(),
+            ));
+        }
+    };
     let cfg = ClientConfig {
         server: required(&o, "server")?.to_string(),
         nonce: text::parse_nonce(required(&o, "nonce")?)
@@ -155,6 +172,7 @@ fn cmd_client(args: &[String]) -> Result<u8, CliError> {
             .map_err(|_| CliError::Usage("--payload-bytes too large".into()))?,
         reply_timeout: Duration::from_millis(number(&o, "reply-timeout-ms", 10_000)?),
         connect_timeout: Duration::from_millis(number(&o, "connect-timeout-ms", 5_000)?),
+        hold,
     };
     if cfg.reply_timeout.is_zero() || cfg.connect_timeout.is_zero() {
         return Err(CliError::Usage("timeouts must be positive".into()));

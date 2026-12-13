@@ -124,13 +124,16 @@ pub struct Params<'a> {
     pub remus_commit: &'a str,
     pub client_interval_ms: u64,
     pub client_reply_timeout_ms: u64,
+    /// The ack after which the client holds until the rig releases it.
+    pub client_hold_after_ack: Option<u64>,
 }
 
 impl Params<'_> {
     pub fn render(&self) -> String {
         let mut s = format!(
             "{PARAMS_HEADER}\nscenario {}\nhost-kernel {}\nremus-commit {}\n\
-             client-interval-ms {}\nclient-reply-timeout-ms {}\n\
+             client-interval-ms {}\nclient-reply-timeout-ms {}\nclient-ack {}\n\
+             client-hold-after-ack {}\n\
              guest-ip {}\nguest-mac {}\nguest-port {}\n\
              qemu-machine {}\nqemu-cpu {}\nqemu-ram-mib {}\n",
             self.scenario,
@@ -138,6 +141,9 @@ impl Params<'_> {
             self.remus_commit.trim(),
             self.client_interval_ms,
             self.client_reply_timeout_ms,
+            remus_harness::client::ACK_POLICY,
+            self.client_hold_after_ack
+                .map_or("none".to_string(), |k| k.to_string()),
             topo::GUEST_IP,
             topo::fmt_mac(topo::GUEST_MAC),
             topo::GUEST_PORT_TCP,
@@ -164,6 +170,7 @@ mod tests {
             remus_commit: "f074720-dirty\n",
             client_interval_ms: 10,
             client_reply_timeout_ms: 1500,
+            client_hold_after_ack: None,
         }
         .render();
         let mut m: BTreeMap<String, String> = [
@@ -257,5 +264,9 @@ mod tests {
         assert!(p.contains("\nremus-commit f074720-dirty\n"), "{p}");
         assert!(p.contains("\nlink primary-up primary up\n"), "{p}");
         assert!(p.contains("\nqemu-machine pc-q35-11.1\n"), "{p}");
+        assert!(
+            p.contains("\nclient-ack quickack\nclient-hold-after-ack none\n"),
+            "{p}"
+        );
     }
 }

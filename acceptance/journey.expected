@@ -14,17 +14,24 @@
 unprotected FAIL reply-timeout no-promoted-node
 unprotected-noop-kill INVALID primary-emitted-after-kill
 #
-# migration: a migration target with the same command line waits on the
-# standby. On the K-th ack stock QEMU live-migrates the guest over the
-# replication link; once the target runs, the primary is killed. The
-# target announces the guest (QEMU announce-self), the switch relearns its
-# MAC, and the same connection carries on with every acknowledged ID on
-# the standby.
-# migration-no-announce: planted, announce-rounds 0 on the target and the
-# primary's switch port left up (a cut is a tc drop). Nothing tells the
-# switch the guest moved (the client ACKs every reply at once, so the
-# guest has no TCP retransmit of its own to send), so the client's
+# migration: a paused migration target (-S -incoming defer, announce off
+# while loading) waits on the standby. On the K-th ack stock QEMU
+# live-migrates the guest over the replication link while the client
+# runs. Once the source is postmigrate and the target loaded and paused,
+# the primary is killed; then the target is promoted: cont, then
+# announce-self. The switch relearns the guest's MAC and the same
+# connection carries on, with every acknowledged ID on the standby.
+# migration-no-announce: planted, promotion without announce-self, with
+# the primary's switch port left up (a cut is a tc drop). The client
+# holds after ack K until promotion, so the moved guest has nothing in
+# flight and nothing of its own to send, and the query runs before the
+# guest's own ARP probe (5 s after its last frame). Nothing but an
+# announce could tell the switch the guest moved, so the client's
 # traffic still goes to the dead primary: it times out, and so does the
-# ID query of the standby.
+# ID query of the standby. What this proves: a promotion that does not
+# relearn the guest's MAC at the switch gives FAIL. It does not prove
+# that a missing announce always fails: a guest that sends on its own
+# (a pending reply, a TCP retransmit, an ARP probe) relearns the switch
+# without one.
 migration PASS
 migration-no-announce FAIL reply-timeout query-failed
