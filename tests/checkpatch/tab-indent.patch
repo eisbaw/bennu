@@ -1,0 +1,17 @@
+From: Fixture <fixture@example.invalid>
+Subject: [PATCH] fixture: tab-indented C
+
+A fixture for just checkpatch: it must be refused.
+---
+ migration/fixture.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/migration/fixture.c b/migration/fixture.c
+--- a/migration/fixture.c
++++ b/migration/fixture.c
+@@ -1,1 +1,5 @@
+ /* SPDX-License-Identifier: GPL-2.0-or-later */
++static int fixture(int x)
++{
++	return x;
++}

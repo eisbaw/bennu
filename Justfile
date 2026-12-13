@@ -6,7 +6,7 @@
 default:
     @just --list
 
-# Static checks: Nix, shell, Justfile format, Rust format and clippy, acceptance-commit rule
+# Static checks: Nix, shell, Justfile format, Rust format and clippy, acceptance-commit rule, QEMU checkpatch
 lint:
     git ls-files -z '*.nix' | xargs -0 --no-run-if-empty nixfmt --check
     git ls-files -z '*.nix' | xargs -0 --no-run-if-empty deadnix --fail
@@ -16,6 +16,7 @@ lint:
     cargo fmt --all --check
     cargo clippy --workspace --all-targets --locked -- -D warnings
     just acceptance-commit-rule
+    just checkpatch
 
 # Not run in the nix sandbox (no commit history there; the flake sets REMUS_NIX_SANDBOX=1),
 # and it says so. Any other non-empty value is an error, not a silent skip.
@@ -30,6 +31,19 @@ acceptance-commit-rule:
     else \
         cargo run -q --locked -p acceptance-commit-rule -- --commit HEAD \
         && cargo run -q --locked -p acceptance-commit-rule -- --staged; \
+    fi
+
+# QEMU checkpatch.pl (errors fail) on the fork commits of qemu/ past the pinned tag, after a
+# fixture shows it bites. Signed-off-by is not judged (--no-signoff): it is the owner's
+# own certification to add. Not run in the nix sandbox (qemu/ and its history are absent).
+checkpatch:
+    @if [ "${REMUS_NIX_SANDBOX:-}" = 1 ]; then \
+        echo "checkpatch: NOT RUN: the nix sandbox has no qemu/ history; just lint in the dev shell runs it"; \
+    elif [ -n "${REMUS_NIX_SANDBOX:-}" ]; then \
+        echo "checkpatch: REMUS_NIX_SANDBOX must be 1 or unset, got '${REMUS_NIX_SANDBOX}'" >&2; \
+        exit 1; \
+    else \
+        scripts/checkpatch.sh; \
     fi
 
 # Unit and single-host integration tests

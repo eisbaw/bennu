@@ -65,7 +65,7 @@ The checker returns one of three verdicts:
 
 | Gate | Runs | Blocks |
 |---|---|---|
-| `just lint` (Nix, shell, Rust, acceptance-commit rule; QEMU `checkpatch.pl` not yet wired, TASK-0043) | every commit | commit |
+| `just lint` (Nix, shell, Rust, acceptance-commit rule, QEMU `checkpatch.pl` on the fork commits; Signed-off-by not judged, it is the owner's to add) | every commit | commit |
 | `just test` (unit + single-host integration) | every commit | commit |
 | `just e2e` (depends on lint and test; local namespace rig) | every commit | commit |
 | `nix flake check` (lint + unit only; no KVM in the sandbox) | every commit | commit |

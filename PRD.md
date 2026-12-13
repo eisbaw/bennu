@@ -539,7 +539,7 @@ bite. Kill to next reply is about 0.25 s, set by the client's retransmit floor.
   rig (milestone 2).
 - The cost of the first output after a long silence (the dirty set it pays
   for at once) is unmeasured (hyp G-4be7da3c).
-- `checkpatch.pl` is not in `just lint`.
+- `checkpatch.pl` runs in `just lint` (TASK-0053) but does not judge the missing Signed-off-by, which is the owner's to add.
 - Local rig only: no detection, fencing, real takeover or power loss.
 
 **Options for wave 2:**

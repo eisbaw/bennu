@@ -121,6 +121,8 @@
         packages = [
           pkgs.just
           pkgs.git
+          # QEMU's checkpatch.pl (just checkpatch)
+          pkgs.perl
           hyp.packages.${system}.default
           backlog.packages.${system}.default
         ]
