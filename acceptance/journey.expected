@@ -197,7 +197,7 @@ poc-e-release-ahead FAIL reply-timeout missing-id
 # stamp) and derives "promoted" from the standby's first RARP in the
 # capture (`promoted standby rarp <t>`), never from the receiver's
 # report. Checked in the run: no rig-form promoted line, no QMP command
-# from the rig to the standby, kill -> promoted at most 250 ms (hyp
+# from the rig to the standby, last heartbeat -> promoted at most 250 ms (hyp
 # H-34384181), and every acknowledged ID on the same connection.
 poc-detect PASS
 # poc-detect-early-detector: planted on the standby. Once the client has
