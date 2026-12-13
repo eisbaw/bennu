@@ -443,6 +443,14 @@ pub fn selftest(out: &Path, seed: u64) -> Result<()> {
             Box::new(|| scenario(out, "poc-c-migrate-refused", seed)),
         ),
         (
+            "PoC-C, promoted guest reboots from the shipped ROMs and serves a fresh client",
+            Box::new(|| scenario(out, "poc-c-reboot", seed)),
+        ),
+        (
+            "PoC-C, planted BIOS byte not loaded on the standby (ROM oracle)",
+            Box::new(|| scenario(out, "poc-c-drop-rom-byte", seed)),
+        ),
+        (
             "PoC-D: cut only on output waiting at the gate (checker and gate oracle)",
             Box::new(|| scenario(out, "poc-d-output", seed)),
         ),

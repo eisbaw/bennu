@@ -67,7 +67,9 @@ use crate::scenarios::{
     journey_case, journey_manifest, journey_setup, judge_journey, note_kill_latency, query_node,
     query_node_to, say, single_emitter, spawn_journey_client, wait_kill_ack,
 };
-use crate::topology::{self as topo, CLIENT_IP, GUEST_IP, GUEST_MAC, GUEST_PORT, PRIMARY, STANDBY};
+use crate::topology::{
+    self as topo, CLIENT, CLIENT_IP, GUEST_IP, GUEST_MAC, GUEST_PORT, PRIMARY, STANDBY,
+};
 use crate::trigger;
 
 /// Cut period. Remus used about 25 ms; a full 128 MiB checkpoint costs far
@@ -144,6 +146,10 @@ pub enum Mode {
     /// stall watchdog must report the stalled epoch and end the
     /// supervisor; then the primary is killed and the standby promoted.
     BlindTrigger,
+    /// PoC-C: after the PASS failover the promoted guest is rebooted
+    /// (`set-action` reboot=reset, `system_reset`) and must boot again from
+    /// the ROMs the seed shipped, then serve a fresh client.
+    Reboot,
 }
 
 pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) -> Result<()> {
@@ -153,7 +159,7 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
     // the positive control's timeout leaves room for several of them.
     let reply_timeout_ms = POSITIVE_REPLY_TIMEOUT_MS;
     let hold = match mode {
-        Mode::Clean => HoldAt::None,
+        Mode::Clean | Mode::Reboot => HoldAt::None,
         Mode::EarlyRelease | Mode::AckBeforePublication => HoldAt::BeforeKillAck,
         // Quiet from ack K on, so the stalled batch is the one in flight
         // at the kill and the client resumes only after promotion.
@@ -204,7 +210,7 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
         ram: primary_shared,
         capture: variant.capture(),
         plant: match mode {
-            Mode::Clean | Mode::AckBeforePublication => None,
+            Mode::Clean | Mode::AckBeforePublication | Mode::Reboot => None,
             Mode::EarlyRelease => Some("early-release"),
             Mode::KillMidShip => Some("stall-mid-ship"),
             Mode::BlindTrigger => Some("blind-trigger"),
@@ -334,9 +340,13 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
     note_kill_latency(&mut rig, trigger, kill_t)?;
     let p = match variant {
         Variant::A => promote(&mut rig, out, &mut recv, &standby_ram)?,
-        Variant::A2 | Variant::C { .. } | Variant::D { .. } => {
-            promote_resident(&mut rig, &mut recv, &standby_ram, &standby_file)?
-        }
+        Variant::A2 | Variant::C { .. } | Variant::D { .. } => promote_resident(
+            &mut rig,
+            &mut recv,
+            &standby_ram,
+            &standby_file,
+            variant != Variant::A2,
+        )?,
     };
     if let Some(e) = blind {
         // The stalled epoch was never cut: the standby holds the one before.
@@ -405,6 +415,9 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
     })?;
     expect_gate(scenario, &gate_text, gate_exit)?;
     judge_journey(out, &harness, &want, true)?;
+    if mode == Mode::Reboot {
+        reboot_promoted(&mut rig, &harness, out)?;
+    }
     if planted {
         // The plant must be caught for the right reason: the ID whose
         // reply the early release let out is the one reported missing.
@@ -422,6 +435,96 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
         )?;
         say(&format!("{scenario}: the verdict names the lost ID {id}"));
     }
+    Ok(())
+}
+
+/// Bounds the promoted guest's reboot up to its server's ready line.
+const REBOOT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Transactions of the fresh client after the reboot.
+const REBOOT_TXNS: u64 = 5;
+
+/// Reboot journey (TASK-0045), after a PASS failover: the promoted QEMU
+/// is set to reset on a reboot (the rig runs QEMU with `-no-reboot`), then
+/// `system_reset`. The guest must boot again (its ready line on the
+/// standby's console: two boots in all, counting the primary's), so its
+/// BIOS and option ROMs must be whole on the standby. A fresh client with a
+/// new nonce then needs every one of its acks (the reboot emptied the
+/// RAM-only store and broke the journey's connection, which was done).
+/// Fails naming `no-boot-after-reset` or `qemu-exited-after-reset`.
+fn reboot_promoted(rig: &mut Rig, harness: &Path, out: &Path) -> Result<()> {
+    let ready = |n: &str| -> Result<usize> {
+        Ok(read(out, &format!("vm-{n}/console.log"))?
+            .lines()
+            .filter(|l| l.contains(crate::rig::GUEST_READY))
+            .count())
+    };
+    let before = (ready(PRIMARY)?, ready(STANDBY)?);
+    ensure(before == (1, 0), || {
+        format!("boots before the reset (primary, standby): {before:?}, want (1, 0)")
+    })?;
+    rig.qmp(
+        STANDBY,
+        r#"{"execute": "set-action", "arguments": {"reboot": "reset"}}"#,
+    )?;
+    rig.qmp(STANDBY, r#"{"execute": "system_reset"}"#)
+        .map_err(|e| format!("qemu-exited-after-reset: {STANDBY}: {e}"))?;
+    let deadline = Instant::now() + REBOOT_TIMEOUT;
+    while ready(STANDBY)? == 0 {
+        if let Err(e) = rig.qmp(STANDBY, r#"{"execute": "query-status"}"#) {
+            return Err(format!("qemu-exited-after-reset: {STANDBY}: {e}"));
+        }
+        if Instant::now() > deadline {
+            let console = read(out, &format!("vm-{STANDBY}/console.log"))?;
+            return Err(format!(
+                "no-boot-after-reset: no '{}' on {STANDBY}'s console within {REBOOT_TIMEOUT:?}; \
+                 console:\n{console}",
+                crate::rig::GUEST_READY
+            ));
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let boots = ready(PRIMARY)? + ready(STANDBY)?;
+    ensure(boots == 2, || format!("{boots} boots in all, want 2"))?;
+    let nonce = remus_harness::text::fmt_nonce(crate::scenarios::fresh_nonce(harness)?);
+    let log = out.join("reboot-client.log");
+    let exe = harness.to_string_lossy().into_owned();
+    let server = format!("{GUEST_IP}:{}", topo::GUEST_PORT_TCP);
+    let (count, log_s) = (REBOOT_TXNS.to_string(), log.to_string_lossy().into_owned());
+    let argv = [
+        exe.as_str(),
+        "client",
+        "--server",
+        &server,
+        "--nonce",
+        &nonce,
+        "--count",
+        &count,
+        "--log",
+        &log_s,
+        "--interval-ms",
+        "10",
+        "--payload-bytes",
+        "64",
+        "--reply-timeout-ms",
+        "5000",
+    ];
+    let st = rig
+        .spawn_logged(CLIENT, &argv, &out.join("reboot-client.stderr"))?
+        .wait()
+        .map_err(|e| format!("reboot client: {e}"))?;
+    let acks = trigger::scan(&fs::read_to_string(&log).unwrap_or_default())
+        .acks
+        .len() as u64;
+    ensure(st.success() && acks == REBOOT_TXNS, || {
+        format!(
+            "after the reboot a fresh client got {acks} of {REBOOT_TXNS} acks ({st}): {}",
+            fs::read_to_string(out.join("reboot-client.stderr")).unwrap_or_default()
+        )
+    })?;
+    say(&format!(
+        "reboot: {STANDBY} booted again after system_reset ({boots} boots in all); \
+         a fresh client got {acks} of {REBOOT_TXNS} acks"
+    ));
     Ok(())
 }
 
@@ -628,7 +731,18 @@ const ORACLE_EXPECTED: &str = include_str!("../../../acceptance/oracle.expected"
 /// vs the copy the standby keeps; nothing loads it here), then a bite on
 /// real streams (a cut 200 ms later differs by named fields). Writes
 /// `oracle`.
-pub fn oracle(out: &Path, scenario: &str, variant: Variant, planted: bool) -> Result<()> {
+/// What an oracle run plants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OraclePlant {
+    None,
+    /// One page left out of the last batch (A2: drop-page; C: clear-dirty-bit).
+    Page,
+    /// PoC-C: one byte of the shipped BIOS not loaded on the standby.
+    RomByte,
+}
+
+pub fn oracle(out: &Path, scenario: &str, variant: Variant, plant_kind: OraclePlant) -> Result<()> {
+    let planted = plant_kind == OraclePlant::Page;
     let fork = matches!(variant, Variant::C { .. } | Variant::D { .. });
     // The planted bug and the stdout line naming its page.
     let (plant, plant_word) = if fork {
@@ -697,6 +811,18 @@ pub fn oracle(out: &Path, scenario: &str, variant: Variant, planted: bool) -> Re
     };
     let primary_state = oracle::dev_state(&primary_dev)?;
     let dev_same = oracle::dev_diff(&primary_state, &oracle::dev_state(&kept)?)?;
+    // PoC-C: the non-shared blocks the seed shipped, loaded as at promotion.
+    let roms = if fork {
+        Some(rom_oracle(
+            &mut rig,
+            &standby_ram,
+            &primary_ram,
+            (epoch, &kept),
+            plant_kind == OraclePlant::RomByte,
+        )?)
+    } else {
+        None
+    };
     // Bite on real streams: the guest runs again; cut from the rig's own
     // monitor, the same way the supervisor did, and compare.
     let later = primary_ram.join("devstate-later");
@@ -720,17 +846,25 @@ pub fn oracle(out: &Path, scenario: &str, variant: Variant, planted: bool) -> Re
         .skip(1)
         .filter_map(|r| r.pages)
         .sum();
-    let outcome = ram_outcome(&ram_diff, dropped.as_deref());
+    let outcome = match (ram_outcome(&ram_diff, dropped.as_deref()), &roms) {
+        (ram, Some((rom, _))) if ram == "equal" => rom.clone(),
+        (ram, _) => ram,
+    };
     let text = format!(
         "remus-oracle 1\nsupervisor {done}\nbatch-epoch {epoch}\ndropped-page {}\ncross-check-missed {}\n\
          device-fields {fields}\npages-after-seed {later_pages}\noutcome {outcome}\n\
          # RAM at the last cut (reference copy) vs the standby's RAM file\n{ram_report}\
          # transport: primary device state vs the copy the standby keeps\n{}\
-         # same cut vs a cut 200 ms of guest time later (must differ)\n{}",
+         # same cut vs a cut 200 ms of guest time later (must differ)\n{}\
+         # non-shared RAM blocks, primary vs standby after loading the shipped ones\n{}",
         dropped.as_deref().unwrap_or("none"),
         missed.as_deref().unwrap_or("none"),
         oracle::render_dev(&dev_same),
         oracle::render_dev(&dev_later),
+        roms.as_ref()
+            .map_or("not checked (stock QEMU ships them in its stream)\n", |r| r
+                .1
+                .as_str()),
     );
     write_new(&out.join("oracle"), &text)?;
     say(&format!(
@@ -1031,6 +1165,157 @@ impl TrackReport {
             }
         }
         r
+    }
+}
+
+/// The non-shared RAM blocks of the reference machine, how the oracle
+/// reads each (`acceptance/ramblocks.expected`).
+const RAMBLOCKS_EXPECTED: &str = include_str!("../../../acceptance/ramblocks.expected");
+/// The shared RAM block: the `memory-backend-file` guest RAM lives in.
+const SHARED_BLOCK: &str = "ram0";
+/// The block `poc-c-drop-rom-byte` plants in: the BIOS the guest resets into.
+const PLANT_BLOCK: &str = "pc.bios";
+
+/// PoC-C full-state oracle, non-shared RAM blocks (TASK-0045): the
+/// primary's blocks must be exactly the listed ones; the standby loads the
+/// seed's blocks section (`x-remus-load-blocks`) and then the kept device
+/// state `dev`, as at promotion but without `cont`; then each block is
+/// read on both nodes through its listed path and compared.
+/// `plant` (drop-rom-byte): before the load, the first byte of
+/// [`PLANT_BLOCK`] whose shipped value differs from the standby's own
+/// is set back to the standby's value, as if it were never shipped; no
+/// such byte is a void plant. Returns the outcome (`equal`,
+/// `names-dropped-rom-byte` when exactly the planted byte differs, else
+/// `rom-differs-<n>`) and a report.
+fn rom_oracle(
+    rig: &mut Rig,
+    store: &Path,
+    scratch: &Path,
+    dev: (u64, &Path),
+    plant: bool,
+) -> Result<(String, String)> {
+    let list = oracle::parse_block_list(RAMBLOCKS_EXPECTED)?;
+    let info = |rig: &mut Rig, node: &str| -> Result<Vec<oracle::RamBlock>> {
+        let r = rig.qmp(
+            node,
+            r#"{"execute": "human-monitor-command", "arguments": {"command-line": "info ramblock"}}"#,
+        )?;
+        oracle::parse_ramblocks(&qmp::hmp_text(&r)?)
+    };
+    let (pinfo, sinfo) = (info(rig, PRIMARY)?, info(rig, STANDBY)?);
+    oracle::check_block_list(&pinfo, SHARED_BLOCK, &list)?;
+    oracle::check_block_list(&sinfo, SHARED_BLOCK, &list)?;
+    let shipped_path = store.join(receiver::BLOCKS);
+    let mut shipped =
+        fs::read(&shipped_path).map_err(|e| format!("{}: {e}", shipped_path.display()))?;
+    let mut report = String::new();
+    let planted = if plant {
+        let records = oracle::parse_blocks_section(&shipped)?;
+        let (_, start, len) = records
+            .iter()
+            .find(|r| r.0 == PLANT_BLOCK)
+            .ok_or_else(|| format!("plant void: no {PLANT_BLOCK} in the shipped blocks"))?
+            .clone();
+        let spec = list
+            .iter()
+            .find(|s| s.name == PLANT_BLOCK)
+            .ok_or("plant block not listed")?;
+        // QEMU refuses pmemsave while it waits for an incoming load.
+        let own_path = oracle::BlockSpec {
+            path: oracle::BlockPath::ProcMem,
+            ..spec.clone()
+        };
+        let own = read_block(rig, STANDBY, &own_path, &sinfo, scratch)?;
+        let off = (0..len.min(own.len()))
+            .find(|&i| shipped[start + i] != own[i])
+            .ok_or_else(|| {
+                format!("plant void: the shipped {PLANT_BLOCK} equals the standby's own")
+            })?;
+        shipped[start + off] = own[off];
+        report.push_str(&format!("planted-drop-rom-byte {PLANT_BLOCK} +{off:#x}\n"));
+        Some((PLANT_BLOCK.to_string(), off))
+    } else {
+        None
+    };
+    let load = scratch.join("blocks-to-load");
+    fs::write(&load, &shipped).map_err(|e| format!("{}: {e}", load.display()))?;
+    load_blocks(rig, &load)?;
+    load_device_state(rig, dev.0, dev.1)?;
+    let mut diffs = Vec::new();
+    for spec in &list {
+        let p = read_block(rig, PRIMARY, spec, &pinfo, scratch)?;
+        let s = read_block(rig, STANDBY, spec, &sinfo, scratch)?;
+        let path = match spec.path {
+            oracle::BlockPath::Pmemsave(g) => format!("pmemsave {g:#x}"),
+            oracle::BlockPath::ProcMem => "proc-mem".to_string(),
+        };
+        let kind = if spec.mutable { "mutable" } else { "static" };
+        let first = (p.len() != s.len())
+            .then_some(p.len().min(s.len()))
+            .or_else(|| p.iter().zip(&s).position(|(a, b)| a != b));
+        match first {
+            None => report.push_str(&format!(
+                "rom-equal {} {kind} {path} {:#x}\n",
+                spec.name,
+                p.len()
+            )),
+            Some(off) => {
+                let n = p.iter().zip(&s).filter(|(a, b)| a != b).count();
+                report.push_str(&format!(
+                    "rom-differs {} +{off:#x} {kind} {path} bytes {n}\n",
+                    spec.name
+                ));
+                diffs.push((spec.name.clone(), off, n));
+            }
+        }
+    }
+    let outcome = match (&diffs[..], &planted) {
+        ([], _) => "equal".to_string(),
+        ([(b, off, 1)], Some((pb, poff))) if b == pb && off == poff => {
+            "names-dropped-rom-byte".to_string()
+        }
+        _ => format!("rom-differs-{}", diffs.len()),
+    };
+    Ok((outcome, report))
+}
+
+/// One non-shared block of `node`, read through `spec`'s path, never
+/// through migration: `pmemsave` of its guest address range, or QEMU's
+/// memory at the block's HVA (`/proc/<pid>/mem`; the rig is QEMU's
+/// ancestor, so ptrace scope 1 allows it).
+fn read_block(
+    rig: &mut Rig,
+    node: &str,
+    spec: &oracle::BlockSpec,
+    info: &[oracle::RamBlock],
+    scratch: &Path,
+) -> Result<Vec<u8>> {
+    let b = info
+        .iter()
+        .find(|b| b.name == spec.name)
+        .ok_or_else(|| format!("{node}: no RAM block {}", spec.name))?;
+    let len = usize::try_from(b.used).map_err(|e| e.to_string())?;
+    match spec.path {
+        oracle::BlockPath::Pmemsave(gpa) => {
+            let f = scratch.join(format!("pmemsave-{node}-{gpa:x}"));
+            rig.qmp(
+                node,
+                &format!(
+                    r#"{{"execute": "pmemsave", "arguments": {{"val": {gpa}, "size": {len}, "filename": "{}"}}}}"#,
+                    f.display()
+                ),
+            )?;
+            fs::read(&f).map_err(|e| format!("{}: {e}", f.display()))
+        }
+        oracle::BlockPath::ProcMem => {
+            use std::os::unix::fs::FileExt;
+            let mem = format!("/proc/{}/mem", rig.qemu_pid(node)?);
+            let f = fs::File::open(&mem).map_err(|e| format!("{mem}: {e}"))?;
+            let mut buf = vec![0u8; len];
+            f.read_exact_at(&mut buf, b.hva)
+                .map_err(|e| format!("{mem} at {:#x} ({}): {e}", b.hva, spec.name))?;
+            Ok(buf)
+        }
     }
 }
 
@@ -1451,21 +1736,41 @@ fn promote(rig: &mut Rig, out: &Path, recv: &mut Child, store: &Path) -> Result<
 
 /// PoC-A2: promote the resident standby. Stop the receiver, redo the
 /// newest committed batch into the RAM file (finishing an apply a kill
-/// interrupted; idempotent), then load that batch's device state, `cont`,
-/// `promoted`, announce.
+/// interrupted; idempotent), with `blocks` (PoC-C) load the non-shared
+/// RAM blocks the seed shipped, then load that batch's device state,
+/// `cont`, `promoted`, announce.
 fn promote_resident(
     rig: &mut Rig,
     recv: &mut Child,
     store: &Path,
     ram: &Path,
+    blocks: bool,
 ) -> Result<Promotion> {
     stop_receiver(recv)?;
     let start = now_ns();
     let (epoch, dev) = receiver::redo_latest(store, ram)?;
     let redone = now_ns();
     let bytes = file_len(&store.join(crate::delta::batch_name(epoch)))?;
-    let prepare = vec![("split-promote-cmd-ms", start), ("split-redo-ms", redone)];
+    let mut prepare = vec![("split-promote-cmd-ms", start), ("split-redo-ms", redone)];
+    if blocks {
+        load_blocks(rig, &store.join(receiver::BLOCKS))?;
+        prepare.push(("split-blocks-ms", now_ns()));
+    }
     load_and_cont(rig, epoch, bytes, &dev, start, prepare)
+}
+
+/// PoC-C: copy the non-shared RAM blocks (ROMs) the seed shipped into the
+/// paused standby (`x-remus-load-blocks`, by block name). Without them a
+/// promoted guest that reboots finds no BIOS.
+fn load_blocks(rig: &mut Rig, file: &Path) -> Result<()> {
+    rig.qmp(
+        STANDBY,
+        &format!(
+            r#"{{"execute": "x-remus-load-blocks", "arguments": {{"filename": "{}"}}}}"#,
+            file.display()
+        ),
+    )
+    .map(drop)
 }
 
 fn stop_receiver(recv: &mut Child) -> Result<()> {
@@ -1480,6 +1785,33 @@ fn file_len(p: &Path) -> Result<u64> {
         .len())
 }
 
+/// `migrate-incoming` of the device state `file` (checkpoint `epoch`) into
+/// the standby; returns once it is loaded and paused.
+fn load_device_state(rig: &mut Rig, epoch: u64, file: &Path) -> Result<u64> {
+    rig.qmp(
+        STANDBY,
+        &format!(
+            r#"{{"execute": "migrate-incoming", "arguments": {{"uri": "file:{}"}}}}"#,
+            file.display()
+        ),
+    )?;
+    let deadline = Instant::now() + LOAD_TIMEOUT;
+    loop {
+        let s = rig.qmp(STANDBY, r#"{"execute": "query-status"}"#)?;
+        match qmp::field(&s, "status")? {
+            "paused" => return Ok(now_ns()),
+            "inmigrate" if Instant::now() <= deadline => thread::sleep(POLL),
+            _ => {
+                let q = rig.qmp(STANDBY, r#"{"execute": "query-migrate"}"#)?;
+                return Err(format!(
+                    "checkpoint {epoch} ({}) not loaded on {STANDBY}: {s} {q}",
+                    file.display()
+                ));
+            }
+        }
+    }
+}
+
 /// Load `file` into the paused standby, `cont`, log `promoted`, announce.
 fn load_and_cont(
     rig: &mut Rig,
@@ -1490,28 +1822,7 @@ fn load_and_cont(
     prepare: Vec<(&'static str, u64)>,
 ) -> Result<Promotion> {
     let incoming = now_ns();
-    rig.qmp(
-        STANDBY,
-        &format!(
-            r#"{{"execute": "migrate-incoming", "arguments": {{"uri": "file:{}"}}}}"#,
-            file.display()
-        ),
-    )?;
-    let deadline = Instant::now() + LOAD_TIMEOUT;
-    let loaded = loop {
-        let s = rig.qmp(STANDBY, r#"{"execute": "query-status"}"#)?;
-        match qmp::field(&s, "status")? {
-            "paused" => break now_ns(),
-            "inmigrate" if Instant::now() <= deadline => thread::sleep(POLL),
-            _ => {
-                let q = rig.qmp(STANDBY, r#"{"execute": "query-migrate"}"#)?;
-                return Err(format!(
-                    "checkpoint {epoch} ({}) not loaded on {STANDBY}: {s} {q}",
-                    file.display()
-                ));
-            }
-        }
-    };
+    let loaded = load_device_state(rig, epoch, file)?;
     let cont = now_ns();
     rig.qmp(STANDBY, r#"{"execute": "cont"}"#)?;
     let promoted = rig.event(|t| RigEvent::Promoted {

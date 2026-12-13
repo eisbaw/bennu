@@ -10,9 +10,11 @@
 //! Batch on the replication link, one at a time:
 //!
 //! ```text
-//! -> batch <epoch> <parent> <pages> <blob-bytes> <crc32>\n
+//! -> batch <epoch> <parent> <pages> <blocks-bytes> <blob-bytes> <crc32>\n
 //!    <pages> x u64 LE page index (ascending)
 //!    <pages> x 4096 bytes of page data, same order
+//!    <blocks-bytes> bytes of non-shared RAM blocks (PoC-C seed only: per
+//!                   block u32 LE name length, name, u64 LE length, contents)
 //!    <blob-bytes> bytes of QEMU device state (migration stream, RAM skipped)
 //! <- applied <epoch>\n   once the standby holds the whole batch (staged
 //!                        in its memory) and applied it to its RAM file
@@ -110,6 +112,8 @@ pub struct Header {
     /// standby starts with).
     pub parent: u64,
     pub pages: u64,
+    /// Bytes of non-shared RAM blocks (ROMs); only the PoC-C seed has any.
+    pub blocks: u64,
     pub blob: u64,
     pub crc: u32,
 }
@@ -117,20 +121,20 @@ pub struct Header {
 impl Header {
     pub fn line(&self) -> String {
         format!(
-            "batch {} {} {} {} {:08x}\n",
-            self.epoch, self.parent, self.pages, self.blob, self.crc
+            "batch {} {} {} {} {} {:08x}\n",
+            self.epoch, self.parent, self.pages, self.blocks, self.blob, self.crc
         )
     }
 
     pub fn parse(line: &str) -> Result<Header, String> {
         let bad = || {
             format!(
-                "batch header: want 'batch <epoch> <parent> <pages> <blob-bytes> <crc32>', got '{}'",
+                "batch header: want 'batch <epoch> <parent> <pages> <blocks-bytes> <blob-bytes> <crc32>', got '{}'",
                 line.trim_end()
             )
         };
         let w: Vec<&str> = line.trim_end_matches('\n').split(' ').collect();
-        let ["batch", e, p, n, b, c] = w[..] else {
+        let ["batch", e, p, n, k, b, c] = w[..] else {
             return Err(bad());
         };
         let num = |s: &str| s.parse::<u64>().map_err(|_| bad());
@@ -138,6 +142,7 @@ impl Header {
             epoch: num(e)?,
             parent: num(p)?,
             pages: num(n)?,
+            blocks: num(k)?,
             blob: num(b)?,
             crc: u32::from_str_radix(c, 16).map_err(|_| bad())?,
         })
@@ -147,7 +152,9 @@ impl Header {
     pub fn payload_len(&self) -> Result<usize, String> {
         let n = usize::try_from(self.pages).map_err(|e| e.to_string())?;
         let b = usize::try_from(self.blob).map_err(|e| e.to_string())?;
+        let k = usize::try_from(self.blocks).map_err(|e| e.to_string())?;
         n.checked_mul(8 + PAGE)
+            .and_then(|x| x.checked_add(k))
             .and_then(|x| x.checked_add(b))
             .ok_or_else(|| format!("batch {}: payload length overflows", self.epoch))
     }
@@ -178,6 +185,7 @@ pub fn encode(
         epoch,
         parent,
         pages: pages.len() as u64,
+        blocks: 0,
         blob: blob.len() as u64,
         crc: c.finish(),
     };
@@ -185,12 +193,13 @@ pub fn encode(
 }
 
 /// PoC-C: the header of a payload the fork's `x-remus-cut` wrote (same
-/// layout as [`encode`]'s: indices, pages, device state), given the page
-/// and device-state counts QEMU replied with. The length must add up.
+/// layout as [`encode`]'s: indices, pages, non-shared blocks, device state),
+/// given the counts QEMU replied with. The length must add up.
 pub fn seal(
     epoch: u64,
     parent: u64,
     pages: u64,
+    blocks: u64,
     blob: u64,
     payload: &[u8],
 ) -> Result<Header, String> {
@@ -198,13 +207,14 @@ pub fn seal(
         epoch,
         parent,
         pages,
+        blocks,
         blob,
         crc: 0,
     };
     let want = h.payload_len()?;
     if payload.len() != want {
         return Err(format!(
-            "cut {epoch}: QEMU wrote {} bytes, {pages} pages and {blob} bytes of device state make {want}",
+            "cut {epoch}: QEMU wrote {} bytes, {pages} pages, {blocks} bytes of blocks and {blob} bytes of device state make {want}",
             payload.len()
         ));
     }
@@ -248,6 +258,8 @@ pub struct Batch<'a> {
     pub pages: Vec<u64>,
     /// Page data, `PAGE` bytes per entry of `pages`.
     pub data: &'a [u8],
+    /// The non-shared RAM blocks section (empty but in a PoC-C seed).
+    pub blocks: &'a [u8],
     pub blob: &'a [u8],
 }
 
@@ -271,7 +283,8 @@ pub fn decode<'a>(header: &Header, payload: &'a [u8]) -> Result<Batch<'a>, Strin
     }
     let n = header.pages as usize;
     let (idx, rest) = payload.split_at(n * 8);
-    let (data, blob) = rest.split_at(n * PAGE);
+    let (data, rest) = rest.split_at(n * PAGE);
+    let (blocks, blob) = rest.split_at(header.blocks as usize);
     let pages: Vec<u64> = idx
         .as_chunks::<8>()
         .0
@@ -288,6 +301,7 @@ pub fn decode<'a>(header: &Header, payload: &'a [u8]) -> Result<Batch<'a>, Strin
         header: header.clone(),
         pages,
         data,
+        blocks,
         blob,
     })
 }
@@ -444,14 +458,16 @@ mod tests {
             epoch: 5,
             parent: 4,
             pages: 2,
+            blocks: 7,
             blob: 9,
             crc: 0xdead_beef,
         };
         assert_eq!(Header::parse(&h.line()), Ok(h.clone()));
-        assert_eq!(h.payload_len(), Ok(2 * (8 + PAGE) + 9));
+        assert_eq!(h.payload_len(), Ok(2 * (8 + PAGE) + 7 + 9));
         assert!(Header::parse("batch 5 4 2 9\n").is_err());
+        assert!(Header::parse("batch 5 4 2 9 deadbeef\n").is_err());
         assert!(Header::parse("ckpt 5 22\n").is_err());
-        assert!(Header::parse("batch 5 4 2 9 zz\n").is_err());
+        assert!(Header::parse("batch 5 4 2 0 9 zz\n").is_err());
     }
 
     #[test]
@@ -500,9 +516,16 @@ mod tests {
         write(&mut live, 6, 9);
         let changed = sync_changed(&live, &mut ram(8), 2);
         let (h, payload) = encode(3, 2, &changed, &live, b"devs");
-        assert_eq!(seal(3, 2, 2, 4, &payload), Ok(h));
-        let e = seal(3, 2, 2, 5, &payload).unwrap_err();
+        assert_eq!(seal(3, 2, 2, 0, 4, &payload), Ok(h));
+        let e = seal(3, 2, 2, 0, 5, &payload).unwrap_err();
         assert!(e.contains("make"), "{e}");
+        // A seed with a blocks section between the pages and the device state.
+        let mut seed = payload[..2 * (8 + PAGE)].to_vec();
+        seed.extend_from_slice(b"ROMS");
+        seed.extend_from_slice(b"devs");
+        let h = seal(1, 0, 2, 4, 4, &seed).unwrap();
+        let b = decode(&h, &seed).unwrap();
+        assert_eq!((b.blocks, b.blob), (&b"ROMS"[..], &b"devs"[..]));
     }
 
     #[test]

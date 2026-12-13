@@ -16,7 +16,7 @@ use remus_harness::verdict::{Code, Kind, Verdict};
 
 use crate::artifacts;
 use crate::capture::{self, Seen};
-use crate::poc::{Mode, Tracking, Variant as Pc};
+use crate::poc::{Mode, OraclePlant, Tracking, Variant as Pc};
 use crate::qmp;
 use crate::rig::{Result, Rig, write_new};
 use crate::schedule::{self, Action};
@@ -26,7 +26,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 33] = [
+pub const NAMES: [&str; 35] = [
     "gate-kernel",
     "gate",
     "gate-early-release",
@@ -55,6 +55,8 @@ pub const NAMES: [&str; 33] = [
     "poc-c-clear-dirty-bit",
     "poc-c-fail-after-clear",
     "poc-c-migrate-refused",
+    "poc-c-reboot",
+    "poc-c-drop-rom-byte",
     "poc-d-periodic",
     "poc-d-sense",
     "poc-d-idle",
@@ -82,8 +84,8 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
         "poc-a2" => crate::poc::run(out, seed, name, Mode::Clean, Pc::A2),
         "poc-a2-early-release" => crate::poc::run(out, seed, name, Mode::EarlyRelease, Pc::A2),
         "poc-a2-kill-mid-ship" => crate::poc::run(out, seed, name, Mode::KillMidShip, Pc::A2),
-        "poc-a2-oracle" => crate::poc::oracle(out, name, Pc::A2, false),
-        "poc-a2-drop-page" => crate::poc::oracle(out, name, Pc::A2, true),
+        "poc-a2-oracle" => crate::poc::oracle(out, name, Pc::A2, OraclePlant::None),
+        "poc-a2-drop-page" => crate::poc::oracle(out, name, Pc::A2, OraclePlant::Page),
         "poc-c" => crate::poc::run(out, seed, name, Mode::Clean, C_CHECKED),
         "poc-c-early-release" => crate::poc::run(out, seed, name, Mode::EarlyRelease, C_CHECKED),
         "poc-c-ack-before-publication" => {
@@ -92,10 +94,12 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
         "poc-c-unchecked" => {
             crate::poc::run(out, seed, name, Mode::Clean, Pc::C { cross_check: false })
         }
-        "poc-c-oracle" => crate::poc::oracle(out, name, C_CHECKED, false),
-        "poc-c-clear-dirty-bit" => crate::poc::oracle(out, name, C_CHECKED, true),
+        "poc-c-oracle" => crate::poc::oracle(out, name, C_CHECKED, OraclePlant::None),
+        "poc-c-clear-dirty-bit" => crate::poc::oracle(out, name, C_CHECKED, OraclePlant::Page),
         "poc-c-fail-after-clear" => crate::poc::tracking(out, name, Tracking::FailAfterClear),
         "poc-c-migrate-refused" => crate::poc::tracking(out, name, Tracking::MigrateRefused),
+        "poc-c-reboot" => crate::poc::run(out, seed, name, Mode::Reboot, C_CHECKED),
+        "poc-c-drop-rom-byte" => crate::poc::oracle(out, name, C_CHECKED, OraclePlant::RomByte),
         "poc-d-periodic" => {
             crate::poc::run(out, seed, name, Mode::Clean, Pc::D { policy: "periodic" })
         }
