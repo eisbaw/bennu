@@ -4,15 +4,18 @@
 //!
 //! QEMU writes one message per line (no pretty printing). A command's
 //! reply is the next `{"return": ...}` or `{"error": ...}` line; `event`
-//! lines in between are kept in the transcript and otherwise skipped.
+//! lines in between go to the transcript and, on a connection that asked
+//! for them ([`Qmp::keep_events`]), are kept in order for
+//! [`Qmp::wait_event`].
 //!
 //! The socket path: QEMU binds `qmp.sock` relative to its working
 //! directory (the VM's directory), and the rig connects through
 //! `/proc/self/fd/<dir fd>/qmp.sock`, so neither side is limited by the
 //! 108-byte `sun_path` however deep the run directory is.
 
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -25,6 +28,10 @@ pub const SOCKET: &str = "qmp.sock";
 /// File name of the supervisor's QMP socket: a second monitor, so the
 /// supervisor process and the rig never share one connection.
 pub const SUPERVISOR_SOCKET: &str = "supervisor.sock";
+/// File name of the output gate's QMP socket: the supervisor drives an
+/// in-QEMU gate (`filter-remus`) and reads its events on a connection of
+/// their own.
+pub const GATE_SOCKET: &str = "gate.sock";
 /// Bounds one command's reply. Migration commands return at once (the
 /// migration runs in the background), so this only catches a hung QEMU.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -133,6 +140,11 @@ pub struct Qmp {
     writer: UnixStream,
     transcript: File,
     what: String,
+    /// Bytes of a line a timed-out read left incomplete.
+    partial: Vec<u8>,
+    /// Events not yet taken by [`Qmp::wait_event`]; `None` unless the
+    /// connection asked for them ([`Qmp::keep_events`]).
+    events: Option<VecDeque<String>>,
 }
 
 impl Qmp {
@@ -145,8 +157,6 @@ impl Qmp {
         let s = UnixStream::connect(&path)
             .map_err(|e| format!("{what}: connect {}/{socket}: {e}", dir.display()))?;
         drop(d);
-        s.set_read_timeout(Some(REPLY_TIMEOUT))
-            .map_err(|e| format!("{what}: {e}"))?;
         let transcript = OpenOptions::new()
             .append(true)
             .create(true)
@@ -158,6 +168,8 @@ impl Qmp {
             writer,
             transcript,
             what: what.to_string(),
+            partial: Vec::new(),
+            events: None,
         };
         let greeting = q.read_line()?;
         if classify(&greeting)? != Line::Greeting {
@@ -165,6 +177,11 @@ impl Qmp {
         }
         q.execute(r#"{"execute": "qmp_capabilities"}"#)?;
         Ok(q)
+    }
+
+    /// Keep the events that arrive from now on for [`Qmp::wait_event`].
+    pub fn keep_events(&mut self) {
+        self.events.get_or_insert_with(VecDeque::new);
     }
 
     fn log(&mut self, dir: &str, line: &str) {
@@ -176,16 +193,54 @@ impl Qmp {
     }
 
     fn read_line(&mut self) -> Result<String> {
-        let mut l = String::new();
-        let n = self
-            .reader
-            .read_line(&mut l)
-            .map_err(|e| format!("{}: QMP read: {e}", self.what))?;
-        if n == 0 {
-            return Err(format!("{}: QMP closed the connection", self.what));
+        self.read_line_within(REPLY_TIMEOUT)?
+            .ok_or_else(|| format!("{}: QMP read: nothing within {REPLY_TIMEOUT:?}", self.what))
+    }
+
+    /// The next whole line, or `None` if `timeout` passed first. A line
+    /// cut by the timeout is kept and completed by the next read.
+    fn read_line_within(&mut self, timeout: Duration) -> Result<Option<String>> {
+        // Zero would mean "block forever" to the socket.
+        let t = timeout.max(Duration::from_micros(1));
+        self.reader
+            .get_ref()
+            .set_read_timeout(Some(t))
+            .map_err(|e| format!("{}: {e}", self.what))?;
+        match self.reader.read_until(b'\n', &mut self.partial) {
+            Ok(_) if self.partial.ends_with(b"\n") => {
+                let l = String::from_utf8(std::mem::take(&mut self.partial))
+                    .map_err(|e| format!("{}: QMP sent non-UTF-8: {e}", self.what))?;
+                self.log("<-", &l);
+                Ok(Some(l))
+            }
+            Ok(_) => Err(format!("{}: QMP closed the connection", self.what)),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Ok(None),
+            Err(e) => Err(format!("{}: QMP read: {e}", self.what)),
         }
-        self.log("<-", &l);
-        Ok(l)
+    }
+
+    /// The oldest kept event (its whole line), waiting at most `timeout`
+    /// for one; `None` if none came. Only between commands, on a
+    /// connection that keeps events.
+    pub fn wait_event(&mut self, timeout: Duration) -> Result<Option<String>> {
+        let what = self.what.clone();
+        let queued = self
+            .events
+            .as_mut()
+            .ok_or_else(|| format!("{what}: wait_event without keep_events"))?;
+        if let Some(e) = queued.pop_front() {
+            return Ok(Some(e));
+        }
+        let Some(l) = self.read_line_within(timeout)? else {
+            return Ok(None);
+        };
+        match classify(&l)? {
+            Line::Event => Ok(Some(l.trim_end().to_string())),
+            _ => Err(format!(
+                "{what}: QMP sent '{}' with no command pending",
+                l.trim_end()
+            )),
+        }
     }
 
     /// Send one command (a JSON object, one line) and return its
@@ -200,7 +255,12 @@ impl Qmp {
             match classify(&l)? {
                 Line::Return(r) => return Ok(r.to_string()),
                 Line::Error(e) => return Err(format!("{}: {cmd}: {e}", self.what)),
-                Line::Event | Line::Greeting => {}
+                Line::Event => {
+                    if let Some(q) = self.events.as_mut() {
+                        q.push_back(l.trim_end().to_string());
+                    }
+                }
+                Line::Greeting => {}
             }
         }
     }

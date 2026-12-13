@@ -49,6 +49,10 @@ const CAPTURE_SETTLE: Duration = Duration::from_millis(100);
 /// Bytes kept per captured frame: Ethernet, IPv4 with options, TCP with
 /// options or UDP, and the chatter tag fit easily.
 const CAPTURE_SNAPLEN: u32 = 256;
+/// The emitter capture of a queue-gated node, in its VM directory. Its
+/// `maxlen` is [`CAPTURE_SNAPLEN`]: a frame's id hashes the captured bytes,
+/// so both sides must cut frames at the same length.
+const EMIT_DUMP: &str = "emit.pcap";
 /// Kernel capture buffer per link, KiB: room for a burst of checkpoint
 /// stream while a loaded host keeps tcpdump off the CPU.
 const CAPTURE_BUFFER_KIB: u32 = 32768;
@@ -1008,6 +1012,46 @@ impl Rig {
         let (g, t) = Gate::install(node, limit, &self.gate_log_path(), enter)?;
         self.gate = Some(g);
         Ok(t)
+    }
+
+    /// Gate `node` with QEMU's queue (`filter-remus`, see
+    /// [`Gate::install_queue`]): `sch_plug` on its uplink only observes;
+    /// `filter-dump` records every guest frame into [`Rig::emit_dump`]
+    /// before the queue holds it, stamped with the host's real time.
+    /// `passthrough` plants a queue that holds nothing. Returns the
+    /// install stamp.
+    pub fn gate_install_queue(&mut self, node: &str, limit: u64, passthrough: bool) -> Result<u64> {
+        if self.gate.is_some() {
+            return Err("gate: already installed".into());
+        }
+        let enter = vec![
+            "nsenter".to_string(),
+            "-t".into(),
+            self.pid(node)?.to_string(),
+            "-n".into(),
+            "--".into(),
+        ];
+        self.log_command(node, &["gate install-queue", &limit.to_string()]);
+        let log = self.gate_log_path();
+        let mut add = |cmd: String| self.qmp(node, &cmd).map(drop);
+        let (g, t) = Gate::install_queue(node, limit, &log, enter, || {
+            // For a netdev, rx is what it receives from the guest's NIC.
+            // Traversed tail to head: the dump (tail) sees each frame
+            // before the queue (head) takes it.
+            add(format!(
+                r#"{{"execute": "object-add", "arguments": {{"qom-type": "filter-dump", "id": "remus-emit", "netdev": "net0", "queue": "rx", "file": "{EMIT_DUMP}", "maxlen": {CAPTURE_SNAPLEN}, "x-host-clock": true}}}}"#
+            ))?;
+            add(format!(
+                r#"{{"execute": "object-add", "arguments": {{"qom-type": "filter-remus", "id": "remus-gate", "netdev": "net0", "queue": "rx", "position": "head", "x-plant-passthrough": {passthrough}}}}}"#
+            ))
+        })?;
+        self.gate = Some(g);
+        Ok(t)
+    }
+
+    /// The emitter capture of a queue-gated node (`filter-dump`, pcap).
+    pub fn emit_dump(&self, node: &str) -> PathBuf {
+        self.vm_dir(node).join(EMIT_DUMP)
     }
 
     /// `gate.log` of this run.

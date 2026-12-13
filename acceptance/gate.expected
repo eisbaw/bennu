@@ -7,6 +7,14 @@
 # The PoC runs cut on output, the supervisor's default, unless
 # journey.expected pins another policy for them.
 #
+# Gate (TASK-0050): runs cut in the fork (poc-c-*, poc-d-*, crash-*) are
+# gated by QEMU's epoch-tagged queue (filter-remus): x-remus-cut closes
+# the epoch, x-remus-release releases it, sch_plug on the uplink only
+# observes. Their emitter capture is QEMU's filter-dump ahead of the
+# queue; every run with a standby receiver also has `acks`, the
+# standby's own ack stamps, which the oracle judges the switch capture
+# against. poc, poc-a2-* (stock migrate) keep sch_plug as the gate.
+#
 # gate: the reference guest under KVM behind a plugged uplink; per epoch
 # QMP stop, block, cont, ack over the replication link, release. No frame
 # leaves before its epoch's ack; none is dropped.
@@ -61,3 +69,17 @@ crash-after-ack PASS
 crash-mid-apply PASS
 crash-mid-apply-no-redo PASS
 crash-unreached PASS
+#
+# poc-d-output-plug: poc-d-output behind sch_plug driven by netlink, the
+# wave-1 gate (for comparison; not in just e2e).
+poc-d-output-plug PASS
+# poc-e-queue-passthrough: planted, the queue holds nothing
+# (x-plant-passthrough). A measurement run under output (no failover):
+# every frame reaches the switch before any standby ack of its epoch.
+# Proves the queue is on the guest's output path: a queue the rig's NIC
+# path bypassed could not let a frame out early.
+poc-e-queue-passthrough FAIL early-frame
+# poc-e-release-ahead: planted in the queue, see journey.expected. The
+# log says ack E, release E; only the switch capture shows epoch E+1's
+# frames (the reply to K) leaving before the standby acked E+1.
+poc-e-release-ahead FAIL early-frame

@@ -347,9 +347,15 @@ PASS: no reason at all.
 A second, separate judgment: did the output gate hold every frame until
 the standby committed the epoch that produced it (PRD invariant 1, network
 side)? Written by the rig's gate scenarios, judged by
-`remus-harness gate-check --run DIR` from `DIR/gate.log` and `DIR/frames`
-alone. Versions: gate log 1, gate frames 1, gate verdict 1. Common rules
-as above.
+`remus-harness gate-check --run DIR` from `DIR/gate.log`, `DIR/frames` and,
+when present, `DIR/acks` alone. Versions: gate log 1, gate frames 1, gate
+acks 1, gate verdict 1. Common rules as above.
+
+Two gates write this evidence (TASK-0050): `sch_plug` on the gated node's
+uplink, or QEMU's epoch-tagged queue (`filter-remus`, PRD open decision 1)
+on the guest's netdev, with `sch_plug` on the uplink only observing
+(opened for good when installed: it never holds a frame). Where a line
+means something different for the queue, it says so.
 
 ### Gate log (`gate.log`), version 1
 
@@ -359,11 +365,15 @@ clock realtime
 node <node>                  node whose uplink carries the gate
 limit <bytes>                sch_plug byte limit
 <t> install                  plug installed (starts blocked); first event
+                             queue: once filter-remus holds
 <t> stop <E>                 guest stopped: end of epoch E's running window
 <t> block <E>                after `plug block` returned: epoch E closed
+                             queue: after the `x-remus-cut` that closed E
+                             returned (the cut closes the epoch)
 <t> cont <E>                 stamped just before the guest resumes
-<t> ack <E>                  the standby confirmed it holds epoch E
+<t> ack <E>                  the supervisor got the standby's ack of epoch E
 <t> release <E>              stamped just before `plug release` of E
+                             queue: before `x-remus-release` of E
 <t> open                     before `plug release_indefinite`; last event
 ```
 
@@ -380,7 +390,10 @@ emitter after it and still be counted into epoch E by the gate.
 remus-gate-frames 1
 clock realtime
 <t> emit <id> <desc>         seen where the guest's frames enter the node
-                             (its tap), before the gate
+                             (its tap), before the gate; queue: seen by
+                             QEMU's filter-dump on the guest's netdev ahead
+                             of filter-remus, stamped with the host's real
+                             time in microseconds
 <t> switch <id> <desc>       seen entering the switch from the gated uplink
 ```
 
@@ -388,6 +401,22 @@ clock realtime
 frames unchanged). The k-th `emit` of an id pairs with its k-th `switch`,
 each side in time order. Frames stamped before `install` are ignored.
 `desc` is free text for humans.
+
+### Gate acks (`acks`), version 1
+
+```
+remus-gate-acks 1
+clock realtime
+<t> ack <E>                  the standby's own stamp, taken just before it
+                             sent its ack of epoch E (its receiver log)
+```
+
+Stamps never go back; epochs go up. Optional: when present, "ack E" in
+the rules below is this stamp, and the log's `ack` lines only feed
+`release-before-ack`. A frame is then judged against what the standby
+did, never against what the primary says it released or was told: an
+epoch the log calls acked but the standby never acked may not leave
+before `open`. The rig writes it for every run with a standby receiver.
 
 ### Gate verdict, version 1
 
@@ -430,5 +459,14 @@ Gate gaps:
   or offload changes between tap and uplink (large TCP sends) would show as
   `missing-frame` plus `unknown-frame`. The reference workload sends small
   frames.
-- The oracle judges the log's own claims: an ack the standby never sent,
-  logged anyway, is not detected here (that is the survival checker's job).
+- Without `acks` the oracle judges the log's own claims: an ack the
+  standby never sent, logged anyway, is not detected (with `acks` it is,
+  for the frames of that epoch; the survival checker catches it too).
+- Behind the queue, `emit` comes from QEMU (filter-dump), not from the
+  host: a QEMU that dropped a frame before the dump would hide it from
+  both sides. Its stamps are microseconds, truncated, so they can only
+  move a frame to an earlier epoch, never to a later one.
+- A frame the guest sends while the gate is being installed (between the
+  queue starting to hold and the `install` stamp, one QMP round trip) is
+  ignored at the emitter but not at the switch: `unknown-frame`. The
+  plug's install has the same window.

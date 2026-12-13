@@ -38,6 +38,16 @@
 //!   once armed, the receiver acks each batch on its header and never
 //!   publishes it; ID K must be reported lost.
 //!
+//! - PoC-E (TASK-0050): every run cut in the fork (PoC-C, PoC-D, crash
+//!   points) is gated by QEMU's epoch-tagged queue (`filter-remus`,
+//!   `gate_io.rs`) instead of `sch_plug`, which stays on the uplink only
+//!   to observe; `-plug` runs keep `sch_plug` for comparison. The gate
+//!   oracle's emitter capture is then QEMU's `filter-dump` ahead of the
+//!   queue, and every run with a receiver writes `acks` (the standby's own
+//!   ack stamps) for it. `poc-e-release-ahead` plants a queue that also
+//!   releases the filling epoch on an ack; `poc-e-queue-passthrough`
+//!   ([`queue_passthrough`]) one that holds nothing.
+//!
 //! - `crash-<point>`, `crash-mid-apply-no-redo`, `crash-unreached`
 //!   ([`crash_point`], acceptance/crashpoint.expected): PoC-C killed while
 //!   a test-only hook holds the supervisor or the receiver at a named
@@ -65,6 +75,7 @@ use crate::crashpoint::{self, CrashPoint, Side};
 use crate::gate;
 use crate::gate_scenarios::{expect_gate, gate_verdict};
 use crate::oracle;
+use crate::pcap;
 use crate::qmp;
 use crate::receiver;
 use crate::rig::{Result, Rig, write_new};
@@ -73,6 +84,7 @@ use crate::scenarios::{
     journey_case, journey_manifest, journey_setup, judge_journey, note_kill_latency, query_node,
     query_node_to, say, single_emitter, spawn_journey_client, wait_kill_ack,
 };
+use crate::supervisor::{GateKind, default_gate};
 use crate::topology::{
     self as topo, CLIENT, CLIENT_IP, GUEST_IP, GUEST_MAC, GUEST_PORT, PRIMARY, STANDBY,
 };
@@ -112,8 +124,9 @@ pub enum Variant {
     /// cut, failing on a changed page the batch lacks.
     C { cross_check: bool },
     /// PoC-D: PoC-C with the cross-check, cut under this `--policy`
-    /// (`policy.rs`) instead of the default, output.
-    D { policy: &'static str },
+    /// (`policy.rs`) instead of the default, output; `plug`: behind
+    /// `sch_plug` (netlink) instead of the in-QEMU queue, for comparison.
+    D { policy: &'static str, plug: bool },
 }
 
 impl Variant {
@@ -130,10 +143,74 @@ impl Variant {
     /// The supervisor's `--policy` (`None`: its default, output).
     fn policy(self) -> Option<&'static str> {
         match self {
-            Variant::D { policy } => Some(policy),
+            Variant::D { policy, .. } => Some(policy),
             _ => None,
         }
     }
+
+    /// The output gate: the supervisor's default for the capture mode.
+    fn gate(self) -> GateKind {
+        match self {
+            Variant::D { plug: true, .. } => GateKind::Netlink,
+            _ => default_gate(self.capture()),
+        }
+    }
+}
+
+/// Where the gate oracle sees the guest's frames before the gate.
+enum Emitter {
+    /// A capture on the node's tap (`sch_plug` gates the uplink).
+    Tap(String),
+    /// QEMU's `filter-dump` ahead of the in-QEMU queue (pcap file).
+    Dump(PathBuf),
+}
+
+/// Gate the primary with `kind` (the plant `passthrough`: a queue that
+/// holds nothing), and start the emitter capture. Returns the install
+/// stamp and where the emitter capture is.
+fn install_gate(rig: &mut Rig, kind: GateKind, passthrough: bool) -> Result<(u64, Emitter)> {
+    if kind == GateKind::Queue {
+        let t = rig.gate_install_queue(PRIMARY, gate::LIMIT_BYTES, passthrough)?;
+        return Ok((t, Emitter::Dump(rig.emit_dump(PRIMARY))));
+    }
+    ensure(!passthrough, || {
+        "a passthrough plant needs the queue".into()
+    })?;
+    let label = rig.start_node_capture(PRIMARY, GUEST_PORT)?;
+    let t = rig.gate_install(PRIMARY, gate::LIMIT_BYTES)?;
+    Ok((t, Emitter::Tap(label)))
+}
+
+/// Once the captures stopped: the gate oracle's evidence and verdict.
+/// Writes `acks` from `receiver.log` when there is one (the standby's own
+/// stamps, which the oracle then judges against), then [`gate_verdict`].
+/// Returns the verdict text and the oracle's exit code.
+fn judge_gate(
+    rig: &Rig,
+    harness: &Path,
+    out: &Path,
+    emitter: &Emitter,
+    install_t: u64,
+) -> Result<(String, Option<i32>)> {
+    match fs::read_to_string(out.join("receiver.log")) {
+        Ok(log) => write_new(
+            &out.join("acks"),
+            &gate_oracle::Acks::render(&receiver::acks_of_log(&log)),
+        )?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("receiver.log: {e}")),
+    }
+    let dumped;
+    let emit: &[pcap::Frame] = match emitter {
+        Emitter::Tap(label) => rig.captured(label)?,
+        Emitter::Dump(p) => {
+            dumped = pcap::parse(&fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?)
+                .map_err(|e| format!("{}: {e}", p.display()))?;
+            &dumped
+        }
+    };
+    let (_, text, exit) = gate_verdict(rig, harness, out, emit, install_t)?;
+    Ok((text, exit))
 }
 
 /// What a journey does besides the plain failover.
@@ -162,17 +239,30 @@ pub enum Mode {
     /// before the seal (`--plant dev-field`); the device-state compare at
     /// promotion must name exactly that field.
     DevField,
+    /// Planted (PoC-E, periodic): the client holds after ack K-1; the
+    /// supervisor's next release asks QEMU to release the filling epoch
+    /// too (`--plant release-ahead`); once it did, the client is
+    /// released. Reply K leaves before any cut holds it; the kill fires
+    /// on ack K. Must FAIL naming ID K, and the gate oracle must see it.
+    ReleaseAhead,
 }
 
 pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) -> Result<()> {
-    let planted = matches!(mode, Mode::EarlyRelease | Mode::AckBeforePublication);
+    // Plants the rig arms while the client holds after ack K-1, so that
+    // the reply to K is the one they let out early.
+    let planted = matches!(
+        mode,
+        Mode::EarlyRelease | Mode::AckBeforePublication | Mode::ReleaseAhead
+    );
     let want = journey_case(JOURNEY_EXPECTED, scenario)?;
     // The client's TCP retransmits drive the next reply after failover;
     // the positive control's timeout leaves room for several of them.
     let reply_timeout_ms = POSITIVE_REPLY_TIMEOUT_MS;
     let hold = match mode {
         Mode::Clean | Mode::Reboot | Mode::DevField => HoldAt::None,
-        Mode::EarlyRelease | Mode::AckBeforePublication => HoldAt::BeforeKillAck,
+        Mode::EarlyRelease | Mode::AckBeforePublication | Mode::ReleaseAhead => {
+            HoldAt::BeforeKillAck
+        }
         // Quiet from ack K on, so the stalled batch is the one in flight
         // at the kill and the client resumes only after promotion.
         Mode::KillMidShip | Mode::BlindTrigger => HoldAt::KillAck,
@@ -195,8 +285,8 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
         crate::qemu::Knobs::default(),
         primary_shared,
     )?;
-    let emit_label = rig.start_node_capture(PRIMARY, GUEST_PORT)?;
-    let install_t = rig.gate_install(PRIMARY, gate::LIMIT_BYTES)?;
+    let gate_kind = variant.gate();
+    let (install_t, emitter) = install_gate(&mut rig, gate_kind, false)?;
     rig.gate_hand_over()?;
     let manifest = journey_manifest(out, &harness, &sched, &[STANDBY], None)?;
     if sched.repl_netem.delay_us > 0 {
@@ -233,15 +323,16 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
             Mode::KillMidShip => Some("stall-mid-ship"),
             Mode::BlindTrigger => Some("blind-trigger"),
             Mode::DevField => Some("dev-field"),
+            Mode::ReleaseAhead => Some("release-ahead"),
         },
-        // The stall needs a cut while the client holds after ack K, when
-        // the guest is quiet: output would never cut it.
-        policy: if mode == Mode::KillMidShip {
+        // The stall, and the planted release ahead, need a cut while the
+        // client holds, when the guest is quiet: output would never cut.
+        policy: if matches!(mode, Mode::KillMidShip | Mode::ReleaseAhead) {
             Some("periodic")
         } else {
             variant.policy()
         },
-        gate: None,
+        gate: Some(gate_kind.word()),
         epochs: None,
         reference: None,
         victim: None,
@@ -254,9 +345,10 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
     rig.event(|t| RigEvent::Note {
         t,
         text: format!(
-            "seed {seed}, {scenario}: guest booted on {PRIMARY} in {} ms; gate installed; \
+            "seed {seed}, {scenario}: guest booted on {PRIMARY} in {} ms; gate {} installed; \
              supervisor policy {}, first checkpoint stored: {first}",
             boot.as_millis(),
+            gate_kind.word(),
             sup_args.policy.map_or_else(
                 || format!("{} (default)", crate::policy::DEFAULT),
                 |p| if p == "periodic" {
@@ -287,12 +379,23 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
         if let Err(e) = wait_kill_ack(&mut rig, &mut client, out, &pre) {
             return Err(sup.explain(e));
         }
-        let armed = if mode == Mode::AckBeforePublication {
-            arm_receiver(&mut recv, out, "ack-before-publication")?
-        } else {
-            sup.arm("early-release")?
+        let armed = match mode {
+            Mode::AckBeforePublication => arm_receiver(&mut recv, out, "ack-before-publication")?,
+            Mode::ReleaseAhead => {
+                let armed = sup.arm("release-ahead")?;
+                // The supervisor holds the release of epoch E until the
+                // reply to K waits in E+1; the planted release lets it out.
+                let l = sup.wait_line("release-ahead-wait", SUPERVISOR_TIMEOUT)?;
+                write_new(&release, "released\n")?;
+                let p = sup.wait_line("planted-release-ahead", SUPERVISOR_TIMEOUT)?;
+                say(&format!("{scenario}: supervisor {l}, client released, {p}"));
+                armed
+            }
+            _ => sup.arm("early-release")?,
         };
-        write_new(&release, "released\n")?;
+        if !release.exists() {
+            write_new(&release, "released\n")?;
+        }
         Some(armed)
     } else {
         None
@@ -360,7 +463,7 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
                 trigger.seq, trigger.t
             )
         })?;
-    } else if planted {
+    } else if mode == Mode::EarlyRelease {
         ensure(early_t.is_some_and(|r| r < trigger.t), || {
             format!(
                 "plant void: ack {} at {} does not follow an early release ({early_t:?})",
@@ -440,7 +543,7 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
         split_lines(&text)
     ));
 
-    let (_, gate_text, gate_exit) = gate_verdict(&rig, &harness, out, &emit_label, install_t)?;
+    let (gate_text, gate_exit) = judge_gate(&rig, &harness, out, &emitter, install_t)?;
     single_emitter(&seen)?;
     ensure(tk.first_frame_t.is_none_or(|t| t >= kill_t), || {
         format!(
@@ -681,19 +784,23 @@ const IDLE_WINDOW: Duration = Duration::from_secs(5);
 /// cycle at worst).
 const MEASURE_CLIENT_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// `(policy, workload, gate_tc)` of a `measure-<policy>-<workload>[-tc]`
-/// scenario name. Pure.
-pub fn parse_measure(scenario: &str) -> Result<(&'static str, Workload, bool)> {
+/// `(policy, workload, gate)` of a `measure-<policy>-<workload>[-plug|-tc]`
+/// scenario name: the in-QEMU queue, or `sch_plug` driven by netlink
+/// (`-plug`) or by `tc` processes (`-tc`). Pure.
+pub fn parse_measure(scenario: &str) -> Result<(&'static str, Workload, GateKind)> {
     let rest = scenario
         .strip_prefix("measure-")
         .ok_or_else(|| format!("{scenario}: not a measure- scenario"))?;
-    let (rest, gate_tc) = match rest.strip_suffix("-tc") {
-        Some(r) => (r, true),
-        None => (rest, false),
+    let (rest, gate) = if let Some(r) = rest.strip_suffix("-tc") {
+        (r, GateKind::Tc)
+    } else if let Some(r) = rest.strip_suffix("-plug") {
+        (r, GateKind::Netlink)
+    } else {
+        (rest, default_gate(Some("cut")))
     };
     let (policy, workload) = rest
         .split_once('-')
-        .ok_or_else(|| format!("{scenario}: want measure-<policy>-<workload>[-tc]"))?;
+        .ok_or_else(|| format!("{scenario}: want measure-<policy>-<workload>[-plug|-tc]"))?;
     let policy: &'static str = match policy {
         "periodic" => "periodic",
         "sense" => "sense",
@@ -715,13 +822,13 @@ pub fn parse_measure(scenario: &str) -> Result<(&'static str, Workload, bool)> {
             ));
         }
     };
-    Ok((policy, workload, gate_tc))
+    Ok((policy, workload, gate))
 }
 
-/// `measure-<policy>-<workload>[-tc]` ([`parse_measure`]): a cut-policy
-/// measurement run, no failover. PoC-C batches (no cross-check, so the
-/// compare does not load the host) under `--policy`, the gate driven by
-/// netlink (`-tc`: tc processes). The window: idle, [`IDLE_WINDOW`] from
+/// `measure-<policy>-<workload>[-plug|-tc]` ([`parse_measure`]): a
+/// cut-policy measurement run, no failover. PoC-C batches (no
+/// cross-check, so the compare does not load the host) under `--policy`,
+/// behind the gate the name says. The window: idle, [`IDLE_WINDOW`] from
 /// the first checkpoint; txn and writer, from the client's start to its
 /// last ack. Writes `measure` (policy, workload, window, acks) next to
 /// `supervisor.log`, `gate.log` and `frames`, which `remus-rig
@@ -729,7 +836,34 @@ pub fn parse_measure(scenario: &str) -> Result<(&'static str, Workload, bool)> {
 /// PASS (or, for a guest that emitted nothing, be vacuous): the policy must
 /// not break output commit.
 pub fn measure(out: &Path, seed: u64, scenario: &str) -> Result<()> {
-    let (policy, workload, gate_tc) = parse_measure(scenario)?;
+    let (policy, workload, gate_kind) = parse_measure(scenario)?;
+    measure_run(out, seed, scenario, (policy, workload, gate_kind), false)
+}
+
+/// `poc-e-queue-passthrough` (PoC-E): planted, the in-QEMU queue holds
+/// nothing (`x-plant-passthrough`). A `measure-output-txn` run, no
+/// failover: the client's transactions all complete, their replies never
+/// held. The gate oracle, judging only the switch capture against the
+/// standby's acks, must say what `acceptance/gate.expected` says
+/// (early-frame): the queue is on the guest's output path, or its bug
+/// would not show there.
+pub fn queue_passthrough(out: &Path, seed: u64, scenario: &str) -> Result<()> {
+    measure_run(
+        out,
+        seed,
+        scenario,
+        ("output", Workload::Txn, GateKind::Queue),
+        true,
+    )
+}
+
+fn measure_run(
+    out: &Path,
+    seed: u64,
+    scenario: &str,
+    (policy, workload, gate_kind): (&'static str, Workload, GateKind),
+    passthrough: bool,
+) -> Result<()> {
     let sched = journey_setup(out, seed, scenario, POSITIVE_REPLY_TIMEOUT_MS, HoldAt::None)?;
     let mut rig = Rig::build(out)?;
     let harness = harness(&rig)?;
@@ -741,8 +875,7 @@ pub fn measure(out: &Path, seed: u64, scenario: &str) -> Result<()> {
         ..crate::qemu::Knobs::default()
     };
     rig.boot_vm(PRIMARY, GUEST_IP, GUEST_MAC, knobs, Some(&primary_file))?;
-    let emit_label = rig.start_node_capture(PRIMARY, GUEST_PORT)?;
-    let install_t = rig.gate_install(PRIMARY, gate::LIMIT_BYTES)?;
+    let (install_t, emitter) = install_gate(&mut rig, gate_kind, passthrough)?;
     rig.gate_hand_over()?;
     let manifest = journey_manifest(out, &harness, &sched, &[STANDBY], None)?;
     start_resident(&mut rig, out, &standby_file, knobs)?;
@@ -756,7 +889,7 @@ pub fn measure(out: &Path, seed: u64, scenario: &str) -> Result<()> {
             capture: Some("cut"),
             plant: None,
             policy: Some(policy),
-            gate: gate_tc.then_some("tc"),
+            gate: Some(gate_kind.word()),
             epochs: None,
             reference: None,
             victim: None,
@@ -812,14 +945,17 @@ pub fn measure(out: &Path, seed: u64, scenario: &str) -> Result<()> {
     sup.kill()?;
     stop_receiver(&mut recv)?;
     rig.stop_captures()?;
-    let (_, gate_text, gate_exit) = gate_verdict(&rig, &harness, out, &emit_label, install_t)?;
+    let (gate_text, gate_exit) = judge_gate(&rig, &harness, out, &emitter, install_t)?;
     let text = format!(
         "remus-measure 1\npolicy {policy}\nworkload {}\ngate {}\nwindow-start-t {start}\n\
          window-end-t {end}\nacks {acks}\n",
         workload.word(),
-        if gate_tc { "tc" } else { "netlink" },
+        gate_kind.word(),
     );
     write_new(&out.join("measure"), &text)?;
+    if passthrough {
+        return expect_gate(scenario, &gate_text, gate_exit);
+    }
     // An idle guest may emit nothing at all: the oracle then has nothing
     // to judge (INVALID, vacuous), which is a result, not a failure.
     let silent = workload == Workload::Idle
@@ -885,7 +1021,7 @@ pub fn oracle(out: &Path, scenario: &str, variant: Variant, plant_kind: OraclePl
         crate::qemu::Knobs::default(),
         Some(&primary_file),
     )?;
-    rig.gate_install(PRIMARY, gate::LIMIT_BYTES)?;
+    install_gate(&mut rig, variant.gate(), false)?;
     rig.gate_hand_over()?;
     start_resident(&mut rig, out, &standby_file, crate::qemu::Knobs::default())?;
     let mut recv = start_receiver(&mut rig, out, &standby_ram, Some(&standby_file), &[])?;
@@ -899,7 +1035,7 @@ pub fn oracle(out: &Path, scenario: &str, variant: Variant, plant_kind: OraclePl
             plant: planted.then_some(plant),
             // A fixed epoch count, and no client: the guest emits nothing.
             policy: Some("periodic"),
-            gate: None,
+            gate: Some(variant.gate().word()),
             epochs: Some(ORACLE_EPOCHS),
             reference: Some(&reference),
             victim: None,
@@ -1079,8 +1215,8 @@ pub fn tracking(out: &Path, scenario: &str, case: Tracking) -> Result<()> {
         ..crate::qemu::Knobs::default()
     };
     rig.boot_vm(PRIMARY, GUEST_IP, GUEST_MAC, knobs, Some(&primary_file))?;
-    let emit_label = rig.start_node_capture(PRIMARY, GUEST_PORT)?;
-    let install_t = rig.gate_install(PRIMARY, gate::LIMIT_BYTES)?;
+    let gate_kind = default_gate(Some("cut-checked"));
+    let (install_t, emitter) = install_gate(&mut rig, gate_kind, false)?;
     rig.gate_hand_over()?;
     let ram = fs::read(&primary_file).map_err(|e| format!("{}: {e}", primary_file.display()))?;
     let victim = match remus_wire::marker::find(&ram, remus_wire::marker::BOOT)[..] {
@@ -1105,7 +1241,7 @@ pub fn tracking(out: &Path, scenario: &str, case: Tracking) -> Result<()> {
             capture: Some("cut-checked"),
             plant: (case == Tracking::FailAfterClear).then_some("fail-after-clear"),
             policy: Some("output"),
-            gate: None,
+            gate: Some(gate_kind.word()),
             epochs: Some(TRACKING_EPOCHS),
             reference: Some(&reference),
             victim: Some(victim),
@@ -1150,7 +1286,7 @@ pub fn tracking(out: &Path, scenario: &str, case: Tracking) -> Result<()> {
     let st = sup.wait_exit(SUPERVISOR_TIMEOUT)?;
     stop_receiver(&mut recv)?;
     rig.stop_captures()?;
-    let (_, gate_text, gate_exit) = gate_verdict(&rig, &harness, out, &emit_label, install_t)?;
+    let (gate_text, gate_exit) = judge_gate(&rig, &harness, out, &emitter, install_t)?;
     let report = TrackReport::parse(&lines);
     let read_ram = |p: &Path| fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
     let ram_diff = oracle::ram_diff(&read_ram(&reference)?, &read_ram(&standby_file)?)?;
@@ -2277,8 +2413,8 @@ pub fn crash_point(
         crate::qemu::Knobs::default(),
         Some(&primary_file),
     )?;
-    let emit_label = rig.start_node_capture(PRIMARY, GUEST_PORT)?;
-    let install_t = rig.gate_install(PRIMARY, gate::LIMIT_BYTES)?;
+    let gate_kind = default_gate(Some("cut-checked"));
+    let (install_t, emitter) = install_gate(&mut rig, gate_kind, false)?;
     rig.gate_hand_over()?;
     let manifest = journey_manifest(out, &harness, &sched, &[STANDBY], Some(point.name()))?;
     if sched.repl_netem.delay_us > 0 {
@@ -2305,7 +2441,7 @@ pub fn crash_point(
         plant: None,
         // The default, output: releasing the client produces the cut.
         policy: None,
-        gate: None,
+        gate: Some(gate_kind.word()),
         epochs: None,
         reference: None,
         victim: None,
@@ -2408,7 +2544,7 @@ pub fn crash_point(
             outcome,
         )?;
         rig.stop_captures()?;
-        let (_, gate_text, gate_exit) = gate_verdict(&rig, &harness, out, &emit_label, install_t)?;
+        let (gate_text, gate_exit) = judge_gate(&rig, &harness, out, &emitter, install_t)?;
         expect_gate(scenario, &gate_text, gate_exit)?;
         ensure(outcome == case.outcome, || {
             format!(
@@ -2471,7 +2607,7 @@ pub fn crash_point(
         "{scenario}: failover split\n{}",
         split_lines(&text)
     ));
-    let (_, gate_text, gate_exit) = gate_verdict(&rig, &harness, out, &emit_label, install_t)?;
+    let (gate_text, gate_exit) = judge_gate(&rig, &harness, out, &emitter, install_t)?;
     single_emitter(&seen)?;
     expect_gate(scenario, &gate_text, gate_exit)?;
     // The whole generation: activated, RAM and device state of that cut.
@@ -2784,11 +2920,15 @@ mod tests {
     fn measure_names_parse() {
         assert_eq!(
             parse_measure("measure-output-txn").unwrap(),
-            ("output", Workload::Txn, false)
+            ("output", Workload::Txn, GateKind::Queue)
         );
         assert_eq!(
             parse_measure("measure-periodic-writer-tc").unwrap(),
-            ("periodic", Workload::Writer, true)
+            ("periodic", Workload::Writer, GateKind::Tc)
+        );
+        assert_eq!(
+            parse_measure("measure-output-writer-plug").unwrap(),
+            ("output", Workload::Writer, GateKind::Netlink)
         );
         assert!(parse_measure("measure-often-txn").is_err());
         assert!(parse_measure("measure-output-busy").is_err());

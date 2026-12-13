@@ -10,6 +10,11 @@
 //! and may reach the switch only after `ack E`. `cont`, not `stop`, is the
 //! boundary: a frame sent before the stop can be seen at the emitter after
 //! it and still be counted into epoch E by the gate, which is correct.
+//!
+//! With `acks` (the standby's own stamps of the acks it sent), "after
+//! ack E" means after the standby's stamp, not the supervisor's `ack`
+//! line: the frames are judged against the standby, never against what
+//! the primary says it released or was told.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
@@ -19,6 +24,7 @@ use crate::text::{self, CLOCK, Doc, ParseError};
 pub const LOG_MAGIC: &str = "remus-gate-log";
 pub const FRAMES_MAGIC: &str = "remus-gate-frames";
 pub const VERDICT_MAGIC: &str = "remus-gate-verdict";
+pub const ACKS_MAGIC: &str = "remus-gate-acks";
 pub const VERSION: u32 = 1;
 
 /// Supervisor steps of one epoch, in protocol order.
@@ -238,6 +244,49 @@ impl Frames {
     }
 }
 
+/// The standby's acks (`acks`): epoch to the standby's stamp, taken just
+/// before it sent the ack.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Acks {
+    pub at: BTreeMap<u64, u64>,
+}
+
+impl Acks {
+    /// Lines `<t> ack <E>`: stamps never go back, epochs go up.
+    pub fn parse(text: &str, file: &str) -> Result<Acks, ParseError> {
+        let mut doc = Doc::new(text, file, ACKS_MAGIC, VERSION)?;
+        clock_line(&mut doc)?;
+        let mut out = Acks::default();
+        let (mut last_t, mut last_e) = (0, 0);
+        while let Some((no, line)) = doc.next_line() {
+            let bad = |m: &str| doc.err(no, format!("{m}: '{line}'"));
+            let [t, "ack", e] = line.split(' ').collect::<Vec<_>>()[..] else {
+                return Err(bad("expected '<t> ack <epoch>'"));
+            };
+            let t = text::parse_u64(t).map_err(|e| bad(&e))?;
+            let e = text::parse_u64(e).map_err(|e| bad(&e))?;
+            if t < last_t {
+                return Err(bad("stamp before the previous one"));
+            }
+            if e <= last_e {
+                return Err(bad("epochs must go up"));
+            }
+            (last_t, last_e) = (t, e);
+            out.at.insert(e, t);
+        }
+        Ok(out)
+    }
+
+    /// The file for `acks` (epoch, stamp), in that order.
+    pub fn render(acks: &[(u64, u64)]) -> String {
+        let mut out = format!("{ACKS_MAGIC} {VERSION}\nclock {CLOCK}\n");
+        for (e, t) in acks {
+            let _ = writeln!(out, "{t} ack {e}");
+        }
+        out
+    }
+}
+
 /// FNV-1a, 64 bit: the frame id of [`Frame`]. Not cryptographic; it only
 /// has to tell the frames of one run apart.
 pub fn frame_id(bytes: &[u8]) -> u64 {
@@ -450,12 +499,14 @@ impl Timeline {
     }
 
     /// The stamp after which a frame of epoch `e` may reach the switch:
-    /// its ack, else the gate's opening; `None` if it may not leave at all.
-    fn may_leave_after(&self, e: u64) -> Option<(&'static str, u64)> {
-        match self.epoch(e).and_then(|x| x.ack) {
-            Some(a) => Some(("ack", a)),
-            None => self.open.map(|o| ("open", o)),
-        }
+    /// its ack (the standby's, given `acks`), else the gate's opening;
+    /// `None` if it may not leave at all.
+    fn may_leave_after(&self, e: u64, acks: Option<&Acks>) -> Option<(&'static str, u64)> {
+        let ack = match acks {
+            Some(a) => a.at.get(&e).map(|&t| ("standby ack", t)),
+            None => self.epoch(e).and_then(|x| x.ack).map(|t| ("ack", t)),
+        };
+        ack.or_else(|| self.open.map(|o| ("open", o)))
     }
 
     /// Whether every frame of epoch `e` should have left by the end.
@@ -631,7 +682,7 @@ pub fn pair(tl: &Timeline, frames: &Frames) -> Result<(Vec<Paired>, Vec<Frame>),
 
 /// Judge one gate run. See the module doc for the epoch rule; FORMATS.md
 /// lists every reason.
-pub fn judge(log: &GateLog, frames: &Frames) -> GateVerdict {
+pub fn judge(log: &GateLog, frames: &Frames, acks: Option<&Acks>) -> GateVerdict {
     let tl = match timeline(log) {
         Ok(tl) => tl,
         Err(e) => return GateVerdict::invalid(e),
@@ -658,10 +709,10 @@ pub fn judge(log: &GateLog, frames: &Frames) -> GateVerdict {
         match p.switch_t {
             Some(st) => {
                 v.at_switch += 1;
-                let bound = tl.may_leave_after(e);
+                let bound = tl.may_leave_after(e, acks);
                 match bound {
-                    Some((_, b)) if st > b => {
-                        held_across |= tl.epoch(e).is_some_and(|x| x.ack.is_some());
+                    Some((what, b)) if st > b => {
+                        held_across |= what != "open";
                     }
                     _ => {
                         let after = match bound {
@@ -740,15 +791,54 @@ mod tests {
         let f = frames(
             "15 emit 0000000000000001 a\n25 emit 0000000000000002 b\n35 switch 0000000000000001 a\n52 switch 0000000000000002 b\n",
         );
-        let v = judge(&log(HONEST), &f);
+        let v = judge(&log(HONEST), &f, None);
         assert_eq!(v.kind(), Kind::Pass, "{}", v.render());
         assert_eq!((v.committed, v.emitted, v.at_switch, v.held), (2, 2, 2, 0));
+    }
+
+    fn acks(lines: &str) -> Acks {
+        Acks::parse(&format!("{ACKS_MAGIC} 1\nclock realtime\n{lines}"), "acks").unwrap()
+    }
+
+    #[test]
+    fn the_standby_acks_decide_when_given() {
+        let f = frames(
+            "15 emit 0000000000000001 a\n25 emit 0000000000000002 b\n35 switch 0000000000000001 a\n52 switch 0000000000000002 b\n",
+        );
+        let v = judge(&log(HONEST), &f, Some(&acks("29 ack 1\n49 ack 2\n")));
+        assert_eq!(v.kind(), Kind::Pass, "{}", v.render());
+        // The log claims ack 1 at 30; the standby sent it at 36: frame 1
+        // left before the standby held its epoch.
+        let v = judge(&log(HONEST), &f, Some(&acks("36 ack 1\n49 ack 2\n")));
+        assert_eq!(v.codes(), ["early-frame"], "{}", v.render());
+        assert!(
+            v.reasons[0].detail.contains("standby ack at 36"),
+            "{}",
+            v.render()
+        );
+        // No standby ack for epoch 2 at all: only the opening at 60 counts.
+        let v = judge(&log(HONEST), &f, Some(&acks("29 ack 1\n")));
+        assert_eq!(v.codes(), ["early-frame"], "{}", v.render());
+        assert!(v.reasons[0].detail.contains("epoch 2"), "{}", v.render());
+    }
+
+    #[test]
+    fn acks_must_go_forward() {
+        let p = |l: &str| Acks::parse(&format!("{ACKS_MAGIC} 1\nclock realtime\n{l}"), "acks");
+        assert!(p("5 ack 2\n4 ack 3\n").is_err());
+        assert!(p("5 ack 2\n6 ack 2\n").is_err());
+        assert!(p("5 ack x\n").is_err());
+        assert_eq!(p("5 ack 1\n5 ack 2\n").unwrap().at.len(), 2);
+        assert_eq!(
+            Acks::render(&[(1, 5), (2, 7)]),
+            format!("{ACKS_MAGIC} 1\nclock realtime\n5 ack 1\n7 ack 2\n")
+        );
     }
 
     #[test]
     fn frame_at_the_ack_instant_is_early() {
         let f = frames("15 emit 0000000000000001 a\n30 switch 0000000000000001 a\n");
-        let v = judge(&log(HONEST), &f);
+        let v = judge(&log(HONEST), &f, None);
         assert_eq!(v.codes(), ["early-frame"]);
         assert!(
             v.reasons[0].detail.contains(
@@ -774,7 +864,7 @@ mod tests {
         );
         // The second emission is epoch 2 (after cont 1) but arrived at 36,
         // before ack 2 at 50.
-        let v = judge(&log(HONEST), &f);
+        let v = judge(&log(HONEST), &f, None);
         assert_eq!(v.codes(), ["early-frame"]);
         assert!(
             v.reasons[0].detail.starts_with("epoch 2: frame 2 "),
@@ -789,7 +879,7 @@ mod tests {
         let f = frames(
             "15 emit 0000000000000001 a\n45 emit 0000000000000002 b\n55 emit 0000000000000003 c\n35 switch 0000000000000009 z\n",
         );
-        let v = judge(&log(&no_open), &f);
+        let v = judge(&log(&no_open), &f, None);
         // a: epoch 1, released, absent -> missing. b, c: epoch 2 (cont 1
         // at 22, no cont 2), released, absent -> missing.
         assert_eq!(
@@ -803,7 +893,7 @@ mod tests {
         let f = frames(
             "15 emit 0000000000000001 a\n45 emit 0000000000000002 b\n35 switch 0000000000000001 a\n",
         );
-        let v = judge(&log(unacked), &f);
+        let v = judge(&log(unacked), &f, None);
         assert_eq!(v.kind(), Kind::Pass, "{}", v.render());
         assert_eq!(v.held, 1);
     }
@@ -812,7 +902,7 @@ mod tests {
     fn protocol_violations() {
         let early = "10 install\n20 stop 1\n21 block 1\n22 cont 1\n23 release 1\n30 ack 1\n";
         let f = frames("15 emit 0000000000000001 a\n24 switch 0000000000000001 a\n");
-        let v = judge(&log(early), &f);
+        let v = judge(&log(early), &f, None);
         assert_eq!(
             v.codes(),
             ["release-before-ack", "early-frame"],
@@ -824,6 +914,7 @@ mod tests {
         let v = judge(
             &log(second),
             &frames("15 emit 0000000000000001 a\n32 switch 0000000000000001 a\n"),
+            None,
         );
         assert_eq!(v.codes(), ["second-block-in-flight"], "{}", v.render());
 
@@ -831,6 +922,7 @@ mod tests {
         let v = judge(
             &log(running),
             &frames("15 emit 0000000000000001 a\n32 switch 0000000000000001 a\n"),
+            None,
         );
         assert_eq!(v.codes(), ["block-while-running"], "{}", v.render());
     }
@@ -849,7 +941,7 @@ mod tests {
             ),
             ("10 install\n20 open\n21 stop 1\n", "after open"),
         ] {
-            let v = judge(&log(events), &Frames::default());
+            let v = judge(&log(events), &Frames::default(), None);
             assert_eq!(v.codes(), ["bad-evidence"], "{events}");
             assert!(
                 v.reasons[0].detail.contains(want),
@@ -857,7 +949,10 @@ mod tests {
                 v.render()
             );
         }
-        assert_eq!(judge(&log(HONEST), &Frames::default()).codes(), ["vacuous"]);
+        assert_eq!(
+            judge(&log(HONEST), &Frames::default(), None).codes(),
+            ["vacuous"]
+        );
     }
 
     #[test]
