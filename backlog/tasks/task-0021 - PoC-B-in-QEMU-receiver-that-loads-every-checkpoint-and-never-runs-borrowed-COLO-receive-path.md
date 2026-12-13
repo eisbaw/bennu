@@ -6,10 +6,11 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-12T23:31:11Z'
-updated_date: '2026-12-13T11:17:06Z'
+updated_date: '2026-12-13T12:26:45Z'
 labels:
-  - poc
+  - spike
   - wave-1
+  - parked
 dependencies:
   - TASK-0010
   - TASK-0019
@@ -34,4 +35,8 @@ Question this PoC answers: does the standby need to load each checkpoint inside 
 
 <!-- SECTION:NOTES:BEGIN -->
 forward-carried from TASK-0022: PoC-C reused PoC-A2's outside-QEMU receiver (stage, parent check, commit, apply, ACK) and stock migrate-incoming of the fork's device-only stream (no RAM sections, x-ignore-shared must match on both sides) at promotion; standby promote ~10 ms (redo 2.2 + load 7-8). An in-QEMU receiver is not needed for correctness or speed at this scale.
+
+forward-carried from TASK-0020: measured on PoC-C with the output cut policy and the netlink gate: the standby side (ship+stage+apply+ack) is 4.6 ms p50 for a 0.4 MB batch but 49 ms for 4.6 MB (~95 MB/s), which bounds hold and failover freshness under a RAM-heavy guest; an in-QEMU receiver should be compared on the writer workload (remus_writer=1024:10, just poc-policies), not only on txn.
+
+Orchestrator 2026-12-13: parked and not built. PoC-C used PoC-A2's outside-QEMU receiver (this task's fallback clause), and that receiver costs about 5 ms per batch with a promotion of about 11 ms. An in-QEMU per-checkpoint load would only matter if ACK must mean 'loaded in QEMU'; revisit in the TASK-0013 PRD review (decision 2).
 <!-- SECTION:NOTES:END -->

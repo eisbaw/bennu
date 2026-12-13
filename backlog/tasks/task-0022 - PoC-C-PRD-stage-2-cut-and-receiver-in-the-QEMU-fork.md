@@ -1,11 +1,11 @@
 ---
 id: TASK-0022
 title: 'PoC-C: PRD stage-2 cut and receiver in the QEMU fork'
-status: In Progress
+status: Done
 assignee:
   - '@claude'
 created_date: '2026-12-12T23:31:11Z'
-updated_date: '2026-12-13T11:16:58Z'
+updated_date: '2026-12-13T12:26:45Z'
 labels:
   - poc
   - wave-1
@@ -27,7 +27,7 @@ The PRD design proper, in the fork, kept as small as PoC-A2 and PoC-B allow. Pri
 - [x] #1 Acceptance checker PASS over repeated seeded runs (count recorded); planted 'ACK before publication' and 'release before ACK', each with an event-triggered kill inside its window, yield FAIL naming the lost ID
 - [x] #2 Planted 'clear one dirty bit before the copy' is caught by the compare cross-check and by the full-state oracle, each naming the guest address
 - [x] #3 Restored standby state matches an independent capture at the same cut (full-state oracle), over repeated cuts under the transaction workload
-- [ ] #4 Primary pause per cut measured, shown to exclude network transfer and to scale with dirty pages, not RAM size (set against PoC-A2 and PoC-B); patch diffstat recorded
+- [x] #4 Primary pause per cut measured, shown to exclude network transfer and to scale with dirty pages, not RAM size (set against PoC-A2 and PoC-B); patch diffstat recorded
 <!-- AC:END -->
 
 ## Implementation Plan
@@ -50,4 +50,14 @@ Results (host load avg 27-100):
 - AC3: poc-c-oracle equal (standby RAM file vs plain copy at the last, resumed cut; device state transport-equal; a later cut differs in 31-43 named fields). Cross-check on every cut: 0 missed in 54 soak cuts.
 - AC4 (partly): pause p50 12.9 ms unchecked [10.1..199.7, max = seed] / 12.4 checked = stop 1.4 + tc block 3.4 + x-remus-cut 7.0-7.3 (QEMU: device save 4.4, final dirty sync 0.11, copy 0.9; rest QMP round trip) + cont 0.6. Ship and ack are after cont (ship 2.6, standby 4.0-4.6). Batch 0.39 MB p50 (64 pages + 77 KB device state). Hold p50 39-40 ms. Failover 236-298 ms (next reply 156-224 = client RTO), load 7-30 ms. Scaling: sync is bitmap-sized (0.1 ms for 128 MiB); copy 0.9 ms at 40-111 pages vs 62-78 ms on the seed (5230 written of 32768 dirty, includes a zero scan of all RAM); no O(RAM) compare on the path. NOT shown: a controlled second dirty rate on the live guest (the guest has no knob); PoC-B not built, so no comparison with it. Verdict on lever 1: dropping the migration state machine saved ~1-2 ms only; the device save itself (4.4 ms) is the floor, and the gate tc spawns (3.4 + release) are the next fixed cost.
 Hardening parked: TASK-0043.
+
+forward-carried from TASK-0020: AC4's missing piece (a controlled second dirty rate on the live guest) now exists: guest knob remus_writer=1024:10 (measure-*-writer, raw data hyp D-c4c02596). Same x-remus-cut, netlink gate: 67 pages/batch -> copy 0.65 ms, x-remus-cut 5.0, pause 6.7 ms; 1096 pages/batch -> copy 5.0 ms (~4.5 us/page), x-remus-cut 9.5, pause 11.3 ms; device save flat at 3.05-3.16 ms; ship+ack (4.6 ms vs 49 ms) is after cont, outside the pause. The gate's tc block (2.6 ms) is gone with the netlink driver (0.08 ms). PoC-B comparison still not available.
+
+Orchestrator: AC4 closed on TASK-0020's writer workload. That run gave a second dirty rate: copy time went from 0.65 ms (txn) to 5.0 ms (writer, about 1100 pages) while the device save stayed flat at about 3-4 ms, and network transfer is after cont. So the pause scales with dirty pages, not RAM. No PoC-B comparison: PoC-B was not built, because PoC-C took A2's outside-QEMU receiver per TASK-0021's own fallback clause. That leg of the AC is not applicable, and I am not claiming it.
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+PoC-C: the x-remus-cut fork command (a 294-line patch) does the PRD stage-2 cut: device save to memory, then the final dirty sync, then copying the dirty pages into A2's batch format. A2's receiver and resident standby are reused. Pause is about 6.7-12.9 ms, dominated by the device save; 0.39 MB per cut on the txn workload; failover 236-298 ms, bounded by the client's retransmit floor. Plants (release before ACK, ACK before publication, cleared dirty bit) all bite. Limitations are in TASK-0043 (ROMs not shipped; dirty tracking can be lost on a failed cut or a stock migrate; checkpatch not in lint; no Signed-off-by).
+<!-- SECTION:FINAL_SUMMARY:END -->
