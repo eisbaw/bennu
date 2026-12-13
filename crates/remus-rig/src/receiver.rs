@@ -41,6 +41,17 @@ use crate::crashpoint::{self, CrashPoint};
 use crate::delta;
 use crate::rig::Result;
 
+/// Append one log line in a single write. The receiver's main loop and its
+/// stdin thread append to the same log through their own handles, and
+/// `writeln!` may split a line into several writes, which then interleave.
+macro_rules! log_line {
+    ($f:expr, $($a:tt)*) => {{
+        let mut line = format!($($a)*);
+        line.push('\n');
+        $f.write_all(line.as_bytes())
+    }};
+}
+
 /// Name of the symlink naming the promotable checkpoint.
 pub const CURRENT: &str = "current";
 
@@ -54,7 +65,7 @@ pub fn run(listen: SocketAddr, dir: &Path, log: &Path) -> Result<()> {
         .create_new(true)
         .open(log)
         .map_err(|e| format!("{}: {e}", log.display()))?;
-    writeln!(log, "remus-receiver-log 1\nclock realtime\nlisten {listen}")
+    log_line!(log, "remus-receiver-log 1\nclock realtime\nlisten {listen}")
         .map_err(|e| format!("receiver log: {e}"))?;
     println!("listening {listen}");
     io::stdout().flush().map_err(|e| e.to_string())?;
@@ -68,7 +79,7 @@ pub fn run(listen: SocketAddr, dir: &Path, log: &Path) -> Result<()> {
             .read_line(&mut line)
             .map_err(|e| format!("{peer}: read header: {e}"))?;
         if n == 0 {
-            writeln!(log, "{} closed {peer}", now_ns()).map_err(|e| e.to_string())?;
+            log_line!(log, "{} closed {peer}", now_ns()).map_err(|e| e.to_string())?;
             return Ok(());
         }
         let recv_t = now_ns();
@@ -88,7 +99,7 @@ pub fn run(listen: SocketAddr, dir: &Path, log: &Path) -> Result<()> {
         reply
             .write_all(checkpoint::ack(epoch).as_bytes())
             .map_err(|e| format!("{peer}: ack {epoch}: {e}"))?;
-        writeln!(
+        log_line!(
             log,
             "{stored_t} stored {epoch} bytes {bytes} recv-t {recv_t}"
         )
@@ -181,7 +192,7 @@ pub fn run_delta(
         .create_new(true)
         .open(log)
         .map_err(|e| format!("{}: {e}", log.display()))?;
-    writeln!(
+    log_line!(
         log,
         "remus-receiver-log 1\nclock realtime\nmode delta\nlisten {listen}\nram {}",
         ram.display()
@@ -203,7 +214,7 @@ pub fn run_delta(
             .read_line(&mut line)
             .map_err(|e| format!("{peer}: read header: {e}"))?;
         if n == 0 {
-            writeln!(log, "{} closed {peer}", now_ns()).map_err(|e| e.to_string())?;
+            log_line!(log, "{} closed {peer}", now_ns()).map_err(|e| e.to_string())?;
             return Ok(());
         }
         let recv_t = now_ns();
@@ -218,7 +229,7 @@ pub fn run_delta(
             input
                 .read_exact(&mut payload)
                 .map_err(|e| format!("batch {}: receive: {e}", h.epoch))?;
-            writeln!(log, "{} planted-ack-before-publication {}", recv_t, h.epoch)
+            log_line!(log, "{} planted-ack-before-publication {}", recv_t, h.epoch)
                 .and_then(|()| log.flush())
                 .map_err(|e| format!("receiver log: {e}"))?;
             continue;
@@ -269,11 +280,13 @@ pub fn run_delta(
         reply
             .write_all(delta::ack(h.epoch).as_bytes())
             .map_err(|e| format!("{peer}: ack {}: {e}", h.epoch))?;
-        writeln!(
+        log_line!(
             log,
             "{applied_t} applied {} pages {} blob {} recv-t {recv_t} received-t {received_t} \
              committed-t {committed_t}",
-            h.epoch, h.pages, h.blob
+            h.epoch,
+            h.pages,
+            h.blob
         )
         .and_then(|()| log.flush())
         .map_err(|e| format!("receiver log: {e}"))?;
@@ -303,7 +316,7 @@ pub fn acks_of_log(text: &str) -> Vec<(u64, u64)> {
 /// cannot be written still parks: the rig then sees no `held` line and
 /// reports the point not reached.
 fn hold_at(log: &mut File, line: &str) -> ! {
-    if let Err(e) = writeln!(log, "{} {line}", now_ns()).and_then(|()| log.flush()) {
+    if let Err(e) = log_line!(log, "{} {line}", now_ns()).and_then(|()| log.flush()) {
         eprintln!("remus-rig receive: receiver log: {e}");
     }
     crashpoint::park()
@@ -323,7 +336,7 @@ fn watch_stdin(armed: Arc<AtomicBool>, log: PathBuf, word: &'static str) {
             let noted = OpenOptions::new()
                 .append(true)
                 .open(&log)
-                .and_then(|mut f| writeln!(f, "{} armed", now_ns()));
+                .and_then(|mut f| log_line!(f, "{} armed", now_ns()));
             if let Err(e) = noted {
                 eprintln!("remus-rig receive: {}: {e}", log.display());
             }
@@ -431,7 +444,7 @@ pub fn activate(dir: &Path, ram: &Path, log: &Path, redo: bool) -> Result<(u64, 
     OpenOptions::new()
         .append(true)
         .open(log)
-        .and_then(|mut f| writeln!(f, "{} activated {epoch}{plant}", now_ns()))
+        .and_then(|mut f| log_line!(f, "{} activated {epoch}{plant}", now_ns()))
         .map_err(|e| format!("{}: {e}", log.display()))?;
     Ok((epoch, dev))
 }
