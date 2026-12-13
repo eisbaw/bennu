@@ -5,7 +5,7 @@ status: In Progress
 assignee:
   - '@claude'
 created_date: '2026-12-13T20:42:25Z'
-updated_date: '2026-12-13T21:12:38Z'
+updated_date: '2026-12-13T21:24:39Z'
 labels:
   - poc
   - wave-4
@@ -37,4 +37,6 @@ Baseline first (measure-output-txn/writer x3, load noted, ship+ack from supervis
 
 <!-- SECTION:NOTES:BEGIN -->
 Baseline (target/poc-policies/t80-before, measure-output-{txn,writer} seeds 1-3, scratch copy of the master binary, old fork; host load 4-6 of 48 cores): txn pause p50 9.5-14.3 ms, hold p50 17.8-26.0 ms, KB/ckpt 412, save 4.3-6.2 ms, seal 2.7-5.2 ms, ship+ack 2.7-4.1 ms; writer pause 17.2-23.5 ms, hold p50 94.7-132.1 ms, KB/ckpt 4634, seal 41-60 ms, ship+ack 33-47 ms. ship+ack = encoded-t -> acked-t (send, standby check, commit, apply as it was, ack); seal = resumed-t -> encoded-t (read the cut file, CRC, sender's second CRC). Device save profile (vmstate_downtime_save tracepoint via a QEMU wrapper, txn, 138 cuts): 2.9 ms of sections per cut; virtio-net 1.19 ms, ICH9LPC 0.66, ich9_ahci 0.42, cpu 0.19, vmmouse 0.08, the rest under 0.03 each; save-us 3.7 ms incl. header and vmdesc close. The tracepoint does fire on this path for non-early sections (early_setup sections are not traced).
+
+Gates run before the fork commits are pushed: with every tracked file clean, the flake fetches qemu at the recorded rev from qemu-bennu and fails ('Cannot find Git revision b7909e1b22d'), PRD pitfall 'Flakes and submodules'. The gates ran with this backlog file's notes uncommitted, so Nix copied qemu/'s working tree, which is clean at the recorded commit (same source).
 <!-- SECTION:NOTES:END -->
