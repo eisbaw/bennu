@@ -3,11 +3,11 @@ id: TASK-0024
 title: >-
   PoC-A2: delta checkpoints by page diff on a shared RAM file, resident standby
   (stock QEMU)
-status: In Progress
+status: Done
 assignee:
   - '@claude'
 created_date: '2026-12-12T23:42:14Z'
-updated_date: '2026-12-13T10:16:25Z'
+updated_date: '2026-12-13T12:34:15Z'
 labels:
   - poc
   - wave-1
@@ -28,7 +28,7 @@ Tests the PRD core principle (remember what changed, read its value at the cut; 
 - [x] #1 Acceptance checker PASS over repeated seeded runs (count recorded) for a kill after K acks; the promoted QEMU process was started before the kill
 - [x] #2 Planted 'release before the standby applied the batch', with the kill event-triggered inside that window, yields FAIL naming the lost ID
 - [x] #3 Planted 'drop one changed page from a batch' is reported by the full-state oracle with the guest address (standby RAM file vs primary RAM file at the same cut)
-- [ ] #4 Squash shown: a guest write sequence P=A, Q=X, P=B between two cuts gives a batch holding P and Q once with final values; bytes per checkpoint recorded next to PoC-A's
+- [x] #4 Squash shown: a guest write sequence P=A, Q=X, P=B between two cuts gives a batch holding P and Q once with final values; bytes per checkpoint recorded next to PoC-A's
 - [x] #5 Primary killed mid-transfer of a batch: the standby promotes the previous generation and the checker still returns PASS
 - [x] #6 Pause split (device save, compare, copy) and promote-to-first-reply split recorded; unverified items above assessed in hyp
 <!-- AC:END -->
@@ -76,4 +76,12 @@ Limits: no failure detection or fencing (as PoC-A); CRC32 only; one receiver con
 Review round (architect + QA, merged 29171b1 = c5aceb4 acceptance + af1d140 code): the RAM oracle first compared only the last cut, which never resumed, so a compare moved after cont would have passed. Now the supervisor copies the whole RAM (plain copy, guest stopped) at the last cut, resumes and ships as usual, and the rig compares the standby with that copy; a mutant that runs the guest 20 ms between copy and compare gives differs-13-pages. Expected outcomes moved to acceptance/oracle.expected. Also: receiver bounds check before commit, create_new for the RAM file, plant validation before side effects, tests for 3 surviving mutants (out-of-order pages, b-only device field, redo picks newest of two batches). Gate on the merge: just e2e exit 0, selftest 26 checks, 170 unit/integration tests.
 
 AC4 left unchecked on purpose: squash is shown on simulated RAM (unit test delta::writes_between_cuts_squash_to_final_values: P=A, Q=X, P=B gives one batch with P=B and Q=X) and bytes per checkpoint are recorded next to PoC-A (0.52 MB p50 vs 22.08 MB), but no live guest ran a controlled P=A, Q=X, P=B sequence. Squash is structural in a page diff (the batch is the difference between two images, so writes between cuts cannot appear twice), so the remaining step is a demo, not a risk: a guest helper that writes chosen pages between two cuts, then the batch listing. Status stays In Progress until the orchestrator accepts the unit-level evidence or wants the demo.
+
+Orchestrator: AC4 closed on live-guest evidence from TASK-0020 (hyp D-c4c02596). The guest writer rewrites the same 1024 pages every 10 ms, so each page is written about 5 times per 50 ms periodic cut. Each batch is still about 4.6 MB, which is the working set of roughly 1100 pages, not 5x that. Batches stayed within 1.1% of the working set under every policy. This is the P=A then P=B squash on a live guest; the unit test covers the exact sequence. Bytes per cut vs PoC-A: 0.52 MB vs 22 MB.
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+PoC-A2 has a resident -incoming standby with a shared RAM file and an outside-QEMU receiver that does a whole-batch redo. Promotion loads device state only (about 11 ms). Pause 11.5 ms, 0.52 MB per cut, failover about 0.25 s. All plants bite (early release, dropped page, mid-transfer kill). Hardening is in TASK-0042.
+<!-- SECTION:FINAL_SUMMARY:END -->
