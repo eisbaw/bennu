@@ -218,6 +218,10 @@ pub fn run_delta(
         // Before commit: a committed batch that cannot apply would leave no
         // promotable generation.
         fits(&batch, &ram_file)?;
+        if !batch.blocks.is_empty() {
+            // Shipped once (the seed); kept for promotion, never dropped.
+            write_whole(dir, BLOCKS, &[batch.blocks])?;
+        }
         commit(dir, &h, &payload)?;
         let committed_t = now_ns();
         apply_file(&batch, &ram_file)?;
@@ -260,19 +264,32 @@ fn watch_stdin(armed: Arc<AtomicBool>, log: PathBuf) {
     });
 }
 
-/// Write the batch (header line and payload) as `batch-<epoch>`, whole:
-/// staging file, fsync, rename, fsync the directory.
+/// The non-shared RAM blocks (ROMs) of the seed batch, in the store: the
+/// promoted standby loads them with `x-remus-load-blocks`.
+pub const BLOCKS: &str = "blocks";
+
+/// Write the batch (header line and payload) as `batch-<epoch>`, whole.
 fn commit(dir: &Path, h: &delta::Header, payload: &[u8]) -> Result<PathBuf> {
-    let name = delta::batch_name(h.epoch);
+    write_whole(
+        dir,
+        &delta::batch_name(h.epoch),
+        &[h.line().as_bytes(), payload],
+    )
+}
+
+/// Write `parts` as `dir/name`, whole: staging file, fsync, rename, fsync
+/// the directory.
+fn write_whole(dir: &Path, name: &str, parts: &[&[u8]]) -> Result<PathBuf> {
     let staging = dir.join(format!("{name}.staging"));
-    let committed = dir.join(&name);
+    let committed = dir.join(name);
     let mut f = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&staging)
         .map_err(|e| format!("{}: {e}", staging.display()))?;
-    f.write_all(h.line().as_bytes())
-        .and_then(|()| f.write_all(payload))
+    parts
+        .iter()
+        .try_for_each(|p| f.write_all(p))
         .and_then(|()| f.sync_all())
         .map_err(|e| format!("{}: {e}", staging.display()))?;
     fs::rename(&staging, &committed).map_err(|e| format!("{}: {e}", committed.display()))?;

@@ -30,6 +30,9 @@ fix cannot quietly weaken the test that caught the bug.
 - `gate.expected`: the gate verdict and reason codes of each rig gate run
   (`remus-rig scenario gate` and its planted `gate-early-release`; the
   PoC-A runs `poc` and `poc-early-release`), in `just e2e`.
+- `ramblocks.expected`: the non-shared RAM blocks of the reference
+  machine, each `static` or `mutable` and the non-migration path the
+  PoC-C oracle reads it through; an unlisted block fails the run.
 - `guest.expected`: the `remus-harness ids` result of each guest run of
   `remus-rig scenario guest` (a real KVM guest, honest and with a planted
   bug), in `just e2e`.

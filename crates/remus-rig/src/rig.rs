@@ -57,7 +57,7 @@ const CAPTURE_BUFFER_KIB: u32 = 32768;
 const BOOT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Console line prefix the guest prints once it listens (crates/remus-guest
 /// `READY`), followed by its address.
-const GUEST_READY: &str = "remus-guest: listening";
+pub(crate) const GUEST_READY: &str = "remus-guest: listening";
 
 /// What runs the guest on a node.
 enum Guest {
@@ -732,6 +732,14 @@ impl Rig {
 
     fn vm_dir(&self, node: &str) -> PathBuf {
         self.out.join(format!("vm-{node}"))
+    }
+
+    /// The PID of `node`'s QEMU, as this process (its ancestor) sees it.
+    pub fn qemu_pid(&self, node: &str) -> Result<u32> {
+        match self.guests.get(node) {
+            Some(Guest::Vm { qemu, .. }) => Ok(qemu.id()),
+            _ => Err(format!("qemu_pid: no VM on {node}")),
+        }
     }
 
     /// Run one QMP command on the VM on `node` and return its

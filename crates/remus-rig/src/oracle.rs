@@ -9,9 +9,12 @@
 //!   flattened to `section/field[index]` paths, every differing field
 //!   reported by name.
 //!
-//! Known gaps (not checked here): the non-shared RAM blocks inside the
-//! device stream (ROMs, BIOS) are listed by `-d state` with their sizes
-//! only; there is no ignore-list yet (kvmclock/TSC fields differ between
+//! - Non-shared RAM blocks (BIOS, option ROMs, ACPI blobs): the list in
+//!   `acceptance/ramblocks.expected` against `info ramblock`, and each
+//!   block read per its listed path (`pmemsave` where the guest maps it,
+//!   else QEMU's memory at the block's HVA), never through migration.
+//!
+//! Known gaps (not checked here): there is no ignore-list yet (kvmclock/TSC fields differ between
 //! any two cuts, so compare device state only between captures of the same
 //! cut); a device-only load writes one guest page (kvmclock, 0x198a000 on
 //! the reference guest), so compare a standby's RAM before it loads.
@@ -304,9 +307,195 @@ impl Parser<'_> {
     }
 }
 
+/// One row of HMP `info ramblock`. Pure data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RamBlock {
+    pub name: String,
+    pub used: u64,
+    /// QEMU's host virtual address of the block.
+    pub hva: u64,
+}
+
+/// The rows of HMP `info ramblock` (columns: name, page size as `<n> <unit>`,
+/// offset, used, total, HVA, ro/rw). Pure.
+pub fn parse_ramblocks(info: &str) -> Result<Vec<RamBlock>, String> {
+    let hex = |s: &str| {
+        u64::from_str_radix(s.trim_start_matches("0x"), 16)
+            .map_err(|e| format!("info ramblock: '{s}': {e}"))
+    };
+    let mut out = Vec::new();
+    for l in info.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if l.starts_with("Block Name") {
+            continue;
+        }
+        match l.split_whitespace().collect::<Vec<_>>()[..] {
+            [name, _, _, _offset, used, _total, hva, _ro] => out.push(RamBlock {
+                name: name.to_string(),
+                used: hex(used)?,
+                hva: hex(hva)?,
+            }),
+            _ => return Err(format!("info ramblock: unexpected row '{l}'")),
+        }
+    }
+    Ok(out)
+}
+
+/// How the oracle reads a non-shared block, outside QEMU's migration code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockPath {
+    /// QMP `pmemsave` at this guest physical address (the block is mapped
+    /// there).
+    Pmemsave(u64),
+    /// QEMU's own memory, read by the host at the block's HVA
+    /// (`/proc/<pid>/mem`): for blocks the guest does not map.
+    ProcMem,
+}
+
+/// One entry of `acceptance/ramblocks.expected`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockSpec {
+    pub name: String,
+    /// `mutable`: QEMU rebuilds it from its own state (ACPI, when the
+    /// firmware reads it after a reset); `static`: files and machine only.
+    pub mutable: bool,
+    pub path: BlockPath,
+}
+
+/// `<name> static|mutable pmemsave <gpa>|proc-mem` lines; `#` comments. Pure.
+pub fn parse_block_list(text: &str) -> Result<Vec<BlockSpec>, String> {
+    let mut out = Vec::new();
+    for l in text
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+    {
+        let bad = || {
+            format!("ramblocks: want '<name> static|mutable pmemsave <gpa>|proc-mem', got '{l}'")
+        };
+        let w: Vec<&str> = l.split_whitespace().collect();
+        let mutable = match w.get(1) {
+            Some(&"static") => false,
+            Some(&"mutable") => true,
+            _ => return Err(bad()),
+        };
+        let path = match w[2..] {
+            ["pmemsave", gpa] => BlockPath::Pmemsave(
+                u64::from_str_radix(gpa.trim_start_matches("0x"), 16).map_err(|_| bad())?,
+            ),
+            ["proc-mem"] => BlockPath::ProcMem,
+            _ => return Err(bad()),
+        };
+        out.push(BlockSpec {
+            name: w[0].to_string(),
+            mutable,
+            path,
+        });
+    }
+    Ok(out)
+}
+
+/// The non-shared blocks of `info` (every block but `shared`) against the
+/// list: an unlisted block, or a listed one QEMU does not have, is an
+/// error naming it. Pure.
+pub fn check_block_list(info: &[RamBlock], shared: &str, list: &[BlockSpec]) -> Result<(), String> {
+    for b in info.iter().filter(|b| b.name != shared) {
+        if !list.iter().any(|s| s.name == b.name) {
+            return Err(format!(
+                "unlisted RAM block '{}' ({:#x} bytes): acceptance/ramblocks.expected must name it",
+                b.name, b.used
+            ));
+        }
+    }
+    for s in list {
+        if !info.iter().any(|b| b.name == s.name) {
+            return Err(format!(
+                "listed RAM block '{}' is not in info ramblock",
+                s.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The records of an `x-remus-cut` blocks section: `(name, offset of the
+/// contents in the section, length)`. Pure.
+pub fn parse_blocks_section(s: &[u8]) -> Result<Vec<(String, usize, usize)>, String> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    let take = |pos: &mut usize, n: usize| -> Result<std::ops::Range<usize>, String> {
+        let end = pos
+            .checked_add(n)
+            .filter(|&e| e <= s.len())
+            .ok_or_else(|| format!("blocks section truncated at byte {pos}"))?;
+        let r = *pos..end;
+        *pos = end;
+        Ok(r)
+    };
+    while pos < s.len() {
+        let nlen = u32::from_le_bytes(s[take(&mut pos, 4)?].try_into().expect("4 bytes")) as usize;
+        let name = String::from_utf8(s[take(&mut pos, nlen)?].to_vec())
+            .map_err(|e| format!("blocks section: name: {e}"))?;
+        let len = u64::from_le_bytes(s[take(&mut pos, 8)?].try_into().expect("8 bytes"));
+        let len = usize::try_from(len).map_err(|e| e.to_string())?;
+        let r = take(&mut pos, len)?;
+        out.push((name, r.start, len));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const INFO: &str = "              Block Name    PSize              Offset               Used              Total                HVA  RO
+                    ram0    4 KiB  0x0000000000000000 0x0000000008000000 0x0000000008000000 0x000074983ffff000  rw
+                 pc.bios    4 KiB  0x0000000008000000 0x0000000000040000 0x0000000000040000 0x000074984c400000  ro
+      /rom@etc/acpi/rsdp    4 KiB  0x00000000082c0000 0x0000000000001000 0x0000000000001000 0x000074983ee00000  ro
+";
+
+    #[test]
+    fn ramblocks_parse_and_must_all_be_listed() {
+        let info = parse_ramblocks(INFO).unwrap();
+        assert_eq!(info.len(), 3);
+        assert_eq!(
+            info[1],
+            RamBlock {
+                name: "pc.bios".into(),
+                used: 0x40000,
+                hva: 0x7498_4c40_0000
+            }
+        );
+        let list = parse_block_list(
+            "# c\npc.bios static pmemsave 0xfffc0000\n/rom@etc/acpi/rsdp mutable proc-mem\n",
+        )
+        .unwrap();
+        assert_eq!(list[0].path, BlockPath::Pmemsave(0xfffc_0000));
+        assert!(list[1].mutable && list[1].path == BlockPath::ProcMem);
+        assert_eq!(check_block_list(&info, "ram0", &list), Ok(()));
+        let e = check_block_list(&info, "ram0", &list[..1]).unwrap_err();
+        assert!(e.contains("unlisted RAM block '/rom@etc/acpi/rsdp'"), "{e}");
+        let e = check_block_list(&info[..2], "ram0", &list).unwrap_err();
+        assert!(e.contains("not in info ramblock"), "{e}");
+        assert!(parse_block_list("pc.bios rom proc-mem").is_err());
+        assert!(parse_ramblocks("pc.bios 4 KiB").is_err());
+    }
+
+    #[test]
+    fn blocks_section_records() {
+        let mut s = Vec::new();
+        for (name, data) in [("pc.bios", &b"BIOS"[..]), ("x", &b""[..])] {
+            s.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            s.extend_from_slice(name.as_bytes());
+            s.extend_from_slice(&(data.len() as u64).to_le_bytes());
+            s.extend_from_slice(data);
+        }
+        let r = parse_blocks_section(&s).unwrap();
+        assert_eq!(
+            r,
+            [("pc.bios".to_string(), 19, 4), ("x".to_string(), 36, 0)]
+        );
+        assert_eq!(&s[19..23], b"BIOS");
+        assert!(parse_blocks_section(&s[..s.len() - 9]).is_err());
+    }
 
     /// TESTING.md "Prove the check bites": a flipped byte is reported with
     /// its guest address, and nothing else is.

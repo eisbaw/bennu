@@ -1,0 +1,25 @@
+# Non-shared RAM blocks of the reference machine (QEMU 11.1.4, pc-q35-11.1,
+# -kernel, -nodefaults, virtio-net with romfile=; HMP `info ramblock` on
+# the primary), and how the PoC-C full-state oracle reads each one
+# without QEMU's migration code (crates/remus-rig/src/poc.rs `rom_oracle`,
+# TASK-0045). Guest RAM itself is the shared block `ram0`. A non-shared
+# block not listed here, or a listed one QEMU does not have, fails the
+# run. A standby started with -incoming leaves these empty (pc.bios,
+# pc.rom) or holds its own build of them; the seed batch ships them once
+# and the standby loads them by name before its device state.
+#
+# Format: <block> static|mutable <path>
+#   static:   contents come from files and the machine type only.
+#   mutable:  QEMU rebuilds it from its own state (ACPI blobs, rebuilt
+#             when the firmware reads them through fw_cfg after a reset).
+#   path:     pmemsave <gpa>: QMP pmemsave of the guest address range
+#             the block is mapped at;
+#             proc-mem: QEMU's memory read by the host at the block's HVA
+#             (/proc/<pid>/mem), for blocks the guest does not map
+#             (fw_cfg blobs; pc.rom, hidden behind shadow RAM once the
+#             BIOS ran), which pmemsave and dump-guest-memory cannot reach.
+pc.bios static pmemsave 0xfffc0000
+pc.rom static proc-mem
+/rom@etc/acpi/tables mutable proc-mem
+/rom@etc/table-loader mutable proc-mem
+/rom@etc/acpi/rsdp mutable proc-mem

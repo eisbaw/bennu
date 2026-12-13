@@ -101,6 +101,31 @@ pub fn field_u64(json: &str, key: &str) -> Result<u64> {
         .map_err(|_| format!("QMP: '{key}' is '{v}', not an unsigned number"))
 }
 
+/// The text of a `human-monitor-command` reply (`{"return": "<text>"}`),
+/// with the JSON escapes QEMU uses for it undone. Pure.
+pub fn hmp_text(reply: &str) -> Result<String> {
+    let pat = "\"return\": \"";
+    let i = reply
+        .find(pat)
+        .ok_or_else(|| format!("QMP: no string 'return' in {reply}"))?;
+    let mut out = String::new();
+    let mut chars = reply[i + pat.len()..].chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Ok(out),
+            '\\' => match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some(c @ ('"' | '\\' | '/')) => out.push(c),
+                other => return Err(format!("QMP: escape \\{other:?} in {reply}")),
+            },
+            c => out.push(c),
+        }
+    }
+    Err(format!("QMP: unterminated 'return' string in {reply}"))
+}
+
 /// A connection to one QEMU's QMP monitor, in command mode. Every line in
 /// both directions goes to the transcript file.
 pub struct Qmp {
@@ -184,6 +209,17 @@ impl Qmp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hmp_text_undoes_escapes() {
+        let r = r#"{"return": "  Block Name\r\n  pc.bios \"x\"\\\r\n"}"#;
+        assert_eq!(
+            hmp_text(r).unwrap(),
+            "  Block Name\r\n  pc.bios \"x\"\\\r\n"
+        );
+        assert!(hmp_text(r#"{"return": {}}"#).is_err());
+        assert!(hmp_text(r#"{"return": "open"#).is_err());
+    }
 
     const MIGRATE: &str = r#"{"return": {"status": "completed", "setup-time": 3, "downtime": 21, "total-time": 512, "ram": {"total": 134807552, "remaining": 0, "transferred": 23861297, "downtime-bytes": 4096, "mbps": 373.1}}}"#;
 

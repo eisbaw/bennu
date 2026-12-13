@@ -656,8 +656,9 @@ fn cut_fork(
     };
     let mut args = format!(r#""filename": "{}""#, opt_path(file)?);
     if f.parent == 0 {
-        // The standby's RAM file starts all zero.
-        args.push_str(r#", "skip-zero": true"#);
+        // The standby's RAM file starts all zero, and its non-shared
+        // blocks (ROMs) empty: the seed carries them, once.
+        args.push_str(r#", "skip-zero": true, "blocks": true"#);
     }
     if let Some(p) = plant_page {
         args.push_str(&format!(
@@ -735,7 +736,14 @@ fn cut_fork(
     }
     let n = |k: &str| qmp::field_u64(&reply, k);
     let payload = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
-    let header = delta::seal(epoch, f.parent, n("pages")?, n("blob")?, &payload)?;
+    let header = delta::seal(
+        epoch,
+        f.parent,
+        n("pages")?,
+        n("blocks")?,
+        n("blob")?,
+        &payload,
+    )?;
     let shipped = delta::decode(&header, &payload)?;
     let missed = compared.as_ref().map_or_else(Vec::new, |(_, _, changed)| {
         delta::missed(changed, &shipped.pages)

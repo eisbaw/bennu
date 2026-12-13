@@ -119,3 +119,13 @@ poc-d-output PASS
 # so the client's retransmit is answered by the promoted standby and the
 # verdict is PASS. Only the watchdog's report shows the bug.
 poc-d-output-blind-trigger PASS
+# poc-c-reboot (TASK-0045): poc-c, then the promoted guest reboots: the
+# rig sets the promoted QEMU to reset on a reboot (set-action; the rig
+# runs QEMU with -no-reboot) and issues system_reset. The guest must boot
+# again from the BIOS and option ROMs the seed shipped (its ready line on
+# the standby's console: two boots in all), and a fresh client with a new
+# nonce gets all its acks (the reboot empties the RAM-only store and ends
+# the journey's connection, which is done by then; the verdict is the
+# failover's, judged before the reboot). Without the shipped blocks it
+# fails as no-boot-after-reset or qemu-exited-after-reset.
+poc-c-reboot PASS
