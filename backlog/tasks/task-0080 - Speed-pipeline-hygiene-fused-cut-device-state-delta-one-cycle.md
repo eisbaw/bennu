@@ -5,7 +5,7 @@ status: In Progress
 assignee:
   - '@claude'
 created_date: '2026-12-13T20:42:25Z'
-updated_date: '2026-12-13T21:41:41Z'
+updated_date: '2026-12-13T22:21:15Z'
 labels:
   - poc
   - wave-4
@@ -45,4 +45,8 @@ Crash sweep (just crash-sweep 3, target/crash-sweep/20261213T222534-2627126): ex
 e2e on the first merge (bb67da6, local, discarded): 47 ok, 1 FAIL: crash-mid-apply-no-redo, gate oracle missing-frame epoch 16. Cause: with the ACK before the apply, the supervisor releases E while mid-apply is held; gate.log stamps 'release 16' before x-bennu-release is sent, and the rig's kill (supervisor first) landed 27 ms later, before the release reached QEMU or the switch on a loaded host. Fix: for receiver points held after the ACK (mid-apply, ack-before-commit) the rig waits for the supervisor's epoch record of E (written after the release returned) before the kill. 15/15 runs after the fix (mid-apply-no-redo, mid-apply, ack-before-commit x5). Residual: a frame still crossing tap -> switch when the link is cut (sub-ms window) is not excluded.
 
 Second merge gate follows.
+
+Third merge gate follows (masked FS/GS entries added after two gate runs failed on them).
+
+Third gate on merge aeaf41a: 47 ok, 1 FAIL: poc-c-dev-delta-base 'not-refused-3', a void plant (dev1 == dev2 on a quiet guest, so dev3^dev1^dev2 == dev3). The plant now fires only where the grandparent's state differs from the parent's, with 12 epochs to find one; 5/5 runs refused batch 3. The earlier m1 red (CRC check removed) stands: that mutant cannot refuse at all.
 <!-- SECTION:NOTES:END -->

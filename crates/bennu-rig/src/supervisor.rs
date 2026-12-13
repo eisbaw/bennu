@@ -97,10 +97,11 @@
 //!   state has [`DEV_FIELD`] changed before the seal (`planted-dev-field
 //!   <field> epoch <E>`), so its CRC holds; the standby loads it at
 //!   promotion, where the rig's device-state compare must name it.
-//! - `--plant dev-delta-base` (cut): from the first cut with a grandparent
-//!   on, the device state is encoded against the grandparent's, a base
-//!   the standby does not hold (`planted-dev-delta-base <E>`); the standby
-//!   must refuse the batch by the whole state's CRC.
+//! - `--plant dev-delta-base` (cut): from the first cut whose grandparent's
+//!   device state differs from the parent's on, the device state is
+//!   encoded against the grandparent's, a base the standby does not
+//!   hold (`planted-dev-delta-base <E>`); the standby must refuse the
+//!   batch by the whole state's CRC.
 //!
 //! `--keep-ram DIR` (cut): a plain copy of the whole RAM at each cut, taken
 //! while the guest is stopped, as `DIR/<epoch>.ram`; the newest two stay.
@@ -256,10 +257,11 @@ pub enum Plant {
     /// next release also lets out the filling epoch, inside QEMU; the log
     /// stays truthful about what the supervisor asked for.
     ReleaseAhead,
-    /// PoC-C: from the first cut with a grandparent on, the device state
-    /// is encoded as a delta against the grandparent's instead of the
-    /// parent's (`planted-dev-delta-base <E>`): a base the standby does
-    /// not hold. Its check of the whole state's CRC must refuse the batch.
+    /// PoC-C: from the first cut whose grandparent's device state differs
+    /// from the parent's on, the device state is encoded as a delta
+    /// against the grandparent's instead of the parent's
+    /// (`planted-dev-delta-base <E>`): a base the standby does not hold.
+    /// Its check of the whole state's CRC must refuse the batch.
     DevDeltaBase,
 }
 
@@ -1169,15 +1171,22 @@ fn cut_fork(
         dev[at] ^= DEV_FIELD_XOR;
         say(&format!("planted-dev-field {DEV_FIELD} epoch {epoch}"))?;
     }
-    let base = match (plants.dev_delta_base, &f.older_dev) {
-        (true, Some(older)) => {
+    // The plant only bites where the grandparent's state differs from the
+    // parent's (a quiet guest cut periodically often repeats it): a delta
+    // against an equal base rebuilds the right state.
+    let wrong_base = f
+        .older_dev
+        .as_ref()
+        .filter(|o| plants.dev_delta_base && Some(*o) != f.held_dev.as_ref());
+    let base = match wrong_base {
+        Some(older) => {
             say(&format!("planted-dev-delta-base {epoch}"))?;
             Some(older)
         }
-        _ => f.held_dev.as_ref(),
+        None => f.held_dev.as_ref(),
     };
     let encoded_dev = base.and_then(|b| devdelta::encode(&dev, b));
-    if plants.dev_delta_base && f.older_dev.is_some() && encoded_dev.is_none() {
+    if wrong_base.is_some() && encoded_dev.is_none() {
         return Err(format!(
             "plant void: epoch {epoch}'s device state ships raw against the grandparent's"
         ));

@@ -1456,6 +1456,10 @@ fn keep_silent(
 
 /// Expected outcome of each oracle scenario, `<scenario> <outcome>` lines.
 const ORACLE_EXPECTED: &str = include_str!("../../../acceptance/oracle.expected");
+/// `poc-c-dev-delta-base`: epochs the supervisor may cut before it stops,
+/// enough for one whose grandparent's device state differs from the
+/// parent's, which the plant needs.
+const DEV_DELTA_EPOCHS: u64 = 12;
 
 /// `poc-a2-oracle` / `poc-a2-drop-page`: PoC-A2 batches for a few epochs.
 /// At the last cut the supervisor copies the whole RAM file (plain copy,
@@ -1649,7 +1653,7 @@ pub fn oracle(out: &Path, scenario: &str, variant: Variant, plant_kind: OraclePl
 
 /// `poc-c-dev-delta-base` (acceptance/oracle.expected): PoC-C batches, the
 /// supervisor's planted device-state delta against the grandparent's state
-/// from the first cut that has one (`planted-dev-delta-base <E>`). The
+/// from the first cut whose grandparent's state differs from the parent's (`planted-dev-delta-base <E>`). The
 /// standby must refuse batch E by the whole state's CRC-32C, naming E and
 /// its parent, and end: outcome `refused-dev-state`. Writes `oracle`.
 pub fn dev_delta_base(out: &Path, scenario: &str, variant: Variant) -> Result<()> {
@@ -1680,7 +1684,7 @@ pub fn dev_delta_base(out: &Path, scenario: &str, variant: Variant) -> Result<()
             // No client: periodic cuts a quiet guest.
             policy: Some("periodic"),
             gate: Some(variant.gate().word()),
-            epochs: Some(ORACLE_EPOCHS),
+            epochs: Some(DEV_DELTA_EPOCHS),
             reference: None,
             victim: None,
             keep_dev: None,
