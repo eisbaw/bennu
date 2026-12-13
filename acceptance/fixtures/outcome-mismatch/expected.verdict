@@ -1,0 +1,7 @@
+remus-verdict 2
+verdict FAIL
+reason outcome-mismatch promoted expected none observed standby
+reason outcome-mismatch emitters expected none observed standby
+acks 5
+acks-before-kill 3
+failover-latency-ns 550

@@ -1,0 +1,6 @@
+remus-verdict 2
+verdict INVALID
+reason bad-evidence guest-frames: captured link witness-wit names node 'witness', not in the manifest
+acks 5
+acks-before-kill 3
+failover-latency-ns 550

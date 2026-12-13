@@ -8,7 +8,8 @@ fix cannot quietly weaken the test that caught the bug.
   query result, verdict and reason codes, consistency and checker rules.
   Normative.
 - `fixtures/<case>/`: hand-written evidence (`client.log`, `manifest`,
-  `rig.log`, optional `query`) and the `expected.verdict` the checker must
+  `rig.log`, optional `query`, and `guest-frames` beside a rig log 3)
+  and the `expected.verdict` the checker must
   print byte for byte. Expected verdicts are computed by hand from
   FORMATS.md, not by running the checker. Every reason code is produced by
   at least one case. Run by `crates/remus-harness/tests/fixtures.rs` in
@@ -75,7 +76,7 @@ To judge a run by hand:
 
 ```
 remus-harness check --client-log client.log --manifest manifest \
-    --rig-log rig.log --query query
+    --rig-log rig.log --query query [--guest-frames guest-frames]
 ```
 
 (`cargo run -q -p remus-harness -- check ...` from the dev shell.) A rig

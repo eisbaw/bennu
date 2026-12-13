@@ -1,0 +1,11 @@
+remus-guest-frames 1
+clock realtime
+until 2550
+captured primary-up primary
+captured standby-up standby
+1105 primary-up reply
+1205 primary-up reply
+1305 primary-up reply
+1610 standby-up other
+1895 standby-up reply
+2005 standby-up reply

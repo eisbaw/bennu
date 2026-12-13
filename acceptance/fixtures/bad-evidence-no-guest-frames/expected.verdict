@@ -1,0 +1,6 @@
+remus-verdict 2
+verdict INVALID
+reason bad-evidence guest-frames: No such file or directory (os error 2)
+acks 0
+acks-before-kill 0
+failover-latency-ns none
