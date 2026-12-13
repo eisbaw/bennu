@@ -4,8 +4,11 @@ title: 'Deferred cost unmeasured: under output nothing ships while the guest is 
 tags: []
 archived: false
 created_at: 2026-12-13T12:20:55.738170748+00:00
-updated_at: 2026-12-13T12:20:55.738177472+00:00
+updated_at: 2026-12-13T17:44:51.235142392+00:00
 kind: gap
 hypothesis: H-51135aef-0081-4d1e-929b-532e8a3bcd55
-resolved: false
+resolved: true
+resolved_by:
+- E-5103eef3-56c5-42c8-841b-3260d2c4ae13
+- E-cca95441-e86a-428c-98a5-5046dde7e1fc
 ---

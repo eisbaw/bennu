@@ -1,0 +1,97 @@
+target/poc-silence/20261213T182235-182978/silence-bg-none-16s-1/: output-bg none 16.0 s: silent cuts [("background", 15)] 0.229 MB/s; reply background 20 pages (20 pages/s) pause 6.5 ms; first hold Some(14.3) ms, RTT 15.0 ms
+target/poc-silence/20261213T182235-182978/silence-bg-none-16s-2/: output-bg none 16.0 s: silent cuts [("background", 16)] 0.242 MB/s; reply output 66 pages (3327 pages/s) pause 5.9 ms; first hold Some(10.9) ms, RTT 11.5 ms
+target/poc-silence/20261213T182235-182978/silence-bg-none-16s-3/: output-bg none 16.0 s: silent cuts [("background", 16)] 0.242 MB/s; reply output 66 pages (2869 pages/s) pause 15.3 ms; first hold Some(35.3) ms, RTT 38.4 ms
+target/poc-silence/20261213T182235-182978/silence-bg-none-1s-1/: output-bg none 1.0 s: silent cuts [("background", 1)] 0.351 MB/s; reply output 66 pages (2051 pages/s) pause 11.3 ms; first hold Some(19.5) ms, RTT 21.5 ms
+target/poc-silence/20261213T182235-182978/silence-bg-none-1s-2/: output-bg none 1.0 s: silent cuts [("background", 1)] 0.351 MB/s; reply output 68 pages (3213 pages/s) pause 6.7 ms; first hold Some(12.0) ms, RTT 12.7 ms
+target/poc-silence/20261213T182235-182978/silence-bg-none-1s-3/: output-bg none 1.0 s: silent cuts [("background", 1)] 0.351 MB/s; reply output 64 pages (2898 pages/s) pause 15.0 ms; first hold Some(28.0) ms, RTT 28.9 ms
+target/poc-silence/20261213T182235-182978/silence-bg-none-4s-1/: output-bg none 4.0 s: silent cuts [("background", 4)] 0.280 MB/s; reply output 66 pages (3919 pages/s) pause 6.2 ms; first hold Some(11.4) ms, RTT 11.9 ms
+target/poc-silence/20261213T182235-182978/silence-bg-none-4s-2/: output-bg none 4.0 s: silent cuts [("background", 4)] 0.280 MB/s; reply output 65 pages (2638 pages/s) pause 14.6 ms; first hold Some(29.8) ms, RTT 31.1 ms
+target/poc-silence/20261213T182235-182978/silence-bg-none-4s-3/: output-bg none 4.0 s: silent cuts [("background", 4)] 0.280 MB/s; reply output 64 pages (2140 pages/s) pause 14.6 ms; first hold Some(25.9) ms, RTT 27.2 ms
+target/poc-silence/20261213T182235-182978/silence-bg-set-16s-1/: output-bg set 16.0 s: silent cuts [("background", 16)] 4.504 MB/s; reply output 1244 pages (9871 pages/s) pause 23.8 ms; first hold Some(145.4) ms, RTT 148.0 ms
+target/poc-silence/20261213T182235-182978/silence-bg-set-16s-2/: output-bg set 16.0 s: silent cuts [("background", 16)] 4.468 MB/s; reply output 1094 pages (18020 pages/s) pause 14.3 ms; first hold Some(72.1) ms, RTT 72.8 ms
+target/poc-silence/20261213T182235-182978/silence-bg-set-16s-3/: output-bg set 16.0 s: silent cuts [("background", 16)] 4.468 MB/s; reply output 1093 pages (14885 pages/s) pause 11.6 ms; first hold Some(87.3) ms, RTT 88.0 ms
+target/poc-silence/20261213T182235-182978/silence-bg-set-1s-1/: output-bg set 1.0 s: silent cuts [("background", 1)] 4.578 MB/s; reply output 1094 pages (13627 pages/s) pause 22.2 ms; first hold Some(73.9) ms, RTT 75.1 ms
+target/poc-silence/20261213T182235-182978/silence-bg-set-1s-2/: output-bg set 1.0 s: silent cuts [("background", 1)] 4.578 MB/s; reply output 1093 pages (14029 pages/s) pause 11.2 ms; first hold Some(59.0) ms, RTT 59.7 ms
+target/poc-silence/20261213T182235-182978/silence-bg-set-1s-3/: output-bg set 1.0 s: silent cuts [("background", 1)] 4.578 MB/s; reply output 1093 pages (15364 pages/s) pause 10.6 ms; first hold Some(60.0) ms, RTT 60.5 ms
+target/poc-silence/20261213T182235-182978/silence-bg-set-4s-1/: output-bg set 4.0 s: silent cuts [("background", 4)] 4.495 MB/s; reply output 1104 pages (16555 pages/s) pause 11.7 ms; first hold Some(61.5) ms, RTT 62.1 ms
+target/poc-silence/20261213T182235-182978/silence-bg-set-4s-2/: output-bg set 4.0 s: silent cuts [("background", 4)] 4.500 MB/s; reply output 1094 pages (7820 pages/s) pause 23.6 ms; first hold Some(134.0) ms, RTT 134.9 ms
+target/poc-silence/20261213T182235-182978/silence-bg-set-4s-3/: output-bg set 4.0 s: silent cuts [("background", 4)] 4.500 MB/s; reply output 1093 pages (7912 pages/s) pause 22.8 ms; first hold Some(147.1) ms, RTT 148.2 ms
+target/poc-silence/20261213T182235-182978/silence-bg-walk-16s-1/: output-bg walk 16.0 s: silent cuts [("background", 16)] 5.657 MB/s; reply output 246 pages (1573 pages/s) pause 18.3 ms; first hold Some(176.7) ms, RTT 180.9 ms
+target/poc-silence/20261213T182235-182978/silence-bg-walk-16s-2/: output-bg walk 16.0 s: silent cuts [("background", 15)] 5.373 MB/s; reply background 1351 pages (1350 pages/s) pause 12.5 ms; first hold Some(78.0) ms, RTT 90.9 ms
+target/poc-silence/20261213T182235-182978/silence-bg-walk-16s-3/: output-bg walk 16.0 s: silent cuts [("background", 15)] 5.338 MB/s; reply background 1324 pages (1323 pages/s) pause 29.1 ms; first hold Some(174.7) ms, RTT 196.9 ms
+target/poc-silence/20261213T182235-182978/silence-bg-walk-1s-1/: output-bg walk 1.0 s: silent cuts [("background", 1)] 5.957 MB/s; reply output 189 pages (1732 pages/s) pause 16.3 ms; first hold Some(111.7) ms, RTT 112.9 ms
+target/poc-silence/20261213T182235-182978/silence-bg-walk-1s-2/: output-bg walk 1.0 s: silent cuts [("background", 1)] 5.887 MB/s; reply output 291 pages (1676 pages/s) pause 18.8 ms; first hold Some(183.7) ms, RTT 184.9 ms
+target/poc-silence/20261213T182235-182978/silence-bg-walk-1s-3/: output-bg walk 1.0 s: silent cuts [("background", 1)] 5.948 MB/s; reply output 173 pages (2156 pages/s) pause 17.3 ms; first hold Some(84.9) ms, RTT 85.8 ms
+target/poc-silence/20261213T182235-182978/silence-bg-walk-4s-1/: output-bg walk 4.0 s: silent cuts [("background", 4)] 5.797 MB/s; reply output 153 pages (2067 pages/s) pause 7.9 ms; first hold Some(75.1) ms, RTT 75.7 ms
+target/poc-silence/20261213T182235-182978/silence-bg-walk-4s-2/: output-bg walk 4.0 s: silent cuts [("background", 4)] 5.827 MB/s; reply output 170 pages (2162 pages/s) pause 8.4 ms; first hold Some(57.4) ms, RTT 58.2 ms
+target/poc-silence/20261213T182235-182978/silence-bg-walk-4s-3/: output-bg walk 4.0 s: silent cuts [("background", 4)] 5.860 MB/s; reply output 153 pages (2000 pages/s) pause 8.2 ms; first hold Some(74.4) ms, RTT 75.2 ms
+target/poc-silence/20261213T182235-182978/silence-plain-none-16s-1/: output none 16.0 s: silent cuts [] 0.000 MB/s; reply output 85 pages (5 pages/s) pause 14.8 ms; first hold Some(28.4) ms, RTT 29.4 ms
+target/poc-silence/20261213T182235-182978/silence-plain-none-16s-2/: output none 16.0 s: silent cuts [] 0.000 MB/s; reply output 84 pages (5 pages/s) pause 14.2 ms; first hold Some(27.1) ms, RTT 28.0 ms
+target/poc-silence/20261213T182235-182978/silence-plain-none-16s-3/: output none 16.0 s: silent cuts [] 0.000 MB/s; reply output 84 pages (5 pages/s) pause 15.4 ms; first hold Some(28.6) ms, RTT 29.6 ms
+target/poc-silence/20261213T182235-182978/silence-plain-none-1s-1/: output none 1.0 s: silent cuts [] 0.000 MB/s; reply output 77 pages (75 pages/s) pause 11.2 ms; first hold Some(18.4) ms, RTT 19.3 ms
+target/poc-silence/20261213T182235-182978/silence-plain-none-1s-2/: output none 1.0 s: silent cuts [] 0.000 MB/s; reply output 76 pages (73 pages/s) pause 14.2 ms; first hold Some(26.6) ms, RTT 27.6 ms
+target/poc-silence/20261213T182235-182978/silence-plain-none-1s-3/: output none 1.0 s: silent cuts [] 0.000 MB/s; reply output 76 pages (74 pages/s) pause 8.8 ms; first hold Some(14.5) ms, RTT 15.0 ms
+target/poc-silence/20261213T182235-182978/silence-plain-none-4s-1/: output none 4.0 s: silent cuts [] 0.000 MB/s; reply output 85 pages (21 pages/s) pause 19.3 ms; first hold Some(35.0) ms, RTT 35.9 ms
+target/poc-silence/20261213T182235-182978/silence-plain-none-4s-2/: output none 4.0 s: silent cuts [] 0.000 MB/s; reply output 84 pages (21 pages/s) pause 6.7 ms; first hold Some(12.7) ms, RTT 13.3 ms
+target/poc-silence/20261213T182235-182978/silence-plain-none-4s-3/: output none 4.0 s: silent cuts [] 0.000 MB/s; reply output 87 pages (22 pages/s) pause 6.8 ms; first hold Some(13.4) ms, RTT 14.1 ms
+target/poc-silence/20261213T182235-182978/silence-plain-set-16s-1/: output set 16.0 s: silent cuts [] 0.000 MB/s; reply output 1341 pages (83 pages/s) pause 17.7 ms; first hold Some(73.5) ms, RTT 92.2 ms
+target/poc-silence/20261213T182235-182978/silence-plain-set-16s-2/: output set 16.0 s: silent cuts [] 0.000 MB/s; reply output 1112 pages (69 pages/s) pause 13.4 ms; first hold Some(68.3) ms, RTT 68.8 ms
+target/poc-silence/20261213T182235-182978/silence-plain-set-16s-3/: output set 16.0 s: silent cuts [] 0.000 MB/s; reply output 1111 pages (69 pages/s) pause 12.3 ms; first hold Some(63.9) ms, RTT 64.6 ms
+target/poc-silence/20261213T182235-182978/silence-plain-set-1s-1/: output set 1.0 s: silent cuts [] 0.000 MB/s; reply output 1104 pages (1011 pages/s) pause 22.3 ms; first hold Some(84.8) ms, RTT 85.9 ms
+target/poc-silence/20261213T182235-182978/silence-plain-set-1s-2/: output set 1.0 s: silent cuts [] 0.000 MB/s; reply output 1104 pages (965 pages/s) pause 23.7 ms; first hold Some(130.2) ms, RTT 131.2 ms
+target/poc-silence/20261213T182235-182978/silence-plain-set-1s-3/: output set 1.0 s: silent cuts [] 0.000 MB/s; reply output 1103 pages (963 pages/s) pause 26.2 ms; first hold Some(134.2) ms, RTT 135.5 ms
+target/poc-silence/20261213T182235-182978/silence-plain-set-4s-1/: output set 4.0 s: silent cuts [] 0.000 MB/s; reply output 1112 pages (272 pages/s) pause 11.5 ms; first hold Some(60.7) ms, RTT 61.2 ms
+target/poc-silence/20261213T182235-182978/silence-plain-set-4s-2/: output set 4.0 s: silent cuts [] 0.000 MB/s; reply output 1112 pages (271 pages/s) pause 12.3 ms; first hold Some(62.4) ms, RTT 63.3 ms
+target/poc-silence/20261213T182235-182978/silence-plain-set-4s-3/: output set 4.0 s: silent cuts [] 0.000 MB/s; reply output 1111 pages (268 pages/s) pause 19.0 ms; first hold Some(111.2) ms, RTT 112.0 ms
+target/poc-silence/20261213T182235-182978/silence-plain-walk-16s-1/: output walk 16.0 s: silent cuts [] 0.000 MB/s; reply output 8392 pages (523 pages/s) pause 49.1 ms; first hold Some(441.8) ms, RTT 442.6 ms
+target/poc-silence/20261213T182235-182978/silence-plain-walk-16s-2/: output walk 16.0 s: silent cuts [] 0.000 MB/s; reply output 8392 pages (523 pages/s) pause 64.6 ms; first hold Some(697.8) ms, RTT 698.7 ms
+target/poc-silence/20261213T182235-182978/silence-plain-walk-16s-3/: output walk 16.0 s: silent cuts [] 0.000 MB/s; reply output 8388 pages (523 pages/s) pause 38.3 ms; first hold Some(421.1) ms, RTT 421.6 ms
+target/poc-silence/20261213T182235-182978/silence-plain-walk-1s-1/: output walk 1.0 s: silent cuts [] 0.000 MB/s; reply output 1470 pages (1425 pages/s) pause 20.3 ms; first hold Some(102.0) ms, RTT 102.7 ms
+target/poc-silence/20261213T182235-182978/silence-plain-walk-1s-2/: output walk 1.0 s: silent cuts [] 0.000 MB/s; reply output 1490 pages (1432 pages/s) pause 25.3 ms; first hold Some(185.2) ms, RTT 186.2 ms
+target/poc-silence/20261213T182235-182978/silence-plain-walk-1s-3/: output walk 1.0 s: silent cuts [] 0.000 MB/s; reply output 1472 pages (1438 pages/s) pause 11.9 ms; first hold Some(80.6) ms, RTT 81.5 ms
+target/poc-silence/20261213T182235-182978/silence-plain-walk-4s-1/: output walk 4.0 s: silent cuts [] 0.000 MB/s; reply output 5553 pages (1376 pages/s) pause 26.5 ms; first hold Some(287.6) ms, RTT 288.2 ms
+target/poc-silence/20261213T182235-182978/silence-plain-walk-4s-2/: output walk 4.0 s: silent cuts [] 0.000 MB/s; reply output 5554 pages (1380 pages/s) pause 25.9 ms; first hold Some(281.2) ms, RTT 281.9 ms
+target/poc-silence/20261213T182235-182978/silence-plain-walk-4s-3/: output walk 4.0 s: silent cuts [] 0.000 MB/s; reply output 5552 pages (1380 pages/s) pause 55.2 ms; first hold Some(484.3) ms, RTT 485.4 ms
+
+# Ranges are min..max over the runs of a cell (one value: within 5%).
+# silent: cuts started inside the silence (per trigger) and their MB/s.
+# reply batch: the first cut after the silence; rate = its dirty pages / time since the cut before.
+# first hold: tap -> switch of the first guest frame after the silence; RTT: client send -> ack.
+policy | writer | T s | runs | silent cuts | silent MB/s | bg batch pages | reply trigger | reply pages | rate pages/s | reply MB | reply pause ms | reply cut-to-release ms | first hold ms | first RTT ms | steady hold p50 ms | steady RTT p50 ms
+output | none | 1 | 3 | 0 | 0.000 | - | output | 76.000 | 73.331 | 0.437 | 8.753..14.194 | 13.727..24.953 | 14.495..26.571 | 15.037..27.564 | 17.959..24.334 | 16.428..25.036
+output | none | 4 | 3 | 0 | 0.000 | - | output | 84.000 | 20.872 | 0.470 | 6.694..19.325 | 11.923..28.327 | 12.683..34.973 | 13.261..35.864 | 10.831..19.030 | 11.064..19.258
+output | none | 16 | 3 | 0 | 0.000 | - | output | 84.000 | 5.242 | 0.470 | 14.161..15.441 | 25.689 | 27.141..28.597 | 27.965..29.630 | 11.134..16.509 | 11.343..17.054
+output | set | 1 | 3 | 0 | 0.000 | - | output | 1103.000 | 963.006 | 4.652 | 22.270..26.160 | 83.585..132.316 | 84.789..134.217 | 85.856..135.532 | 62.442..128.489 | 62.154..130.438
+output | set | 4 | 3 | 0 | 0.000 | - | output | 1111.000 | 267.867 | 4.685 | 11.500..19.042 | 59.680..109.479 | 60.658..111.196 | 61.241..112.041 | 59.763..131.346 | 59.684..131.873
+output | set | 16 | 3 | 0 | 0.000 | - | output | 1111.000..1341.000 | 69.121..82.971 | 4.685..5.629 | 12.332..17.662 | 62.934..71.227 | 63.906..73.464 | 64.574..92.215 | 59.193..132.338 | 59.046..132.923
+output | walk | 1 | 3 | 0 | 0.000 | - | output | 1470.000 | 1425.301 | 6.158 | 11.933..25.309 | 79.767..182.535 | 80.614..185.242 | 81.497..186.246 | 12.424..31.224 | 12.709..31.963
+output | walk | 4 | 3 | 0 | 0.000 | - | output | 5552.000 | 1376.366 | 22.911 | 25.947..55.162 | 280.298..482.538 | 281.179..484.265 | 281.854..485.370 | 12.187..15.805 | 12.275..15.789
+output | walk | 16 | 3 | 0 | 0.000 | - | output | 8388.000 | 522.786 | 34.550 | 38.270..64.594 | 420.120..696.662 | 421.068..697.750 | 421.630..698.674 | 29.422..31.054 | 30.649
+output-bg | none | 1 | 3 | background 1 | 0.351 | 55.000 | output | 64.000..68.000 | 2051.346..3213.458 | 0.388 | 6.726..14.960 | 11.315..25.961 | 12.046..28.027 | 12.665..28.898 | 10.783..22.782 | 11.158..21.915
+output-bg | none | 4 | 3 | background 4 | 0.280 | 33.000 | output | 64.000 | 2139.816..3918.528 | 0.388 | 6.197..14.632 | 10.658..24.370 | 11.398..29.837 | 11.887..31.130 | 11.134..25.284 | 11.367..26.116
+output-bg | none | 16 | 3 | background 15, background 16 | 0.229..0.242 | 30.000 | background, output | 20.000..66.000 | 19.980..3326.665 | 0.207..0.396 | 5.867..15.292 | 9.112..25.830 | 10.886..35.303 | 11.460..38.359 | 17.661..25.317 | 17.474..25.303
+output-bg | set | 1 | 3 | background 1 | 4.578 | 1085.000 | output | 1093.000 | 13627.178..15363.724 | 4.611 | 10.586..22.206 | 58.168..72.012 | 59.000..73.864 | 59.652..75.073 | 60.438..75.629 | 60.789..77.560
+output-bg | set | 4 | 3 | background 4 | 4.495 | 1063.000 | output | 1093.000 | 7820.372..16554.526 | 4.611 | 11.661..23.601 | 60.618..142.451 | 61.509..147.096 | 62.130..148.195 | 60.121..134.496 | 60.550..135.447
+output-bg | set | 16 | 3 | background 16 | 4.468 | 1059.000 | output | 1093.000..1244.000 | 9870.837..18019.547 | 4.611..5.231 | 11.598..23.766 | 63.314..140.937 | 72.051..145.394 | 72.787..147.980 | 58.821..137.859 | 59.059..138.376
+output-bg | walk | 1 | 3 | background 1 | 5.887 | 1404.000 | output | 173.000..291.000 | 1675.797..2156.442 | 0.835..1.320 | 16.259..18.774 | 26.880..51.820 | 84.921..183.737 | 85.763..184.936 | 12.963..31.057 | 13.050..31.075
+output-bg | walk | 4 | 3 | background 4 | 5.797 | 1386.000 | output | 153.000..170.000 | 2000.027..2162.263 | 0.753..0.823 | 7.887..8.380 | 17.766..19.000 | 57.404..75.096 | 58.155..75.732 | 12.247..32.124 | 12.337..32.481
+output-bg | walk | 16 | 3 | background 16, background 15 | 5.338..5.657 | 1339.000 | output, background | 246.000..1351.000 | 1322.690..1573.484 | 1.135..5.670 | 12.460..29.144 | 46.461..155.025 | 78.016..176.703 | 90.868..196.896 | 12.368..29.080 | 12.283..29.407
+per-run first-reply holds (ms) and p50 per cell:
+bg none 1:  19.5 12.0 28.0 p50 19.5
+bg none 4:  11.4 29.8 25.9 p50 25.9
+bg none 16:  14.3 10.9 35.3 p50 14.3
+bg set 1:  73.9 59.0 60.0 p50 60.0
+bg set 4:  61.5 134.0 147.1 p50 134.0
+bg set 16:  145.4 72.1 87.3 p50 87.3
+bg walk 1:  111.7 183.7 84.9 p50 111.7
+bg walk 4:  75.1 57.4 74.4 p50 74.4
+bg walk 16:  176.7 78.0 174.7 p50 174.7
+plain none 1:  18.4 26.6 14.5 p50 18.4
+plain none 4:  35.0 12.7 13.4 p50 13.4
+plain none 16:  28.4 27.1 28.6 p50 28.4
+plain set 1:  84.8 130.2 134.2 p50 130.2
+plain set 4:  60.7 62.4 111.2 p50 62.4
+plain set 16:  73.5 68.3 63.9 p50 68.3
+plain walk 1:  102.0 185.2 80.6 p50 102.0
+plain walk 4:  287.6 281.2 484.3 p50 287.6
+plain walk 16:  441.8 697.8 421.1 p50 441.8

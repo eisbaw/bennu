@@ -4,7 +4,7 @@ title: Bound the in-QEMU egress queue and backpressure the guest via sent_cb
 status: To Do
 assignee: []
 created_date: '2026-12-13T16:09:11Z'
-updated_date: '2026-12-13T16:36:24Z'
+updated_date: '2026-12-13T17:45:38Z'
 labels:
   - wave-3
   - poc
@@ -29,4 +29,6 @@ filter-remus (TASK-0050) holds every guest packet without a bound and returns th
 
 <!-- SECTION:NOTES:BEGIN -->
 forward-carried from TASK-0050: filter_remus_receive_iov returns the size and drops sent_cb; to backpressure, return 0 when over the bound and keep the packet with sent_cb (net/net.c then stops the NIC's tx until qemu_net_queue flush calls it). qemu_netfilter_pass_to_next at release passes sent_cb NULL. The watchdog reads x-remus-queue held-bytes.
+
+forward-carried from TASK-0049: under the default output-bg a background cut also closes epochs while nothing is held; an empty epoch still needs its x-remus-release (one epoch in flight). A bound/backpressure design should not assume every epoch holds frames.
 <!-- SECTION:NOTES:END -->

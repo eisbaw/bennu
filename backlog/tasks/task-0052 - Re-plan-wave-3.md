@@ -4,7 +4,7 @@ title: 'Re-plan: wave 3'
 status: To Do
 assignee: []
 created_date: '2026-12-13T12:35:00Z'
-updated_date: '2026-12-13T16:36:23Z'
+updated_date: '2026-12-13T17:45:36Z'
 labels:
   - replan
   - wave-2
@@ -35,4 +35,6 @@ Re-plan task, not feature code. Re-invoke phase2-backlog-snowball with PRD.md, T
 
 <!-- SECTION:NOTES:BEGIN -->
 forward-carried from TASK-0050: (1) the output gate is filter-remus for every fork-cut run; PoC-A/A2 (stock migrate) still on sch_plug, retire them or give them an epoch command. (2) x-remus-release over QMP costs 1-2.5 ms more than a netlink plug release (hyp H-bc63db94 falsified, conf 0.7, loaded host): a faster release path is the hold lever; rerun the measurements on a quiet host. (3) queue unbounded: TASK-0061. (4) gate oracle now judges against the standby's acks file; the PoC journeys write it.
+
+forward-carried from TASK-0049: the default cut policy is now output-bg (output + a background cut 1 s after the last cut while nothing is held; PRD decision 8). First reply after 16 s of a walking 32 MiB writer: 442 -> 175 ms p50; silent cost ~ the dirty rate (0.23-0.35 MB/s idle). It costs up to one in-flight background batch on the first reply when the dirty set does not grow. Only B=1 s measured; adaptivity parked in TASK-0064.
 <!-- SECTION:NOTES:END -->
