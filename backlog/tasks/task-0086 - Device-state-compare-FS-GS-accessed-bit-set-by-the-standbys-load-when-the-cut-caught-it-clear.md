@@ -6,6 +6,7 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-13T21:53:14Z'
+updated_date: '2026-12-13T22:06:25Z'
 labels:
   - hardening
   - wave-4
@@ -25,3 +26,9 @@ Seen once (target/e2e/20261213T224254-2734214/poc-c-ack-before-publication, merg
 - [ ] #1 The setter of the bit is named (KVM or QEMU, with the code path)
 - [ ] #2 The compare no longer fails on it, and a fixture shows any other flag bit still fails
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Seen twice more on the TASK-0080 merge (poc-c-ack-before-publication, poc-d-output, 2 of 2 gate runs). Primary FS/GS flags at the cut are 0x00c00100 in every other run on disk, 0x00c00000 in these. Cause, by reading QEMU (target/i386/kvm/kvm.c set_seg/get_seg copy the type unchanged) and KVM's __vmx_set_segment (sets the accessed bit of every segment but LDTR for unrestricted guests; recalled from the kernel source, not re-read on this host's kernel): the standby's load sets DESC_A. Handled in TASK-0080 by masked ignore entries (cpu (4)/env.segs[4|5]/flags ^0x100) with a real fixture and a planted one. Left open: why the cut now catches it clear more often (the faster cut cadence is a guess), and confirming the KVM line on 7.3.7.
+<!-- SECTION:NOTES:END -->
