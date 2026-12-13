@@ -6,7 +6,7 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-13T15:16:58Z'
-updated_date: '2026-12-13T17:45:37Z'
+updated_date: '2026-12-13T17:54:21Z'
 labels:
   - hardening
   - wave-2
@@ -25,4 +25,6 @@ From TASK-0048. The sweep covers mid-cut (after a successful x-remus-cut), mid-t
 
 <!-- SECTION:NOTES:BEGIN -->
 forward-carried from TASK-0049: crash-* now pin --policy output, because the default output-bg cuts a quiet guest (crash-unreached would be reached). A kill mid-transfer of a background batch is a new point not yet swept (TASK-0064).
+
+TASK-0051 triage (owner steer: rapid R&D, no hardening): carry to wave 3. Priority high: kills of the receiver or standby QEMU are not swept at all, and the lab adds standby-host failure as a real case (PRD milestone 2 asks for kills at every record boundary). Also a kill mid-transfer of a background batch under the default output-bg.
 <!-- SECTION:NOTES:END -->

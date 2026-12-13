@@ -4,7 +4,7 @@ title: 'Hardening: kill trigger latency and kill-time semantics in the rig'
 status: To Do
 assignee: []
 created_date: '2026-12-13T05:31:32Z'
-updated_date: '2026-12-13T08:11:40Z'
+updated_date: '2026-12-13T17:54:28Z'
 labels:
   - hardening
   - wave-1
@@ -20,8 +20,8 @@ Found by QA on TASK-0008. Rig::kill_node cuts the node's links one after another
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 All of a node's cuts are applied in one step (e.g. tc -batch) and the K-th-ack-to-kill latency is measured and recorded in the rig log or artifacts
-- [ ] #2 FORMATS.md or the rig docs state what the kill stamp means (first cut, last cut, or SIGKILL) and the rig follows it
+- [x] #1 All of a node's cuts are applied in one step (e.g. tc -batch) and the K-th-ack-to-kill latency is measured and recorded in the rig log or artifacts
+- [x] #2 FORMATS.md or the rig docs state what the kill stamp means (first cut, last cut, or SIGKILL) and the rig follows it
 - [ ] #3 A no-op SIGKILL with real cuts is caught by design (e.g. the rig verifies the QEMU pid is gone independently of its own reap), with a planted test
 <!-- AC:END -->
 
@@ -29,4 +29,6 @@ Found by QA on TASK-0008. Rig::kill_node cuts the node's links one after another
 
 <!-- SECTION:NOTES:BEGIN -->
 forward-carried from TASK-0018: AC1 is done in part. Rig::cut_all applies all of a node's cuts in one 'tc -batch' (kill_node and cut use it), and every journey logs 'note kill latency: ack K at t, kill at t: N us' in rig.log. Measured ack K to kill: unprotected tens of ms when idle; migration 162-407 ms idle and up to 2632 ms with load average ~146 (that includes the migration itself). AC2 (what the kill stamp means) and AC3 (no-op SIGKILL caught by design) are untouched.
+
+TASK-0051 triage (owner steer: rapid R&D, no hardening): carry to wave 3. AC1 met (Rig::cut_all applies a node's cuts in one tc -batch, TASK-0018 e110ff6; every journey logs 'note kill latency'). AC2 met (acceptance/FORMATS.md rig.log: kill = SIGKILL sent after every link is cut, 'Pull the power' section). Only AC3 is left: a no-op SIGKILL is detected by a TCP retransmit race (H-bc6a543f), not by design. Priority medium: on the lab the kill is a real power pull and the witness must detect it, so redefine AC3 there rather than on the rig.
 <!-- SECTION:NOTES:END -->

@@ -1,10 +1,10 @@
 ---
 id: TASK-0025
 title: 'Hardening: trim and tidy the QEMU builds'
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-13T00:34:41Z'
-updated_date: '2026-12-13T08:14:44Z'
+updated_date: '2026-12-13T17:53:49Z'
 labels:
   - hardening
   - wave-1
@@ -24,3 +24,15 @@ From TASK-0003. (1) nix build .#qemu runs make all: about 2700 ninja targets (un
 - [ ] #1 nix build .#qemu builds only the targets it installs, measured before/after
 - [ ] #2 A wrap revision bump leaves no stale files in qemu/subprojects
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+TASK-0051 triage (owner steer: rapid R&D, no hardening): merged into TASK-0026. Same surface (QEMU build); its three points are carried there.
+<!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+closed as merged into TASK-0026: Same surface (QEMU build); its three points are carried there.
+<!-- SECTION:FINAL_SUMMARY:END -->

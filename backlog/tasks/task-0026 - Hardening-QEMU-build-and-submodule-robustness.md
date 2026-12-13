@@ -4,7 +4,7 @@ title: 'Hardening: QEMU build and submodule robustness'
 status: To Do
 assignee: []
 created_date: '2026-12-13T00:45:48Z'
-updated_date: '2026-12-13T08:14:44Z'
+updated_date: '2026-12-13T17:54:27Z'
 labels:
   - hardening
   - wave-1
@@ -30,3 +30,13 @@ Deferred findings from the TASK-0003 QA and MPED reviews (both GO). Not gate-bre
 - [ ] #6 qemu-check warns when the submodule checkout differs from the recorded commit (+ status)
 - [ ] #7 Evaluation cost of self.submodules on dirty trees measured and documented, or nix develop made not to require qemu/ for Rust-only work
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+merged from TASK-0025 (TASK-0051 triage): (1) nix build .#qemu runs make all (~2700 ninja targets vs 1718 for qemu-system-x86_64; 9-22 min on the loaded host): build only what is installed. (2) just qemu-build never removes stale files from qemu/subprojects after a wrap bump. (3) qemu-version.h regenerated on every no-op build (harmless).
+
+TASK-0051 triage (owner steer: rapid R&D, no hardening): carry to wave 3. Priority high for the lab, AC3 first: the nine fork commits on qemu branch 'remus' exist only in this checkout's qemu/.git (.gitmodules url ./qemu, origin is upstream, no remote branch contains HEAD), so a lost checkout loses the fork and lab hosts cannot build from a clone; a format-patch export into the superproject fixes both. AC4 (pkgversion) lets lab hosts prove which fork commit they run. The rest (absorbed TASK-0025 build trim, markers, wrap urls) is low.
+
+Correction to the triage note: the fork is every commit in qemu d82d183997..remus (b846f4f64e through f0ae815502 today), not nine; list with git -C qemu log --oneline d82d183997..remus.
+<!-- SECTION:NOTES:END -->

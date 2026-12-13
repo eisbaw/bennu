@@ -4,7 +4,7 @@ title: 'Hardening: acceptance checker evidence-consistency gaps after v2 freeze'
 status: To Do
 assignee: []
 created_date: '2026-12-13T04:57:09Z'
-updated_date: '2026-12-13T08:14:47Z'
+updated_date: '2026-12-13T17:54:18Z'
 labels:
   - hardening
   - wave-1
@@ -33,4 +33,10 @@ Deferred deep-gate findings from TASK-0006 rounds 2-4 (QA + MPED). None changes 
 
 <!-- SECTION:NOTES:BEGIN -->
 forward-carried from TASK-0008: an INVALID verdict still reports failover-latency-ns (the unprotected-noop-kill journey reports about 9 ms for a run in which nothing failed over: it is the primary's next reply). FORMATS says latency is recorded on every run; consider 'none' when the verdict is INVALID, or say in FORMATS that it is meaningless there.
+
+merged from TASK-0038 (TASK-0051 triage): drop remus-harness check's per-file path form, keep only --run DIR (fakes.rs and acceptance/README.md still use the path form), removing EvidencePaths and the base/label split in judge().
+
+merged from TASK-0030 (TASK-0051 triage): (1) client reply timeout is per read(), so a trickling peer stretches one reply past --reply-timeout-ms: per-reply deadline. (2) Store::pop_last exists only for test fakes. (3) acks-none mode undefined. (4) run nonce in the verdict output. (5) record FAIL reasons masked by INVALID as informational lines.
+
+TASK-0051 triage (owner steer: rapid R&D, no hardening): carry to wave 3. Priority high: AC1 (promoted-before-kill as FAIL) becomes live the moment project code decides promotion, which is what wave-3 failure detection (TASK-0052 AC5, witness heartbeat) does; AC6 (ack-before-reply-frame tolerance) must be decided before lab runs. Absorbs TASK-0030 and TASK-0038; the rest is low.
 <!-- SECTION:NOTES:END -->

@@ -6,6 +6,7 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-13T16:09:15Z'
+updated_date: '2026-12-13T17:54:21Z'
 labels:
   - hardening
   - wave-2
@@ -24,3 +25,9 @@ The rig stamps the gate's install after object-add of filter-remus returns (TASK
 <!-- AC:BEGIN -->
 - [ ] #1 A planted frame inside the window gives PASS, and a real unknown frame still FAILs
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+TASK-0051 triage (owner steer: rapid R&D, no hardening): carry to wave 3. Priority medium: a guest frame inside the filter-remus install round trip gives a false unknown-frame FAIL. Wave-3 runs with a chattier guest or a busier lab network make the flake likelier and cost a rerun each time.
+<!-- SECTION:NOTES:END -->

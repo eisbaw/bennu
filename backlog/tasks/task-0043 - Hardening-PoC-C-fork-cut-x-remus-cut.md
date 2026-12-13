@@ -4,7 +4,7 @@ title: 'Hardening: PoC-C fork cut (x-remus-cut)'
 status: To Do
 assignee: []
 created_date: '2026-12-13T11:12:16Z'
-updated_date: '2026-12-13T12:39:28Z'
+updated_date: '2026-12-13T17:54:19Z'
 labels:
   - hardening
   - wave-1
@@ -30,4 +30,6 @@ Consolidated hardening from TASK-0022 (PoC-C), out of PoC scope:
 
 <!-- SECTION:NOTES:BEGIN -->
 Orchestrator (wave-2 plan): bullets absorbed elsewhere. ROMs not shipped and block keying by ram-block name go to TASK-0045; dirty bits lost on a failed cut and stock migrate blinding tracking go to TASK-0046; checkpatch in lint goes to TASK-0053. The rest stays here for the hardening triage in TASK-0051.
+
+TASK-0051 triage (owner steer: rapid R&D, no hardening): carry to wave 3. Priority low. What is left after TASK-0045/0046/0053 took the correctness bullets: one write syscall per page and buffer_is_zero over all RAM on the seed (hold time, relevant if wave 3 measures hold on the lab), receiver plant arming by log polling, and the owner's Signed-off-by/MAINTAINERS (owner-only, see TASK-0057).
 <!-- SECTION:NOTES:END -->

@@ -4,6 +4,7 @@ title: 'Hardening: PoC-A2 delta path'
 status: To Do
 assignee: []
 created_date: '2026-12-13T10:14:48Z'
+updated_date: '2026-12-13T17:54:19Z'
 labels:
   - hardening
   - wave-1
@@ -30,3 +31,11 @@ Consolidated hardening ideas from TASK-0024 (PoC-A2), deliberately out of PoC sc
 - The drop-page plant fails the run ('plant void') if the last batch has no changed page; never seen (timer pages change every epoch).
 - A rig-level kill between batch commit and ack on the standby (half applied, then redo) is not exercised; kill-mid-ship kills during receive, before commit.
 <!-- SECTION:DESCRIPTION:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+forward-carried from TASK-0041 (closed obsolete): capture capacity: the replication segment needed MTU 9000 and a 32 MiB ring so tcpdump keeps up with ~1 GB of checkpoint stream per run on a loaded host; a bigger guest or faster cuts will hit it again. Consider filtering the repl payload out of the capture, stating what is lost.
+
+TASK-0051 triage (owner steer: rapid R&D, no hardening): carry to wave 3. Priority medium for the lab: the receiver and delta format are still the fork-cut path (receiver.rs, delta.rs). Over a real network: one connection and no reconnect/held-generation report (PRD 'transfer interrupted', invariant 6), payload allocated from header lengths before bounds checks (receiver.rs vec![0; payload_len]), CRC32 without authentication. Bullets about PoC-A2's shadow compare (COMPARE_THREADS, full shadow) die with PoC-A2.
+<!-- SECTION:NOTES:END -->

@@ -4,7 +4,7 @@ title: 'Hardening: acceptance-commit rule as a git pre-commit hook'
 status: To Do
 assignee: []
 created_date: '2026-12-13T01:03:36Z'
-updated_date: '2026-12-13T08:14:45Z'
+updated_date: '2026-12-13T17:54:17Z'
 labels:
   - hardening
   - wave-1
@@ -24,3 +24,11 @@ just acceptance-commit-rule (TASK-0006) checks HEAD and the staged set. HEAD is 
 - [ ] #1 A recipe installs a pre-commit hook that runs the rule on the commit being made
 - [ ] #2 A test shows 'git commit <acceptance path> <other path>' is rejected by the hook
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+merged from TASK-0033 (TASK-0051 triage): edits to acceptance/ and other paths left unstaged and committed with git commit -a are caught only by the HEAD check at the next lint; the hook covers it.
+
+TASK-0051 triage (owner steer: rapid R&D, no hardening): carry to wave 3. Priority low. Mixed acceptance/ commits are already caught after the fact (HEAD and merge-range checks, decision 11); the hook only catches them earlier. Matters only if wave 3 runs many parallel implementers committing acceptance/ changes.
+<!-- SECTION:NOTES:END -->

@@ -1,10 +1,10 @@
 ---
 id: TASK-0044
 title: 'Hardening: PoC-D cut policies and netlink gate driver'
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-13T12:13:22Z'
-updated_date: '2026-12-13T12:21:37Z'
+updated_date: '2026-12-13T17:53:54Z'
 labels:
   - hardening
   - wave-1
@@ -37,4 +37,12 @@ From the TASK-0020 reviews (QA + architect), also hardening:
 - If the early-release plant fires on the first epoch, 'first' stays true and the next cut is logged as trigger seed (planted runs only).
 - No unit test ties the watchdog to the real backlog while the trigger is blinded (only the e2e journey); stalled_report (poc.rs) and the supervisor's say() each carry the stalled-epoch line format.
 - remus-guest write_pages computes pages*4096 unchecked (rig-controlled input).
+
+TASK-0051 triage (owner steer: rapid R&D, no hardening): merged into TASK-0064. Most of 0044 is obsolete with the netlink/sch_plug gate gone from fork runs (decision 14, d9a878d): backlog poll, watchdog reading the backlog, released-but-not-dequeued frames, Rtnl seq/DUMP_INTR and the netlink recv timeout only affect legacy sch_plug runs (PoC-A/A2/D). The cut-policy residue goes to the live cut-policy task.
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+closed as merged into TASK-0064: Most of 0044 is obsolete with the netlink/sch_plug gate gone from fork runs (decision 14, d9a878d): backlog poll, watchdog reading the backlog, released-but-not-dequeued frames, Rtnl seq/DUMP_INTR and the netlink recv timeout only affect legacy sch_plug runs (PoC-A/A2/D). The cut-policy residue goes to the live cut-policy task.
+<!-- SECTION:FINAL_SUMMARY:END -->

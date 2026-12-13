@@ -1,9 +1,10 @@
 ---
 id: TASK-0058
 title: 'Device-state compare: CMOS RAM byte-wise except the clock registers'
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-13T14:25:23Z'
+updated_date: '2026-12-13T17:53:55Z'
 labels:
   - hardening
   - wave-2
@@ -22,3 +23,15 @@ TASK-0047 ignore-lists mc146818rtc (14)/cmos_data as one field because rtc_pre_s
 <!-- AC:BEGIN -->
 - [ ] #1 A changed non-clock CMOS byte is named by the device-state compare; the clock bytes are still ignored with a fixture
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+TASK-0051 triage (owner steer: rapid R&D, no hardening): merged into TASK-0059. Both widen the device-state compare oracle; one task.
+<!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+closed as merged into TASK-0059: Both widen the device-state compare oracle; one task.
+<!-- SECTION:FINAL_SUMMARY:END -->

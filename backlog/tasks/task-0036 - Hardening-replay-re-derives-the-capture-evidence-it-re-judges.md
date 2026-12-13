@@ -4,7 +4,7 @@ title: 'Hardening: replay re-derives the capture evidence it re-judges'
 status: To Do
 assignee: []
 created_date: '2026-12-13T05:31:28Z'
-updated_date: '2026-12-13T08:14:48Z'
+updated_date: '2026-12-13T17:54:18Z'
 labels:
   - hardening
   - wave-1
@@ -26,3 +26,13 @@ Found by QA on TASK-0008. 'remus-harness replay --run DIR' (just replay) re-judg
 - [ ] #3 Replay reports missing TESTING.md artifact fields, or the docs state precisely what replay does and does not cover
 - [ ] #4 A difference only in whitespace is shown visibly (e.g. a line diff)
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+merged from TASK-0032 (TASK-0051 triage): make the capture summariser (first-reply-after-kill, emitted-after-kill from Seen frames) a pure function with unit tests over synthetic frames, including a primary that leaks after the kill.
+
+merged from TASK-0040 (TASK-0051 triage): the selftest replay step re-judges journey directories only; also re-run remus-harness gate-check --run on the gate scenario directories (gate, gate-early-release) and require byte-identical output.
+
+TASK-0051 triage (owner steer: rapid R&D, no hardening): carry to wave 3. Priority low (absorbs TASK-0032, TASK-0040). Matters when lab runs are judged off-host from their artifact directory: replay then must re-derive the capture evidence instead of trusting rig.log.
+<!-- SECTION:NOTES:END -->

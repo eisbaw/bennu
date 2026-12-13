@@ -4,7 +4,7 @@ title: 'Hardening: guest boot contract and QEMU smoke robustness'
 status: To Do
 assignee: []
 created_date: '2026-12-13T04:44:44Z'
-updated_date: '2026-12-13T08:14:47Z'
+updated_date: '2026-12-13T17:54:17Z'
 labels:
   - hardening
   - wave-1
@@ -31,3 +31,11 @@ Review findings from TASK-0004 (MPED), deferred as polish:
 - [ ] #3 No-block-device property checked by a golden argv test and by query-block on a running guest VM
 - [ ] #4 Smoke check cannot block on full pipes
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+merged from TASK-0029 (TASK-0051 triage): holder::preflight only checks each tool is on PATH; a host tcpdump/arping shadowing the dev shell's would fail later and less clearly: check they resolve under /nix/store and say 'run inside nix develop'.
+
+TASK-0051 triage (owner steer: rapid R&D, no hardening): carry to wave 3. Priority low (absorbs TASK-0029). Local-rig polish: the boot contract drift and smoke-pipe issues are caught by e2e today. Matters only if the lab boots the guest with a different launcher.
+<!-- SECTION:NOTES:END -->
