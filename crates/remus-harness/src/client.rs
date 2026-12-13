@@ -32,7 +32,26 @@ pub struct ClientConfig {
     /// Longest wait for one reply, failover included. Longer is a FAIL.
     pub reply_timeout: Duration,
     pub connect_timeout: Duration,
+    /// Send nothing after this ack until a file exists; see [`Hold`].
+    pub hold: Option<Hold>,
 }
+
+/// A pause in the workload the rig controls: after the ack of seq
+/// `after_ack` the client sends nothing until `release` exists. With every
+/// reply ACKed at once, the guest then has nothing in flight and nothing
+/// of its own to send, so a rig can move it while it is quiet. Bounded by
+/// [`HOLD_LIMIT`]; a hold that is never released ends the run `io`.
+#[derive(Debug, Clone)]
+pub struct Hold {
+    pub after_ack: u64,
+    pub release: std::path::PathBuf,
+}
+
+pub const HOLD_LIMIT: Duration = Duration::from_secs(60);
+
+/// How the client ACKs replies at the TCP level, for run artifacts: at once
+/// (`TCP_QUICKACK`), see the module doc.
+pub const ACK_POLICY: &str = "quickack";
 
 /// Deterministic payload for a transaction: splitmix64 seeded from the ID,
 /// so a failing run's payloads can be regenerated from its log.
@@ -171,6 +190,11 @@ fn transact(
             }
             Err(e) => return Ok(classify(seq, "reply", e)),
         }
+        if let Some(h) = cfg.hold.as_ref().filter(|h| h.after_ack == seq)
+            && let Err(detail) = wait_release(h)
+        {
+            return Ok((EndReason::Io, format!("seq {seq}: {detail}")));
+        }
         if seq < cfg.count {
             std::thread::sleep(cfg.interval);
         }
@@ -190,6 +214,21 @@ fn classify(seq: u64, what: &str, e: WireError) -> (EndReason, String) {
         },
     };
     (reason, detail)
+}
+
+/// Wait until the hold's release file exists, at most [`HOLD_LIMIT`].
+fn wait_release(h: &Hold) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + HOLD_LIMIT;
+    while !h.release.exists() {
+        if std::time::Instant::now() > deadline {
+            return Err(format!(
+                "hold not released: {} absent after {HOLD_LIMIT:?}",
+                h.release.display()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    Ok(())
 }
 
 /// Send any pending TCP ACK now and ACK the next segments at once.

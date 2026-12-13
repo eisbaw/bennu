@@ -25,7 +25,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 12] = [
+pub const NAMES: [&str; 13] = [
     "gate-kernel",
     "gate",
     "gate-early-release",
@@ -36,6 +36,7 @@ pub const NAMES: [&str; 12] = [
     "unprotected-noop-kill",
     "migration",
     "migration-no-announce",
+    "migration-source-resumed",
     "hold",
     "guest",
 ];
@@ -47,8 +48,9 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
         "capture" => capture_attribution(out),
         "unprotected" => unprotected(out, seed, name, Kill::Real),
         "unprotected-noop-kill" => unprotected(out, seed, name, Kill::Noop),
-        "migration" => migration(out, seed, name, Announce::Stock),
-        "migration-no-announce" => migration(out, seed, name, Announce::Off),
+        "migration" => migration(out, seed, name, Variant::Stock),
+        "migration-no-announce" => migration(out, seed, name, Variant::NoAnnounce),
+        "migration-source-resumed" => migration(out, seed, name, Variant::SourceResumed),
         "hold" => hold(out),
         "guest" => guest(out),
         "gate-kernel" => crate::gate_scenarios::kernel(out),
@@ -405,6 +407,13 @@ pub(crate) fn fresh_nonce(harness: &Path) -> Result<u64> {
 /// the kill; the interval is small so failover latency carries little idle
 /// time (acceptance/FORMATS.md, verdict).
 const REPLY_TIMEOUT_MS: u64 = 1500;
+/// Reply timeout of the positive control (the client's default). The rig
+/// stands in for a failover manager there; on a heavily loaded host its
+/// own steps (QMP, tc, SIGKILL) took up to 2.5 s from ack K to the kill,
+/// and a lost transaction is retried at TCP backoff steps (0.2, 0.6, 1.4,
+/// 3.0, 6.2 s), so 1.5 s would fail the PASS path for the rig's slowness.
+/// The failover latency is recorded either way.
+const POSITIVE_REPLY_TIMEOUT_MS: u64 = 10_000;
 const CLIENT_INTERVAL_MS: u64 = 10;
 /// Bounds a client that never reaches the kill ack (a hung guest).
 const KILL_TRIGGER_TIMEOUT: Duration = Duration::from_secs(30);
@@ -544,7 +553,13 @@ fn noop_kill(rig: &mut Rig, node: &str, after_ack: u64) -> Result<u64> {
 }
 
 /// Write `schedule` and `params` of a journey run; the schedule of `seed`.
-fn journey_setup(out: &Path, seed: u64, scenario: &str) -> Result<schedule::Schedule> {
+fn journey_setup(
+    out: &Path,
+    seed: u64,
+    scenario: &str,
+    reply_timeout_ms: u64,
+    hold: bool,
+) -> Result<schedule::Schedule> {
     // Witness links may flap: losing one does not stop the client.
     let wit = topo::segment_links(topo::Segment::Wit);
     let sched = schedule::schedule(seed, &wit);
@@ -556,7 +571,8 @@ fn journey_setup(out: &Path, seed: u64, scenario: &str) -> Result<schedule::Sche
         host_kernel: &host_kernel,
         remus_commit: &remus_commit()?,
         client_interval_ms: CLIENT_INTERVAL_MS,
-        client_reply_timeout_ms: REPLY_TIMEOUT_MS,
+        client_reply_timeout_ms: reply_timeout_ms,
+        client_hold_after_ack: hold.then_some(sched.kill_after_ack),
     };
     write_new(&out.join("params"), &params.render())?;
     Ok(sched)
@@ -593,6 +609,8 @@ fn spawn_journey_client(
     out: &Path,
     manifest: &Manifest,
     sched: &schedule::Schedule,
+    reply_timeout_ms: u64,
+    hold: Option<&Path>,
 ) -> Result<Child> {
     let exe = harness.to_string_lossy().into_owned();
     let server = format!("{GUEST_IP}:{}", topo::GUEST_PORT_TCP);
@@ -602,33 +620,37 @@ fn spawn_journey_client(
         sched.payload_bytes.to_string(),
     );
     let log = out.join("client.log").to_string_lossy().into_owned();
-    let (interval, timeout) = (CLIENT_INTERVAL_MS.to_string(), REPLY_TIMEOUT_MS.to_string());
-    rig.spawn_logged(
-        CLIENT,
-        &[
-            &exe,
-            "client",
-            "--server",
-            &server,
-            "--nonce",
-            &nonce,
-            "--count",
-            &count,
-            "--log",
-            &log,
-            "--interval-ms",
-            &interval,
-            "--payload-bytes",
-            &bytes,
-            "--reply-timeout-ms",
-            &timeout,
-        ],
-        &out.join("client.stderr"),
-    )
+    let (interval, timeout) = (CLIENT_INTERVAL_MS.to_string(), reply_timeout_ms.to_string());
+    let mut argv = vec![
+        exe.as_str(),
+        "client",
+        "--server",
+        &server,
+        "--nonce",
+        &nonce,
+        "--count",
+        &count,
+        "--log",
+        &log,
+        "--interval-ms",
+        &interval,
+        "--payload-bytes",
+        &bytes,
+        "--reply-timeout-ms",
+        &timeout,
+    ];
+    let (k, file) = (
+        sched.kill_after_ack.to_string(),
+        hold.map(|p| p.to_string_lossy().into_owned()),
+    );
+    if let Some(f) = &file {
+        argv.extend(["--hold-after-ack", &k, "--hold-file", f]);
+    }
+    rig.spawn_logged(CLIENT, &argv, &out.join("client.stderr"))
 }
 
 /// Follow the client log, firing the schedule's faults on their acks,
-/// until the K-th ack (the kill trigger). Returns that ack's seq. A client
+/// until the K-th ack (the kill trigger). Returns that ack. A client
 /// that ends first, or no K-th ack within [`KILL_TRIGGER_TIMEOUT`], is an
 /// error (and the client is stopped).
 fn wait_kill_ack(
@@ -636,7 +658,7 @@ fn wait_kill_ack(
     client: &mut Child,
     out: &Path,
     sched: &schedule::Schedule,
-) -> Result<u64> {
+) -> Result<trigger::Ack> {
     let client_log = out.join("client.log");
     let deadline = Instant::now() + KILL_TRIGGER_TIMEOUT;
     let mut pending = sched.faults.iter().peekable();
@@ -728,7 +750,7 @@ fn judge_journey(out: &Path, harness: &Path, want: &JourneyCase, query: bool) ->
 /// hold every field TESTING.md "Failure artifacts" lists.
 fn unprotected(out: &Path, seed: u64, scenario: &str, kill: Kill) -> Result<()> {
     let want = journey_case(JOURNEY_EXPECTED, scenario)?;
-    let sched = journey_setup(out, seed, scenario)?;
+    let sched = journey_setup(out, seed, scenario, REPLY_TIMEOUT_MS, false)?;
     let mut rig = Rig::build(out)?;
     let harness = harness(&rig)?;
     let boot = rig.boot_vm(PRIMARY, GUEST_IP, GUEST_MAC, None)?;
@@ -743,12 +765,21 @@ fn unprotected(out: &Path, seed: u64, scenario: &str, kill: Kill) -> Result<()> 
     if sched.repl_netem.delay_us > 0 {
         rig.netem("primary-repl", sched.repl_netem.delay_us)?;
     }
-    let mut client = spawn_journey_client(&mut rig, &harness, out, &manifest, &sched)?;
-    let seq = wait_kill_ack(&mut rig, &mut client, out, &sched)?;
+    let mut client = spawn_journey_client(
+        &mut rig,
+        &harness,
+        out,
+        &manifest,
+        &sched,
+        REPLY_TIMEOUT_MS,
+        None,
+    )?;
+    let ack = wait_kill_ack(&mut rig, &mut client, out, &sched)?;
     let kill_t = match kill {
-        Kill::Real => rig.kill_node(PRIMARY, Some(seq))?,
-        Kill::Noop => noop_kill(&mut rig, PRIMARY, seq)?,
+        Kill::Real => rig.kill_node(PRIMARY, Some(ack.seq))?,
+        Kill::Noop => noop_kill(&mut rig, PRIMARY, ack.seq)?,
     };
+    note_kill_latency(&mut rig, ack, kill_t)?;
     let status = client.wait().map_err(|e| format!("client wait: {e}"))?;
     say(&format!(
         "{scenario}: seed {seed}: killed ({kill:?}) after ack {} of {}; client {status}",
@@ -756,6 +787,7 @@ fn unprotected(out: &Path, seed: u64, scenario: &str, kill: Kill) -> Result<()> 
     ));
     // No node was promoted, so there is no query to run.
     let seen = rig.stop_captures()?;
+    single_emitter(&seen)?;
     rig.log_capture_evidence(&seen, &[PRIMARY], kill_t)?;
     if kill == Kill::Noop {
         // The planted kill left QEMU running; stop it now the evidence is in.
@@ -764,48 +796,92 @@ fn unprotected(out: &Path, seed: u64, scenario: &str, kill: Kill) -> Result<()> 
     judge_journey(out, &harness, &want, false)
 }
 
+/// Record in the rig log how long the kill took to land after the ack
+/// that triggered it: the transactions after K must outlast it.
+fn note_kill_latency(rig: &mut Rig, ack: trigger::Ack, kill_t: u64) -> Result<()> {
+    rig.event(|t| RigEvent::Note {
+        t,
+        text: format!(
+            "kill latency: ack {} at {}, kill at {kill_t}: {} us",
+            ack.seq,
+            ack.t,
+            kill_t.saturating_sub(ack.t) / 1000
+        ),
+    })
+    .map(drop)
+}
+
+/// PRD invariant 4 on the rig side: the capture shows no two nodes
+/// emitting the guest's frames in turn (A, B, A). The checker only sees
+/// frames after the kill; this covers the whole run, before the kill
+/// included.
+fn single_emitter(seen: &[Seen]) -> Result<()> {
+    match capture::two_emitters(seen, GUEST_MAC) {
+        None => Ok(()),
+        Some(e) => Err(format!(
+            "two emitters of the guest's frames: {} at {}, then {} at {}, then {} again at {}",
+            e.a, e.a_t1, e.b, e.b_t, e.a, e.a_t2
+        )),
+    }
+}
+
 /// TCP port the migration target listens on, on the standby's
 /// replication address.
 const MIGRATION_PORT: u16 = 4444;
-/// Bounds a migration from its start to the target running. A 128 MiB
+/// Bounds a migration from its start to the target loaded. A 128 MiB
 /// guest takes well under a second; this only catches a stuck one.
 const MIGRATION_TIMEOUT: Duration = Duration::from_secs(30);
 const MIGRATION_POLL: Duration = Duration::from_millis(5);
+/// QEMU's default announce parameters (migration parameters announce-*),
+/// sent explicitly with `announce-self` at promotion.
+const ANNOUNCE_SELF: &str = r#"{"execute": "announce-self", "arguments": {"initial": 50, "max": 550, "rounds": 5, "step": 100}}"#;
+/// Query timeout of the planted no-announce run. The quiet guest emits
+/// nothing until its ARP neighbour probe, 5 s (Linux
+/// delay_first_probe_time) after its last frame; the client's reply
+/// timeout plus this must end well before that, or the probe relearns the
+/// switch and the query reaches the standby.
+const QUIET_QUERY_TIMEOUT_MS: u64 = 1000;
 
-/// Whether the migration target announces the guest's new location.
+/// What the migration journey does at promotion, and the planted bugs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Announce {
-    /// QEMU's defaults (announce-self RARPs plus the guest's own
-    /// gratuitous ARP via virtio-net's GUEST_ANNOUNCE).
+enum Variant {
+    /// Promotion is `cont` plus `announce-self` on the target (QEMU's
+    /// default rounds): a RARP and the guest's gratuitous ARP move the
+    /// guest's MAC at the switch to the standby's port.
     Stock,
-    /// Planted: `announce-rounds` 0 on the target, which disables both.
-    /// The primary's switch port stays up (a cut is a tc drop, not a
-    /// link-down that would flush the bridge's learned MACs), so the switch
-    /// keeps sending the guest's traffic to the dead primary. The guest
-    /// has nothing of its own to send (the client ACKs every reply at once,
-    /// see `remus_harness::client`), so nothing relearns its MAC: the
-    /// client times out and the query cannot reach the standby.
-    Off,
+    /// Planted: promotion without `announce-self`. The primary's switch
+    /// port stays up (a cut is a tc drop, not a link-down that would flush
+    /// the bridge's learned MACs), so the switch keeps sending the guest's
+    /// traffic to the dead primary. The client holds after ack K until
+    /// promotion, so the guest has nothing in flight and nothing of its
+    /// own to send when it moves; the client times out, and the query (run
+    /// within the guest's quiet window) cannot reach the standby.
+    NoAnnounce,
+    /// Planted rig bug: after the switchover both copies run (the source
+    /// resumed) and both announce, before the kill. The checker only looks
+    /// after the kill; the rig's single-emitter check must flag it.
+    SourceResumed,
 }
 
-/// What QEMU reported about one finished migration, for the `migration`
-/// artifact: the first baseline numbers for the checkpoint PoCs.
+/// Times and QEMU replies of one migration and promotion, for the
+/// `migration` artifact: the first baseline numbers for the PoCs.
 struct Migrated {
-    /// When the rig saw the target running (CLOCK_REALTIME ns).
-    running_t: u64,
-    /// When the rig issued `migrate`.
-    start_t: u64,
+    /// When the rig issued `migrate` (CLOCK_REALTIME ns).
+    migrate_t: u64,
+    /// When the rig saw the source `completed` and the target loaded.
+    loaded_t: u64,
     source_query: String,
     source_params: String,
     target_params: String,
 }
 
-/// Live-migrate the guest from the primary to the incoming target on the
-/// standby over the replication link with stock QEMU, and return once
-/// the source reports `completed` and the target `running`.
+/// Live-migrate the guest from the primary to the paused target on the
+/// standby over the replication link with stock QEMU. Returns once the
+/// source reports `completed` (and is `postmigrate`) and the target has
+/// loaded it and is `paused`: from then on neither runs the guest.
 fn live_migrate(rig: &mut Rig, uri: &str) -> Result<Migrated> {
     let source_params = rig.qmp(PRIMARY, r#"{"execute": "query-migrate-parameters"}"#)?;
-    let start_t = now_ns();
+    let migrate_t = now_ns();
     rig.qmp(
         PRIMARY,
         &format!(r#"{{"execute": "migrate", "arguments": {{"uri": "{uri}"}}}}"#),
@@ -826,46 +902,79 @@ fn live_migrate(rig: &mut Rig, uri: &str) -> Result<Migrated> {
             _ => thread::sleep(MIGRATION_POLL),
         }
     };
-    let running_t = loop {
+    let s = rig.qmp(PRIMARY, r#"{"execute": "query-status"}"#)?;
+    ensure(qmp::field(&s, "status")? == "postmigrate", || {
+        format!("source after the migration: {s}")
+    })?;
+    let loaded_t = loop {
         let s = rig.qmp(STANDBY, r#"{"execute": "query-status"}"#)?;
-        if qmp::field(&s, "status")? == "running" {
-            break now_ns();
+        match qmp::field(&s, "status")? {
+            "paused" => break now_ns(),
+            "inmigrate" if Instant::now() <= deadline => thread::sleep(MIGRATION_POLL),
+            _ => {
+                let q = rig.qmp(STANDBY, r#"{"execute": "query-migrate"}"#)?;
+                return Err(format!(
+                    "migration target on {STANDBY} not loaded and paused: {s} {q}"
+                ));
+            }
         }
-        if Instant::now() > deadline {
-            let q = rig.qmp(STANDBY, r#"{"execute": "query-migrate"}"#)?;
-            return Err(format!(
-                "migration target on {STANDBY} not running within {MIGRATION_TIMEOUT:?}: {s} {q}"
-            ));
-        }
-        thread::sleep(MIGRATION_POLL);
     };
     let target_params = rig.qmp(STANDBY, r#"{"execute": "query-migrate-parameters"}"#)?;
     Ok(Migrated {
-        running_t,
-        start_t,
+        migrate_t,
+        loaded_t,
         source_query,
         source_params,
         target_params,
     })
 }
 
+/// Rig-side times of a migration journey, ns since the epoch.
+struct Times {
+    ack_k: u64,
+    kill: u64,
+    promoted: u64,
+    /// `announce-self` returned (its first round is sent before it does).
+    announced: Option<u64>,
+    /// The client was released from its hold.
+    released: Option<u64>,
+}
+
 /// The `migration` artifact: QEMU's own numbers (query-migrate on the
-/// source: downtime, total time, transferred bytes), the rig's view of
-/// the switchover, how the traffic moved, and the raw replies.
-fn render_migration(m: &Migrated, uri: &str, tk: &capture::Takeover) -> Result<String> {
+/// source: downtime, total time, transferred bytes), the rig's times of
+/// each step, how the traffic moved, the gap in service, and the raw
+/// replies.
+fn render_migration(
+    m: &Migrated,
+    times: &Times,
+    uri: &str,
+    tk: &capture::Takeover,
+    last_primary_reply: Option<u64>,
+) -> Result<String> {
     let q = &m.source_query;
     let opt = |v: Option<u64>| v.map_or("none".to_string(), |t| t.to_string());
+    let gap = match (last_primary_reply, tk.first_reply_t) {
+        (Some(a), Some(b)) => b.saturating_sub(a).to_string(),
+        _ => "none".to_string(),
+    };
     Ok(format!(
-        "remus-migration 1\n\
+        "remus-migration 2\n\
          uri {uri}\n\
-         announce-rounds {}\n\
+         target-announce-rounds {}\n\
          downtime-ms {}\n\
          total-time-ms {}\n\
          setup-time-ms {}\n\
          ram-transferred-bytes {}\n\
          ram-total-bytes {}\n\
+         ack-k-t {}\n\
          migrate-t {}\n\
-         target-running-t {}\n\
+         loaded-t {}\n\
+         kill-t {}\n\
+         promoted-t {}\n\
+         announce-t {}\n\
+         client-released-t {}\n\
+         service-gap-ns {gap}\n\
+         takeover-rarp {}\n\
          takeover-rarp-before-reply {}\n\
          takeover-arp-before-reply {}\n\
          takeover-other-before-reply {}\n\
@@ -882,8 +991,14 @@ fn render_migration(m: &Migrated, uri: &str, tk: &capture::Takeover) -> Result<S
         qmp::field_u64(q, "setup-time")?,
         qmp::field_u64(q, "transferred")?,
         qmp::field_u64(q, "total")?,
-        m.start_t,
-        m.running_t,
+        times.ack_k,
+        m.migrate_t,
+        m.loaded_t,
+        times.kill,
+        times.promoted,
+        opt(times.announced),
+        opt(times.released),
+        tk.rarp,
         tk.rarp_before_reply,
         tk.arp_before_reply,
         tk.other_before_reply,
@@ -897,44 +1012,59 @@ fn render_migration(m: &Migrated, uri: &str, tk: &capture::Takeover) -> Result<S
 }
 
 /// The migration journey (positive control, TESTING.md "Prove the check
-/// bites", Rig): the guest boots on the primary; a migration target with
-/// the same command line (plus `-incoming defer`) waits on the standby.
-/// On the client's K-th ack the rig live-migrates the guest to the standby
-/// over the replication link with stock QEMU, and kills the primary as
-/// soon as QEMU reports the migration completed and the target running.
+/// bites", Rig), shaped like the PoC failover: the guest boots on the
+/// primary; on the standby a migration target with the same command line
+/// plus `-S -incoming defer` waits, with announce-rounds 0 so it stays
+/// silent while loaded and paused.
 ///
-/// How the kill composes with the migration: the kill is still "on the
-/// K-th ack" (K from the start of the run, `kill ... after-ack K`, ack K
-/// logged before the kill), but it waits for the switchover, so the
-/// primary dies only after the standby took over. The standby therefore
-/// serves from the switchover, a moment before the kill; the rig logs
-/// `promoted` after the kill (rig log v2 forbids it earlier) and records
-/// the switchover time in a note and in the `migration` artifact.
+/// On the client's K-th ack (K from the start of the run) the rig
+/// live-migrates the guest over the replication link with stock QEMU and
+/// waits until the source is `postmigrate` and the target loaded and
+/// `paused`: from then on nobody runs the guest. Then it kills the
+/// primary (links cut, `kill primary after-ack K`, SIGKILL, `dead`), and
+/// only then promotes the standby: `cont`, `promoted standby`, and
+/// `announce-self`. So the standby emits nothing before the kill,
+/// `promoted` is true when logged, and failover latency measures a real
+/// outage. The `migration` artifact records every step's time and the
+/// service gap seen at the switch.
 ///
 /// The verdict must be the one `acceptance/journey.expected` gives the
-/// scenario: PASS with [`Announce::Stock`], FAIL with [`Announce::Off`].
-fn migration(out: &Path, seed: u64, scenario: &str, announce: Announce) -> Result<()> {
-    let want = journey_case(JOURNEY_EXPECTED, scenario)?;
-    let sched = journey_setup(out, seed, scenario)?;
+/// scenario. [`Variant::SourceResumed`] is not judged by the checker: the
+/// rig's single-emitter check must flag it.
+fn migration(out: &Path, seed: u64, scenario: &str, variant: Variant) -> Result<()> {
+    let want = match variant {
+        Variant::SourceResumed => None,
+        _ => Some(journey_case(JOURNEY_EXPECTED, scenario)?),
+    };
+    let reply_timeout_ms = match variant {
+        Variant::NoAnnounce => REPLY_TIMEOUT_MS,
+        Variant::Stock | Variant::SourceResumed => POSITIVE_REPLY_TIMEOUT_MS,
+    };
+    let sched = journey_setup(
+        out,
+        seed,
+        scenario,
+        reply_timeout_ms,
+        variant == Variant::NoAnnounce,
+    )?;
     let mut rig = Rig::build(out)?;
     let harness = harness(&rig)?;
     let boot = rig.boot_vm(PRIMARY, GUEST_IP, GUEST_MAC, None)?;
     rig.start_incoming(STANDBY, GUEST_IP, GUEST_MAC, None)?;
-    let same = |n: &str| fs::read_to_string(out.join(format!("vm-{n}/qemu.cmdline")));
-    let (p, s) = (same(PRIMARY), same(STANDBY));
-    let (p, s) = (
-        p.map_err(|e| format!("vm-{PRIMARY}/qemu.cmdline: {e}"))?,
-        s.map_err(|e| format!("vm-{STANDBY}/qemu.cmdline: {e}"))?,
-    );
-    ensure(s == p.replace('\n', " -incoming defer\n"), || {
-        format!("target command line is not the source's plus -incoming:\n{p}{s}")
+    let cmdline = |n: &str| {
+        fs::read_to_string(out.join(format!("vm-{n}/qemu.cmdline")))
+            .map_err(|e| format!("vm-{n}/qemu.cmdline: {e}"))
+    };
+    let (p, s) = (cmdline(PRIMARY)?, cmdline(STANDBY)?);
+    ensure(s == p.replace('\n', " -S -incoming defer\n"), || {
+        format!("target command line is not the source's plus -S -incoming defer:\n{p}{s}")
     })?;
-    if announce == Announce::Off {
-        rig.qmp(
-            STANDBY,
-            r#"{"execute": "migrate-set-parameters", "arguments": {"announce-rounds": 0}}"#,
-        )?;
-    }
+    // Silent while loaded and paused: QEMU announces when an incoming
+    // migration finishes loading, autostart or not.
+    rig.qmp(
+        STANDBY,
+        r#"{"execute": "migrate-set-parameters", "arguments": {"announce-rounds": 0}}"#,
+    )?;
     let repl = topo::addr(STANDBY, topo::Segment::Repl).expect("standby has a repl address");
     let uri = format!("tcp:{repl}:{MIGRATION_PORT}");
     rig.qmp(
@@ -946,15 +1076,25 @@ fn migration(out: &Path, seed: u64, scenario: &str, announce: Announce) -> Resul
         t,
         text: format!(
             "seed {seed}, {scenario}: guest booted on {PRIMARY} in {} ms; \
-             migration target waits on {STANDBY} at {uri}, announce {announce:?}",
+             paused migration target waits on {STANDBY} at {uri}; {variant:?}",
             boot.as_millis()
         ),
     })?;
     if sched.repl_netem.delay_us > 0 {
         rig.netem("primary-repl", sched.repl_netem.delay_us)?;
     }
-    let mut client = spawn_journey_client(&mut rig, &harness, out, &manifest, &sched)?;
-    let seq = wait_kill_ack(&mut rig, &mut client, out, &sched)?;
+    let release = out.join("client-release");
+    let hold = (variant == Variant::NoAnnounce).then_some(release.as_path());
+    let mut client = spawn_journey_client(
+        &mut rig,
+        &harness,
+        out,
+        &manifest,
+        &sched,
+        reply_timeout_ms,
+        hold,
+    )?;
+    let ack = wait_kill_ack(&mut rig, &mut client, out, &sched)?;
     let migrated = match live_migrate(&mut rig, &uri) {
         Ok(m) => m,
         Err(e) => {
@@ -962,31 +1102,86 @@ fn migration(out: &Path, seed: u64, scenario: &str, announce: Announce) -> Resul
             return Err(e);
         }
     };
-    let kill_t = rig.kill_node(PRIMARY, Some(seq))?;
-    rig.event(|t| RigEvent::Promoted {
+    // The client must still be running at the kill, or the run proves
+    // nothing (client-idle-after-kill): the transactions after K must
+    // outlast the migration. Fail here, naming the cause.
+    if let Some(st) = client.try_wait().map_err(|e| format!("client: {e}"))? {
+        return Err(format!(
+            "client ended ({st}) during the migration ({} ms after ack K): \
+             the schedule's transactions after K do not cover it",
+            (migrated.loaded_t.saturating_sub(ack.t)) / 1_000_000
+        ));
+    }
+    if variant == Variant::SourceResumed {
+        for node in [STANDBY, PRIMARY] {
+            rig.qmp(node, r#"{"execute": "cont"}"#)?;
+            rig.qmp(node, ANNOUNCE_SELF)?;
+        }
+    }
+    let kill_t = rig.kill_node(PRIMARY, Some(ack.seq))?;
+    note_kill_latency(&mut rig, ack, kill_t)?;
+    if variant != Variant::SourceResumed {
+        rig.qmp(STANDBY, r#"{"execute": "cont"}"#)?;
+    }
+    let promoted_t = rig.event(|t| RigEvent::Promoted {
         t,
         node: STANDBY.to_string(),
     })?;
+    let announced = match variant {
+        Variant::Stock => {
+            rig.qmp(STANDBY, ANNOUNCE_SELF)?;
+            Some(now_ns())
+        }
+        _ => None,
+    };
+    let released = match hold {
+        Some(p) => {
+            write_new(p, "released\n")?;
+            Some(now_ns())
+        }
+        None => None,
+    };
     rig.event(|t| RigEvent::Note {
         t,
         text: format!(
-            "{STANDBY} runs the guest since the migration switchover: target running at {}, \
-             {} us before the kill (migrate issued at {})",
-            migrated.running_t,
-            kill_t.saturating_sub(migrated.running_t) / 1000,
-            migrated.start_t
+            "ack {} at {}; migrate at {}; source completed and target paused at {}; \
+             kill at {kill_t}; promoted at {promoted_t}; announce {}; client released {}",
+            ack.seq,
+            ack.t,
+            migrated.migrate_t,
+            migrated.loaded_t,
+            announced.map_or("none".into(), |t| t.to_string()),
+            released.map_or("none".into(), |t| t.to_string()),
         ),
     })?;
     let status = client.wait().map_err(|e| format!("client wait: {e}"))?;
     say(&format!(
-        "{scenario}: seed {seed}: migrated on ack {} of {}, primary killed; client {status}",
+        "{scenario}: seed {seed}: migrated on ack {} of {}, primary killed, {STANDBY} promoted; \
+         client {status}",
         sched.kill_after_ack, sched.transactions
     ));
-    query_node(&mut rig, &harness, out, STANDBY)?;
+    let query_timeout = (variant == Variant::NoAnnounce).then_some(QUIET_QUERY_TIMEOUT_MS);
+    query_node(&mut rig, &harness, out, STANDBY, query_timeout)?;
+    // The query's own stamp: its process may exit much later on a loaded
+    // host (it syncs the file), and the plant check is about the query.
+    let query_done = {
+        let text = fs::read_to_string(out.join("query")).map_err(|e| format!("query: {e}"))?;
+        remus_harness::query::QueryResult::parse(&text, "query")
+            .map_err(|e| e.to_string())?
+            .done
+    };
     let seen = rig.stop_captures()?;
     rig.log_capture_evidence(&seen, &[PRIMARY, STANDBY], kill_t)?;
-    let tk = capture::takeover(&seen, GUEST_MAC, CLIENT_IP, STANDBY, migrated.start_t);
-    let text = render_migration(&migrated, &uri, &tk)?;
+    let tk = capture::takeover(&seen, GUEST_MAC, CLIENT_IP, STANDBY, migrated.migrate_t);
+    let last_primary = capture::last_reply(&seen, GUEST_MAC, CLIENT_IP, PRIMARY);
+    let times = Times {
+        ack_k: ack.t,
+        kill: kill_t,
+        promoted: promoted_t,
+        announced,
+        released,
+    };
+    let text = render_migration(&migrated, &times, &uri, &tk, last_primary)?;
     write_new(&out.join("migration"), &text)?;
     let num = |k: &str| {
         text.lines()
@@ -996,29 +1191,48 @@ fn migration(out: &Path, seed: u64, scenario: &str, announce: Announce) -> Resul
     };
     say(&format!(
         "{scenario}: QEMU reports downtime {} ms, total {} ms, {} bytes transferred; \
-         before its first reply the standby sent {} RARP, {} ARP, {} other; \
-         {} replies from it after the switchover, {} from other nodes",
+         ack K to kill {} ms; service gap {} ns; before its first reply the standby sent \
+         {} RARP, {} ARP, {} other",
         num("downtime-ms"),
         num("total-time-ms"),
         num("ram-transferred-bytes"),
+        kill_t.saturating_sub(ack.t) / 1_000_000,
+        num("service-gap-ns"),
         tk.rarp_before_reply,
         tk.arp_before_reply,
         tk.other_before_reply,
-        tk.replies,
-        tk.replies_from_others
     ));
-    match announce {
-        // The plant took: the standby told the switch nothing before its
-        // first reply, if it ever replied.
-        Announce::Off => ensure(
-            tk.rarp_before_reply == 0 && tk.arp_before_reply == 0,
-            || format!("announce off, yet the standby sent {tk:?}"),
-        )?,
-        // An announce came first, and after the switchover the client's
-        // replies come from the standby's uplink only.
-        Announce::Stock => {
-            ensure(tk.rarp_before_reply > 0, || {
-                format!("stock announce, yet no RARP from {STANDBY} before its first reply: {tk:?}")
+    let Some(want) = want else {
+        // SourceResumed: the plant must be caught, naming both nodes.
+        let e = capture::two_emitters(&seen, GUEST_MAC)
+            .ok_or("planted resumed source was not flagged as a second emitter")?;
+        let mut pair = [e.a.as_str(), e.b.as_str()];
+        pair.sort();
+        ensure(pair == [PRIMARY, STANDBY], || {
+            format!("flagged the wrong nodes: {e:?}")
+        })?;
+        say(&format!(
+            "{scenario}: single-emitter check flags it: {} at {}, {} at {}, {} again at {}",
+            e.a, e.a_t1, e.b, e.b_t, e.a, e.a_t2
+        ));
+        return Ok(());
+    };
+    single_emitter(&seen)?;
+    // Nothing from the standby before the kill: it was paused.
+    ensure(tk.first_frame_t.is_none_or(|t| t >= kill_t), || {
+        format!(
+            "{STANDBY} emitted at {:?}, before the kill at {kill_t}",
+            tk.first_frame_t
+        )
+    })?;
+    match variant {
+        // The standby announced itself (a pending reply may go out at `cont`,
+        // before the announce: the counters before the first reply record
+        // which came first), and afterwards the client's replies came from
+        // the standby's uplink only.
+        Variant::Stock => {
+            ensure(tk.rarp > 0, || {
+                format!("no RARP from {STANDBY} after its promotion: {tk:?}")
             })?;
             ensure(tk.replies > 0 && tk.replies_from_others == 0, || {
                 format!(
@@ -1027,6 +1241,12 @@ fn migration(out: &Path, seed: u64, scenario: &str, announce: Announce) -> Resul
                 )
             })?;
         }
+        // The plant held: the standby emitted nothing until the query was
+        // over, so nothing but an announce could have relearned the switch.
+        Variant::NoAnnounce => ensure(tk.first_frame_t.is_none_or(|t| t > query_done), || {
+            format!("plant void: {STANDBY} emitted before the query ended ({query_done}): {tk:?}")
+        })?,
+        Variant::SourceResumed => unreachable!("returned above"),
     }
     judge_journey(out, &harness, &want, true)
 }
@@ -1034,17 +1254,32 @@ fn migration(out: &Path, seed: u64, scenario: &str, announce: Announce) -> Resul
 /// Run the ID query against `node` from the client namespace, writing
 /// `query` into the run directory. A query that did not complete is
 /// evidence too (`error` in the file, exit 1); anything else is an error.
-fn query_node(rig: &mut Rig, harness: &Path, out: &Path, node: &str) -> Result<()> {
+fn query_node(
+    rig: &mut Rig,
+    harness: &Path,
+    out: &Path,
+    node: &str,
+    timeout_ms: Option<u64>,
+) -> Result<()> {
     let exe = harness.to_string_lossy().into_owned();
     let server = format!("{GUEST_IP}:{}", topo::GUEST_PORT_TCP);
     let path = out.join("query").to_string_lossy().into_owned();
+    let timeout = timeout_ms.map(|t| t.to_string());
+    let mut argv = vec![
+        exe.as_str(),
+        "query",
+        "--server",
+        &server,
+        "--node",
+        node,
+        "--out",
+        &path,
+    ];
+    if let Some(t) = &timeout {
+        argv.extend(["--timeout-ms", t]);
+    }
     let q = rig
-        .spawn(
-            CLIENT,
-            &[
-                &exe, "query", "--server", &server, "--node", node, "--out", &path,
-            ],
-        )?
+        .spawn(CLIENT, &argv)?
         .wait_with_output()
         .map_err(|e| format!("query wait: {e}"))?;
     match q.status.code() {

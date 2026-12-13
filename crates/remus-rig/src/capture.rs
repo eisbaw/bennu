@@ -145,6 +145,15 @@ pub fn render_summary(seen: &[Seen], mac: [u8; 6]) -> String {
     out
 }
 
+/// Time of the last guest frame `node` sent to `client`: with
+/// [`Takeover::first_reply_t`] of the next node, the gap in service.
+pub fn last_reply(seen: &[Seen], mac: [u8; 6], client: Ipv4Addr, node: &str) -> Option<u64> {
+    guest(seen, mac)
+        .filter(|s| s.node == node && s.headers.ipv4.is_some_and(|(_, dst)| dst == client))
+        .map(|s| s.t)
+        .last()
+}
+
 const ETHERTYPE_ARP: u16 = 0x0806;
 /// QEMU's announce-self frame (net/announce.c).
 const ETHERTYPE_RARP: u16 = 0x8035;
@@ -158,6 +167,8 @@ const ETHERTYPE_RARP: u16 = 0x8035;
 pub struct Takeover {
     /// RARP frames (QEMU's announce-self) before the first reply.
     pub rarp_before_reply: u64,
+    /// RARP frames after `since`, before the first reply or not.
+    pub rarp: u64,
     /// ARP frames (e.g. the guest's gratuitous ARP) before the first reply.
     pub arp_before_reply: u64,
     /// Other guest frames, not to the client, before the first reply.
@@ -188,6 +199,7 @@ pub fn takeover(seen: &[Seen], mac: [u8; 6], client: Ipv4Addr, node: &str, since
             continue;
         }
         t.first_frame_t.get_or_insert(s.t);
+        t.rarp += u64::from(s.headers.ethertype == ETHERTYPE_RARP);
         if to_client {
             t.replies += 1;
             t.first_reply_t.get_or_insert(s.t);
@@ -304,6 +316,7 @@ mod tests {
             tk,
             Takeover {
                 rarp_before_reply: 1,
+                rarp: 2,
                 arp_before_reply: 1,
                 other_before_reply: 0,
                 first_frame_t: Some(20),
@@ -328,6 +341,9 @@ mod tests {
             takeover(&late, GUEST_MAC, CLIENT_IP, "standby", 10).replies_from_others,
             1
         );
+        assert_eq!(last_reply(&s, GUEST_MAC, CLIENT_IP, "primary"), Some(15));
+        assert_eq!(last_reply(&s, GUEST_MAC, CLIENT_IP, "standby"), Some(30));
+        assert_eq!(last_reply(&s, GUEST_MAC, CLIENT_IP, "witness"), None);
         // A node that never emitted: nothing at all.
         assert_eq!(
             takeover(&s, GUEST_MAC, CLIENT_IP, "witness", 0),

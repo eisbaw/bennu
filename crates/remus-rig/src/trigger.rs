@@ -5,10 +5,17 @@
 /// What the complete lines of a growing client log say so far.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Progress {
-    /// Sequence numbers of the ack lines, in order.
-    pub acks: Vec<u64>,
+    /// The ack lines, in order.
+    pub acks: Vec<Ack>,
     /// The `end` line's reason, if the client has finished.
     pub end: Option<String>,
+}
+
+/// One `ack` line: its stamp and seq.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ack {
+    pub t: u64,
+    pub seq: u64,
 }
 
 /// Scan the complete lines (ending in `\n`) of a client log. A trailing
@@ -22,13 +29,14 @@ pub fn scan(text: &str) -> Progress {
     let mut p = Progress::default();
     for line in complete.lines() {
         let mut f = line.split(' ');
-        let (Some(_t), Some(kind)) = (f.next(), f.next()) else {
+        let (Some(t), Some(kind)) = (f.next(), f.next()) else {
             continue;
         };
         match kind {
             "ack" => {
-                if let Some(seq) = f.next().and_then(|s| s.parse().ok()) {
-                    p.acks.push(seq);
+                let seq = f.next().and_then(|s| s.parse().ok());
+                if let (Some(seq), Ok(t)) = (seq, t.parse()) {
+                    p.acks.push(Ack { t, seq });
                 }
             }
             "end" => p.end = f.next().map(str::to_string),
@@ -47,8 +55,10 @@ mod tests {
     #[test]
     fn counts_complete_ack_lines_only() {
         let log = format!("{HEAD}2 send 1 aa\n3 ack 1 aa\n4 send 2 bb\n5 ack 2 b");
-        assert_eq!(scan(&log).acks, [1]);
-        assert_eq!(scan(&format!("{log}b\n")).acks, [1, 2]);
+        let seqs = |p: Progress| p.acks.iter().map(|a| a.seq).collect::<Vec<_>>();
+        assert_eq!(seqs(scan(&log)), [1]);
+        assert_eq!(scan(&log).acks[0], Ack { t: 3, seq: 1 });
+        assert_eq!(seqs(scan(&format!("{log}b\n"))), [1, 2]);
         assert_eq!(scan(""), Progress::default());
         assert_eq!(scan("remus-client-log 2"), Progress::default());
     }

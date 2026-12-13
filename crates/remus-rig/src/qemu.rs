@@ -11,7 +11,7 @@
 //! QEMU runs with its VM directory as working directory: the console file
 //! and the QMP socket are relative to it, so the command line of a VM is
 //! the same on every node and in every run directory (a migration target
-//! differs from its source only by `-incoming`), and the socket path stays
+//! differs from its source only by `-S -incoming defer`), and the socket path stays
 //! far below the 108-byte `sun_path` limit.
 
 use std::net::Ipv4Addr;
@@ -52,8 +52,9 @@ pub struct Vm {
 pub enum Start {
     /// Boot the guest image.
     Boot,
-    /// Migration target: waits, paused, for `migrate-incoming` over QMP
-    /// (`-incoming defer`, so migration parameters can be set first). It
+    /// Migration target: waits for `migrate-incoming` over QMP
+    /// (`-incoming defer`, so migration parameters can be set first), and
+    /// stays paused once loaded (`-S`) until the rig promotes it. It
     /// runs the source's RAM, so it never boots and never prints the
     /// guest's ready line.
     Incoming,
@@ -139,7 +140,7 @@ pub fn guest_args(image: &GuestImage, vm: &Vm, start: Start) -> Result<Vec<Strin
         &format!("unix:{},server=on,wait=off", crate::qmp::SOCKET),
     ]));
     if start == Start::Incoming {
-        a.extend(strings(&["-incoming", "defer"]));
+        a.extend(strings(&["-S", "-incoming", "defer"]));
     }
     Ok(a)
 }
@@ -227,13 +228,14 @@ mod tests {
     }
 
     /// Stock migration needs the target's machine, devices and options to
-    /// match the source's: the only difference allowed is `-incoming`.
+    /// match the source's: the only difference allowed is the target's
+    /// start mode, paused and incoming.
     #[test]
-    fn a_migration_target_differs_from_its_source_only_by_incoming() {
+    fn a_migration_target_differs_from_its_source_only_by_its_start_mode() {
         let (boot, target) = (args_of(Start::Boot), args_of(Start::Incoming));
         assert_eq!(target[..boot.len()], boot[..]);
-        assert_eq!(target[boot.len()..], ["-incoming", "defer"]);
-        assert!(!boot.iter().any(|a| a == "-incoming"));
+        assert_eq!(target[boot.len()..], ["-S", "-incoming", "defer"]);
+        assert!(!boot.iter().any(|a| a == "-incoming" || a == "-S"));
         // Nothing names a run or a node: the only absolute paths are the
         // guest image's.
         let abs: Vec<&String> = boot
