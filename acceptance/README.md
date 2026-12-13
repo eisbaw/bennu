@@ -15,6 +15,10 @@ fix cannot quietly weaken the test that caught the bug.
   `just test`.
 - `fakes.expected`: verdict and reason codes for each loopback fake server,
   run by `crates/remus-harness/tests/fakes.rs` in `just test`.
+- `journey.expected`: verdict and reason codes of each run of the
+  unprotected journey (`remus-rig scenario unprotected` and its planted
+  `unprotected-noop-kill`: the real guest under KVM, no standby), in
+  `just e2e`.
 - `guest.expected`: the `remus-harness ids` result of each guest run of
   `remus-rig scenario guest` (a real KVM guest, honest and with a planted
   bug), in `just e2e`.
@@ -46,4 +50,7 @@ remus-harness check --client-log client.log --manifest manifest \
     --rig-log rig.log --query query
 ```
 
-(`cargo run -q -p remus-harness -- check ...` from the dev shell.)
+(`cargo run -q -p remus-harness -- check ...` from the dev shell.) A rig
+run directory is judged with `remus-harness check --run DIR`, and
+`just replay DIR` re-judges it from its own files and compares with the
+`verdict` recorded there.
