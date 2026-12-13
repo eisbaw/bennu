@@ -1,0 +1,105 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 660" width="960" height="660" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#57606a"/>
+    </marker>
+    <style>
+      .t  { font-size: 13px; fill: #1f2328; }
+      .s  { font-size: 12px; fill: #1f2328; }
+      .m  { font-size: 11px; fill: #57606a; }
+      .h  { font-size: 14px; font-weight: bold; fill: #1f2328; }
+      .host { fill: #f6f8fa; stroke: #8c959f; stroke-width: 1.5; }
+      .qemu { fill: #ddf4ff; stroke: #0969da; stroke-width: 1.5; }
+      .fork { fill: #dafbe1; stroke: #1a7f37; stroke-width: 1.5; }
+      .ours { fill: #fff8c5; stroke: #9a6700; stroke-width: 1.5; }
+      .kern { fill: #fbefff; stroke: #8250df; stroke-width: 1.5; }
+      .ram  { fill: #ffffff; stroke: #0969da; stroke-width: 1.2; }
+      .net  { fill: #ffffff; stroke: #57606a; stroke-width: 1.5; }
+      .ln   { stroke: #57606a; stroke-width: 1.6; fill: none; }
+      .rep  { stroke: #9a6700; stroke-width: 2.2; fill: none; }
+      .fo   { stroke: #cf222e; stroke-width: 1.6; fill: none; stroke-dasharray: 6 4; }
+    </style>
+  </defs>
+  <rect width="960" height="660" fill="#ffffff"/>
+
+  <text x="20" y="30" class="h" style="font-size:18px">PoC-C: the cut moves into our QEMU fork (x-remus-cut)</text>
+  <text x="20" y="52" class="m">The PRD's stage-2 design. QEMU's own dirty-page tracking replaces A2's whole-RAM compare; the standby side is unchanged from A2.</text>
+
+  <rect x="375" y="72" width="210" height="40" rx="6" class="net"/>
+  <text x="480" y="97" class="t" text-anchor="middle">Client (one TCP connection)</text>
+  <rect x="380" y="146" width="200" height="34" rx="6" class="net"/>
+  <text x="480" y="168" class="t" text-anchor="middle">Switch</text>
+  <path d="M480,112 L480,146" class="ln" marker-start="url(#ar)" marker-end="url(#ar)"/>
+
+  <rect x="20" y="210" width="440" height="310" rx="10" class="host"/>
+  <text x="34" y="232" class="h">Primary host</text>
+  <rect x="500" y="210" width="440" height="310" rx="10" class="host"/>
+  <text x="514" y="232" class="h">Standby host</text>
+
+  <!-- primary QEMU (fork) -->
+  <rect x="40" y="248" width="250" height="168" rx="6" class="qemu"/>
+  <text x="165" y="268" class="t" text-anchor="middle" font-weight="bold">QEMU + our fork patch</text>
+  <rect x="54" y="278" width="222" height="40" rx="4" class="ram"/>
+  <text x="165" y="296" class="s" text-anchor="middle">guest RAM (shared file)</text>
+  <text x="165" y="311" class="m" text-anchor="middle">KVM marks pages the guest writes</text>
+  <rect x="54" y="326" width="222" height="80" rx="4" class="fork"/>
+  <text x="165" y="344" class="s" text-anchor="middle" font-weight="bold">x-remus-cut (VM stopped)</text>
+  <text x="64" y="362" class="m">1 save device state into memory</text>
+  <text x="64" y="378" class="m">2 final dirty sync (after step 1)</text>
+  <text x="64" y="394" class="m">3 copy marked pages → batch</text>
+
+  <rect x="310" y="248" width="130" height="56" rx="6" class="kern"/>
+  <text x="375" y="270" class="t" text-anchor="middle" font-weight="bold">sch_plug gate</text>
+  <text x="375" y="290" class="m" text-anchor="middle">host kernel</text>
+  <path d="M290,276 L310,276" class="ln" marker-end="url(#ar)"/>
+  <path d="M410,248 L445,180" class="ln" marker-end="url(#ar)"/>
+
+  <rect x="40" y="430" width="400" height="76" rx="6" class="ours"/>
+  <text x="56" y="450" class="t" font-weight="bold">Supervisor (our Rust code), every epoch:</text>
+  <text x="56" y="468" class="s">stop, block gate → call x-remus-cut → cont</text>
+  <text x="56" y="486" class="s">ship the batch; on ACK release the gate</text>
+  <text x="56" y="501" class="m">debug mode: A2 compare too; an unmarked change fails loudly</text>
+  <path d="M200,430 L200,406" class="ln" marker-start="url(#ar)" marker-end="url(#ar)"/>
+  <text x="206" y="424" class="m">QMP, batch</text>
+  <path d="M400,430 L400,304" class="ln" marker-end="url(#ar)"/>
+  <text x="406" y="370" class="m">release</text>
+
+  <path d="M440,455 L520,455" class="rep" marker-end="url(#ar)"/>
+  <text x="480" y="447" class="m" text-anchor="middle">0.4 MB</text>
+  <path d="M520,490 L440,490" class="rep" marker-end="url(#ar)"/>
+  <text x="480" y="484" class="m" text-anchor="middle">ACK</text>
+
+  <!-- standby (same as A2) -->
+  <rect x="520" y="248" width="400" height="112" rx="6" class="qemu"/>
+  <text x="720" y="270" class="t" text-anchor="middle" font-weight="bold">QEMU, started before any failure, paused</text>
+  <text x="720" y="288" class="m" text-anchor="middle">vCPUs never run until promotion (same as A2)</text>
+  <rect x="538" y="298" width="200" height="50" rx="4" class="ram"/>
+  <text x="638" y="318" class="s" text-anchor="middle">guest RAM (shared file)</text>
+  <text x="638" y="336" class="m" text-anchor="middle">kept current by our receiver</text>
+  <text x="830" y="316" class="m" text-anchor="middle">ROM blocks + device</text>
+  <text x="830" y="332" class="m" text-anchor="middle">state loaded only</text>
+  <text x="830" y="348" class="m" text-anchor="middle">at promotion</text>
+
+  <rect x="520" y="384" width="400" height="122" rx="6" class="ours"/>
+  <text x="536" y="406" class="t" font-weight="bold">Receiver (our Rust code, reused from A2):</text>
+  <text x="536" y="425" class="s">stage the whole batch, check it extends the last one,</text>
+  <text x="536" y="443" class="s">write its pages into the RAM file, keep device state</text>
+  <text x="536" y="461" class="s">ACK only after that ("applied", PRD decision 2)</text>
+  <text x="536" y="481" class="s">promotion: finish a half-applied batch, load the</text>
+  <text x="536" y="497" class="s">device state once, cont, announce (~11 ms)</text>
+  <path d="M638,384 L638,348" class="ln" marker-end="url(#ar)"/>
+  <path d="M800,248 L560,180" class="fo" marker-end="url(#ar)"/>
+  <text x="700" y="200" class="m" style="fill:#cf222e">after failover</text>
+
+  <text x="20" y="560" class="t" font-weight="bold">Measured (local rig, loaded host):</text>
+  <text x="20" y="580" class="s">pause 7-13 ms, mostly the device-state save (~4 ms); finding and copying changed pages ~1 ms · ~0.4 MB per cut · kill to next reply 0.24-0.30 s</text>
+  <text x="20" y="598" class="s">The pause now grows with the number of changed pages, not with RAM size. Dirty tracking missed no page (guest writes and network receive, 1 vCPU).</text>
+  <text x="20" y="616" class="m">Wave-2 fixes in the fork: a failed cut keeps its dirty bits; stock migrate is refused while tracking; ROMs shipped once; loaded clock kept until the VM runs.</text>
+
+  <rect x="20" y="632" width="14" height="14" class="qemu"/><text x="40" y="644" class="m">stock QEMU</text>
+  <rect x="130" y="632" width="14" height="14" class="fork"/><text x="150" y="644" class="m">our QEMU fork code</text>
+  <rect x="270" y="632" width="14" height="14" class="ours"/><text x="290" y="644" class="m">our Rust code</text>
+  <rect x="390" y="632" width="14" height="14" class="kern"/><text x="410" y="644" class="m">host kernel</text>
+  <line x1="500" y1="639" x2="532" y2="639" class="rep"/><text x="538" y="644" class="m">replication</text>
+  <line x1="620" y1="639" x2="652" y2="639" class="fo"/><text x="658" y="644" class="m">after failover</text>
+</svg>

@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 660" width="960" height="660" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#57606a"/>
+    </marker>
+    <style>
+      .t  { font-size: 13px; fill: #1f2328; }
+      .s  { font-size: 12px; fill: #1f2328; }
+      .m  { font-size: 11px; fill: #57606a; }
+      .h  { font-size: 14px; font-weight: bold; fill: #1f2328; }
+      .host { fill: #f6f8fa; stroke: #8c959f; stroke-width: 1.5; }
+      .qemu { fill: #ddf4ff; stroke: #0969da; stroke-width: 1.5; }
+      .ours { fill: #fff8c5; stroke: #9a6700; stroke-width: 1.5; }
+      .kern { fill: #fbefff; stroke: #8250df; stroke-width: 1.5; }
+      .ram  { fill: #ffffff; stroke: #0969da; stroke-width: 1.2; }
+      .net  { fill: #ffffff; stroke: #57606a; stroke-width: 1.5; }
+      .ln   { stroke: #57606a; stroke-width: 1.6; fill: none; }
+      .rep  { stroke: #9a6700; stroke-width: 2.2; fill: none; }
+      .fo   { stroke: #cf222e; stroke-width: 1.6; fill: none; stroke-dasharray: 6 4; }
+    </style>
+  </defs>
+  <rect width="960" height="660" fill="#ffffff"/>
+
+  <text x="20" y="30" class="h" style="font-size:18px">PoC-A2: ship only changed pages, to a standby QEMU already running (stock QEMU)</text>
+  <text x="20" y="52" class="m">No QEMU patches. Stock features (shared RAM file, x-ignore-shared, device-only migration, -incoming defer) plus our own page diff.</text>
+
+  <rect x="375" y="72" width="210" height="40" rx="6" class="net"/>
+  <text x="480" y="97" class="t" text-anchor="middle">Client (one TCP connection)</text>
+  <rect x="380" y="146" width="200" height="34" rx="6" class="net"/>
+  <text x="480" y="168" class="t" text-anchor="middle">Switch</text>
+  <path d="M480,112 L480,146" class="ln" marker-start="url(#ar)" marker-end="url(#ar)"/>
+
+  <rect x="20" y="210" width="440" height="310" rx="10" class="host"/>
+  <text x="34" y="232" class="h">Primary host</text>
+  <rect x="500" y="210" width="440" height="310" rx="10" class="host"/>
+  <text x="514" y="232" class="h">Standby host</text>
+
+  <!-- primary QEMU with RAM file -->
+  <rect x="40" y="248" width="220" height="112" rx="6" class="qemu"/>
+  <text x="150" y="270" class="t" text-anchor="middle" font-weight="bold">QEMU (stock), guest runs</text>
+  <rect x="58" y="282" width="184" height="62" rx="4" class="ram"/>
+  <text x="150" y="302" class="s" text-anchor="middle">guest RAM = shared file</text>
+  <text x="150" y="320" class="m" text-anchor="middle">/dev/shm, memory-backend-file</text>
+  <text x="150" y="336" class="m" text-anchor="middle">readable from outside QEMU</text>
+
+  <rect x="290" y="248" width="150" height="56" rx="6" class="kern"/>
+  <text x="365" y="270" class="t" text-anchor="middle" font-weight="bold">sch_plug gate</text>
+  <text x="365" y="290" class="m" text-anchor="middle">host kernel holds packets</text>
+  <path d="M260,276 L290,276" class="ln" marker-end="url(#ar)"/>
+  <path d="M400,248 L440,180" class="ln" marker-end="url(#ar)"/>
+
+  <rect x="40" y="384" width="400" height="122" rx="6" class="ours"/>
+  <text x="56" y="406" class="t" font-weight="bold">Supervisor (our Rust code), every epoch:</text>
+  <text x="56" y="425" class="s">1  stop the VM, block the gate</text>
+  <text x="56" y="443" class="s">2  save device state only (x-ignore-shared, ~330 KB)</text>
+  <text x="56" y="461" class="s">3  compare the RAM file with our copy from the last cut</text>
+  <text x="70" y="477" class="m">→ the changed pages (here ~50 pages, a few hundred KB)</text>
+  <text x="56" y="496" class="s">4  cont; ship one sealed batch; on ACK release the gate</text>
+  <path d="M110,384 L110,344" class="ln" marker-end="url(#ar)"/>
+  <text x="116" y="372" class="m">read RAM file</text>
+  <path d="M200,384 L200,360" class="ln" marker-end="url(#ar)"/>
+  <text x="206" y="376" class="m">QMP</text>
+  <path d="M400,384 L400,304" class="ln" marker-end="url(#ar)"/>
+  <text x="406" y="350" class="m">release</text>
+
+  <path d="M440,430 L520,430" class="rep" marker-end="url(#ar)"/>
+  <text x="480" y="422" class="m" text-anchor="middle">batch ~0.5 MB</text>
+  <path d="M520,480 L440,480" class="rep" marker-end="url(#ar)"/>
+  <text x="480" y="497" class="m" text-anchor="middle">ACK</text>
+
+  <!-- standby -->
+  <rect x="520" y="248" width="400" height="112" rx="6" class="qemu"/>
+  <text x="720" y="270" class="t" text-anchor="middle" font-weight="bold">QEMU (stock), started before any failure, paused</text>
+  <text x="720" y="288" class="m" text-anchor="middle">-S -incoming defer: vCPUs never run until promotion</text>
+  <rect x="538" y="298" width="200" height="50" rx="4" class="ram"/>
+  <text x="638" y="318" class="s" text-anchor="middle">guest RAM = shared file</text>
+  <text x="638" y="336" class="m" text-anchor="middle">kept current by our receiver</text>
+  <text x="830" y="316" class="m" text-anchor="middle">device state:</text>
+  <text x="830" y="332" class="m" text-anchor="middle">kept by receiver,</text>
+  <text x="830" y="348" class="m" text-anchor="middle">loaded at promotion</text>
+
+  <rect x="520" y="384" width="400" height="122" rx="6" class="ours"/>
+  <text x="536" y="406" class="t" font-weight="bold">Receiver (our Rust code):</text>
+  <text x="536" y="425" class="s">stage the whole batch, check it extends the last one</text>
+  <text x="536" y="443" class="s">write its pages into the standby's RAM file,</text>
+  <text x="536" y="461" class="s">keep its device state, then ACK</text>
+  <text x="536" y="481" class="s">promotion: finish any half-applied batch, load the</text>
+  <text x="536" y="497" class="s">device state once (migrate-incoming), cont, announce</text>
+  <path d="M638,384 L638,348" class="ln" marker-end="url(#ar)"/>
+  <text x="644" y="376" class="m">write pages</text>
+  <path d="M800,248 L560,180" class="fo" marker-end="url(#ar)"/>
+  <text x="700" y="200" class="m" style="fill:#cf222e">after failover</text>
+
+  <text x="20" y="560" class="t" font-weight="bold">Measured (local rig, loaded host):</text>
+  <text x="20" y="580" class="s">pause 11.5 ms · ~0.5 MB per cut · packets held ~40 ms · promotion ~11 ms · kill to next reply ~0.25 s (the client's TCP retransmit floor)</text>
+  <text x="20" y="598" class="s">Limit: step 3 compares ALL of RAM each cut (14-24 ms per 128 MiB with 8 threads), so the cost grows with RAM size. The fork fixes that.</text>
+  <text x="20" y="616" class="m">QEMU allows migrate-incoming only once per process, which is why our receiver writes the pages itself and QEMU loads device state only at promotion.</text>
+
+  <rect x="20" y="632" width="14" height="14" class="qemu"/><text x="40" y="644" class="m">stock QEMU</text>
+  <rect x="130" y="632" width="14" height="14" class="ours"/><text x="150" y="644" class="m">our Rust code</text>
+  <rect x="250" y="632" width="14" height="14" class="kern"/><text x="270" y="644" class="m">host kernel</text>
+  <line x1="360" y1="639" x2="392" y2="639" class="rep"/><text x="398" y="644" class="m">replication</text>
+  <line x1="480" y1="639" x2="512" y2="639" class="fo"/><text x="518" y="644" class="m">after failover</text>
+</svg>

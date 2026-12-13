@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 640" width="960" height="640" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#57606a"/>
+    </marker>
+    <style>
+      .t  { font-size: 13px; fill: #1f2328; }
+      .s  { font-size: 12px; fill: #1f2328; }
+      .m  { font-size: 11px; fill: #57606a; }
+      .h  { font-size: 14px; font-weight: bold; fill: #1f2328; }
+      .host { fill: #f6f8fa; stroke: #8c959f; stroke-width: 1.5; }
+      .qemu { fill: #ddf4ff; stroke: #0969da; stroke-width: 1.5; }
+      .ours { fill: #fff8c5; stroke: #9a6700; stroke-width: 1.5; }
+      .kern { fill: #fbefff; stroke: #8250df; stroke-width: 1.5; }
+      .store { fill: #eaeef2; stroke: #57606a; stroke-width: 1.5; }
+      .net  { fill: #ffffff; stroke: #57606a; stroke-width: 1.5; }
+      .off  { fill: #ffffff; stroke: #8c959f; stroke-width: 1.5; stroke-dasharray: 5 4; }
+      .ln   { stroke: #57606a; stroke-width: 1.6; fill: none; }
+      .rep  { stroke: #9a6700; stroke-width: 2.2; fill: none; }
+      .fo   { stroke: #cf222e; stroke-width: 1.6; fill: none; stroke-dasharray: 6 4; }
+    </style>
+  </defs>
+  <rect width="960" height="640" fill="#ffffff"/>
+
+  <text x="20" y="30" class="h" style="font-size:18px">PoC-A: a full checkpoint of the whole VM every epoch (stock QEMU)</text>
+  <text x="20" y="52" class="m">Baseline. Correct, but every cut copies the whole machine and the standby QEMU only starts after the failure.</text>
+
+  <!-- client and switch -->
+  <rect x="375" y="72" width="210" height="40" rx="6" class="net"/>
+  <text x="480" y="97" class="t" text-anchor="middle">Client (one TCP connection)</text>
+  <rect x="380" y="146" width="200" height="34" rx="6" class="net"/>
+  <text x="480" y="168" class="t" text-anchor="middle">Switch</text>
+  <path d="M480,112 L480,146" class="ln" marker-start="url(#ar)" marker-end="url(#ar)"/>
+
+  <!-- hosts -->
+  <rect x="20" y="210" width="440" height="290" rx="10" class="host"/>
+  <text x="34" y="232" class="h">Primary host</text>
+  <rect x="500" y="210" width="440" height="290" rx="10" class="host"/>
+  <text x="514" y="232" class="h">Standby host</text>
+
+  <!-- primary -->
+  <rect x="40" y="248" width="200" height="92" rx="6" class="qemu"/>
+  <text x="140" y="270" class="t" text-anchor="middle" font-weight="bold">QEMU (stock)</text>
+  <text x="140" y="290" class="s" text-anchor="middle">guest VM runs</text>
+  <text x="140" y="308" class="s" text-anchor="middle">128 MiB RAM, 1 vCPU</text>
+  <text x="140" y="326" class="m" text-anchor="middle">txn server stores IDs in RAM</text>
+
+  <rect x="280" y="248" width="160" height="56" rx="6" class="kern"/>
+  <text x="360" y="270" class="t" text-anchor="middle" font-weight="bold">sch_plug gate</text>
+  <text x="360" y="290" class="m" text-anchor="middle">host kernel holds packets</text>
+  <path d="M240,276 L280,276" class="ln" marker-end="url(#ar)"/>
+  <text x="260" y="268" class="m" text-anchor="middle">tx</text>
+  <path d="M400,248 L440,180" class="ln" marker-end="url(#ar)"/>
+
+  <rect x="40" y="380" width="400" height="104" rx="6" class="ours"/>
+  <text x="56" y="402" class="t" font-weight="bold">Supervisor (our Rust code), every epoch:</text>
+  <text x="56" y="422" class="s">1  stop the VM, block the gate (new packets wait)</text>
+  <text x="56" y="440" class="s">2  migrate the WHOLE VM to a file (~22 MB), then cont</text>
+  <text x="56" y="458" class="s">3  ship the file to the standby, wait for its ACK</text>
+  <text x="56" y="476" class="s">4  on ACK: release the packets held for that epoch</text>
+  <path d="M140,380 L140,340" class="ln" marker-end="url(#ar)"/>
+  <text x="148" y="365" class="m">QMP: stop / migrate / cont</text>
+  <path d="M380,380 L380,304" class="ln" marker-end="url(#ar)"/>
+  <text x="386" y="350" class="m">release</text>
+
+  <!-- replication link -->
+  <path d="M440,425 L520,425" class="rep" marker-end="url(#ar)"/>
+  <text x="480" y="417" class="m" text-anchor="middle">22 MB</text>
+  <path d="M520,465 L440,465" class="rep" marker-end="url(#ar)"/>
+  <text x="480" y="482" class="m" text-anchor="middle">ACK</text>
+  <text x="480" y="512" class="m" text-anchor="middle">replication link</text>
+
+  <!-- standby -->
+  <rect x="520" y="248" width="190" height="104" rx="6" class="off"/>
+  <text x="615" y="270" class="t" text-anchor="middle" font-weight="bold">no QEMU running</text>
+  <text x="615" y="290" class="s" text-anchor="middle">on failover only:</text>
+  <text x="615" y="308" class="s" text-anchor="middle">start QEMU -incoming,</text>
+  <text x="615" y="326" class="s" text-anchor="middle">load "current", cont,</text>
+  <text x="615" y="344" class="s" text-anchor="middle">announce</text>
+
+  <rect x="730" y="248" width="190" height="104" rx="6" class="store"/>
+  <text x="825" y="270" class="t" text-anchor="middle" font-weight="bold">Checkpoint files</text>
+  <text x="825" y="292" class="s" text-anchor="middle">gen N-1, gen N</text>
+  <text x="825" y="312" class="s" text-anchor="middle">"current" points to the</text>
+  <text x="825" y="330" class="s" text-anchor="middle">last whole one</text>
+
+  <rect x="520" y="380" width="400" height="104" rx="6" class="ours"/>
+  <text x="536" y="402" class="t" font-weight="bold">Receiver (our Rust code):</text>
+  <text x="536" y="422" class="s">stage the file, check its length, fsync</text>
+  <text x="536" y="440" class="s">atomically point "current" at it</text>
+  <text x="536" y="458" class="s">then ACK  (a kill at any moment leaves a whole file)</text>
+  <path d="M825,380 L825,352" class="ln" marker-end="url(#ar)"/>
+  <path d="M615,352 L615,380" class="ln" marker-start="url(#ar)"/>
+  <path d="M680,248 L560,180" class="fo" marker-end="url(#ar)"/>
+  <text x="640" y="200" class="m" fill="#cf222e" style="fill:#cf222e">after failover</text>
+
+  <!-- footer -->
+  <text x="20" y="548" class="t" font-weight="bold">Measured (local rig, loaded host):</text>
+  <text x="20" y="568" class="s">pause 72 ms per cut (QEMU's whole-RAM save is 60 ms) · 22 MB per cut · packets held ~204 ms · kill to next reply ~1.6 s</text>
+  <text x="20" y="586" class="s">Failover is dominated by starting a fresh QEMU (~0.93 s); the long hold also stretches the client's TCP retransmit timer.</text>
+
+  <!-- legend -->
+  <rect x="20" y="606" width="14" height="14" class="qemu"/><text x="40" y="618" class="m">stock QEMU</text>
+  <rect x="130" y="606" width="14" height="14" class="ours"/><text x="150" y="618" class="m">our Rust code</text>
+  <rect x="250" y="606" width="14" height="14" class="kern"/><text x="270" y="618" class="m">host kernel</text>
+  <line x1="360" y1="613" x2="392" y2="613" class="rep"/><text x="398" y="618" class="m">replication</text>
+  <line x1="480" y1="613" x2="512" y2="613" class="fo"/><text x="518" y="618" class="m">after failover</text>
+</svg>

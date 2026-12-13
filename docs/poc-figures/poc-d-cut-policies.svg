@@ -1,0 +1,116 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 660" width="960" height="660" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <pattern id="p50" width="11.5" height="30" patternUnits="userSpaceOnUse">
+      <rect x="0" y="0" width="2" height="30" fill="#0969da"/>
+    </pattern>
+    <pattern id="p25" width="5.75" height="30" patternUnits="userSpaceOnUse">
+      <rect x="0" y="0" width="2" height="30" fill="#0969da"/>
+    </pattern>
+    <style>
+      .t  { font-size: 13px; fill: #1f2328; }
+      .s  { font-size: 12px; fill: #1f2328; }
+      .m  { font-size: 11px; fill: #57606a; }
+      .h  { font-size: 14px; font-weight: bold; fill: #1f2328; }
+      .lane { fill: #f6f8fa; stroke: #d0d7de; }
+      .cut  { stroke: #0969da; stroke-width: 2.5; }
+      .bg   { stroke: #1a7f37; stroke-width: 2.5; stroke-dasharray: 4 3; }
+      .out  { fill: #cf222e; }
+      .th   { font-size: 12px; font-weight: bold; fill: #1f2328; }
+      .row  { fill: #ffffff; stroke: #d0d7de; }
+      .pick { fill: #dafbe1; stroke: #1a7f37; }
+    </style>
+  </defs>
+  <rect width="960" height="660" fill="#ffffff"/>
+
+  <text x="20" y="30" class="h" style="font-size:18px">PoC-D: WHEN to take a checkpoint (cut policies on the PoC-C cut)</text>
+  <text x="20" y="52" class="m">Same machinery as PoC-C; only the trigger for x-remus-cut changes. Each blue tick is one cut. Red dots: the guest sends a packet (a reply, ARP, ACK).</text>
+
+  <!-- time axis: x = 220 + t*230, t in 0..3 s -->
+  <text x="220" y="84" class="m">0 s</text>
+  <text x="450" y="84" class="m">1 s</text>
+  <text x="680" y="84" class="m">2 s</text>
+  <text x="900" y="84" class="m">3 s</text>
+  <line x1="220" y1="90" x2="910" y2="90" stroke="#8c959f"/>
+  <text x="335" y="104" class="m" text-anchor="middle">client busy</text>
+  <text x="625" y="104" class="m" text-anchor="middle">guest silent (no output)</text>
+  <text x="840" y="104" class="m" text-anchor="middle">reply again</text>
+
+  <!-- lane: guest output -->
+  <rect x="210" y="112" width="710" height="34" class="lane"/>
+  <text x="20" y="134" class="t" font-weight="bold">Guest output</text>
+  <circle cx="243" cy="129" r="5" class="out"/>
+  <circle cx="289" cy="129" r="5" class="out"/>
+  <circle cx="323" cy="129" r="5" class="out"/>
+  <circle cx="381" cy="129" r="5" class="out"/>
+  <circle cx="427" cy="129" r="5" class="out"/>
+  <circle cx="841" cy="129" r="5" class="out"/>
+
+  <!-- lane: periodic -->
+  <rect x="210" y="160" width="710" height="34" class="lane"/>
+  <text x="20" y="176" class="t">(a) Periodic</text>
+  <text x="20" y="190" class="m">every 50 ms, skipped while busy</text>
+  <rect x="220" y="162" width="690" height="30" fill="url(#p50)"/>
+
+  <!-- lane: sensible -->
+  <rect x="210" y="208" width="710" height="34" class="lane"/>
+  <text x="20" y="224" class="t">(b) When it makes sense</text>
+  <text x="20" y="238" class="m">next cut as soon as the last ACKs</text>
+  <rect x="220" y="210" width="690" height="30" fill="url(#p25)"/>
+
+  <!-- lane: idle -->
+  <rect x="210" y="256" width="710" height="34" class="lane"/>
+  <text x="20" y="272" class="t">(c) When the guest is idle</text>
+  <text x="20" y="286" class="m">host sees the vCPU thread idle</text>
+  <rect x="220" y="258" width="690" height="30" fill="url(#p50)"/>
+
+  <!-- lane: output -->
+  <rect x="210" y="304" width="710" height="34" class="lane"/>
+  <text x="20" y="320" class="t">(d) On output</text>
+  <text x="20" y="334" class="m">cut only when a packet is held</text>
+  <line x1="246" y1="306" x2="246" y2="336" class="cut"/>
+  <line x1="292" y1="306" x2="292" y2="336" class="cut"/>
+  <line x1="326" y1="306" x2="326" y2="336" class="cut"/>
+  <line x1="384" y1="306" x2="384" y2="336" class="cut"/>
+  <line x1="430" y1="306" x2="430" y2="336" class="cut"/>
+  <line x1="844" y1="306" x2="844" y2="336" class="cut"/>
+  <text x="640" y="325" class="m" text-anchor="middle">nothing shipped while silent ...</text>
+  <text x="878" y="352" class="m" text-anchor="middle">... so this cut</text>
+  <text x="878" y="364" class="m" text-anchor="middle">carries it all</text>
+
+  <!-- lane: output + background (default) -->
+  <rect x="210" y="380" width="710" height="34" class="lane" style="fill:#dafbe1;stroke:#1a7f37"/>
+  <text x="20" y="396" class="t" font-weight="bold">(d') Output + background</text>
+  <text x="20" y="410" class="m">current default</text>
+  <line x1="246" y1="382" x2="246" y2="412" class="cut"/>
+  <line x1="292" y1="382" x2="292" y2="412" class="cut"/>
+  <line x1="326" y1="382" x2="326" y2="412" class="cut"/>
+  <line x1="384" y1="382" x2="384" y2="412" class="cut"/>
+  <line x1="430" y1="382" x2="430" y2="412" class="cut"/>
+  <line x1="660" y1="382" x2="660" y2="412" class="bg"/>
+  <line x1="844" y1="382" x2="844" y2="412" class="cut"/>
+  <text x="652" y="396" class="m" text-anchor="end">background cut, 1 s after the last:</text>
+  <text x="652" y="409" class="m" text-anchor="end">ships pages, releases nothing</text>
+
+  <!-- results table -->
+  <text x="20" y="452" class="t" font-weight="bold">Measured on the local rig (3 runs per cell, loaded host; ranges)</text>
+  <rect x="20" y="462" width="920" height="24" class="row" style="fill:#f6f8fa"/>
+  <text x="30" y="478" class="th">policy</text>
+  <text x="250" y="478" class="th">busy client: sent</text>
+  <text x="420" y="478" class="th">busy client: packets held</text>
+  <text x="620" y="478" class="th">idle guest: sent</text>
+  <text x="770" y="478" class="th">verdict</text>
+
+  <rect x="20" y="486" width="920" height="24" class="row"/>
+  <text x="30" y="502" class="s">(a) periodic</text><text x="250" y="502" class="s">8 MB/s</text><text x="420" y="502" class="s">38-39 ms</text><text x="620" y="502" class="s">4 MB/s</text><text x="770" y="502" class="s">holds replies longest</text>
+  <rect x="20" y="510" width="920" height="24" class="row"/>
+  <text x="30" y="526" class="s">(b) when it makes sense</text><text x="250" y="526" class="s">15-19 MB/s</text><text x="420" y="526" class="s">10-26 ms</text><text x="620" y="526" class="s">8-10 MB/s</text><text x="770" y="526" class="s">wasteful when idle</text>
+  <rect x="20" y="534" width="920" height="24" class="row"/>
+  <text x="30" y="550" class="s">(c) when idle</text><text x="250" y="550" class="s">8 MB/s</text><text x="420" y="550" class="s">41 ms</text><text x="620" y="550" class="s">4 MB/s</text><text x="770" y="550" class="s">no better than (a)</text>
+  <rect x="20" y="558" width="920" height="24" class="row"/>
+  <text x="30" y="574" class="s">(d) on output</text><text x="250" y="574" class="s">15-19 MB/s</text><text x="420" y="574" class="s">11-16 ms</text><text x="620" y="574" class="s">0</text><text x="770" y="574" class="s">best hold; silence is costly</text>
+  <rect x="20" y="582" width="920" height="24" class="pick"/>
+  <text x="30" y="598" class="s" font-weight="bold">(d') output + background</text><text x="250" y="598" class="s">as (d)</text><text x="420" y="598" class="s">as (d)</text><text x="620" y="598" class="s">~0.25 MB/s</text><text x="770" y="598" class="s" font-weight="bold">default</text>
+
+  <text x="20" y="628" class="s">Why (d'): after 16 s of silence with a guest writing new pages, plain (d) held the first reply 442 ms; with background cuts 175 ms.</text>
+  <text x="20" y="646" class="m">Catch: with a fixed working set and a 4 s silence, (d') was slower (134 vs 62 ms), because the reply can wait behind a background batch in flight.</text>
+</svg>
