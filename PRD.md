@@ -563,6 +563,13 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
     needs it. The batch checksum is CRC-32C (SSE4.2), computed once per
     side, and the device state ships as an XOR delta against the parent's
     with a CRC of the whole state.
+    This shipping path (fused cut, no vmdesc, delta, output-bg, detector
+    promotion) is locked in by `poc-c-production` (TASK-0083), which
+    also fails one fused cut after the bitmap was cleared and retries it
+    unfused in the same stopped window. A standby loading a stream
+    without vmdesc logs QEMU's "Expected vmdescription section, but got
+    0" and goes on; the journey requires that line as its proof, so it
+    stays unsilenced.
 
 14. **The output gate is QEMU's epoch-tagged queue** for every fork-cut
     run (PoC-E, TASK-0050; closes former open decision 1). PoC-A/A2 cut
