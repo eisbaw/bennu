@@ -1,10 +1,11 @@
 ---
 id: TASK-0052
 title: 'Re-plan: wave 3'
-status: To Do
-assignee: []
+status: In Progress
+assignee:
+  - '@claude'
 created_date: '2026-12-13T12:35:00Z'
-updated_date: '2026-12-13T17:45:36Z'
+updated_date: '2026-12-13T17:56:26Z'
 labels:
   - replan
   - wave-2
@@ -30,6 +31,12 @@ Re-plan task, not feature code. Re-invoke phase2-backlog-snowball with PRD.md, T
 - [ ] #4 TASK-0010, TASK-0021 and TASK-0012 each closed, carried or re-scoped with a reason; lab status recorded (inventory, or no lab yet)
 - [ ] #5 Decided whether local failure detection (witness heartbeat on the rig) belongs in wave 3, with the reason; PRD 'Direction after wave 1' replaced by 'Direction after wave 2'
 <!-- AC:END -->
+
+## Implementation Plan
+
+<!-- SECTION:PLAN:BEGIN -->
+Docs part: PRD Direction after wave 2, decisions 8/11/14 + open decisions; TESTING Wave 2 lessons; TASK-0012 carry+dep; note 0010/0021
+<!-- SECTION:PLAN:END -->
 
 ## Implementation Notes
 

@@ -4,10 +4,10 @@ title: Bound the in-QEMU egress queue and backpressure the guest via sent_cb
 status: To Do
 assignee: []
 created_date: '2026-12-13T16:09:11Z'
-updated_date: '2026-12-13T17:45:38Z'
+updated_date: '2026-12-13T18:01:32Z'
 labels:
-  - wave-3
   - poc
+  - wave-3
 dependencies: []
 ordinal: 61000
 ---
@@ -15,14 +15,15 @@ ordinal: 61000
 ## Description
 
 <!-- SECTION:DESCRIPTION:BEGIN -->
-filter-remus (TASK-0050) holds every guest packet without a bound and returns the packet size, so the NIC never waits: a stalled standby grows QEMU's memory without limit (PRD pitfall 'Unbounded output buffering'). Keep sent_cb for packets over a byte/packet bound and return 0, call it when a release drains below the bound; never drop.
+The filter-remus queue is unbounded. Bound it and backpressure the guest through sent_cb. Trap (net/net.c filter_receive_iov, qemu_send_packet_async_with_flags): a filter that returns 0 means 'pass on or deliver', which is exactly plant_passthrough. So 'keep the packet with sent_cb and return 0' both holds and delivers it, an early release. It needs a small fork change in net.c so a filter can return a distinct 'queued' result that reaches the sender as 0 without delivering. Shares the stalled-standby scenario with TASK-0066 and TASK-0067.
 <!-- SECTION:DESCRIPTION:END -->
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 A planted stalled standby (receiver that never acks) with a busy guest: the queue stays at or under its bound and the guest's tx stalls instead (QMP x-remus-queue shows it)
-- [ ] #2 After the standby resumes, every held packet leaves in order and the gate oracle PASSes
-- [ ] #3 The bound is one constant with its reason
+- [ ] #1 The bound is one constant with its reason
+- [ ] #2 Planted 'unbounded' (the filter ignores the bound) with a stalled standby and a busy guest: the watchdog names held-bytes above the bound
+- [ ] #3 Planted no-sent-cb-on-drain: the guest's tx never resumes after the standby comes back; caught by asserting 'tx resumed within X ms' from x-remus-queue (the survival checker cannot see it)
+- [ ] #4 The gate oracle stays PASS while over the bound (it would catch a return-0 leak as early-frame)
 <!-- AC:END -->
 
 ## Implementation Notes

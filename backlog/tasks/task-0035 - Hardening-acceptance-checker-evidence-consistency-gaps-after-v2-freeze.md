@@ -4,7 +4,7 @@ title: 'Hardening: acceptance checker evidence-consistency gaps after v2 freeze'
 status: To Do
 assignee: []
 created_date: '2026-12-13T04:57:09Z'
-updated_date: '2026-12-13T17:54:18Z'
+updated_date: '2026-12-13T18:01:33Z'
 labels:
   - hardening
   - wave-1
@@ -39,4 +39,6 @@ merged from TASK-0038 (TASK-0051 triage): drop remus-harness check's per-file pa
 merged from TASK-0030 (TASK-0051 triage): (1) client reply timeout is per read(), so a trickling peer stretches one reply past --reply-timeout-ms: per-reply deadline. (2) Store::pop_last exists only for test fakes. (3) acks-none mode undefined. (4) run nonce in the verdict output. (5) record FAIL reasons masked by INVALID as informational lines.
 
 TASK-0051 triage (owner steer: rapid R&D, no hardening): carry to wave 3. Priority high: AC1 (promoted-before-kill as FAIL) becomes live the moment project code decides promotion, which is what wave-3 failure detection (TASK-0052 AC5, witness heartbeat) does; AC6 (ack-before-reply-frame tolerance) must be decided before lab runs. Absorbs TASK-0030 and TASK-0038; the rest is low.
+
+Orchestrator 2026-12-13: AC1 and AC2 are pulled into wave 3 by TASK-0069 (checker for partition and fence runs).
 <!-- SECTION:NOTES:END -->
