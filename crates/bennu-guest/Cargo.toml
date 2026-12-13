@@ -1,0 +1,10 @@
+[package]
+name = "bennu-guest"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "Guest init: brings up eth0 and runs the transaction server (RAM-only guest, PID 1)"
+
+# bennu-wire only: linked statically into the guest's initramfs (nix/guest.nix).
+[dependencies]
+bennu-wire = { path = "../bennu-wire" }

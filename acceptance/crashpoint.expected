@@ -2,7 +2,7 @@
 # output, the resident standby, QEMU's epoch-tagged queue as the gate
 # since TASK-0050; the netlink sch_plug gate before): what the standby
 # activates when the primary is killed at each named point
-# (FORMATS.md "Rig manifest", crash points; remus-rig scenario crash-*).
+# (FORMATS.md "Rig manifest", crash points; bennu-rig scenario crash-*).
 # Format: <scenario> <point> <generation> <outcome>
 #
 # How every run reaches its point: the client holds after ack K (the guest
@@ -10,7 +10,7 @@
 # quiet guest is never cut; the default output-bg would cut it);
 # the rig arms the point's hook in the supervisor or the receiver, then
 # releases the client. Its transaction K+1 leaves a reply in the gate,
-# which triggers cut E (the queue's X_REMUS_OUTPUT_HELD event for the
+# which triggers cut E (the queue's X_BENNU_OUTPUT_HELD event for the
 # filling epoch); that cut reaches the point and parks there
 # (`held <point> epoch <E>`). The rig notes `crash-point <point> epoch <E>`
 # and kills the primary (after-ack K) while the point is held. The client
@@ -36,7 +36,7 @@
 #                crash-point-not-reached (journey.expected).
 # after-ack: the supervisor got the standby's ack of E and logged it, and
 # has not asked the gate to release E (behind the queue: no
-# x-remus-release of E yet).
+# x-bennu-release of E yet).
 crash-mid-cut mid-cut old whole
 crash-mid-transfer mid-transfer old whole
 crash-after-commit after-commit new whole

@@ -1,4 +1,4 @@
-remus-verdict 2
+bennu-verdict 2
 verdict INVALID
 reason client-log-inconsistent ack-matches-send line 13: ack 2 00000009 does not match send 2 00000002
 acks 5

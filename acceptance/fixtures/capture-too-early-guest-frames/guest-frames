@@ -1,4 +1,4 @@
-remus-guest-frames 1
+bennu-guest-frames 1
 clock realtime
 until 2550
 captured primary-up primary

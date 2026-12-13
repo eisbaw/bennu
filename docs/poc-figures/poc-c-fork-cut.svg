@@ -22,7 +22,7 @@
   </defs>
   <rect width="960" height="660" fill="#ffffff"/>
 
-  <text x="20" y="30" class="h" style="font-size:18px">PoC-C: the cut moves into our QEMU fork (x-remus-cut)</text>
+  <text x="20" y="30" class="h" style="font-size:18px">PoC-C: the cut moves into our QEMU fork (x-bennu-cut)</text>
   <text x="20" y="52" class="m">The PRD's stage-2 design. QEMU's own dirty-page tracking replaces A2's whole-RAM compare; the standby side is unchanged from A2.</text>
 
   <rect x="375" y="72" width="210" height="40" rx="6" class="net"/>
@@ -43,7 +43,7 @@
   <text x="165" y="296" class="s" text-anchor="middle">guest RAM (shared file)</text>
   <text x="165" y="311" class="m" text-anchor="middle">KVM marks pages the guest writes</text>
   <rect x="54" y="326" width="222" height="80" rx="4" class="fork"/>
-  <text x="165" y="344" class="s" text-anchor="middle" font-weight="bold">x-remus-cut (VM stopped)</text>
+  <text x="165" y="344" class="s" text-anchor="middle" font-weight="bold">x-bennu-cut (VM stopped)</text>
   <text x="64" y="362" class="m">1 save device state into memory</text>
   <text x="64" y="378" class="m">2 final dirty sync (after step 1)</text>
   <text x="64" y="394" class="m">3 copy marked pages → batch</text>
@@ -56,7 +56,7 @@
 
   <rect x="40" y="430" width="400" height="76" rx="6" class="ours"/>
   <text x="56" y="450" class="t" font-weight="bold">Supervisor (our Rust code), every epoch:</text>
-  <text x="56" y="468" class="s">stop, block gate → call x-remus-cut → cont</text>
+  <text x="56" y="468" class="s">stop, block gate → call x-bennu-cut → cont</text>
   <text x="56" y="486" class="s">ship the batch; on ACK release the gate</text>
   <text x="56" y="501" class="m">debug mode: A2 compare too; an unmarked change fails loudly</text>
   <path d="M200,430 L200,406" class="ln" marker-start="url(#ar)" marker-end="url(#ar)"/>

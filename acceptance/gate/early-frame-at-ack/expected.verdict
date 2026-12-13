@@ -1,4 +1,4 @@
-remus-gate-verdict 1
+bennu-gate-verdict 1
 verdict FAIL
 reason early-frame epoch 1: frame 1 (00000000000000b1 ipv4 udp 10.0.0.100 > 10.0.0.1) reached the switch at 2500, ack at 2500; 1 frame(s) of epoch 1
 committed 1

@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 601" width="960" height="601" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#57606a"/>
+    </marker>
+    <style>
+      .t  { font-size: 13px; fill: #1f2328; }
+      .s  { font-size: 12px; fill: #1f2328; }
+      .m  { font-size: 11px; fill: #57606a; }
+      .h  { font-size: 14px; font-weight: bold; fill: #1f2328; }
+      .host { fill: #f6f8fa; stroke: #8c959f; stroke-width: 1.5; }
+      .qemu { fill: #ddf4ff; stroke: #0969da; stroke-width: 1.5; }
+      .fork { fill: #dafbe1; stroke: #1a7f37; stroke-width: 1.5; }
+      .ours { fill: #fff8c5; stroke: #9a6700; stroke-width: 1.5; }
+      .kern { fill: #fbefff; stroke: #8250df; stroke-width: 1.5; stroke-dasharray: 5 4; }
+      .cost { fill: #ffebe9; stroke: #cf222e; stroke-width: 1.5; }
+      .plain { fill: #ffffff; stroke: #8c959f; stroke-width: 1.2; }
+      .ln   { stroke: #57606a; stroke-width: 1.6; fill: none; }
+    </style>
+  </defs>
+  <rect width="960" height="601" fill="#ffffff"/>
+  <text x="20" y="30" class="h" style="font-size:18px">Proposal 7: PoC-G as squash-on-queue</text>
+  <text x="20" y="52" class="m">Design review, 2026-12-13. A reframing of TASK-0076: at most two epochs in flight, everything queued behind them squashed.</text>
+  <rect x="20" y="72" width="448" height="287" rx="10" class="host"/>
+  <rect x="492" y="72" width="448" height="287" rx="10" class="host"/>
+  <text x="34" y="94" class="h">Today</text>
+  <rect x="34" y="104" width="420" height="26" rx="6" class="ours"/>
+  <text x="46" y="122" class="s" font-weight="bold">Epoch E in flight</text>
+  <path d="M244,130 L244,144" class="ln" marker-end="url(#ar)"/>
+  <rect x="34" y="146" width="420" height="41" rx="6" class="cost"/>
+  <text x="46" y="164" class="s" font-weight="bold">No new cut until ACK E</text>
+  <text x="46" y="180" class="m">a reply sent now waits for the rest of E, then its own cut</text>
+  <path d="M244,187 L244,201" class="ln" marker-end="url(#ar)"/>
+  <rect x="34" y="203" width="420" height="26" rx="6" class="ours"/>
+  <text x="46" y="221" class="s" font-weight="bold">Cut E+1, ship, ACK, release</text>
+  <path d="M244,229 L244,243" class="ln" marker-end="url(#ar)"/>
+  <rect x="34" y="245" width="420" height="26" rx="6" class="plain"/>
+  <text x="46" y="263" class="s" font-weight="bold">On a slow link, batches cannot overlap or merge</text>
+  <text x="506" y="94" class="h">Proposed</text>
+  <rect x="506" y="104" width="420" height="41" rx="6" class="ours"/>
+  <text x="518" y="122" class="s" font-weight="bold">Epoch E in flight; cut E+1 may start at once</text>
+  <text x="518" y="138" class="m">K = 2</text>
+  <path d="M716,145 L716,159" class="ln" marker-end="url(#ar)"/>
+  <rect x="506" y="161" width="420" height="26" rx="6" class="ours"/>
+  <text x="518" y="179" class="s" font-weight="bold">Link busy: sealed batches E+2, E+3 wait in the queue</text>
+  <path d="M716,187 L716,201" class="ln" marker-end="url(#ar)"/>
+  <rect x="506" y="203" width="420" height="41" rx="6" class="ours"/>
+  <text x="518" y="221" class="s" font-weight="bold">Squash the queue into one batch</text>
+  <text x="518" y="237" class="m">latest page wins, one device state: the core principle</text>
+  <path d="M716,244 L716,258" class="ln" marker-end="url(#ar)"/>
+  <rect x="506" y="260" width="420" height="41" rx="6" class="fork"/>
+  <text x="518" y="278" class="s" font-weight="bold">filter-bennu releases E+2 and E+3 together on that ACK</text>
+  <text x="518" y="294" class="m">epochs are already tagged</text>
+  <path d="M716,301 L716,315" class="ln" marker-end="url(#ar)"/>
+  <rect x="506" y="317" width="420" height="26" rx="6" class="plain"/>
+  <text x="518" y="335" class="s" font-weight="bold">Bandwidth adapts to congestion without a tuning dial</text>
+  <text x="20" y="387" class="t" font-weight="bold">Expected</text>
+  <text x="20" y="407" class="s">A few ms of hold on a LAN; real gains only on links with delay (netem 5-20 ms RTT, WAN).</text>
+  <text x="20" y="425" class="s">Estimates from code reading and recorded numbers. Nothing here has been measured.</text>
+  <text x="20" y="453" class="t" font-weight="bold">Risk</text>
+  <text x="20" y="473" class="s">Release order across merged epochs; the crash-point matrix doubles. Pipelining is a PRD non-goal for v1.</text>
+  <text x="20" y="501" class="t" font-weight="bold">Judged by</text>
+  <text x="20" y="521" class="s">Falsified if hold at 5-20 ms RTT is not better than K = 1.</text>
+  <text x="20" y="539" class="s">Must bite: release E+3 on the ACK of a batch that squashed only E+2 → named missing ID.</text>
+  <rect x="20" y="571" width="14" height="14" class="qemu"/><text x="40" y="583" class="m">stock QEMU</text>
+  <rect x="130" y="571" width="14" height="14" class="fork"/><text x="150" y="583" class="m">our QEMU fork code</text>
+  <rect x="296" y="571" width="14" height="14" class="ours"/><text x="316" y="583" class="m">our Rust code</text>
+  <rect x="427" y="571" width="14" height="14" class="kern"/><text x="447" y="583" class="m">host kernel / switch</text>
+  <rect x="607" y="571" width="14" height="14" class="cost"/><text x="627" y="583" class="m">costly step today</text>
+</svg>

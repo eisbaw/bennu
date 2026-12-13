@@ -1,4 +1,4 @@
-remus-verdict 2
+bennu-verdict 2
 verdict FAIL
 reason two-emitters primary standby 1305 1610 1700
 acks 5

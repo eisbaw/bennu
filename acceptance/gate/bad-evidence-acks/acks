@@ -1,4 +1,4 @@
-remus-gate-acks 1
+bennu-gate-acks 1
 clock realtime
 2450 ack 1
 2440 ack 2

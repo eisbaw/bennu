@@ -1,0 +1,9 @@
+[package]
+name = "bennu-harness"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "Acceptance client, ID query, evidence formats and survival checker"
+
+[dependencies]
+bennu-wire = { path = "../bennu-wire" }

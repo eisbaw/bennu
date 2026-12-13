@@ -1,6 +1,6 @@
 # The RAM-only reference guest (PRD decision 3): a small kernel and an
 # immutable initramfs holding a static busybox and the static transaction
-# server as /init (crates/remus-guest). No block devices, no modules.
+# server as /init (crates/bennu-guest). No block devices, no modules.
 #
 # Output: bzImage, initrd (uncompressed newc cpio), kernel.config and
 # guest-info (kernel release and content hashes, copied into run artifacts).
@@ -25,7 +25,7 @@ let
   fragment = ./guest/kernel.config;
 
   kernel = stdenv.mkDerivation {
-    pname = "remus-guest-kernel";
+    pname = "bennu-guest-kernel";
     inherit (linux_6_18) version src;
     nativeBuildInputs = [
       flex
@@ -39,7 +39,7 @@ let
     # Otherwise the build date, user and host end up in the image, and
     # bzImage-sha256 in guest-info would differ between identical builds.
     KBUILD_BUILD_TIMESTAMP = "@1";
-    KBUILD_BUILD_USER = "remus";
+    KBUILD_BUILD_USER = "bennu";
     KBUILD_BUILD_HOST = "nix";
     KBUILD_BUILD_VERSION = "1";
     configurePhase = ''
@@ -71,13 +71,13 @@ let
 
   # Static (glibc, crt-static) so the initramfs needs no loader or libraries.
   init = rustPlatform.buildRustPackage {
-    pname = "remus-guest";
+    pname = "bennu-guest";
     version = "0.1.0";
     src = workspaceSrc;
     cargoLock.lockFile = workspaceSrc + "/Cargo.lock";
     cargoBuildFlags = [
       "-p"
-      "remus-guest"
+      "bennu-guest"
     ];
     # `just test` runs the tests; this only builds the binary.
     doCheck = false;
@@ -85,10 +85,10 @@ let
     RUSTFLAGS = "-C target-feature=+crt-static";
     postInstall = ''
       # Captured first, so a readelf failure fails the build, not passes it.
-      dyn=$(readelf -d $out/bin/remus-guest)
-      hdr=$(readelf -l $out/bin/remus-guest)
+      dyn=$(readelf -d $out/bin/bennu-guest)
+      hdr=$(readelf -l $out/bin/bennu-guest)
       if grep -q NEEDED <<<"$dyn" || grep -q INTERP <<<"$hdr"; then
-        echo "error: remus-guest is dynamically linked" >&2
+        echo "error: bennu-guest is dynamically linked" >&2
         echo "$dyn" >&2
         exit 1
       fi
@@ -97,14 +97,14 @@ let
 
   inherit (pkgsStatic) busybox;
 
-  initrd = runCommand "remus-guest-initrd" { nativeBuildInputs = [ cpio ]; } ''
+  initrd = runCommand "bennu-guest-initrd" { nativeBuildInputs = [ cpio ]; } ''
     if ! ${busybox}/bin/busybox --list | grep -qx ip; then
       echo "error: busybox has no ip applet" >&2
       exit 1
     fi
     # /dev/console comes from the kernel's built-in initramfs.
     mkdir -p root/bin
-    cp ${init}/bin/remus-guest root/init
+    cp ${init}/bin/bennu-guest root/init
     cp ${busybox}/bin/busybox root/bin/busybox
     chmod 0755 root/init root/bin/busybox
     cd root
@@ -113,7 +113,7 @@ let
       | cpio --null --create --format=newc --owner=0:0 --reproducible --quiet > $out
   '';
 in
-runCommand "remus-guest-${kernel.version}"
+runCommand "bennu-guest-${kernel.version}"
   {
     passthru = { inherit kernel init initrd; };
     meta.platforms = [ "x86_64-linux" ];

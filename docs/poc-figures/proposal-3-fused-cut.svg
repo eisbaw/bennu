@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 676" width="960" height="676" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#57606a"/>
+    </marker>
+    <style>
+      .t  { font-size: 13px; fill: #1f2328; }
+      .s  { font-size: 12px; fill: #1f2328; }
+      .m  { font-size: 11px; fill: #57606a; }
+      .h  { font-size: 14px; font-weight: bold; fill: #1f2328; }
+      .host { fill: #f6f8fa; stroke: #8c959f; stroke-width: 1.5; }
+      .qemu { fill: #ddf4ff; stroke: #0969da; stroke-width: 1.5; }
+      .fork { fill: #dafbe1; stroke: #1a7f37; stroke-width: 1.5; }
+      .ours { fill: #fff8c5; stroke: #9a6700; stroke-width: 1.5; }
+      .kern { fill: #fbefff; stroke: #8250df; stroke-width: 1.5; stroke-dasharray: 5 4; }
+      .cost { fill: #ffebe9; stroke: #cf222e; stroke-width: 1.5; }
+      .plain { fill: #ffffff; stroke: #8c959f; stroke-width: 1.2; }
+      .ln   { stroke: #57606a; stroke-width: 1.6; fill: none; }
+    </style>
+  </defs>
+  <rect width="960" height="676" fill="#ffffff"/>
+  <text x="20" y="30" class="h" style="font-size:18px">Proposal 3: one fused cut inside QEMU, device save profiled</text>
+  <text x="20" y="52" class="m">Design review, 2026-12-13. The 6.7 ms pause is three QMP round trips around a 3 ms device save.</text>
+  <rect x="20" y="72" width="448" height="344" rx="10" class="host"/>
+  <rect x="492" y="72" width="448" height="344" rx="10" class="host"/>
+  <text x="34" y="94" class="h">Today</text>
+  <rect x="34" y="104" width="420" height="26" rx="6" class="fork"/>
+  <text x="46" y="122" class="s" font-weight="bold">filter-bennu: OUTPUT_HELD event → supervisor</text>
+  <path d="M244,130 L244,144" class="ln" marker-end="url(#ar)"/>
+  <rect x="34" y="146" width="420" height="41" rx="6" class="cost"/>
+  <text x="46" y="164" class="s" font-weight="bold">QMP stop</text>
+  <text x="46" y="180" class="m">~1.1 ms</text>
+  <path d="M244,187 L244,201" class="ln" marker-end="url(#ar)"/>
+  <rect x="34" y="203" width="420" height="41" rx="6" class="cost"/>
+  <text x="46" y="221" class="s" font-weight="bold">QMP x-bennu-cut</text>
+  <text x="46" y="237" class="m">~5.0 ms: device save 3.05, copy 0.65, the rest round trip</text>
+  <path d="M244,244 L244,258" class="ln" marker-end="url(#ar)"/>
+  <rect x="34" y="260" width="420" height="41" rx="6" class="cost"/>
+  <text x="46" y="278" class="s" font-weight="bold">QMP cont</text>
+  <text x="46" y="294" class="m">~0.5 ms</text>
+  <path d="M244,301 L244,315" class="ln" marker-end="url(#ar)"/>
+  <rect x="34" y="317" width="420" height="41" rx="6" class="ours"/>
+  <text x="46" y="335" class="s" font-weight="bold">Ship, ACK, QMP x-bennu-release</text>
+  <text x="46" y="351" class="m">release costs 1-2.5 ms over QMP</text>
+  <path d="M244,358 L244,372" class="ln" marker-end="url(#ar)"/>
+  <rect x="34" y="374" width="420" height="26" rx="6" class="plain"/>
+  <text x="46" y="392" class="s" font-weight="bold">Pause 6.7 ms (txn); all of it is also hold</text>
+  <text x="506" y="94" class="h">Proposed</text>
+  <rect x="506" y="104" width="420" height="41" rx="6" class="fork"/>
+  <text x="518" y="122" class="s" font-weight="bold">filter-bennu: first held packet schedules the cut</text>
+  <text x="518" y="138" class="m">optional; the supervisor still sets the policy</text>
+  <path d="M716,145 L716,159" class="ln" marker-end="url(#ar)"/>
+  <rect x="506" y="161" width="420" height="41" rx="6" class="fork"/>
+  <text x="518" y="179" class="s" font-weight="bold">One command: stop, save, sync, copy, close epoch, resume</text>
+  <text x="518" y="195" class="m">no round trips inside the pause</text>
+  <path d="M716,202 L716,216" class="ln" marker-end="url(#ar)"/>
+  <rect x="506" y="218" width="420" height="41" rx="6" class="fork"/>
+  <text x="518" y="236" class="s" font-weight="bold">Device save trimmed after profiling per device</text>
+  <text x="518" y="252" class="m">suspects: vmdesc JSON, cross-thread vCPU register sync</text>
+  <path d="M716,259 L716,273" class="ln" marker-end="url(#ar)"/>
+  <rect x="506" y="275" width="420" height="41" rx="6" class="ours"/>
+  <text x="518" y="293" class="s" font-weight="bold">Ship, ACK, release</text>
+  <text x="518" y="309" class="m">unchanged</text>
+  <path d="M716,316 L716,330" class="ln" marker-end="url(#ar)"/>
+  <rect x="506" y="332" width="420" height="26" rx="6" class="plain"/>
+  <text x="518" y="350" class="s" font-weight="bold">Pause roughly 4-5 ms; hold falls by the same amount</text>
+  <text x="20" y="444" class="t" font-weight="bold">Expected</text>
+  <text x="20" y="464" class="s">Pause 6.7 → roughly 4-5 ms from fusing alone. Device save 3 → 1-2 ms is speculative until profiled.</text>
+  <text x="20" y="482" class="s">Estimates from code reading and recorded numbers. Nothing here has been measured.</text>
+  <text x="20" y="510" class="t" font-weight="bold">Risk</text>
+  <text x="20" y="530" class="s">Low. Oracle runs keep the vmdesc, since the device compare parses it.</text>
+  <text x="20" y="548" class="s">Unverified: that QEMU's vmstate_downtime tracepoints fire on this save path.</text>
+  <text x="20" y="576" class="t" font-weight="bold">Judged by</text>
+  <text x="20" y="596" class="s">Falsified if pause p50 stays above 5 ms on the txn workload.</text>
+  <text x="20" y="614" class="s">Regression anchor: batch bytes and the full-state oracle unchanged.</text>
+  <rect x="20" y="646" width="14" height="14" class="qemu"/><text x="40" y="658" class="m">stock QEMU</text>
+  <rect x="130" y="646" width="14" height="14" class="fork"/><text x="150" y="658" class="m">our QEMU fork code</text>
+  <rect x="296" y="646" width="14" height="14" class="ours"/><text x="316" y="658" class="m">our Rust code</text>
+  <rect x="427" y="646" width="14" height="14" class="kern"/><text x="447" y="658" class="m">host kernel / switch</text>
+  <rect x="607" y="646" width="14" height="14" class="cost"/><text x="627" y="658" class="m">costly step today</text>
+</svg>

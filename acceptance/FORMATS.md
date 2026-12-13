@@ -1,8 +1,8 @@
 # Acceptance formats
 
 The formats every run is judged by (TESTING.md "Acceptance signal" and
-"Verdicts"). The code implementing them is `crates/remus-wire` (wire
-protocol, record store) and `crates/remus-harness` (client, query, evidence
+"Verdicts"). The code implementing them is `crates/bennu-wire` (wire
+protocol, record store) and `crates/bennu-harness` (client, query, evidence
 files, checker). Every format carries a version; a reader rejects a version
 it does not know. Changing a format means a new version, a change here, and
 new fixtures, in an `acceptance/`-only commit (see README.md for the
@@ -18,9 +18,9 @@ Data flow of one run:
 ```
 rig ──writes──> manifest, rig.log
 client ──TXN/ACK (wire)──> guest server        client ──writes──> client.log
-rig ──runs── remus-harness query ──QUERY/RECORDS (wire)──> promoted guest ──> query
+rig ──runs── bennu-harness query ──QUERY/RECORDS (wire)──> promoted guest ──> query
 rig ──stops capture, writes──> guest-frames  (rig log 2: appended summaries)
-remus-harness check (manifest, rig.log, client.log, query, guest-frames) ──> verdict
+bennu-harness check (manifest, rig.log, client.log, query, guest-frames) ──> verdict
 ```
 
 The checker reads only files, so a run is re-judged from its artifact
@@ -29,7 +29,7 @@ directory alone.
 ## Transaction ID
 
 `(nonce, seq)`: a 64-bit per-run nonce (fresh random per run,
-`remus-harness nonce`; never derived from the seed, or a replay would share
+`bennu-harness nonce`; never derived from the seed, or a replay would share
 it with the run it replays) and a 64-bit sequence number starting at 1.
 Text form: `<nonce as 16 lowercase hex>:<seq decimal>`, e.g.
 `00000000c0ffee01:5`.
@@ -67,7 +67,7 @@ across versions: readers decode kind 5 whatever the version byte, so a peer
 always learns why it was refused.
 
 The 16 MiB frame cap bounds one RECORDS reply to 838 860 records
-(`remus_wire::MAX_RECORDS`). The client refuses a `--count` above that; a
+(`bennu_wire::MAX_RECORDS`). The client refuses a `--count` above that; a
 server holding more answers QUERY with ERROR.
 
 Server rules:
@@ -86,7 +86,7 @@ Client rules: one connection per run, never reconnected. One TXN in flight
 at a time: send, wait for its ACK (bounded by the reply timeout), pause for
 the interval, next. An ACK that does not echo the TXN's seq and checksum
 exactly ends the run as a protocol error. Payload bytes are a deterministic
-function of the ID and `payload-bytes` (`remus_harness::client::payload`),
+function of the ID and `payload-bytes` (`bennu_harness::client::payload`),
 so the client log's header is enough to regenerate every payload.
 
 ## Evidence files: common rules
@@ -112,7 +112,7 @@ while it grows. A file that does not parse makes the run INVALID
 ## Client log (`client.log`), version 2
 
 ```
-remus-client-log 2
+bennu-client-log 2
 clock realtime
 nonce <nonce>
 server <address as given to the client>
@@ -153,7 +153,7 @@ nothing else is reported.
 Written by the rig before the client starts.
 
 ```
-remus-manifest 2
+bennu-manifest 2
 clock realtime
 nonce <nonce>                       the run's nonce; the client must use it
 min-acks-before-kill <K>            K >= 1
@@ -193,7 +193,7 @@ primary is killed while it is held):
 
 | name | where | generation the standby must activate |
 |------|-------|--------------------------------------|
-| `mid-cut` | supervisor: `x-remus-cut` of epoch E returned, guest still stopped, nothing sent | E-1 (old) |
+| `mid-cut` | supervisor: `x-bennu-cut` of epoch E returned, guest still stopped, nothing sent | E-1 (old) |
 | `mid-transfer` | supervisor: half of batch E sent | E-1 (old) |
 | `after-commit` | receiver: batch E committed and applied, its ACK not sent | E (new) |
 | `after-ack` | supervisor: ACK of E received and marked, epoch E not released | E (new) |
@@ -202,7 +202,7 @@ primary is killed while it is held):
 ## Rig log (`rig.log`), version 3
 
 ```
-remus-rig-log 3
+bennu-rig-log 3
 clock realtime
 <t> kill <node>[ after-ack <seq>]    SIGKILL sent (lab: power pulled); the
                                      client ack that triggered it
@@ -302,7 +302,7 @@ Every frame with the guest's source MAC captured entering the switch from
 a node's link, written by the rig after the captures stopped.
 
 ```
-remus-guest-frames 1
+bennu-guest-frames 1
 clock realtime
 until <t>                     stamped before the captures were stopped:
                               every frame up to t is in the file
@@ -339,10 +339,10 @@ and, over all delivered frames of the run, `two-emitters`.
 
 ## Query result (`query`), version 2
 
-Written by `remus-harness query`, which sends QUERY to the promoted node.
+Written by `bennu-harness query`, which sends QUERY to the promoted node.
 
 ```
-remus-query 2
+bennu-query 2
 clock realtime
 node <node>                           node the query was sent to
 start <t>                             before connecting
@@ -356,10 +356,10 @@ and `end` line.
 
 ## Verdict (`verdict`), version 2
 
-Printed by `remus-harness check`; exit code 0 PASS, 1 FAIL, 2 INVALID.
+Printed by `bennu-harness check`; exit code 0 PASS, 1 FAIL, 2 INVALID.
 
 ```
-remus-verdict 2
+bennu-verdict 2
 verdict PASS|FAIL|INVALID
 reason <code>[ <detail>]              zero for PASS, one or more otherwise
 acks <n>                              ack lines in the client log
@@ -440,7 +440,7 @@ FAIL (preconditions held, the system broke a rule):
 
 PASS: no reason at all.
 
-Information, not part of the verdict: in a version 3 run `remus-harness
+Information, not part of the verdict: in a version 3 run `bennu-harness
 check` prints to stderr, per node, the guest frames captured at or after
 the kill that were not delivered (`info undelivered-after-kill <node>
 <n>`): what a fenced or cut node tried to send.
@@ -483,12 +483,12 @@ the kill that were not delivered (`info undelivered-after-kill <node>
 A second, separate judgment: did the output gate hold every frame until
 the standby committed the epoch that produced it (PRD invariant 1, network
 side)? Written by the rig's gate scenarios, judged by
-`remus-harness gate-check --run DIR` from `DIR/gate.log`, `DIR/frames` and,
+`bennu-harness gate-check --run DIR` from `DIR/gate.log`, `DIR/frames` and,
 when present, `DIR/acks` alone. Versions: gate log 1, gate frames 1, gate
 acks 1, gate verdict 1. Common rules as above.
 
 Two gates write this evidence (TASK-0050): `sch_plug` on the gated node's
-uplink, or QEMU's epoch-tagged queue (`filter-remus`, PRD open decision 1)
+uplink, or QEMU's epoch-tagged queue (`filter-bennu`, PRD open decision 1)
 on the guest's netdev, with `sch_plug` on the uplink only observing
 (opened for good when installed: it never holds a frame). Where a line
 means something different for the queue, it says so.
@@ -496,20 +496,20 @@ means something different for the queue, it says so.
 ### Gate log (`gate.log`), version 1
 
 ```
-remus-gate-log 1
+bennu-gate-log 1
 clock realtime
 node <node>                  node whose uplink carries the gate
 limit <bytes>                sch_plug byte limit
 <t> install                  plug installed (starts blocked); first event
-                             queue: once filter-remus holds
+                             queue: once filter-bennu holds
 <t> stop <E>                 guest stopped: end of epoch E's running window
 <t> block <E>                after `plug block` returned: epoch E closed
-                             queue: after the `x-remus-cut` that closed E
+                             queue: after the `x-bennu-cut` that closed E
                              returned (the cut closes the epoch)
 <t> cont <E>                 stamped just before the guest resumes
 <t> ack <E>                  the supervisor got the standby's ack of epoch E
 <t> release <E>              stamped just before `plug release` of E
-                             queue: before `x-remus-release` of E
+                             queue: before `x-bennu-release` of E
 <t> open                     before `plug release_indefinite`; last event
 ```
 
@@ -523,12 +523,12 @@ emitter after it and still be counted into epoch E by the gate.
 ### Gate frames (`frames`), version 1
 
 ```
-remus-gate-frames 1
+bennu-gate-frames 1
 clock realtime
 <t> emit <id> <desc>         seen where the guest's frames enter the node
                              (its tap), before the gate; queue: seen by
                              QEMU's filter-dump on the guest's netdev ahead
-                             of filter-remus, stamped with the host's real
+                             of filter-bennu, stamped with the host's real
                              time in microseconds
 <t> switch <id> <desc>       seen entering the switch from the gated uplink
 ```
@@ -541,7 +541,7 @@ each side in time order. Frames stamped before `install` are ignored.
 ### Gate acks (`acks`), version 1
 
 ```
-remus-gate-acks 1
+bennu-gate-acks 1
 clock realtime
 <t> ack <E>                  the standby's own stamp, taken just before it
                              sent its ack of epoch E (its receiver log)
@@ -557,7 +557,7 @@ before `open`. The rig writes it for every run with a standby receiver.
 ### Gate verdict, version 1
 
 ```
-remus-gate-verdict 1
+bennu-gate-verdict 1
 verdict PASS|FAIL|INVALID
 reason <code> <detail>       zero for PASS
 committed <n>                epochs with an ack and a release

@@ -1,4 +1,4 @@
-remus-rig-log 3
+bennu-rig-log 3
 clock realtime
 1340 promoted standby query-status 1340
 1349 link-down primary-up

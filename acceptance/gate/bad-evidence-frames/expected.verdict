@@ -1,4 +1,4 @@
-remus-gate-verdict 1
+bennu-gate-verdict 1
 verdict INVALID
 reason bad-evidence frames:3: side must be 'emit' or 'switch': '1500 sent 00000000000000b1 ipv4 udp 10.0.0.100 > 10.0.0.1'
 committed 0

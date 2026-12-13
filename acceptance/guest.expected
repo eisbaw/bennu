@@ -1,5 +1,5 @@
-# Expected `remus-harness ids` result of each run of the rig's guest scenario
-# (crates/remus-rig/src/scenarios.rs, `remus-rig scenario guest`, in
+# Expected `bennu-harness ids` result of each run of the rig's guest scenario
+# (crates/bennu-rig/src/scenarios.rs, `bennu-rig scenario guest`, in
 # `just e2e`). Format: <run> <forget-seq|-> <exit> <stdout line>.
 # <forget-seq> is the planted bug the run's guest boots with (it ACKs that
 # seq, then drops it); in the stdout line <nonce> is the run's nonce and

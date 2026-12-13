@@ -1,4 +1,4 @@
-remus-verdict 2
+bennu-verdict 2
 verdict FAIL
 reason reply-timeout seq 5: reply: io: Resource temporarily unavailable (os error 11)
 acks 4

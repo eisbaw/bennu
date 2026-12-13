@@ -1,4 +1,4 @@
-remus-verdict 2
+bennu-verdict 2
 verdict INVALID
 reason rig-log-inconsistent unique-per-key line 7: a second 'kill primary' line
 acks 5

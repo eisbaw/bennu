@@ -1,4 +1,4 @@
-remus-query 2
+bennu-query 2
 clock realtime
 node primary
 start 2500

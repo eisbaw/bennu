@@ -1,4 +1,4 @@
-remus-verdict 2
+bennu-verdict 2
 verdict INVALID
 reason client-log-inconsistent ack-matches-send line 12: ack 1 without an unacknowledged send
 acks 7

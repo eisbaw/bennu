@@ -1,0 +1,9 @@
+[package]
+name = "bennu-wire"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "Transaction wire protocol v1 and record store shared by the guest server and the acceptance harness"
+
+# std only: the guest transaction server is a static binary in a RAM-only guest.
+[dependencies]

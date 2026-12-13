@@ -1,4 +1,4 @@
-remus-verdict 2
+bennu-verdict 2
 verdict INVALID
 reason client-log-inconsistent one-in-flight line 17: send 5 while send 4 has no ack
 acks 4

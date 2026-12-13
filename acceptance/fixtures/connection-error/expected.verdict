@@ -1,4 +1,4 @@
-remus-verdict 2
+bennu-verdict 2
 verdict FAIL
 reason connection-error seq 4: reply: io: No route to host (os error 113)
 acks 3

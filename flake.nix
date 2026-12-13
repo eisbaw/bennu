@@ -1,5 +1,5 @@
 {
-  description = "Remus-style checkpoint failover for QEMU/KVM";
+  description = "Bennu: continuous checkpoint failover for QEMU/KVM";
 
   inputs = {
     # Include the QEMU submodule in the flake source (Nix >= 2.27).
@@ -41,7 +41,7 @@
         rustfmt
         clippy
       ];
-      # The local namespace rig (crates/remus-rig) runs these; pinned here so
+      # The local namespace rig (crates/bennu-rig) runs these; pinned here so
       # it never picks up whatever the host has on PATH.
       rigTools = with pkgs; [
         iproute2
@@ -76,7 +76,7 @@
       justCheck =
         recipe:
         pkgs.stdenv.mkDerivation {
-          name = "remus-${recipe}";
+          name = "bennu-${recipe}";
           # The QEMU submodule is excluded: recipes never lint it (and inside the
           # sandbox it would be one big untracked tree), and QEMU edits must
           # not rerun these checks.
@@ -94,7 +94,7 @@
           ++ rustTools;
           dontConfigure = true;
           # Recipes that need commit history (absent here) report that they did not run.
-          REMUS_NIX_SANDBOX = "1";
+          BENNU_NIX_SANDBOX = "1";
           buildPhase = ''
             runHook preBuild
             # Recipes list files with `git ls-files`; src is exactly the tracked set.
@@ -106,7 +106,7 @@
         };
     in
     assert lib.assertMsg (lib.versionAtLeast builtins.nixVersion minNix)
-      "remus needs Nix >= ${minNix}, found ${builtins.nixVersion}";
+      "bennu needs Nix >= ${minNix}, found ${builtins.nixVersion}";
     {
       packages.${system} = {
         inherit qemu guest;

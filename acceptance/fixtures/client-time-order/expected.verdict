@@ -1,4 +1,4 @@
-remus-verdict 2
+bennu-verdict 2
 verdict INVALID
 reason client-log-inconsistent time-order line 15: t 1290 is before the previous event's 1300
 acks 5

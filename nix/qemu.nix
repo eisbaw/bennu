@@ -92,7 +92,7 @@ let
   ];
 in
 stdenv.mkDerivation {
-  pname = "qemu-remus";
+  pname = "qemu-bennu";
   version = lib.fileContents (qemuDir + "/VERSION");
   # qemuDir is only the qemu/ subtree, so edits elsewhere never rebuild QEMU.
   # (Not cleanSource: Nix already passes only tracked files, and cleanSource
@@ -141,7 +141,7 @@ stdenv.mkDerivation {
   passthru = { inherit configureFlags subprojects; };
 
   meta = {
-    description = "QEMU from the remus submodule (x86_64-softmmu, KVM, COLO proxy, replication)";
+    description = "QEMU from the bennu submodule (x86_64-softmmu, KVM, COLO proxy, replication)";
     license = lib.licenses.gpl2Plus;
     platforms = [ "x86_64-linux" ];
     mainProgram = "qemu-system-x86_64";

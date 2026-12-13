@@ -1,4 +1,4 @@
-remus-gate-verdict 1
+bennu-gate-verdict 1
 verdict INVALID
 reason bad-evidence gate.log line 7: stamp 1900 before the previous 2000
 committed 0

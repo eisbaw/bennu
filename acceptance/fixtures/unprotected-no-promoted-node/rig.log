@@ -1,4 +1,4 @@
-remus-rig-log 2
+bennu-rig-log 2
 clock realtime
 1349 link-down primary-up
 1350 kill primary after-ack 3

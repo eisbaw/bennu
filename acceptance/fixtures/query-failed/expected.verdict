@@ -1,4 +1,4 @@
-remus-verdict 2
+bennu-verdict 2
 verdict FAIL
 reason query-failed connect 10.0.0.2:7000: Connection refused (os error 111)
 acks 5

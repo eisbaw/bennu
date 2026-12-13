@@ -1,4 +1,4 @@
-remus-verdict 2
+bennu-verdict 2
 verdict INVALID
 reason no-capture-evidence no 'emitted-after-kill primary' in the rig log
 reason no-capture-evidence no 'emitted-after-kill standby' in the rig log

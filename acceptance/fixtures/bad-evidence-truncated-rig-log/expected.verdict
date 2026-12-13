@@ -1,4 +1,4 @@
-remus-verdict 2
+bennu-verdict 2
 verdict INVALID
 reason bad-evidence rig.log:9: last line is not newline-terminated (truncated write?)
 acks 0

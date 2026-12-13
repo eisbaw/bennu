@@ -1,4 +1,4 @@
-remus-verdict 2
+bennu-verdict 2
 verdict FAIL
 reason multiple-promoted-nodes standby standby2
 acks 5

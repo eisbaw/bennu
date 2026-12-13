@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 559" width="960" height="559" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#57606a"/>
+    </marker>
+    <style>
+      .t  { font-size: 13px; fill: #1f2328; }
+      .s  { font-size: 12px; fill: #1f2328; }
+      .m  { font-size: 11px; fill: #57606a; }
+      .h  { font-size: 14px; font-weight: bold; fill: #1f2328; }
+      .host { fill: #f6f8fa; stroke: #8c959f; stroke-width: 1.5; }
+      .qemu { fill: #ddf4ff; stroke: #0969da; stroke-width: 1.5; }
+      .fork { fill: #dafbe1; stroke: #1a7f37; stroke-width: 1.5; }
+      .ours { fill: #fff8c5; stroke: #9a6700; stroke-width: 1.5; }
+      .kern { fill: #fbefff; stroke: #8250df; stroke-width: 1.5; stroke-dasharray: 5 4; }
+      .cost { fill: #ffebe9; stroke: #cf222e; stroke-width: 1.5; }
+      .plain { fill: #ffffff; stroke: #8c959f; stroke-width: 1.2; }
+      .ln   { stroke: #57606a; stroke-width: 1.6; fill: none; }
+    </style>
+  </defs>
+  <rect width="960" height="559" fill="#ffffff"/>
+  <text x="20" y="30" class="h" style="font-size:18px">Proposal 6: PoC-H reordered (cheap encodings first, realistic writer)</text>
+  <text x="20" y="52" class="m">Design review, 2026-12-13. A change to TASK-0077's plan, not a new mechanism.</text>
+  <rect x="20" y="72" width="448" height="245" rx="10" class="host"/>
+  <rect x="492" y="72" width="448" height="245" rx="10" class="host"/>
+  <text x="34" y="94" class="h">Today</text>
+  <rect x="34" y="104" width="420" height="41" rx="6" class="cost"/>
+  <text x="46" y="122" class="s" font-weight="bold">RAM-writer workload as the yardstick</text>
+  <text x="46" y="138" class="m">400 MiB/s of pages dirtied by 100 KiB/s of stores</text>
+  <path d="M244,145 L244,159" class="ln" marker-end="url(#ar)"/>
+  <rect x="34" y="161" width="420" height="41" rx="6" class="cost"/>
+  <text x="46" y="179" class="s" font-weight="bold">XOR delta against the last shipped version</text>
+  <text x="46" y="195" class="m">would show ~1000x on that writer: an artefact</text>
+  <path d="M244,202 L244,216" class="ln" marker-end="url(#ar)"/>
+  <rect x="34" y="218" width="420" height="41" rx="6" class="cost"/>
+  <text x="46" y="236" class="s" font-weight="bold">Sender keeps a full shadow of guest RAM</text>
+  <text x="46" y="252" class="m">a second copy of RAM on the primary</text>
+  <text x="506" y="94" class="h">Proposed</text>
+  <rect x="506" y="104" width="420" height="41" rx="6" class="ours"/>
+  <text x="518" y="122" class="s" font-weight="bold">First: a realistic writer workload</text>
+  <text x="518" y="138" class="m">buffers copied, not single bytes poked</text>
+  <path d="M716,145 L716,159" class="ln" marker-end="url(#ar)"/>
+  <rect x="506" y="161" width="420" height="41" rx="6" class="ours"/>
+  <text x="518" y="179" class="s" font-weight="bold">Then: zero-page markers and lz4 on the sealed batch</text>
+  <text x="518" y="195" class="m">in the Rust sender; QEMU untouched</text>
+  <path d="M716,202 L716,216" class="ln" marker-end="url(#ar)"/>
+  <rect x="506" y="218" width="420" height="41" rx="6" class="ours"/>
+  <text x="518" y="236" class="s" font-weight="bold">Only then: XOR against a bounded hot-page cache</text>
+  <text x="518" y="252" class="m">sized to the hot set, not to RAM</text>
+  <path d="M716,259 L716,273" class="ln" marker-end="url(#ar)"/>
+  <rect x="506" y="275" width="420" height="26" rx="6" class="ours"/>
+  <text x="518" y="293" class="s" font-weight="bold">Encode after resume, outside the pause</text>
+  <text x="20" y="345" class="t" font-weight="bold">Expected</text>
+  <text x="20" y="365" class="s">Unknown until the realistic writer exists. After proposal 1, compression may be break-even on a fast link.</text>
+  <text x="20" y="383" class="s">Estimates from code reading and recorded numbers. Nothing here has been measured.</text>
+  <text x="20" y="411" class="t" font-weight="bold">Risk</text>
+  <text x="20" y="431" class="s">Wrong XOR base (TASK-0077's plant). A cache miss must fall back to the raw page.</text>
+  <text x="20" y="459" class="t" font-weight="bold">Judged by</text>
+  <text x="20" y="479" class="s">Keep TASK-0077's first step: histogram of bytes changed per dirty page, on the realistic workload.</text>
+  <text x="20" y="497" class="s">Falsified if hold does not drop at equal link rate.</text>
+  <rect x="20" y="529" width="14" height="14" class="qemu"/><text x="40" y="541" class="m">stock QEMU</text>
+  <rect x="130" y="529" width="14" height="14" class="fork"/><text x="150" y="541" class="m">our QEMU fork code</text>
+  <rect x="296" y="529" width="14" height="14" class="ours"/><text x="316" y="541" class="m">our Rust code</text>
+  <rect x="427" y="529" width="14" height="14" class="kern"/><text x="447" y="541" class="m">host kernel / switch</text>
+  <rect x="607" y="529" width="14" height="14" class="cost"/><text x="627" y="541" class="m">costly step today</text>
+</svg>
