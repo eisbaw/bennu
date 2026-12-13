@@ -1,0 +1,54 @@
+target/poc-soak/20261213T095500-2923813-poc/1/: PASS, promoted checkpoint 17, failover 1804.853 ms
+target/poc-soak/20261213T095500-2923813-poc/10/: PASS, promoted checkpoint 29, failover 1142.574 ms
+target/poc-soak/20261213T095500-2923813-poc/11/: PASS, promoted checkpoint 8, failover 2014.319 ms
+target/poc-soak/20261213T095500-2923813-poc/12/: PASS, promoted checkpoint 25, failover 1575.111 ms
+target/poc-soak/20261213T095500-2923813-poc/13/: PASS, promoted checkpoint 32, failover 976.932 ms
+target/poc-soak/20261213T095500-2923813-poc/14/: PASS, promoted checkpoint 33, failover 1751.785 ms
+target/poc-soak/20261213T095500-2923813-poc/15/: PASS, promoted checkpoint 30, failover 1148.769 ms
+target/poc-soak/20261213T095500-2923813-poc/16/: PASS, promoted checkpoint 34, failover 1260.650 ms
+target/poc-soak/20261213T095500-2923813-poc/17/: PASS, promoted checkpoint 36, failover 1781.950 ms
+target/poc-soak/20261213T095500-2923813-poc/18/: PASS, promoted checkpoint 30, failover 2331.555 ms
+target/poc-soak/20261213T095500-2923813-poc/19/: PASS, promoted checkpoint 14, failover 1402.325 ms
+target/poc-soak/20261213T095500-2923813-poc/2/: PASS, promoted checkpoint 25, failover 1407.782 ms
+target/poc-soak/20261213T095500-2923813-poc/20/: PASS, promoted checkpoint 20, failover 2252.766 ms
+target/poc-soak/20261213T095500-2923813-poc/21/: PASS, promoted checkpoint 30, failover 1265.227 ms
+target/poc-soak/20261213T095500-2923813-poc/22/: PASS, promoted checkpoint 8, failover 1764.317 ms
+target/poc-soak/20261213T095500-2923813-poc/23/: PASS, promoted checkpoint 22, failover 1854.575 ms
+target/poc-soak/20261213T095500-2923813-poc/24/: PASS, promoted checkpoint 37, failover 913.164 ms
+target/poc-soak/20261213T095500-2923813-poc/25/: PASS, promoted checkpoint 30, failover 1410.087 ms
+target/poc-soak/20261213T095500-2923813-poc/26/: PASS, promoted checkpoint 19, failover 1799.627 ms
+target/poc-soak/20261213T095500-2923813-poc/27/: PASS, promoted checkpoint 12, failover 1432.810 ms
+target/poc-soak/20261213T095500-2923813-poc/28/: PASS, promoted checkpoint 11, failover 1805.761 ms
+target/poc-soak/20261213T095500-2923813-poc/29/: PASS, promoted checkpoint 6, failover 873.855 ms
+target/poc-soak/20261213T095500-2923813-poc/3/: PASS, promoted checkpoint 16, failover 2212.606 ms
+target/poc-soak/20261213T095500-2923813-poc/30/: PASS, promoted checkpoint 29, failover 1158.746 ms
+target/poc-soak/20261213T095500-2923813-poc/4/: PASS, promoted checkpoint 13, failover 1495.669 ms
+target/poc-soak/20261213T095500-2923813-poc/5/: PASS, promoted checkpoint 19, failover 1245.084 ms
+target/poc-soak/20261213T095500-2923813-poc/6/: PASS, promoted checkpoint 35, failover 1157.140 ms
+target/poc-soak/20261213T095500-2923813-poc/7/: PASS, promoted checkpoint 31, failover 1717.449 ms
+target/poc-soak/20261213T095500-2923813-poc/8/: PASS, promoted checkpoint 26, failover 1878.898 ms
+target/poc-soak/20261213T095500-2923813-poc/9/: PASS, promoted checkpoint 23, failover 1813.807 ms
+
+metric                                  n        min        p50        p90        p99        max
+pause-ms (stop sent..cont returned)    670     41.896     71.580    106.548    153.196    235.692
+pause-min-ms (stopped..cont sent)     670     38.585     64.850     90.843    127.223    216.562
+  stop-cmd-ms                         670      0.998      2.390      9.694     23.476     30.120
+  block-ms (tc plug block)            670      2.780      4.557      7.560     12.959    109.409
+  migrate-ms (to postmigrate)         670     35.207     60.204     83.335    118.929    203.109
+  cont-cmd-ms                         670      1.241      2.706      9.369     27.128     41.706
+qemu-total-ms (QEMU's own)            670     34.000     57.000     78.000    113.000    196.000
+checkpoint-MB                         670     22.018     22.076     22.117     22.133     22.141
+ship-ms (send after cont)             670     38.560     90.318    122.034    165.007    410.230
+store-ack-ms (sent..stored)           670      1.645      8.943     14.969     34.644     57.982
+cut-to-release-ms                     670    100.227    172.153    236.417    314.039    466.394
+skipped-ticks                         670      0.000      3.000      5.000      6.000      9.000
+epoch-cycle-ms                        640    149.811    200.006    299.639    350.512    499.997
+hold-ms (tap..switch)                 636    126.770    203.895    293.405    405.058    463.986
+split-kill-ms                          30     19.617     38.977     84.035    104.253    104.253
+split-promote-cmd-ms                   30      0.120      0.162      0.399      0.535      0.535
+split-qemu-start-ms                    30    704.326    930.007   1069.499   1134.435   1134.435
+split-load-ms                          30     27.944     42.638     53.357     68.095     68.095
+split-to-cont-ms                       30      0.001      0.001      0.002      0.002      0.002
+split-first-packet-ms                  30      1.301      2.495      3.863      6.287      6.287
+split-next-reply-ms                    30     44.441    601.897   1034.231   1152.530   1152.530
+failover-ms                            30    873.855   1575.111   2014.319   2331.555   2331.555

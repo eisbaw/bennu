@@ -6,7 +6,7 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-12T22:53:16Z'
-updated_date: '2026-12-13T07:21:08Z'
+updated_date: '2026-12-13T09:22:56Z'
 labels:
   - spike
   - wave-1
@@ -34,4 +34,6 @@ PRD Decision 8. Runs on PoC-A2 (TASK-0024), not on the fork: its page compare gi
 
 <!-- SECTION:NOTES:BEGIN -->
 forward-carried from TASK-0023: per-epoch gate overhead is ~13 ms of tc process spawns (block + release + drop check), measured on the rig; packet hold time per cut policy includes it. A faster driver is hyp H-4ab51b6f.
+
+forward-carried from TASK-0019: PoC-A at a 50 ms period: cut-to-release 172 ms p50, so the cycle is 200 ms p50 (3 of 4 ticks skipped) and the hold 204 ms p50; one request/reply txn per cycle. The client's RTO grows to ~0.86 s under that hold, which then dominates failover-to-next-reply (hyp H-8f2a11f4): hold time is a failover-latency input, not only steady-state latency; record the client RTO (client-up capture) per policy. Raw per-epoch data format: checkpoint::EpochRecord in supervisor.log; remus-rig poc-report gives the distributions; skipped ticks are recorded per epoch.
 <!-- SECTION:NOTES:END -->
