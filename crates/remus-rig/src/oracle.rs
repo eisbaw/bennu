@@ -385,5 +385,7 @@ mod tests {
         let missing = STATE.replace(r#", "n": 12"#, "");
         let d = dev_diff(STATE, &missing).unwrap();
         assert_eq!(render_dev(&d), "dev-differs timer (2)/n 12 absent\n");
+        let d = dev_diff(&missing, STATE).unwrap();
+        assert_eq!(render_dev(&d), "dev-differs timer (2)/n absent 12\n");
     }
 }

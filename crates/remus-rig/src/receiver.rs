@@ -185,6 +185,9 @@ pub fn run_delta(listen: SocketAddr, dir: &Path, ram: &Path, log: &Path) -> Resu
             .map_err(|e| format!("batch {}: receive: {e}", h.epoch))?;
         let received_t = now_ns();
         let batch = delta::decode(&h, &payload)?;
+        // Before commit: a committed batch that cannot apply would leave no
+        // promotable generation.
+        fits(&batch, &ram_file)?;
         commit(dir, &h, &payload)?;
         let committed_t = now_ns();
         apply_file(&batch, &ram_file)?;
@@ -227,16 +230,23 @@ fn commit(dir: &Path, h: &delta::Header, payload: &[u8]) -> Result<PathBuf> {
     Ok(committed)
 }
 
+/// Every page of `batch` lies inside the RAM file (pages are ascending,
+/// checked by `delta::decode`, so the last one decides).
+fn fits(batch: &delta::Batch, ram: &File) -> Result<()> {
+    let size = ram.metadata().map_err(|e| e.to_string())?.len();
+    match batch.writes().map(|(off, _)| off).last() {
+        Some(off) if off + delta::PAGE as u64 > size => Err(format!(
+            "batch {}: page at {off:#x} is past the RAM file ({size:#x})",
+            batch.header.epoch
+        )),
+        _ => Ok(()),
+    }
+}
+
 fn apply_file(batch: &delta::Batch, ram: &File) -> Result<()> {
     use std::os::unix::fs::FileExt;
-    let size = ram.metadata().map_err(|e| e.to_string())?.len();
+    fits(batch, ram)?;
     for (off, data) in batch.writes() {
-        if off + data.len() as u64 > size {
-            return Err(format!(
-                "batch {}: page at {off:#x} is past the RAM file ({size:#x})",
-                batch.header.epoch
-            ));
-        }
         ram.write_all_at(data, off)
             .map_err(|e| format!("batch {}: write {off:#x}: {e}", batch.header.epoch))?;
     }
@@ -356,5 +366,30 @@ mod tests {
                 .unwrap_err()
                 .contains("no committed batch")
         );
+    }
+
+    /// A kill between commit and drop_older leaves two committed batches:
+    /// redo must take the newest, whose parent was fully applied.
+    #[test]
+    fn redo_takes_the_newest_of_two_committed_batches() {
+        use crate::delta::{self, PAGE};
+        let d = scratch("redo-two");
+        let ram = d.join("guest.ram");
+        let mut live = vec![0u8; 4 * PAGE];
+        let mut shadow = live.clone();
+        live[PAGE..2 * PAGE].fill(1);
+        let p1 = delta::sync_changed(&live, &mut shadow, 1);
+        let (h1, b1) = delta::encode(1, 0, &p1, &shadow, b"dev1");
+        commit(&d, &h1, &b1).unwrap();
+        let gen1 = live.clone();
+        live[PAGE..2 * PAGE].fill(2);
+        live[3 * PAGE..].fill(3);
+        let p2 = delta::sync_changed(&live, &mut shadow, 1);
+        let (h2, b2) = delta::encode(2, 1, &p2, &shadow, b"dev2");
+        commit(&d, &h2, &b2).unwrap();
+        fs::write(&ram, &gen1).unwrap();
+        let (e, dev) = redo_latest(&d, &ram).unwrap();
+        assert_eq!((e, fs::read(&dev).unwrap()), (2, b"dev2".to_vec()));
+        assert_eq!(fs::read(&ram).unwrap(), live);
     }
 }

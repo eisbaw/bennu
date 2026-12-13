@@ -47,6 +47,7 @@ use remus_harness::rig_log::RigEvent;
 use remus_harness::text::now_ns;
 
 use crate::capture;
+use crate::checkpoint::EpochRecord;
 use crate::gate;
 use crate::gate_scenarios::{expect_gate, gate_verdict};
 use crate::oracle;
@@ -75,7 +76,6 @@ const ORACLE_EPOCHS: u64 = 4;
 /// The shared RAM file on each node's tmpfs, and the device-state file.
 const RAM: &str = "guest.ram";
 const DEVSTATE: &str = "devstate";
-const X_IGNORE_SHARED: &str = r#"{"execute": "migrate-set-capabilities", "arguments": {"capabilities": [{"capability": "x-ignore-shared", "state": true}]}}"#;
 const ANNOUNCE_OFF: &str =
     r#"{"execute": "migrate-set-parameters", "arguments": {"announce-rounds": 0}}"#;
 /// Bounds the promoted QEMU's load of the checkpoint.
@@ -147,6 +147,7 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
             Mode::KillMidShip => Some("stall-mid-ship"),
         },
         epochs: None,
+        reference: None,
     };
     let mut sup = start_supervisor(&mut rig, out, &primary_ram, &sup_args)?;
     let first = sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
@@ -309,18 +310,26 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
     Ok(())
 }
 
-/// `poc-a2-oracle` / `poc-a2-drop-page`: PoC-A2 batches for a few epochs,
-/// then the full-state oracle at the last cut (the supervisor leaves the
-/// guest stopped there). RAM: primary's file vs standby's file, before
-/// the standby loads anything (a load writes kvmclock's page). Device
-/// state: the primary's last stream vs the one the standby keeps in its
-/// batch. Then the oracle must bite on real streams: one taken after the
-/// guest ran a little differs by named fields. Writes `oracle`.
-pub fn oracle(out: &Path, planted: bool) -> Result<()> {
+/// Expected outcome of each oracle scenario, `<scenario> <outcome>` lines.
+const ORACLE_EXPECTED: &str = include_str!("../../../acceptance/oracle.expected");
+
+/// `poc-a2-oracle` / `poc-a2-drop-page`: PoC-A2 batches for a few epochs.
+/// At the last cut the supervisor copies the whole RAM file (plain copy,
+/// guest stopped) to a reference, then resumes and ships as on any cut a
+/// failover would promote. RAM: reference vs the standby's file once that
+/// batch is applied, before the standby loads anything (a load writes
+/// kvmclock's page). The outcome must be the one `acceptance/oracle.expected`
+/// names. Device state: a transport check only (the primary's last stream
+/// vs the copy the standby keeps; nothing loads it here), then a bite on
+/// real streams (a cut 200 ms later differs by named fields). Writes
+/// `oracle`.
+pub fn oracle(out: &Path, scenario: &str, planted: bool) -> Result<()> {
+    let want = oracle_case(ORACLE_EXPECTED, scenario)?;
     let mut rig = Rig::build(out)?;
     let primary_ram = rig.mount_tmpfs("primary-ram")?;
     let standby_ram = rig.mount_tmpfs("standby-ram")?;
     let (primary_file, standby_file) = (primary_ram.join(RAM), standby_ram.join(RAM));
+    let reference = primary_ram.join("reference.ram");
     rig.boot_vm(PRIMARY, GUEST_IP, GUEST_MAC, None, Some(&primary_file))?;
     rig.gate_install(PRIMARY, gate::LIMIT_BYTES)?;
     rig.gate_hand_over()?;
@@ -334,6 +343,7 @@ pub fn oracle(out: &Path, planted: bool) -> Result<()> {
             ram: Some(&primary_file),
             plant: planted.then_some("drop-page"),
             epochs: Some(ORACLE_EPOCHS),
+            reference: Some(&reference),
         },
     )?;
     let dropped = if planted {
@@ -345,18 +355,17 @@ pub fn oracle(out: &Path, planted: bool) -> Result<()> {
     let done = sup.wait_line("done", SUPERVISOR_TIMEOUT)?;
     stop_receiver(&mut recv)?;
     let read_ram = |p: &Path| fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
-    let ram_diff = oracle::ram_diff(&read_ram(&primary_file)?, &read_ram(&standby_file)?)?;
+    let ram_diff = oracle::ram_diff(&read_ram(&reference)?, &read_ram(&standby_file)?)?;
     let ram_report = oracle::render_ram(&ram_diff, 20);
     // The standby's kept device state (redo also re-applies the pages:
     // idempotent, and the RAM was compared already).
     let (epoch, kept) = receiver::redo_latest(&standby_ram, &standby_file)?;
     let primary_dev = primary_ram.join(DEVSTATE);
-    let state = |p: &Path| oracle::dev_state(p);
-    let dev_same = oracle::dev_diff(&state(&primary_dev)?, &state(&kept)?)?;
-    // Bite on real streams: let the guest run, cut again from the rig's
-    // own monitor (x-ignore-shared is set already), compare.
+    let primary_state = oracle::dev_state(&primary_dev)?;
+    let dev_same = oracle::dev_diff(&primary_state, &oracle::dev_state(&kept)?)?;
+    // Bite on real streams: the guest runs again; cut from the rig's own
+    // monitor (x-ignore-shared is set already) and compare.
     let later = primary_ram.join("devstate-later");
-    rig.qmp(PRIMARY, r#"{"execute": "cont"}"#)?;
     thread::sleep(Duration::from_millis(200));
     rig.qmp(PRIMARY, r#"{"execute": "stop"}"#)?;
     rig.qmp(
@@ -376,11 +385,25 @@ pub fn oracle(out: &Path, planted: bool) -> Result<()> {
             _ => thread::sleep(POLL),
         }
     }
-    let dev_later = oracle::dev_diff(&state(&primary_dev)?, &state(&later)?)?;
+    let dev_later = oracle::dev_diff(&primary_state, &oracle::dev_state(&later)?)?;
+    // Not vacuous: the device state parsed to fields, and the batches after
+    // the seed carried pages (equal RAM could also mean nothing moved).
+    let fields = oracle::flatten(&primary_state)?.len();
+    let later_pages: u64 = read(out, "supervisor.log")?
+        .lines()
+        .filter(|l| l.starts_with("epoch "))
+        .map(EpochRecord::parse)
+        .collect::<Result<Vec<_>>>()?
+        .iter()
+        .skip(1)
+        .filter_map(|r| r.pages)
+        .sum();
+    let outcome = ram_outcome(&ram_diff, dropped.as_deref());
     let text = format!(
         "remus-oracle 1\nsupervisor {done}\nbatch-epoch {epoch}\ndropped-page {}\n\
-         # primary RAM file vs standby RAM file at the last cut\n{ram_report}\
-         # primary device state vs the standby's kept one, same cut\n{}\
+         device-fields {fields}\npages-after-seed {later_pages}\noutcome {outcome}\n\
+         # RAM at the last cut (reference copy) vs the standby's RAM file\n{ram_report}\
+         # transport: primary device state vs the copy the standby keeps\n{}\
          # same cut vs a cut 200 ms of guest time later (must differ)\n{}",
         dropped.as_deref().unwrap_or("none"),
         oracle::render_dev(&dev_same),
@@ -388,32 +411,56 @@ pub fn oracle(out: &Path, planted: bool) -> Result<()> {
     );
     write_new(&out.join("oracle"), &text)?;
     say(&format!(
-        "oracle: {}",
+        "{scenario}: {}",
         ram_report.trim_end().replace('\n', "; ")
     ));
+    ensure(fields > 0 && later_pages > 0, || {
+        format!(
+            "oracle vacuous: {fields} device fields, {later_pages} pages after the seed\n{text}"
+        )
+    })?;
     ensure(dev_same.is_empty(), || {
-        format!("device state differs at the same cut:\n{text}")
+        format!("device state differs from the standby's copy at the same cut:\n{text}")
     })?;
     ensure(!dev_later.is_empty(), || {
         format!("oracle blind: device state of two different cuts compares equal\n{text}")
     })?;
     say(&format!(
-        "oracle: a later cut differs in {} device fields, e.g. {}",
+        "{scenario}: {fields} device fields; a later cut differs in {}, e.g. {}",
         dev_later.len(),
         dev_later[0].path
     ));
-    match dropped {
-        None => ensure(ram_diff.is_empty(), || {
-            format!("standby RAM differs from the primary's at the same cut:\n{text}")
-        }),
-        Some(gpa) => {
-            let want = format!("ram-differs {gpa} ");
-            ensure(ram_diff.len() == 1 && ram_report.starts_with(&want), || {
-                format!("want exactly the dropped page {gpa} reported:\n{text}")
-            })?;
-            say(&format!("oracle names the dropped page {gpa}"));
-            Ok(())
-        }
+    ensure(outcome == want, || {
+        format!("oracle outcome '{outcome}', acceptance/oracle.expected wants '{want}':\n{text}")
+    })?;
+    say(&format!(
+        "{scenario}: outcome {outcome}, as acceptance/oracle.expected wants"
+    ));
+    Ok(())
+}
+
+/// The RAM verdict in the words of `acceptance/oracle.expected`. Pure.
+fn ram_outcome(d: &[oracle::PageDiff], dropped: Option<&str>) -> String {
+    match (d, dropped) {
+        ([], _) => "equal".into(),
+        ([one], Some(gpa)) if format!("{:#x}", one.gpa) == gpa => "names-dropped-page".into(),
+        _ => format!("differs-{}-pages", d.len()),
+    }
+}
+
+/// The expected outcome of `scenario`: exactly one line names it.
+fn oracle_case(text: &str, scenario: &str) -> Result<String> {
+    let found: Vec<&str> = text
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.strip_prefix(scenario)?.strip_prefix(' '))
+        .collect();
+    match found[..] {
+        [one] => Ok(one.trim().to_string()),
+        _ => Err(format!(
+            "acceptance/oracle.expected: {} lines for '{scenario}', want 1",
+            found.len()
+        )),
     }
 }
 
@@ -469,7 +516,7 @@ fn start_resident(rig: &mut Rig, out: &Path, ram: &Path) -> Result<u64> {
     let t = now_ns();
     rig.start_incoming(STANDBY, GUEST_IP, GUEST_MAC, None, Some(ram))?;
     check_target_cmdline(out)?;
-    rig.qmp(STANDBY, X_IGNORE_SHARED)?;
+    rig.qmp(STANDBY, crate::supervisor::X_IGNORE_SHARED)?;
     rig.qmp(STANDBY, ANNOUNCE_OFF)?;
     Ok(t)
 }
@@ -502,6 +549,8 @@ struct SupArgs<'a> {
     ram: Option<&'a Path>,
     plant: Option<&'a str>,
     epochs: Option<u64>,
+    /// Oracle runs: the copy of RAM at the last cut.
+    reference: Option<&'a Path>,
 }
 
 fn start_supervisor(rig: &mut Rig, out: &Path, store: &Path, a: &SupArgs) -> Result<Supervisor> {
@@ -522,6 +571,7 @@ fn start_supervisor(rig: &mut Rig, out: &Path, store: &Path, a: &SupArgs) -> Res
     let period = PERIOD_MS.to_string();
     let ram = a.ram.map(|r| r.to_string_lossy().into_owned());
     let epochs = a.epochs.map(|n| n.to_string());
+    let reference = a.reference.map(|r| r.to_string_lossy().into_owned());
     let mut argv = vec![
         exe.as_str(),
         "supervise",
@@ -546,6 +596,9 @@ fn start_supervisor(rig: &mut Rig, out: &Path, store: &Path, a: &SupArgs) -> Res
     }
     if let Some(n) = &epochs {
         argv.extend(["--epochs", n]);
+    }
+    if let Some(r) = &reference {
+        argv.extend(["--reference", r]);
     }
     let stderr = out.join("supervisor.stderr");
     let mut child = rig.spawn_piped(PRIMARY, &argv, &stderr)?;
@@ -1001,6 +1054,39 @@ mod tests {
         assert_eq!(value(&text, "split-redo-ms"), 2.0);
         assert!(!text.contains("split-qemu-start-ms"), "{text}");
         assert_eq!(value(&text, "resident-standby-start-t"), 1e6);
+    }
+
+    #[test]
+    fn oracle_outcomes_name_the_dropped_page_only() {
+        let page = |gpa| oracle::PageDiff { gpa, first_byte: 0 };
+        assert_eq!(ram_outcome(&[], None), "equal");
+        assert_eq!(
+            ram_outcome(&[page(0x19b_8000)], Some("0x19b8000")),
+            "names-dropped-page"
+        );
+        assert_eq!(
+            ram_outcome(&[page(0x1000)], Some("0x19b8000")),
+            "differs-1-pages"
+        );
+        assert_eq!(
+            ram_outcome(&[page(0x1000), page(0x19b_8000)], Some("0x19b8000")),
+            "differs-2-pages"
+        );
+        assert_eq!(ram_outcome(&[page(0x1000)], None), "differs-1-pages");
+    }
+
+    #[test]
+    fn oracle_expectations_cover_both_scenarios() {
+        assert_eq!(
+            oracle_case(ORACLE_EXPECTED, "poc-a2-oracle").unwrap(),
+            "equal"
+        );
+        assert_eq!(
+            oracle_case(ORACLE_EXPECTED, "poc-a2-drop-page").unwrap(),
+            "names-dropped-page"
+        );
+        assert!(oracle_case("x equal\nx equal\n", "x").is_err());
+        assert!(oracle_case("# x equal\n", "x").is_err());
     }
 
     #[test]
