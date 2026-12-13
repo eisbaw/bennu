@@ -212,6 +212,7 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
         }
         "poc-c-production" => crate::poc::production(out, seed, name),
         n if n.starts_with("eval-") => crate::poc::eval(out, seed, n),
+        n if n.starts_with("profile-") => crate::profile::run(out, n),
         n if n.starts_with("measure-") => crate::poc::measure(out, seed, n),
         n if n.starts_with("silence-") => crate::poc::silence(out, seed, n),
         "gate-kernel" => crate::gate_scenarios::kernel(out),

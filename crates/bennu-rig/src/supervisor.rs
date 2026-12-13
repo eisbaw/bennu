@@ -551,12 +551,13 @@ pub fn run(cfg: &Config) -> Result<()> {
     let uri = format!("file:{}", opt_path(&cfg.file)?);
     write!(
         log,
-        "bennu-supervisor-log 1\nclock realtime\npolicy {:?}\ngate-driver {}\nplant {:?}\ncapture {:?}\nuri {uri}\n\
+        "bennu-supervisor-log 1\nclock realtime\npolicy {:?}\ngate-driver {}\nplant {:?}\ncapture {:?}\nfuse {}\nuri {uri}\n\
          standby {}\nmigrate-parameters {}\n",
         cfg.policy,
         cfg.gate.word(),
         cfg.plant,
         cfg.capture,
+        cfg.fuse,
         cfg.standby,
         migrate_params.trim()
     )

@@ -39,6 +39,9 @@ usage:
   bennu-rig silence-report DIR...
       first reply after a silence: cuts and MB/s while silent, the reply's batch,
       first-reply hold and RTT per policy, writer and silence over silence-* run dirs
+  bennu-rig eval-report DIR...
+      the candidate comparison table (markdown): pause, hold, kill -> next reply,
+      MB/s, txn/s and guest work rate per candidate and workload over eval-* run dirs
   bennu-rig ram-diff A B [--limit N]
       full-state oracle, RAM: every differing page of two RAM images by
       guest physical address (q35, RAM below 4 GiB); exit 1 if any differ
@@ -90,6 +93,7 @@ fn main() -> ExitCode {
         "poc-report" => cmd_poc_report(rest),
         "policy-report" => cmd_policy_report(rest),
         "silence-report" => cmd_silence_report(rest),
+        "eval-report" => cmd_eval_report(rest),
         "ram-diff" => cmd_ram_diff(rest),
         "dev-diff" => cmd_dev_diff(rest),
         "__inner" => cmd_inner(rest),
@@ -166,6 +170,8 @@ fn cmd_scenario(args: &[String]) -> Result<(), String> {
     if !scenarios::NAMES.contains(&name.as_str())
         && bennu_rig::poc::parse_measure(name).is_err()
         && bennu_rig::poc::parse_silence(name).is_err()
+        && bennu_rig::poc::parse_eval(name).is_err()
+        && bennu_rig::profile::parse(name).is_err()
     {
         return Err(format!(
             "unknown scenario '{name}' (known: {})",
@@ -573,4 +579,14 @@ fn capture(
             "--capture {m}: known: full, delta, cut, cut-checked"
         )),
     }
+}
+
+/// Candidate comparison table (see `poc_report::eval_report`).
+fn cmd_eval_report(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err("eval-report: give one or more eval- run directories".into());
+    }
+    let dirs: Vec<&Path> = args.iter().map(Path::new).collect();
+    print!("{}", bennu_rig::poc_report::eval_report(&dirs)?);
+    Ok(())
 }

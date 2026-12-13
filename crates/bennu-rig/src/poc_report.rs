@@ -706,9 +706,153 @@ pub fn silence_report(dirs: &[&Path]) -> Result<String> {
     Ok(format!("{lines}\n{}", silence_table(&runs)))
 }
 
+/// One eval run (`poc::eval`, TASK-0088): the policy-run reduction of its
+/// window before the kill, the kill -> next reply of its failover, and
+/// the guest's own work rate.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvalRun {
+    pub candidate: String,
+    pub run: PolicyRun,
+    /// The kill stamp to the client's first ack after it.
+    pub kill_to_reply_ms: Option<f64>,
+    /// The guest's writer work per second (puts or page writes), from its
+    /// console; `None` without a writer.
+    pub work_per_s: Option<f64>,
+}
+
+/// Work per second of a console's `bennu-guest: work <name> <count> <ms>`
+/// lines, first to last (the guest's own clock). Pure.
+pub fn work_rate(console: &str) -> Option<f64> {
+    let points: Vec<(f64, f64)> = console
+        .lines()
+        .filter_map(|l| {
+            let rest = &l[l.find("bennu-guest: work ")? + "bennu-guest: work ".len()..];
+            let mut f = rest.split_whitespace().skip(1);
+            Some((f.next()?.parse().ok()?, f.next()?.parse().ok()?))
+        })
+        .collect();
+    let (&(c0, t0), &(c1, t1)) = (points.first()?, points.last()?);
+    (t1 > t0).then(|| (c1 - c0) / ((t1 - t0) / 1e3))
+}
+
+/// Reduce one eval run. Pure.
+pub fn eval_run(
+    measure: &str,
+    sup_log: &str,
+    gate_log: &str,
+    frames: &str,
+    poc: &str,
+    console: &str,
+) -> Result<EvalRun> {
+    let candidate = measure
+        .lines()
+        .find_map(|l| l.strip_prefix("candidate "))
+        .ok_or("measure: no 'candidate' (not an eval run?)")?
+        .to_string();
+    let stamp = |k: &str| {
+        poc.lines()
+            .find_map(|l| l.strip_prefix(k)?.strip_prefix(' '))
+            .and_then(|v| v.parse::<u64>().ok())
+    };
+    let kill_to_reply_ms = match (stamp("kill-t"), stamp("client-next-ack-t")) {
+        (Some(k), Some(a)) => Some(ms(k, a)),
+        _ => None,
+    };
+    Ok(EvalRun {
+        candidate,
+        run: policy_run(measure, sup_log, gate_log, frames)?,
+        kill_to_reply_ms,
+        work_per_s: work_rate(console),
+    })
+}
+
+/// The comparison table, markdown: one row per (candidate, workload),
+/// ranges over its runs. Pure.
+pub fn eval_table(runs: &[EvalRun]) -> String {
+    let mut cells: Vec<(&str, &str)> = Vec::new();
+    for r in runs {
+        let k = (r.candidate.as_str(), r.run.workload.as_str());
+        if !cells.contains(&k) {
+            cells.push(k);
+        }
+    }
+    let mut out = String::from(
+        "| candidate | workload | runs | pause p50 ms | hold p50 ms | kill -> next reply ms | MB/s | txn/s | guest work/s |\n\
+         |---|---|---|---|---|---|---|---|---|\n",
+    );
+    for (c, w) in cells {
+        let rs: Vec<&EvalRun> = runs
+            .iter()
+            .filter(|r| (r.candidate.as_str(), r.run.workload.as_str()) == (c, w))
+            .collect();
+        let _ = writeln!(
+            out,
+            "| {c} | {w} | {} | {} | {} | {} | {} | {} | {} |",
+            rs.len(),
+            range(
+                rs.iter()
+                    .filter(|r| r.run.ckpts > 0)
+                    .map(|r| r.run.pause_p50_ms)
+            ),
+            range(rs.iter().filter_map(|r| r.run.hold_p50_ms)),
+            range(rs.iter().filter_map(|r| r.kill_to_reply_ms)),
+            range(rs.iter().map(|r| r.run.bytes_per_s() / 1e6)),
+            range(rs.iter().map(|r| r.run.txn_per_s())),
+            range(rs.iter().filter_map(|r| r.work_per_s)),
+        );
+    }
+    out
+}
+
+/// `bennu-rig eval-report DIR...`: per-run lines, then the table.
+pub fn eval_report(dirs: &[&Path]) -> Result<String> {
+    let mut runs = Vec::new();
+    let mut lines = String::new();
+    for d in dirs {
+        let read = |f: &str| {
+            fs::read_to_string(d.join(f)).map_err(|e| format!("{}/{f}: {e}", d.display()))
+        };
+        let r = eval_run(
+            &read("measure")?,
+            &read("supervisor.log")?,
+            &read("gate.log")?,
+            &read("frames")?,
+            &read("poc")?,
+            &read("vm-primary/console.log")?,
+        )?;
+        let _ = writeln!(
+            lines,
+            "{}: {} {}: {:.2} s, {} ckpts, pause p50 {:.2} ms, hold p50 {:?} ms, kill -> reply {:?} ms, \
+             {:.3} MB/s, {:.1} txn/s, work {:?}/s",
+            d.display(),
+            r.candidate,
+            r.run.workload,
+            r.run.window_s,
+            r.run.ckpts,
+            r.run.pause_p50_ms,
+            r.run.hold_p50_ms.map(|v| (v * 100.0).round() / 100.0),
+            r.kill_to_reply_ms.map(|v| v.round()),
+            r.run.bytes_per_s() / 1e6,
+            r.run.txn_per_s(),
+            r.work_per_s.map(f64::round),
+        );
+        runs.push(r);
+    }
+    Ok(format!("{lines}\n{}", eval_table(&runs)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn work_rate_reads_the_console() {
+        let c = "[    1.0] kernel noise\nbennu-guest: work kv 0 1000\r\nbennu-guest: work kv 4000 3000\n\
+                 garbage bennu-guest: work kv x 1\n";
+        assert_eq!(work_rate(c), Some(2000.0));
+        assert_eq!(work_rate("bennu-guest: work kv 5 1000\n"), None);
+        assert_eq!(work_rate(""), None);
+    }
 
     /// The silence splits the run: cuts inside it count as silent, the
     /// first cut after it is the reply's (gap from the cut before it), the

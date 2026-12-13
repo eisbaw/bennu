@@ -28,6 +28,7 @@ pub mod pcap;
 pub mod poc;
 pub mod poc_report;
 pub mod policy;
+pub mod profile;
 pub mod promote;
 pub mod qemu;
 pub mod qmp;

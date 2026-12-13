@@ -273,3 +273,50 @@ crash-sweep n="3" first="1": qemu-bin guest
     done | tee "$dir/report"
     echo "runs in $dir; $bad not as expected"
     [ "$bad" -eq 0 ]
+
+# What each guest workload does to guest RAM (TASK-0087): dirty rate, hot set and
+# bytes changed per changed page, sampled from the RAM file every 100 ms for 10 s
+guest-profile: qemu-bin guest
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build --workspace --locked
+    dir="target/guest-profile/$(date +%Y%m%dT%H%M%S)-$$"
+    mkdir -p "$dir"
+    for w in idle writer kv; do
+        target/debug/bennu-rig scenario "profile-$w" --out "$dir/$w" >"$dir/$w.log" 2>&1
+        cat "$dir/$w/profile"
+    done
+    echo "runs in $dir"
+
+# Candidate comparison (TASK-0088): eval-<candidate>-<workload> for every candidate
+# and workload, seeds FIRST..FIRST+N-1, cells interleaved per seed; prints one
+# markdown table (bennu-rig eval-report) headed by the commit and host load
+eval-table n="3" first="1": qemu-bin guest
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build --workspace --locked
+    dir="target/eval/$(date +%Y%m%dT%H%M%S)-$$"
+    mkdir -p "$dir"
+    load_before=$(cut -d' ' -f1-3 /proc/loadavg)
+    bad=0
+    for seed in $(seq {{ first }} $(({{ first }} + {{ n }} - 1))); do
+        for s in eval-{fused,unfused,periodic}-{txn,writer,kv}; do
+            if ! target/debug/bennu-rig scenario "$s" --out "$dir/$s-$seed" --seed "$seed" >"$dir/$s-$seed.log" 2>&1; then
+                bad=$((bad + 1))
+                echo "$s seed $seed failed, see $dir/$s-$seed.log" >&2
+            fi
+        done
+    done
+    runs=$(for d in "$dir"/*/; do [ -f "$d/measure" ] && echo "$d"; done)
+    {
+        echo "# Candidate comparison"
+        echo
+        echo "Commit $(git rev-parse --short=12 HEAD)$(git diff --quiet HEAD -- crates qemu || echo ' (dirty)'), qemu $(git -C qemu rev-parse --short=12 HEAD);"
+        echo "host load (1/5/15 min) $load_before before, $(cut -d' ' -f1-3 /proc/loadavg) after, $(nproc) CPUs;"
+        echo "seeds {{ first }}..$(({{ first }} + {{ n }} - 1)), $bad runs failed. Ranges are min..max over the runs (one value: within 5%)."
+        echo
+        # shellcheck disable=SC2086
+        target/debug/bennu-rig eval-report $runs | sed -n '/^| candidate/,$p'
+    } | tee "$dir/table.md"
+    echo "runs in $dir; $bad failed"
+    [ "$bad" -eq 0 ]
