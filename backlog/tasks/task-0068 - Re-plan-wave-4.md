@@ -4,13 +4,13 @@ title: 'Re-plan: wave 4'
 status: To Do
 assignee: []
 created_date: '2026-12-13T17:56:05Z'
-updated_date: '2026-12-13T18:01:34Z'
+updated_date: '2026-12-13T21:53:24Z'
 labels:
   - replan
-  - wave-3
+  - wave-4
 dependencies:
   - TASK-0067
-  - TASK-0061
+  - TASK-0081
 ordinal: 68000
 ---
 
@@ -31,4 +31,6 @@ Re-plan task, not feature code. Re-invoke phase2-backlog-snowball with PRD.md, T
 
 <!-- SECTION:NOTES:BEGIN -->
 To consider for wave 4 (from the wave-3 review): re-protect (reseed a fresh standby while the primary runs), Remus-style degrade when the standby is lost, the lab.
+
+COMPASS: re-scoped to close waves 3 and 4 and plan wave 5. Record the owner's reorder (speed cycle first) in PRD 'Direction after wave 2/4'. Pin the vocabulary stored / committed / applied / acked / re-emitted in FORMATS and the PRD.
 <!-- SECTION:NOTES:END -->

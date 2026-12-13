@@ -1,9 +1,10 @@
 ---
 id: TASK-0084
 title: Fused x-bennu-cut is exercised in e2e only by poc-c-unchecked
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-13T21:17:32Z'
+updated_date: '2026-12-13T21:53:22Z'
 labels:
   - hardening
   - wave-4
@@ -23,3 +24,9 @@ TASK-0080: the fused stop/cut/resume path is taken only without the cross-check,
 - [ ] #1 A failed fused cut is retried and the run passes (planted fail-after-clear without the cross-check)
 - [ ] #2 A crash point on an unchecked run
 <!-- AC:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Closed as merged into TASK-0083 (one production-path journey; COMPASS).
+<!-- SECTION:FINAL_SUMMARY:END -->

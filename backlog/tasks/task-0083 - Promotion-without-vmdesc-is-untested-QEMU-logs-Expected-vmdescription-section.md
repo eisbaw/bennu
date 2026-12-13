@@ -6,10 +6,10 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-13T21:17:30Z'
+updated_date: '2026-12-13T21:53:22Z'
 labels:
-  - hardening
+  - poc
   - wave-4
-  - parked
 dependencies: []
 ordinal: 83000
 ---
@@ -24,3 +24,9 @@ TASK-0080: x-bennu-cut asks for no vmdesc unless the device state is kept for a 
 <!-- AC:BEGIN -->
 - [ ] #1 A journey promotes from a stream without vmdesc and passes
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+COMPASS: merged with TASK-0084 and TASK-0060's cut-retry window into ONE production-path journey: fused cut, no vmdesc, promotion, plus a planted failed fused cut that is retried. This is TASK-0080's lock-in, not hardening. Done as one cycle; TASK-0084 closed as merged.
+<!-- SECTION:NOTES:END -->

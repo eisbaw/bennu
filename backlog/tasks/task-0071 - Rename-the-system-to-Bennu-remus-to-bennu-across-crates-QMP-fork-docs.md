@@ -1,11 +1,11 @@
 ---
 id: TASK-0071
 title: 'Rename the system to Bennu: remus-* to bennu-* across crates, QMP, fork, docs'
-status: In Progress
+status: Done
 assignee:
   - '@claude'
 created_date: '2026-12-13T19:11:22Z'
-updated_date: '2026-12-13T20:45:47Z'
+updated_date: '2026-12-13T21:55:48Z'
 labels:
   - infra
   - wave-3
@@ -25,7 +25,7 @@ Owner decision 2026-12-13: the system is called Bennu. Mechanical rename, done b
 - [x] #1 No remaining remus identifiers outside the PRD's citation and the git history (a grep recipe in the task notes shows it)
 - [x] #2 nix develop -c just e2e passes with every journey verdict unchanged; just qemu-nix builds the renamed fork
 - [x] #3 qemu-patches/ re-exported from the renamed fork branch
-- [ ] #4 Clean-checkout build fixed: .gitmodules no longer resolves ./qemu against the GitLab origin (which has no qemu repo). Point it at the qemu-bennu fork (../qemu-bennu.git) or an equivalent, and nix develop + just e2e work on a clean clone of bennu (shown); fork commits must be pushed before the superproject records them, stated in CLAUDE.md
+- [x] #4 Clean-checkout build fixed: .gitmodules no longer resolves ./qemu against the GitLab origin (which has no qemu repo). Point it at the qemu-bennu fork (../qemu-bennu.git) or an equivalent, and nix develop + just e2e work on a clean clone of bennu (shown); fork commits must be pushed before the superproject records them, stated in CLAUDE.md
 <!-- AC:END -->
 
 ## Implementation Plan
@@ -52,4 +52,12 @@ Grep recipe (expect no output from the first, two citation lines from the second
   git -C qemu grep -n -i remus bennu; git -C qemu log --format=%B v11.1.4..bennu | grep -ci remus   # nothing, 0
 Kept on purpose: backlog/ and hyp/ records (history; one hyp scope path fixed via hyp edit), hyp/config.toml name=remus (notebook name, not a path), docs/prior-art.md (survey of the Remus paper and descendants), PRD citation, the checkout dir.
 Gotchas: Nix resolves a relative submodule url against the superproject's origin; a clone from a local path therefore resolves ../qemu-bennu.git locally (repoint origin + git submodule sync first). bennu and remus have the same length, so formatting and alignment are unchanged. Comments quoting the paper's 25 ms now say 'the Xen paper'.
+
+Orchestrator 2026-12-13: after the owner-approved pushes (qemu-bennu bennu, then bennu master), a fresh 'git clone --recurse-submodules' from GitLab fetched the fork commit master records (b7909e1, remotes/origin/bennu). The full nix develop + e2e on a fresh clone passed earlier, on a clone repointed at GitLab (implementer).
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+System renamed to Bennu (crates, binaries, QMP, fork branch bennu, docs); submodule points at ../qemu-bennu.git; fresh GitLab clone fetches the fork. Journeys unchanged.
+<!-- SECTION:FINAL_SUMMARY:END -->

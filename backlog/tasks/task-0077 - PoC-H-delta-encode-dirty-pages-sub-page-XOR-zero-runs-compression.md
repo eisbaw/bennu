@@ -4,11 +4,12 @@ title: 'PoC-H: delta-encode dirty pages (sub-page XOR, zero runs, compression)'
 status: To Do
 assignee: []
 created_date: '2026-12-13T20:09:10Z'
-updated_date: '2026-12-13T20:42:27Z'
+updated_date: '2026-12-13T21:53:26Z'
 labels:
   - poc
-  - wave-4
-dependencies: []
+  - wave-5
+dependencies:
+  - TASK-0087
 ordinal: 77000
 ---
 
