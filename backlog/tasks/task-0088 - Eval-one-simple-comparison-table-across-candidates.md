@@ -1,10 +1,11 @@
 ---
 id: TASK-0088
 title: 'Eval: one simple comparison table across candidates'
-status: To Do
-assignee: []
+status: Done
+assignee:
+  - '@claude'
 created_date: '2026-12-13T22:05:03Z'
-updated_date: '2026-12-13T22:09:37Z'
+updated_date: '2026-12-13T23:10:56Z'
 labels:
   - infra
   - wave-4
@@ -21,5 +22,17 @@ Owner: no harness overengineering. Keep it minimal: reuse the existing measureme
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 One command prints the markdown table for the current candidates; the table is committed under eval/
+- [x] #1 One command prints the markdown table for the current candidates; the table is committed under eval/
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Landed: eval-<fused|unfused|periodic>-<txn|writer|kv> (production path without the plant, detector promotion, judged as poc-c-production, kill on ack 150, writes measure+candidate), bennu-rig eval-report (markdown table, ranges over runs), just eval-table N (heads the table with commit, qemu commit, loadavg before/after, CPUs). Table committed as eval/comparison.md (c1106a2): commit fe3f8db, load 5.3 -> 8.5 of 48 CPUs, 27 runs, 0 failed. Reading: fused vs unfused differ by ~0.6-1 ms pause p50 (4.2-4.7 vs 5.0-5.7 txn; 7.7 vs 8.3 writer) and nothing visible in hold, MB/s, txn/s or guest work; periodic halves txn/s (hold 39 ms vs 9-11) and ships less under txn/kv; kill -> next reply 219-248 ms everywhere, dominated by TCP RTO (periodic slightly later). Guest work rate: kv 1560-1645 puts/s of 2000 offered, writer ~81-82k of ~102k page writes/s, little difference between candidates at this scale. Periodic was trivially available (--policy periodic). Gate on merge ba8e9a0: e2e exit 0, 49 checks.
+<!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+One command (just eval-table) prints the candidate table; eval/comparison.md committed with commit hash and host load.
+<!-- SECTION:FINAL_SUMMARY:END -->

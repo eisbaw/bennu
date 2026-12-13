@@ -4,7 +4,7 @@ title: 'PoC-H: delta-encode dirty pages (sub-page XOR, zero runs, compression)'
 status: To Do
 assignee: []
 created_date: '2026-12-13T20:09:10Z'
-updated_date: '2026-12-13T21:53:26Z'
+updated_date: '2026-12-13T23:05:49Z'
 labels:
   - poc
   - wave-5
@@ -31,4 +31,6 @@ Generalization dial 3. Today each dirty page ships whole (4 KiB). The other end 
 
 <!-- SECTION:NOTES:BEGIN -->
 From the Fable review: the RAM writer rewrites whole pages while changing almost no bytes, so it would flatter XOR delta about 1000x. Build a realistic writer workload first. Try zero-page markers and lz4 before XOR; XOR only against a bounded hot-page cache.
+
+forward-carried from TASK-0087: realistic writer is bennu_kv (poc::KV; eval-*-kv runs; just guest-profile). Per changed page it changes mean 136 B, p50 57, p90 233; ~46% of its changed pages have 65..512 changed bytes, ~40% have <=8 (index and kernel pages). The RAM writer changes 1 byte per page and so flatters a delta encoding; judge TASK-0077 on kv. Bytes/s shipped today (eval/comparison.md): fused kv 24-26 MB/s.
 <!-- SECTION:NOTES:END -->
