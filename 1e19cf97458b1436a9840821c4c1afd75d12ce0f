@@ -1,0 +1,4 @@
+gate: DEEP re-gate (TASK-0006 v2) | 2026-12-13 | reviewed at 1e19cf9
+qa-test-runner (re-run by QA): e2e exit=0 81 tests; nix flake check exit=0; 2 more cargo test runs exit=0; selftest x2 9 checks; mutants 45/55 killed; NO-GO: duplicate query record hides checksum mismatch; mixed branch commit passes the rule through a --no-ff merge
+mped-architect: NO-GO: merge hole (reproduced), first-reply node with 0 emissions accepted (pass fixture contradicts itself), in-flight primary ack false PASS (reproduced), query file lacks clock line
+outcome: NO-GO; round-3 fixes sent; work on branch task-0006-formats-v2b in a separate worktree
