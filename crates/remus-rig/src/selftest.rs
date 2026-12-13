@@ -447,6 +447,10 @@ pub fn selftest(out: &Path, seed: u64) -> Result<()> {
             Box::new(|| scenario(out, "poc-c-reboot", seed)),
         ),
         (
+            "PoC-C, planted device field changed before the seal (device-state compare at promotion)",
+            Box::new(|| scenario(out, "poc-c-dev-field", seed)),
+        ),
+        (
             "PoC-C, planted BIOS byte not loaded on the standby (ROM oracle)",
             Box::new(|| scenario(out, "poc-c-drop-rom-byte", seed)),
         ),

@@ -86,6 +86,8 @@ const ORACLE_EPOCHS: u64 = 4;
 /// The shared RAM file on each node's tmpfs, and the device-state file.
 const RAM: &str = "guest.ram";
 const DEVSTATE: &str = "devstate";
+/// The standby's own device state, saved after its load at promotion.
+const RESAVE: &str = "resaved.dev";
 const ANNOUNCE_OFF: &str =
     r#"{"execute": "migrate-set-parameters", "arguments": {"announce-rounds": 0}}"#;
 /// Bounds the promoted QEMU's load of the checkpoint.
@@ -150,6 +152,10 @@ pub enum Mode {
     /// (`set-action` reboot=reset, `system_reset`) and must boot again from
     /// the ROMs the seed shipped, then serve a fresh client.
     Reboot,
+    /// Planted (PoC-C): every batch's device state has one field changed
+    /// before the seal (`--plant dev-field`); the device-state compare at
+    /// promotion must name exactly that field.
+    DevField,
 }
 
 pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) -> Result<()> {
@@ -159,7 +165,7 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
     // the positive control's timeout leaves room for several of them.
     let reply_timeout_ms = POSITIVE_REPLY_TIMEOUT_MS;
     let hold = match mode {
-        Mode::Clean | Mode::Reboot => HoldAt::None,
+        Mode::Clean | Mode::Reboot | Mode::DevField => HoldAt::None,
         Mode::EarlyRelease | Mode::AckBeforePublication => HoldAt::BeforeKillAck,
         // Quiet from ack K on, so the stalled batch is the one in flight
         // at the kill and the client resumes only after promotion.
@@ -206,6 +212,8 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
         standby_shared,
         mode == Mode::AckBeforePublication,
     )?;
+    // The primary's side of the device-state compare at promotion.
+    let keep_dir = primary_ram.join("dev");
     let sup_args = SupArgs {
         ram: primary_shared,
         capture: variant.capture(),
@@ -214,6 +222,7 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
             Mode::EarlyRelease => Some("early-release"),
             Mode::KillMidShip => Some("stall-mid-ship"),
             Mode::BlindTrigger => Some("blind-trigger"),
+            Mode::DevField => Some("dev-field"),
         },
         // The stall needs a cut while the client holds after ack K, when
         // the guest is quiet: output would never cut it.
@@ -226,6 +235,7 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
         epochs: None,
         reference: None,
         victim: None,
+        keep_dev: shared.then_some(keep_dir.as_path()),
     };
     let mut sup = start_supervisor(&mut rig, out, &primary_ram, &sup_args)?;
     let first = sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
@@ -426,6 +436,21 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
     })?;
     expect_gate(scenario, &gate_text, gate_exit)?;
     judge_journey(out, &harness, &want, true)?;
+    // The primary's device state at the promoted cut: kept by the
+    // supervisor (resident standby), or the whole checkpoint PoC-A loaded
+    // (stored as shipped).
+    let primary_dev = if shared {
+        keep_dir.join(format!("{}.dev", p.epoch))
+    } else {
+        p.loaded_file.clone()
+    };
+    promoted_dev_check(
+        out,
+        scenario,
+        &primary_dev,
+        &p.resave,
+        mode == Mode::DevField,
+    )?;
     if mode == Mode::Reboot {
         reboot_promoted(&mut rig, &harness, out)?;
     }
@@ -447,6 +472,75 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
         say(&format!("{scenario}: the verdict names the lost ID {id}"));
     }
     Ok(())
+}
+
+/// Fields that may differ between the primary's device state at a cut and
+/// the standby's after loading it (`acceptance/devstate.ignore`).
+const DEVSTATE_IGNORE: &str = include_str!("../../../acceptance/devstate.ignore");
+
+/// Device-state equality at promotion (TASK-0047): the primary's device
+/// state at the promoted cut against the standby's, saved after its load
+/// and before `cont`, modulo `acceptance/devstate.ignore`. Writes
+/// `devstate` (the report) and both sides as `dev-primary.json` and
+/// `dev-standby.json`. Clean: no field differs. `plant` (`dev-field`):
+/// exactly one differs, and it is [`crate::supervisor::DEV_FIELD`].
+fn promoted_dev_check(
+    out: &Path,
+    scenario: &str,
+    primary: &Path,
+    standby: &Path,
+    plant: bool,
+) -> Result<()> {
+    let ignore = oracle::parse_ignore_list(DEVSTATE_IGNORE)?;
+    let (a, b) = (oracle::dev_state(primary)?, oracle::dev_state(standby)?);
+    write_new(&out.join("dev-primary.json"), &a)?;
+    write_new(&out.join("dev-standby.json"), &b)?;
+    let c = oracle::dev_compare(&a, &b, &ignore)?;
+    let report = oracle::render_compare(&c);
+    write_new(
+        &out.join("devstate"),
+        &format!(
+            "remus-devstate 1\nprimary {}\nstandby {}\nplant {}\n{report}",
+            primary.display(),
+            standby.display(),
+            if plant {
+                crate::supervisor::DEV_FIELD
+            } else {
+                "none"
+            }
+        ),
+    )?;
+    say(&format!(
+        "{scenario}: device state at promotion: {}",
+        report.trim_end().replace('\n', "; ")
+    ));
+    if plant {
+        let named: Vec<String> = c.diffs.iter().map(|d| strip_section_id(&d.path)).collect();
+        ensure(named == [crate::supervisor::DEV_FIELD], || {
+            format!(
+                "planted {} not named alone by the device-state compare:\n{report}",
+                crate::supervisor::DEV_FIELD
+            )
+        })?;
+        say(&format!(
+            "{scenario}: the device-state compare names exactly the planted field {}",
+            c.diffs[0].path
+        ));
+        return Ok(());
+    }
+    ensure(c.diffs.is_empty(), || {
+        format!(
+            "device state differs between the primary's cut and the promoted standby:\n{report}"
+        )
+    })
+}
+
+/// `serial (12)/state/scr` -> `serial/state/scr`. Pure.
+fn strip_section_id(path: &str) -> String {
+    match oracle::section_of(path) {
+        Some(s) => format!("{}{}", oracle::section_name(s), &path[s.len()..]),
+        None => path.to_string(),
+    }
 }
 
 /// Bounds the promoted guest's reboot up to its server's ready line.
@@ -652,6 +746,7 @@ pub fn measure(out: &Path, seed: u64, scenario: &str) -> Result<()> {
             epochs: None,
             reference: None,
             victim: None,
+            keep_dev: None,
         },
     )?;
     sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
@@ -792,6 +887,7 @@ pub fn oracle(out: &Path, scenario: &str, variant: Variant, plant_kind: OraclePl
             epochs: Some(ORACLE_EPOCHS),
             reference: Some(&reference),
             victim: None,
+            keep_dev: None,
         },
     )?;
     let dropped = if planted {
@@ -843,7 +939,7 @@ pub fn oracle(out: &Path, scenario: &str, variant: Variant, plant_kind: OraclePl
     if fork {
         later_fork_cut(&mut rig, &primary_ram.join("cut-later"), &later)?;
     } else {
-        later_device_save(&mut rig, &later)?;
+        device_save(&mut rig, PRIMARY, &later)?;
     }
     let dev_later = oracle::dev_diff(&primary_state, &oracle::dev_state(&later)?)?;
     // Not vacuous: the device state parsed to fields, and the batches after
@@ -995,6 +1091,7 @@ pub fn tracking(out: &Path, scenario: &str, case: Tracking) -> Result<()> {
             epochs: Some(TRACKING_EPOCHS),
             reference: Some(&reference),
             victim: Some(victim),
+            keep_dev: None,
         },
     )?;
     sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
@@ -1331,10 +1428,22 @@ fn read_block(
     }
 }
 
-/// Stock device-only save of the stopped primary to `file`.
-fn later_device_save(rig: &mut Rig, file: &Path) -> Result<()> {
+/// Stock save of the stopped `node` to `file` (device state only where
+/// guest RAM is a shared file and x-ignore-shared is set; the stream's RAM
+/// section then lists the non-shared blocks). Bandwidth unlimited (the
+/// default throttles even a stopped save); returns once the migration
+/// completed and the VM is `postmigrate`, so a `cont` that follows is not
+/// overridden.
+fn device_save(rig: &mut Rig, node: &str, file: &Path) -> Result<()> {
     rig.qmp(
-        PRIMARY,
+        node,
+        &format!(
+            r#"{{"execute": "migrate-set-parameters", "arguments": {{"max-bandwidth": {}}}}}"#,
+            crate::supervisor::MAX_BANDWIDTH
+        ),
+    )?;
+    rig.qmp(
+        node,
         &format!(
             r#"{{"execute": "migrate", "arguments": {{"uri": "file:{}"}}}}"#,
             file.display()
@@ -1342,11 +1451,21 @@ fn later_device_save(rig: &mut Rig, file: &Path) -> Result<()> {
     )?;
     let deadline = Instant::now() + LOAD_TIMEOUT;
     loop {
-        let q = rig.qmp(PRIMARY, r#"{"execute": "query-migrate"}"#)?;
+        let q = rig.qmp(node, r#"{"execute": "query-migrate"}"#)?;
         match qmp::field(&q, "status")? {
-            "completed" => return Ok(()),
-            "failed" | "cancelled" => return Err(format!("device save: {q}")),
-            _ if Instant::now() > deadline => return Err(format!("device save: {q}")),
+            "completed" => break,
+            "failed" | "cancelled" => return Err(format!("{node}: device save: {q}")),
+            _ if Instant::now() > deadline => return Err(format!("{node}: device save: {q}")),
+            _ => thread::sleep(POLL),
+        }
+    }
+    loop {
+        let s = rig.qmp(node, r#"{"execute": "query-status"}"#)?;
+        match qmp::field(&s, "status")? {
+            "postmigrate" => return Ok(()),
+            _ if Instant::now() > deadline => {
+                return Err(format!("{node}: after the device save: {s}"));
+            }
             _ => thread::sleep(POLL),
         }
     }
@@ -1544,6 +1663,8 @@ struct SupArgs<'a> {
     reference: Option<&'a Path>,
     /// `--victim`: the guest address of the marker page.
     victim: Option<u64>,
+    /// `--keep-dev`: the device state of each epoch, as cut.
+    keep_dev: Option<&'a Path>,
 }
 
 fn start_supervisor(rig: &mut Rig, out: &Path, store: &Path, a: &SupArgs) -> Result<Supervisor> {
@@ -1607,6 +1728,10 @@ fn start_supervisor(rig: &mut Rig, out: &Path, store: &Path, a: &SupArgs) -> Res
     }
     if let Some(v) = &victim {
         argv.extend(["--victim", v]);
+    }
+    let keep_dev = a.keep_dev.map(|d| d.to_string_lossy().into_owned());
+    if let Some(d) = &keep_dev {
+        argv.extend(["--keep-dev", d]);
     }
     let stderr = out.join("supervisor.stderr");
     let mut child = rig.spawn_piped(PRIMARY, &argv, &stderr)?;
@@ -1712,6 +1837,11 @@ struct Promotion {
     /// `migrate-incoming` sent; the VM `paused` with the state loaded.
     incoming: u64,
     loaded: u64,
+    /// The stream the standby loaded, and its own device state saved
+    /// right after the load (before `cont`), for the device-state compare.
+    loaded_file: PathBuf,
+    resave: PathBuf,
+    resaved: u64,
     /// `cont` sent; `promoted` logged; `announce-self` returned.
     cont: u64,
     promoted: u64,
@@ -1743,7 +1873,15 @@ fn promote(rig: &mut Rig, out: &Path, recv: &mut Child, store: &Path) -> Result<
         ("split-promote-cmd-ms", qemu_start),
         ("split-qemu-start-ms", qmp_up),
     ];
-    load_and_cont(rig, epoch, bytes, &file, start, prepare)
+    load_and_cont(
+        rig,
+        epoch,
+        bytes,
+        &file,
+        start,
+        prepare,
+        &store.join(RESAVE),
+    )
 }
 
 /// PoC-A2: promote the resident standby. Stop the receiver, redo the
@@ -1768,7 +1906,7 @@ fn promote_resident(
         load_blocks(rig, &store.join(receiver::BLOCKS))?;
         prepare.push(("split-blocks-ms", now_ns()));
     }
-    load_and_cont(rig, epoch, bytes, &dev, start, prepare)
+    load_and_cont(rig, epoch, bytes, &dev, start, prepare, &store.join(RESAVE))
 }
 
 /// PoC-C: copy the non-shared RAM blocks (ROMs) the seed shipped into the
@@ -1824,7 +1962,11 @@ fn load_device_state(rig: &mut Rig, epoch: u64, file: &Path) -> Result<u64> {
     }
 }
 
-/// Load `file` into the paused standby, `cont`, log `promoted`, announce.
+/// Load `file` into the paused standby, save its device state to
+/// `resave` (TESTING.md full-state oracle: `migrate-incoming` works once
+/// per process, so the state the standby loaded is read back here, before
+/// the guest runs), `cont`, log `promoted`, announce. The save is a test
+/// step with its own split (`split-dev-resave-ms`).
 fn load_and_cont(
     rig: &mut Rig,
     epoch: u64,
@@ -1832,9 +1974,12 @@ fn load_and_cont(
     file: &Path,
     start: u64,
     prepare: Vec<(&'static str, u64)>,
+    resave: &Path,
 ) -> Result<Promotion> {
     let incoming = now_ns();
     let loaded = load_device_state(rig, epoch, file)?;
+    device_save(rig, STANDBY, resave)?;
+    let resaved = now_ns();
     let cont = now_ns();
     rig.qmp(STANDBY, r#"{"execute": "cont"}"#)?;
     let promoted = rig.event(|t| RigEvent::Promoted {
@@ -1850,6 +1995,9 @@ fn load_and_cont(
         prepare,
         incoming,
         loaded,
+        loaded_file: file.to_path_buf(),
+        resave: resave.to_path_buf(),
+        resaved,
         cont,
         promoted,
         announced,
@@ -1909,6 +2057,7 @@ fn render(t: &Times, p: &Promotion, tk: &capture::Takeover) -> String {
     s.push_str(&format!(
         "incoming-t {}\n\
          loaded-t {}\n\
+         resaved-t {}\n\
          cont-t {}\n\
          promoted-t {}\n\
          announce-t {}\n\
@@ -1922,6 +2071,7 @@ fn render(t: &Times, p: &Promotion, tk: &capture::Takeover) -> String {
          kill-latency-ms {}\n",
         p.incoming,
         p.loaded,
+        p.resaved,
         p.cont,
         p.promoted,
         p.announced,
@@ -1946,6 +2096,7 @@ fn render(t: &Times, p: &Promotion, tk: &capture::Takeover) -> String {
     steps.extend(p.prepare.iter().map(|(k, v)| (*k, Some(*v))));
     steps.extend([
         ("split-load-ms", Some(p.loaded)),
+        ("split-dev-resave-ms", Some(p.resaved)),
         ("split-to-cont-ms", Some(p.cont)),
         ("split-first-packet-ms", tk.first_frame_t),
         ("split-next-reply-ms", t.client_next_ack),
@@ -2077,6 +2228,9 @@ mod tests {
             ],
             incoming: 1062 * ms,
             loaded: 1112 * ms,
+            loaded_file: PathBuf::new(),
+            resave: PathBuf::new(),
+            resaved: 1112 * ms,
             cont: 1113 * ms,
             promoted: 1114 * ms,
             announced: 1115 * ms,
@@ -2092,6 +2246,7 @@ mod tests {
             "split-promote-cmd-ms",
             "split-qemu-start-ms",
             "split-load-ms",
+            "split-dev-resave-ms",
             "split-to-cont-ms",
             "split-first-packet-ms",
             "split-next-reply-ms",
@@ -2128,6 +2283,9 @@ mod tests {
             ],
             incoming: 63 * ms,
             loaded: 80 * ms,
+            loaded_file: PathBuf::new(),
+            resave: PathBuf::new(),
+            resaved: 80 * ms,
             cont: 81 * ms,
             promoted: 82 * ms,
             announced: 83 * ms,

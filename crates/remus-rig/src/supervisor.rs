@@ -72,6 +72,14 @@
 //!   `stall-mid-ship` on stdin, the next batch is sent half way, then
 //!   `stalled <epoch> <sent> <of>` on stdout and the supervisor hangs until
 //!   killed: the rig kills the primary in the middle of a transfer.
+//! - `--plant dev-field` (cut, with `--keep-dev`): every batch's device
+//!   state has [`DEV_FIELD`] changed before the seal (`planted-dev-field
+//!   <field> epoch <E>`), so its CRC holds; the standby loads it at
+//!   promotion, where the rig's device-state compare must name it.
+//!
+//! `--keep-dev DIR` (delta, cut): each epoch's device state as cut, before
+//! any plant, in `DIR/<epoch>.dev`: the primary's side of the rig's
+//! device-state compare at promotion.
 //!
 //! `--epochs N --reference FILE` (oracle runs): at the N-th cut, while the
 //! guest is stopped, the whole RAM file is copied to FILE with a plain
@@ -152,7 +160,23 @@ pub enum Plant {
     /// re-marked the cleared bits, so the retried batch carries the victim.
     /// A missed page does not end the run, so the oracle can name it.
     FailAfterClear,
+    /// PoC-C: in every batch the device state's [`DEV_FIELD`] is changed
+    /// before the batch is sealed, so its CRC is valid and the transport
+    /// check (stream equals the kept copy) cannot see it; `--keep-dev`
+    /// keeps the state as cut. The standby loads the changed field at
+    /// promotion, and the device-state compare must name exactly it.
+    DevField,
 }
+
+/// The field `--plant dev-field` changes: the 16550 scratch register of
+/// the console UART (`vmstate_serial`), which only the guest's boot probe
+/// reads, so the promoted guest serves on.
+pub const DEV_FIELD: &str = "serial/state/scr";
+/// Its section, and its offset in the section's fields: `divider` (u16)
+/// and seven u8 registers come first.
+const DEV_FIELD_SECTION: &str = "serial";
+const DEV_FIELD_OFFSET: usize = 9;
+const DEV_FIELD_XOR: u8 = 0x5a;
 
 impl Plant {
     /// The stdin line that arms it, for plants armed by the rig.
@@ -161,7 +185,11 @@ impl Plant {
             Plant::EarlyRelease => Some("early-release"),
             Plant::StallMidShip => Some("stall-mid-ship"),
             Plant::BlindTrigger => Some("blind-trigger"),
-            Plant::None | Plant::DropPage | Plant::ClearDirtyBit | Plant::FailAfterClear => None,
+            Plant::None
+            | Plant::DropPage
+            | Plant::ClearDirtyBit
+            | Plant::FailAfterClear
+            | Plant::DevField => None,
         }
     }
 }
@@ -207,6 +235,10 @@ pub struct Config {
     /// Each batch carrying it prints `victim-shipped <E>`; it is also the
     /// page `--plant fail-after-clear` waits for.
     pub victim: Option<u64>,
+    /// Delta and cut modes: each epoch's device state, as cut and before
+    /// any plant, goes to `<dir>/<epoch>.dev` (the primary's side of the
+    /// device-state compare at promotion).
+    pub keep_dev: Option<PathBuf>,
 }
 
 /// Delta mode: the guest's RAM file and the shadow of the generation the
@@ -236,6 +268,31 @@ struct Fork {
     fail_victim: Option<u64>,
 }
 
+/// What a PoC-C cut plants.
+#[derive(Debug, Clone, Copy)]
+struct ForkPlants {
+    clear_page: bool,
+    dev_field: bool,
+}
+
+/// `--keep-dev`: the device state of `epoch` as cut.
+fn keep_dev_state(dir: Option<&Path>, epoch: u64, blob: &[u8]) -> Result<()> {
+    let Some(dir) = dir else { return Ok(()) };
+    let p = dir.join(format!("{epoch}.dev"));
+    std::fs::write(&p, blob).map_err(|e| format!("keep device state: {}: {e}", p.display()))
+}
+
+/// Offset of [`DEV_FIELD`] in a device-state stream. Pure.
+fn dev_field_offset(blob: &[u8]) -> Result<usize> {
+    let at = crate::oracle::section_fields_at(blob, DEV_FIELD_SECTION)
+        .map_err(|e| format!("plant void: {e}"))?
+        + DEV_FIELD_OFFSET;
+    if at >= blob.len() {
+        return Err(format!("plant void: {DEV_FIELD} past the stream's end"));
+    }
+    Ok(at)
+}
+
 /// A sealed PoC-C batch and the changed pages it lacks (cross-check).
 struct ForkBatch {
     header: delta::Header,
@@ -246,6 +303,9 @@ struct ForkBatch {
 
 pub fn run(cfg: &Config) -> Result<()> {
     check_config(cfg)?;
+    if let Some(d) = &cfg.keep_dev {
+        std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+    }
     let mut qmp = connect_qmp(&cfg.vm_dir)?;
     let params = format!(
         r#"{{"execute": "migrate-set-parameters", "arguments": {{"max-bandwidth": {MAX_BANDWIDTH}}}}}"#
@@ -365,7 +425,12 @@ pub fn run(cfg: &Config) -> Result<()> {
                 (r, p, None)
             }
             Some(f) => {
-                let (r, b) = cut_fork(&mut qmp, &mut gate, &cfg.file, f, reference, plant_page)?;
+                let plants = ForkPlants {
+                    clear_page: plant_page,
+                    dev_field: cfg.plant == Plant::DevField,
+                };
+                let keep = cfg.keep_dev.as_deref();
+                let (r, b) = cut_fork(&mut qmp, &mut gate, &cfg.file, f, reference, plants, keep)?;
                 (r, Vec::new(), Some(b))
             }
         };
@@ -396,7 +461,10 @@ pub fn run(cfg: &Config) -> Result<()> {
         } else {
             match (delta.as_mut(), fork.as_mut(), &batch) {
                 (Some(d), _, _) => {
-                    ship_delta(&mut link, &mut acks, &cfg.file, d, &pages, &mut r, stall)?;
+                    let blob = std::fs::read(&cfg.file)
+                        .map_err(|e| format!("{}: {e}", cfg.file.display()))?;
+                    keep_dev_state(cfg.keep_dev.as_deref(), r.epoch, &blob)?;
+                    ship_delta(&mut link, &mut acks, &blob, d, &pages, &mut r, stall)?;
                 }
                 (None, Some(f), Some(b)) => {
                     r.bytes = (b.header.line().len() + b.payload.len()) as u64;
@@ -612,8 +680,10 @@ fn cut(
 /// only read guest RAM, which holds still until cont); once the batch is
 /// sealed it is applied to the shadow, which so models the standby. With
 /// `reference`, the whole RAM is copied there first and the device state
-/// goes to `<reference>.dev`. `plant`: QEMU drops the dirty bit of the
-/// highest changed page (`planted-clear <gpa>`).
+/// goes to `<reference>.dev`. `plants.clear_page`: QEMU drops the dirty
+/// bit of the highest changed page (`planted-clear <gpa>`);
+/// `plants.dev_field`: [`DEV_FIELD`] is changed after `keep_dev` kept the
+/// device state and before the seal.
 ///
 /// A failed `x-remus-cut` is retried once in the same stopped window, so
 /// the batch of epoch E covers E and the gate keeps one closed epoch (a
@@ -628,8 +698,10 @@ fn cut_fork(
     file: &Path,
     f: &mut Fork,
     reference: Option<&Path>,
-    plant: bool,
+    plants: ForkPlants,
+    keep_dev: Option<&Path>,
 ) -> Result<(EpochRecord, ForkBatch)> {
+    let plant = plants.clear_page;
     let epoch = gate.filling();
     let stop_t = now_ns();
     qmp.execute(r#"{"execute": "stop"}"#)?;
@@ -736,7 +808,17 @@ fn cut_fork(
         say(&format!("planted-clear {:#x}", p * delta::PAGE as u64))?;
     }
     let n = |k: &str| qmp::field_u64(&reply, k);
-    let payload = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let mut payload = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let blob_at = usize::try_from(n("blob")?)
+        .ok()
+        .and_then(|b| payload.len().checked_sub(b))
+        .ok_or("x-remus-cut: payload shorter than its device state")?;
+    keep_dev_state(keep_dev, epoch, &payload[blob_at..])?;
+    if plants.dev_field {
+        let at = blob_at + dev_field_offset(&payload[blob_at..])?;
+        payload[at] ^= DEV_FIELD_XOR;
+        say(&format!("planted-dev-field {DEV_FIELD} epoch {epoch}"))?;
+    }
     let header = delta::seal(
         epoch,
         f.parent,
@@ -875,6 +957,12 @@ fn check_config(cfg: &Config) -> Result<()> {
             "--plant fail-after-clear needs --capture cut-checked, --victim, --epochs and --reference"
                 .into(),
         ),
+        Plant::DevField if !fork || cfg.keep_dev.is_none() => {
+            Err("--plant dev-field needs --capture cut or cut-checked and --keep-dev".into())
+        }
+        _ if cfg.keep_dev.is_some() && !(delta || fork) => {
+            Err("--keep-dev needs --ram (full checkpoints carry all of RAM)".into())
+        }
         _ if cfg.victim.is_some() && !checked => Err("--victim needs --capture cut-checked".into()),
         _ if cfg.reference.is_some() && (!(delta || fork) || cfg.epochs.is_none()) => {
             Err("--reference needs --ram and --epochs".into())
@@ -884,19 +972,18 @@ fn check_config(cfg: &Config) -> Result<()> {
 }
 
 /// Delta mode: send the batch of `pages` (read from the shadow, which holds
-/// their values at the cut) and the device state in `blob_file`, and wait
-/// until the standby applied it. The shipped batch becomes the parent.
+/// their values at the cut) and the device state `blob`, and wait until
+/// the standby applied it. The shipped batch becomes the parent.
 fn ship_delta(
     link: &mut TcpStream,
     acks: &mut BufReader<TcpStream>,
-    blob_file: &Path,
+    blob: &[u8],
     d: &mut Delta,
     pages: &[u64],
     r: &mut EpochRecord,
     stall: bool,
 ) -> Result<()> {
-    let blob = std::fs::read(blob_file).map_err(|e| format!("{}: {e}", blob_file.display()))?;
-    let (h, payload) = delta::encode(r.epoch, d.parent, pages, &d.shadow, &blob);
+    let (h, payload) = delta::encode(r.epoch, d.parent, pages, &d.shadow, blob);
     r.bytes = (h.line().len() + payload.len()) as u64;
     r.encoded_t = Some(now_ns());
     send_batch(link, acks, &h, &payload, r, stall)?;

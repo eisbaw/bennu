@@ -136,3 +136,18 @@ poc-d-output-blind-trigger PASS
 # failover's, judged before the reboot). Without the shipped blocks it
 # fails as no-boot-after-reset or qemu-exited-after-reset.
 poc-c-reboot PASS
+#
+# Device state at promotion (TASK-0047), in every PoC journey above: the
+# standby saves its own device state right after its load, before cont,
+# and it must equal the primary's at the promoted cut (the supervisor's
+# --keep-dev copy; PoC-A: the whole checkpoint it loaded) modulo
+# acceptance/devstate.ignore. The report (`devstate` in the run) prints
+# how many sections and fields it compared, cpu and kvmclock among them;
+# any other differing field ends the run.
+# poc-c-dev-field: planted, poc-c whose supervisor changes one field of
+# every batch's device state (serial/state/scr, the UART scratch register)
+# before the batch is sealed, so its CRC is valid and the transport check
+# cannot see it. The standby loads it; the compare must name exactly
+# serial (<id>)/state/scr, nothing else. The guest never reads that
+# register after boot, so the failover passes.
+poc-c-dev-field PASS
