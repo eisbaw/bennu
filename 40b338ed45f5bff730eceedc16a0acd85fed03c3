@@ -1,0 +1,2 @@
+gate: implementer-reported (TASK-0005), not re-run by orchestrator; implementer ran qa+mped light review itself
+reported: nix develop -c just e2e exit=0 (~46s; lint, unit incl. 26 rig tests, remus-rig selftest 9/9); nix flake check passed
