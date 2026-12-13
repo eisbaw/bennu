@@ -18,15 +18,15 @@ lint:
     just acceptance-commit-rule
     just checkpatch
 
-# Not run in the nix sandbox (no commit history there; the flake sets REMUS_NIX_SANDBOX=1),
+# Not run in the nix sandbox (no commit history there; the flake sets BENNU_NIX_SANDBOX=1),
 # and it says so. Any other non-empty value is an error, not a silent skip.
 # No shebang: the sandbox has no /usr/bin/env.
 # Reject a commit mixing acceptance/ with other paths: checks HEAD and the staged set
 acceptance-commit-rule:
-    @if [ "${REMUS_NIX_SANDBOX:-}" = 1 ]; then \
+    @if [ "${BENNU_NIX_SANDBOX:-}" = 1 ]; then \
         echo "acceptance-commit-rule: NOT RUN: the nix sandbox has no commit history; just lint in the dev shell runs it"; \
-    elif [ -n "${REMUS_NIX_SANDBOX:-}" ]; then \
-        echo "acceptance-commit-rule: REMUS_NIX_SANDBOX must be 1 or unset, got '${REMUS_NIX_SANDBOX}'" >&2; \
+    elif [ -n "${BENNU_NIX_SANDBOX:-}" ]; then \
+        echo "acceptance-commit-rule: BENNU_NIX_SANDBOX must be 1 or unset, got '${BENNU_NIX_SANDBOX}'" >&2; \
         exit 1; \
     else \
         cargo run -q --locked -p acceptance-commit-rule -- --commit HEAD \
@@ -37,10 +37,10 @@ acceptance-commit-rule:
 # fixture shows it bites. Signed-off-by is not judged (--no-signoff): it is the owner's
 # own certification to add. Not run in the nix sandbox (qemu/ and its history are absent).
 checkpatch:
-    @if [ "${REMUS_NIX_SANDBOX:-}" = 1 ]; then \
+    @if [ "${BENNU_NIX_SANDBOX:-}" = 1 ]; then \
         echo "checkpatch: NOT RUN: the nix sandbox has no qemu/ history; just lint in the dev shell runs it"; \
-    elif [ -n "${REMUS_NIX_SANDBOX:-}" ]; then \
-        echo "checkpatch: REMUS_NIX_SANDBOX must be 1 or unset, got '${REMUS_NIX_SANDBOX}'" >&2; \
+    elif [ -n "${BENNU_NIX_SANDBOX:-}" ]; then \
+        echo "checkpatch: BENNU_NIX_SANDBOX must be 1 or unset, got '${BENNU_NIX_SANDBOX}'" >&2; \
         exit 1; \
     else \
         scripts/checkpatch.sh; \
@@ -59,18 +59,18 @@ test:
 # advisory (owner: rapid R&D, PRD decision 11) and runs separately with `just lint`.
 e2e: test qemu-gitlink-check qemu-bin guest
     @# The gate tests what is being committed: the dev build of qemu/ and .#guest.
-    @if [ "$QEMU_BIN" != "{{ default_qemu_bin }}" ] || [ "$REMUS_GUEST" != "{{ default_guest }}" ]; then \
-        echo "error: just e2e runs the default QEMU_BIN and REMUS_GUEST only (got '$QEMU_BIN', '$REMUS_GUEST'); use just guest-run for other builds" >&2; \
+    @if [ "$QEMU_BIN" != "{{ default_qemu_bin }}" ] || [ "$BENNU_GUEST" != "{{ default_guest }}" ]; then \
+        echo "error: just e2e runs the default QEMU_BIN and BENNU_GUEST only (got '$QEMU_BIN', '$BENNU_GUEST'); use just guest-run for other builds" >&2; \
         exit 1; \
     fi
     cargo build --workspace --locked
-    timeout --kill-after=10s 10m cargo run -q --locked -p remus-rig -- selftest --out "target/e2e/$(date +%Y%m%dT%H%M%S)-$$" \
+    timeout --kill-after=10s 10m cargo run -q --locked -p bennu-rig -- selftest --out "target/e2e/$(date +%Y%m%dT%H%M%S)-$$" \
         || { st=$?; [ "$st" -ne 124 ] || echo "error: the rig run exceeded the 10 min e2e budget" >&2; exit "$st"; }
 
 # Re-judge a run from its artifact directory alone (e.g. target/e2e/<run>/unprotected);
 # exit 0 if the recorded verdict is reproduced byte for byte
 replay dir:
-    cd "{{ invocation_directory() }}" && cargo run -q --locked --manifest-path "{{ justfile_directory() }}/Cargo.toml" -p remus-harness -- replay --run "{{ dir }}"
+    cd "{{ invocation_directory() }}" && cargo run -q --locked --manifest-path "{{ justfile_directory() }}/Cargo.toml" -p bennu-harness -- replay --run "{{ dir }}"
 
 # QEMU binary every recipe runs; defaults to the incremental dev build.
 # For parity runs: `just qemu-nix` and QEMU_BIN=result-qemu/bin/qemu-system-x86_64.
@@ -78,10 +78,10 @@ export QEMU_BIN := env("QEMU_BIN", default_qemu_bin)
 default_qemu_bin := justfile_directory() / "build/qemu/qemu-system-x86_64"
 
 # Guest image every VM boots; `just guest` builds it.
-export REMUS_GUEST := env("REMUS_GUEST", default_guest)
+export BENNU_GUEST := env("BENNU_GUEST", default_guest)
 default_guest := justfile_directory() / "result-guest"
 
-# Build QEMU_BIN if it is the default dev build (remus-rig validates whatever it is)
+# Build QEMU_BIN if it is the default dev build (bennu-rig validates whatever it is)
 qemu-bin:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -89,7 +89,7 @@ qemu-bin:
 
 # Start the pinned machine under KVM with QEMU_BIN, check KVM and no block devices
 qemu-smoke: qemu-bin
-    cargo run -q --locked -p remus-rig -- qemu-smoke
+    cargo run -q --locked -p bennu-rig -- qemu-smoke
 
 # Fail unless qemu/ is at the gitlink being committed and has no tracked edits
 qemu-gitlink-check: qemu-check
@@ -115,7 +115,7 @@ guest:
 # Boot the reference guest under KVM in the rig, run transactions and the exact ID check
 guest-run: qemu-smoke guest
     cargo build --workspace --locked
-    cargo run -q --locked -p remus-rig -- scenario guest --out "target/guest/$(date +%Y%m%dT%H%M%S)-$$"
+    cargo run -q --locked -p bennu-rig -- scenario guest --out "target/guest/$(date +%Y%m%dT%H%M%S)-$$"
 
 # Fail unless the qemu submodule is checked out
 qemu-check:
@@ -169,7 +169,7 @@ qemu-nix: qemu-check
 
 # PoC-A soak: SCENARIO (poc or poc-early-release) for seeds FIRST..FIRST+N-1,
 # one run at a time; counts runs that gave their acceptance/journey.expected
-# verdict, then prints the measurement tables (remus-rig poc-report)
+# verdict, then prints the measurement tables (bennu-rig poc-report)
 poc-soak n="20" scenario="poc" first="1": qemu-bin guest
     #!/usr/bin/env bash
     set -euo pipefail
@@ -179,7 +179,7 @@ poc-soak n="20" scenario="poc" first="1": qemu-bin guest
     ok=0
     bad=0
     for seed in $(seq {{ first }} $(({{ first }} + {{ n }} - 1))); do
-        if cargo run -q --locked -p remus-rig -- scenario {{ scenario }} --out "$dir/$seed" --seed "$seed" >"$dir/$seed.log" 2>&1; then
+        if cargo run -q --locked -p bennu-rig -- scenario {{ scenario }} --out "$dir/$seed" --seed "$seed" >"$dir/$seed.log" 2>&1; then
             ok=$((ok + 1))
         else
             bad=$((bad + 1))
@@ -189,17 +189,17 @@ poc-soak n="20" scenario="poc" first="1": qemu-bin guest
     echo "{{ scenario }}: $ok of {{ n }} runs as expected, $bad not; runs in $dir"
     runs=$(for d in "$dir"/*/; do [ -f "$d/poc" ] && echo "$d"; done)
     # shellcheck disable=SC2086
-    cargo run -q --locked -p remus-rig -- poc-report $runs | tee "$dir/report"
+    cargo run -q --locked -p bennu-rig -- poc-report $runs | tee "$dir/report"
     [ "$bad" -eq 0 ]
 
 # Netlink gate driver against a real sch_plug, in a throwaway user and network namespace
 netlink-check:
-    unshare --user --map-root-user --net -- sh -c 'ip link add dev up type dummy && ip link set dev up up && ip addr add 10.9.9.1/24 dev up && tc qdisc add dev up root plug limit 100000 && cargo test -q --locked -p remus-rig --lib netlink::live -- --ignored'
+    unshare --user --map-root-user --net -- sh -c 'ip link add dev up type dummy && ip link set dev up up && ip addr add 10.9.9.1/24 dev up && tc qdisc add dev up root plug limit 100000 && cargo test -q --locked -p bennu-rig --lib netlink::live -- --ignored'
 
 # PoC-D cut-policy measurements: every policy x workload cell (and the
 # tc-driven gate as a baseline) for seeds FIRST..FIRST+N-1, cells
 # interleaved per seed so host load spreads over all of them; prints
-# remus-rig policy-report and keeps it with the runs
+# bennu-rig policy-report and keeps it with the runs
 poc-policies n="3" first="1": qemu-bin guest
     #!/usr/bin/env bash
     set -euo pipefail
@@ -209,7 +209,7 @@ poc-policies n="3" first="1": qemu-bin guest
     bad=0
     for seed in $(seq {{ first }} $(({{ first }} + {{ n }} - 1))); do
         for s in measure-{periodic,sense,idle,output}-{idle,txn,writer} measure-{periodic,output}-txn-tc; do
-            if ! target/debug/remus-rig scenario "$s" --out "$dir/$s-$seed" --seed "$seed" >"$dir/$s-$seed.log" 2>&1; then
+            if ! target/debug/bennu-rig scenario "$s" --out "$dir/$s-$seed" --seed "$seed" >"$dir/$s-$seed.log" 2>&1; then
                 bad=$((bad + 1))
                 echo "$s seed $seed failed, see $dir/$s-$seed.log" >&2
             fi
@@ -217,13 +217,13 @@ poc-policies n="3" first="1": qemu-bin guest
     done
     runs=$(for d in "$dir"/*/; do [ -f "$d/measure" ] && echo "$d"; done)
     # shellcheck disable=SC2086
-    target/debug/remus-rig policy-report $runs | tee "$dir/report"
+    target/debug/bennu-rig policy-report $runs | tee "$dir/report"
     echo "runs in $dir; $bad failed"
     [ "$bad" -eq 0 ]
 
 # First reply after a silence: silence-<plain|bg>-<none|walk|set>-<T>s
 # for each T (seconds) in TS and seeds FIRST..FIRST+N-1, cells interleaved per
-# seed so host load spreads over all of them; prints remus-rig silence-report
+# seed so host load spreads over all of them; prints bennu-rig silence-report
 # and keeps it with the runs
 poc-silence n="3" first="1" ts="1 4 16": qemu-bin guest
     #!/usr/bin/env bash
@@ -235,7 +235,7 @@ poc-silence n="3" first="1" ts="1 4 16": qemu-bin guest
     for seed in $(seq {{ first }} $(({{ first }} + {{ n }} - 1))); do
         for t in {{ ts }}; do
             for s in silence-{plain,bg}-{none,walk,set}-"${t}s"; do
-                if ! target/debug/remus-rig scenario "$s" --out "$dir/$s-$seed" --seed "$seed" >"$dir/$s-$seed.log" 2>&1; then
+                if ! target/debug/bennu-rig scenario "$s" --out "$dir/$s-$seed" --seed "$seed" >"$dir/$s-$seed.log" 2>&1; then
                     bad=$((bad + 1))
                     echo "$s seed $seed failed, see $dir/$s-$seed.log" >&2
                 fi
@@ -244,7 +244,7 @@ poc-silence n="3" first="1" ts="1 4 16": qemu-bin guest
     done
     runs=$(for d in "$dir"/*/; do [ -f "$d/measure" ] && echo "$d"; done)
     # shellcheck disable=SC2086
-    target/debug/remus-rig silence-report $runs | tee "$dir/report"
+    target/debug/bennu-rig silence-report $runs | tee "$dir/report"
     echo "runs in $dir; $bad failed"
     [ "$bad" -eq 0 ]
 
@@ -260,7 +260,7 @@ crash-sweep n="3" first="1": qemu-bin guest
     bad=0
     for seed in $(seq {{ first }} $(({{ first }} + {{ n }} - 1))); do
         for s in crash-{mid-cut,mid-transfer,after-commit,after-ack,mid-apply,mid-apply-no-redo,unreached}; do
-            if ! target/debug/remus-rig scenario "$s" --out "$dir/$s-$seed" --seed "$seed" >"$dir/$s-$seed.log" 2>&1; then
+            if ! target/debug/bennu-rig scenario "$s" --out "$dir/$s-$seed" --seed "$seed" >"$dir/$s-$seed.log" 2>&1; then
                 bad=$((bad + 1))
                 echo "$s seed $seed: not as expected, see $dir/$s-$seed.log" >&2
             fi

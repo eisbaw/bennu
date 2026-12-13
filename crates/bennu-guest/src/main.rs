@@ -1,0 +1,356 @@
+//! `bennu-guest`: PID 1 of the RAM-only reference guest (`nix/guest.nix`).
+//!
+//! Configures the network from the kernel command line, then serves the
+//! transaction protocol (`acceptance/FORMATS.md`) from a record store in
+//! guest RAM. The kernel passes unknown `name=value` boot parameters to init
+//! as environment variables; the host generates them in one place
+//! (`bennu-rig`'s `qemu.rs`), so the guest image carries no addresses.
+//!
+//! As PID 1, returning panics the kernel; the host runs QEMU with
+//! `panic=-1` and `-no-reboot`, so any failure here ends the VM loudly.
+
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::process::{Command, ExitCode, Stdio};
+use std::sync::{Arc, Mutex};
+
+use bennu_wire::Store;
+
+/// Statically linked busybox in the initramfs; only its `ip` applet is used.
+const BUSYBOX: &str = "/bin/busybox";
+/// The guest's one NIC (virtio-net).
+const NIC: &str = "eth0";
+/// Printed once the server accepts connections: the host's boot-done signal.
+const READY: &str = "bennu-guest: listening";
+
+/// Boot configuration, from init's environment.
+#[derive(Debug, PartialEq, Eq)]
+struct Config {
+    /// `bennu_ip=A.B.C.D/N`: address of eth0.
+    ip: Ipv4Addr,
+    prefix: u8,
+    /// `bennu_port=N`: TCP port of the transaction server.
+    port: u16,
+    /// `bennu_forget_seq=N`: planted bug for the host's negative control.
+    /// ACK transaction seq N, then drop it from the store, so the ID query
+    /// misses an acknowledged ID. Absent in every honest run.
+    forget_seq: Option<u64>,
+    /// `bennu_writer=PAGES:MS[:SPAN]`: a RAM-heavy workload for cut-policy
+    /// measurements. Every MS milliseconds a thread writes one byte into
+    /// each of the next PAGES pages of its own SPAN-page buffer, wrapping
+    /// at its end. SPAN defaults to PAGES: the same pages every time, a
+    /// fixed working set; a larger SPAN makes the set dirtied since the
+    /// last cut grow with time, up to SPAN. Absent: no such thread.
+    writer: Option<Writer>,
+    /// `bennu_marker=1`: one page of guest RAM written at boot and once
+    /// more on the first accepted connection, nothing else
+    /// (`bennu_wire::marker`), for the rig's dirty-tracking checks.
+    marker: bool,
+}
+
+fn parse_config(get: impl Fn(&str) -> Option<String>) -> Result<Config, String> {
+    let need = |k: &str| get(k).ok_or_else(|| format!("boot parameter {k}= missing"));
+    let ip = need("bennu_ip")?;
+    let (addr, prefix) = ip
+        .split_once('/')
+        .ok_or_else(|| format!("bennu_ip={ip}: want A.B.C.D/N"))?;
+    let ip_addr = addr
+        .parse()
+        .map_err(|e| format!("bennu_ip={ip}: address: {e}"))?;
+    let prefix: u8 = prefix
+        .parse()
+        .ok()
+        .filter(|p| *p <= 32)
+        .ok_or_else(|| format!("bennu_ip={ip}: prefix must be 0..=32"))?;
+    let port = need("bennu_port")?;
+    let port = port
+        .parse()
+        .map_err(|e| format!("bennu_port={port}: {e}"))?;
+    let forget_seq = match get("bennu_forget_seq") {
+        None => None,
+        Some(s) => Some(
+            s.parse()
+                .map_err(|e| format!("bennu_forget_seq={s}: {e}"))?,
+        ),
+    };
+    let writer = match get("bennu_writer") {
+        None => None,
+        Some(s) => Some(parse_writer(&s).ok_or_else(|| {
+            format!("bennu_writer={s}: want PAGES:MS[:SPAN], all > 0, SPAN >= PAGES")
+        })?),
+    };
+    let marker = match get("bennu_marker").as_deref() {
+        None => false,
+        Some("1") => true,
+        Some(s) => return Err(format!("bennu_marker={s}: want 1")),
+    };
+    Ok(Config {
+        ip: ip_addr,
+        prefix,
+        port,
+        forget_seq,
+        writer,
+        marker,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Writer {
+    pages: usize,
+    ms: u64,
+    span: usize,
+}
+
+fn parse_writer(s: &str) -> Option<Writer> {
+    let mut f = s.split(':');
+    let pages: usize = f.next()?.parse().ok()?;
+    let ms: u64 = f.next()?.parse().ok()?;
+    let span: usize = match f.next() {
+        None => pages,
+        Some(v) => v.parse().ok()?,
+    };
+    (f.next().is_none() && pages > 0 && ms > 0 && span >= pages).then_some(Writer {
+        pages,
+        ms,
+        span,
+    })
+}
+
+/// Every `w.ms` milliseconds, write one byte into each of the next
+/// `w.pages` pages of a `w.span`-page buffer, wrapping at its end;
+/// forever. Volatile writes, so the compiler keeps every store.
+fn write_pages(w: Writer) {
+    const PAGE: usize = 4096;
+    let mut buf = vec![0u8; w.span * PAGE];
+    let (mut next, mut round) = (0usize, 0u8);
+    loop {
+        for _ in 0..w.pages {
+            if next == 0 {
+                round = round.wrapping_add(1);
+            }
+            // SAFETY: next < w.span, so next * PAGE < buf.len().
+            unsafe { std::ptr::write_volatile(buf.as_mut_ptr().add(next * PAGE), round) };
+            next = (next + 1) % w.span;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(w.ms));
+    }
+}
+
+/// The marker page (`bennu_marker=1`): one whole page of its own, never
+/// freed, written only through [`MarkerPage::fill`].
+struct MarkerPage(*mut u64);
+
+impl MarkerPage {
+    fn new() -> MarkerPage {
+        use bennu_wire::marker::PAGE;
+        let layout = std::alloc::Layout::from_size_align(PAGE, PAGE).expect("page layout");
+        // SAFETY: non-zero size; checked for null below.
+        let p = unsafe { std::alloc::alloc(layout) }.cast::<u64>();
+        assert!(!p.is_null(), "marker page allocation failed");
+        let m = MarkerPage(p);
+        m.fill(bennu_wire::marker::BOOT);
+        m
+    }
+
+    /// Every word of the page to `word`. Volatile, so each store happens.
+    fn fill(&self, word: u64) {
+        for i in 0..bennu_wire::marker::PAGE / 8 {
+            // SAFETY: the page is ours, PAGE bytes, aligned to it.
+            unsafe { std::ptr::write_volatile(self.0.add(i), word) };
+        }
+    }
+}
+
+fn ip(args: &[&str]) -> Result<(), String> {
+    let out = Command::new(BUSYBOX)
+        .arg("ip")
+        .args(args)
+        // output() would open /dev/null for stdin; the initramfs has only
+        // /dev/console.
+        .stdin(Stdio::inherit())
+        .output()
+        .map_err(|e| format!("{BUSYBOX} ip {}: {e}", args.join(" ")))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "ip {} failed ({}): {}",
+            args.join(" "),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+fn configure_network(c: &Config) -> Result<(), String> {
+    ip(&["link", "set", "dev", "lo", "up"])?;
+    ip(&["addr", "add", &format!("{}/{}", c.ip, c.prefix), "dev", NIC])?;
+    ip(&["link", "set", "dev", NIC, "up"])
+}
+
+/// Serve one connection; with `forget`, drop that seq right after its ACK.
+/// The client keeps one TXN in flight, so the record just ACKed is the
+/// newest one in the store.
+fn serve_connection(stream: &mut std::net::TcpStream, store: &Mutex<Store>, forget: Option<u64>) {
+    loop {
+        match bennu_wire::serve_one(stream, store) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(e) => {
+                eprintln!("bennu-guest: connection: {e}");
+                return;
+            }
+        }
+        if let Some(seq) = forget {
+            let mut s = store.lock().expect("record store mutex poisoned");
+            if s.records().last().is_some_and(|r| r.id.seq == seq) {
+                let r = s.pop_last().expect("checked non-empty");
+                eprintln!("bennu-guest: PLANTED BUG: forgot acknowledged {}", r.id);
+            }
+        }
+    }
+}
+
+fn run() -> Result<(), String> {
+    let c = parse_config(|k| std::env::var(k).ok())?;
+    configure_network(&c)?;
+    let listen = SocketAddr::from((c.ip, c.port));
+    let listener = TcpListener::bind(listen).map_err(|e| format!("bind {listen}: {e}"))?;
+    if let Some(seq) = c.forget_seq {
+        eprintln!("bennu-guest: PLANTED BUG enabled: will forget seq {seq} after its ACK");
+    }
+    if let Some(w) = c.writer {
+        eprintln!(
+            "bennu-guest: writer: {} pages every {} ms over {} pages",
+            w.pages, w.ms, w.span
+        );
+        std::thread::spawn(move || write_pages(w));
+    }
+    let mut marker = c.marker.then(|| {
+        let m = MarkerPage::new();
+        eprintln!("bennu-guest: marker page written");
+        m
+    });
+    eprintln!("{READY} {listen}");
+    let store = Arc::new(Mutex::new(Store::new()));
+    loop {
+        let (mut stream, _) = listener
+            .accept()
+            .map_err(|e| format!("accept on {listen}: {e}"))?;
+        if let Some(m) = marker.take() {
+            m.fill(bennu_wire::marker::HIT);
+            eprintln!("bennu-guest: marker page hit");
+        }
+        let store = Arc::clone(&store);
+        let forget = c.forget_seq;
+        std::thread::spawn(move || serve_connection(&mut stream, &store, forget));
+    }
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("bennu-guest: fatal: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn cfg(pairs: &[(&str, &str)]) -> Result<Config, String> {
+        let m: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        parse_config(|k| m.get(k).cloned())
+    }
+
+    #[test]
+    fn parses_boot_parameters() {
+        let c = cfg(&[("bennu_ip", "10.0.0.100/24"), ("bennu_port", "7000")]).unwrap();
+        assert_eq!(
+            c,
+            Config {
+                ip: Ipv4Addr::new(10, 0, 0, 100),
+                prefix: 24,
+                port: 7000,
+                forget_seq: None,
+                writer: None,
+                marker: false
+            }
+        );
+        let c = cfg(&[
+            ("bennu_ip", "10.0.0.100/24"),
+            ("bennu_port", "7000"),
+            ("bennu_forget_seq", "5"),
+        ])
+        .unwrap();
+        assert_eq!(c.forget_seq, Some(5));
+        let c = cfg(&[
+            ("bennu_ip", "10.0.0.100/24"),
+            ("bennu_port", "7000"),
+            ("bennu_writer", "1024:10"),
+        ])
+        .unwrap();
+        assert_eq!(
+            c.writer,
+            Some(Writer {
+                pages: 1024,
+                ms: 10,
+                span: 1024
+            })
+        );
+        assert_eq!(
+            parse_writer("16:10:8192"),
+            Some(Writer {
+                pages: 16,
+                ms: 10,
+                span: 8192
+            })
+        );
+        let c = cfg(&[
+            ("bennu_ip", "10.0.0.100/24"),
+            ("bennu_port", "7000"),
+            ("bennu_marker", "1"),
+        ])
+        .unwrap();
+        assert!(c.marker);
+        let bad = [
+            ("bennu_ip", "10.0.0.1/24"),
+            ("bennu_port", "1"),
+            ("bennu_marker", "yes"),
+        ];
+        assert!(cfg(&bad).unwrap_err().contains("bennu_marker"));
+    }
+
+    #[test]
+    fn rejects_missing_or_bad_parameters() {
+        let e = |pairs: &[(&str, &str)]| cfg(pairs).unwrap_err();
+        assert!(e(&[("bennu_port", "7000")]).contains("bennu_ip= missing"));
+        assert!(e(&[("bennu_ip", "10.0.0.100/24")]).contains("bennu_port= missing"));
+        assert!(e(&[("bennu_ip", "10.0.0.100"), ("bennu_port", "1")]).contains("A.B.C.D/N"));
+        assert!(e(&[("bennu_ip", "10.0.0.100/33"), ("bennu_port", "1")]).contains("prefix"));
+        assert!(e(&[("bennu_ip", "10.0.0/24"), ("bennu_port", "1")]).contains("address"));
+        assert!(e(&[("bennu_ip", "10.0.0.1/24"), ("bennu_port", "70000")]).contains("bennu_port"));
+        let bad_forget = [
+            ("bennu_ip", "10.0.0.1/24"),
+            ("bennu_port", "1"),
+            ("bennu_forget_seq", "x"),
+        ];
+        assert!(e(&bad_forget).contains("bennu_forget_seq"));
+        for w in [
+            "1024", "0:10", "1024:0", "x:1", "16:10:8", "16:10:0", "1:1:1:1", "1:1:x",
+        ] {
+            let bad = [
+                ("bennu_ip", "10.0.0.1/24"),
+                ("bennu_port", "1"),
+                ("bennu_writer", w),
+            ];
+            assert!(e(&bad).contains("bennu_writer"), "{w}");
+        }
+    }
+}

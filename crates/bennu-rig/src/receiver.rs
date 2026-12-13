@@ -1,0 +1,799 @@
+//! PoC-A standby side (`bennu-rig receive`): accepts the supervisor's
+//! checkpoints over the replication link and publishes each one whole
+//! (PRD invariant 3), then acknowledges it. Protocol: `checkpoint.rs`.
+//!
+//! Publication, per checkpoint of epoch E in the store directory:
+//! stage into `ckpt-E.staging`, check its length, fsync, rename to
+//! `ckpt-E`, point a fresh symlink at it and rename that over `current`,
+//! fsync the directory, drop the previous checkpoint, then send `stored E`.
+//! `current` is the single source of truth for what is promotable: it
+//! always names a whole checkpoint, whatever point a kill hits. A staging
+//! file left by a kill is never named by `current`.
+//!
+//! The store is a tmpfs in the rig (PRD decision 2: ACK means held in the
+//! standby's memory); the fsyncs keep the code right on a real disk.
+//!
+//! PoC-A2 (`bennu-rig receive --ram FILE`, [`run_delta`]): delta batches
+//! (`delta.rs`) for a resident standby QEMU whose guest RAM is the shared
+//! file FILE. Per batch of epoch E: receive it whole into memory, check
+//! length, CRC and that its parent is the generation held; commit it as
+//! `batch-E` (staging file, fsync, rename: the redo record); write its
+//! pages into the RAM file; drop older batches; send `applied E`. The ACK
+//! means "the whole batch is staged in the standby's memory and applied to
+//! its RAM file". A kill anywhere leaves the newest committed batch on
+//! disk, and the RAM file holds either its parent with part of it applied
+//! or all of it: [`redo_latest`] re-applies it (idempotent), which gives
+//! exactly generation E. The device state stays in the batch file until
+//! promotion loads it.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, UdpSocket};
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bennu_harness::text::now_ns;
+
+use crate::checkpoint;
+use crate::crashpoint::{self, CrashPoint};
+use crate::delta;
+use crate::detect;
+use crate::promote;
+use crate::qmp::Qmp;
+use crate::rig::Result;
+
+/// Append one log line in a single write. The receiver's main loop and its
+/// stdin thread append to the same log through their own handles, and
+/// `writeln!` may split a line into several writes, which then interleave.
+macro_rules! log_line {
+    ($f:expr, $($a:tt)*) => {{
+        let mut line = format!($($a)*);
+        line.push('\n');
+        $f.write_all(line.as_bytes())
+    }};
+}
+
+/// Name of the symlink naming the promotable checkpoint.
+pub const CURRENT: &str = "current";
+
+/// Serve one supervisor connection on `listen`, storing into `dir`; one
+/// line per stored checkpoint in `log`. Prints `listening` on stdout once
+/// bound. Returns when the supervisor closes the connection.
+pub fn run(listen: SocketAddr, dir: &Path, log: &Path) -> Result<()> {
+    let listener = TcpListener::bind(listen).map_err(|e| format!("bind {listen}: {e}"))?;
+    let mut log = OpenOptions::new()
+        .append(true)
+        .create_new(true)
+        .open(log)
+        .map_err(|e| format!("{}: {e}", log.display()))?;
+    log_line!(log, "bennu-receiver-log 1\nclock realtime\nlisten {listen}")
+        .map_err(|e| format!("receiver log: {e}"))?;
+    println!("listening {listen}");
+    io::stdout().flush().map_err(|e| e.to_string())?;
+    let (stream, peer) = listener.accept().map_err(|e| format!("accept: {e}"))?;
+    let mut reply = stream.try_clone().map_err(|e| format!("{peer}: {e}"))?;
+    let mut input = BufReader::new(stream);
+    let mut last: Option<(u64, PathBuf)> = None;
+    loop {
+        let mut line = String::new();
+        let n = input
+            .read_line(&mut line)
+            .map_err(|e| format!("{peer}: read header: {e}"))?;
+        if n == 0 {
+            log_line!(log, "{} closed {peer}", now_ns()).map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+        let recv_t = now_ns();
+        let (epoch, bytes) = checkpoint::parse_header(&line)?;
+        if let Some((prev, _)) = &last
+            && epoch <= *prev
+        {
+            return Err(format!(
+                "checkpoint {epoch} after {prev}: epochs must go up"
+            ));
+        }
+        let path = store(dir, epoch, bytes, &mut input)?;
+        let stored_t = now_ns();
+        if let Some((_, old)) = last.replace((epoch, path)) {
+            fs::remove_file(&old).map_err(|e| format!("{}: {e}", old.display()))?;
+        }
+        reply
+            .write_all(checkpoint::ack(epoch).as_bytes())
+            .map_err(|e| format!("{peer}: ack {epoch}: {e}"))?;
+        log_line!(
+            log,
+            "{stored_t} stored {epoch} bytes {bytes} recv-t {recv_t}"
+        )
+        .and_then(|()| log.flush())
+        .map_err(|e| format!("receiver log: {e}"))?;
+    }
+}
+
+/// Stage `bytes` from `input`, then publish them as `ckpt-<epoch>` under
+/// `current`. Returns the published file.
+fn store(dir: &Path, epoch: u64, bytes: u64, input: &mut impl Read) -> Result<PathBuf> {
+    let name = checkpoint::stored_name(epoch);
+    let staging = dir.join(format!("{name}.staging"));
+    let published = dir.join(&name);
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staging)
+        .map_err(|e| format!("{}: {e}", staging.display()))?;
+    let got = io::copy(&mut input.take(bytes), &mut f)
+        .map_err(|e| format!("checkpoint {epoch}: receive: {e}"))?;
+    if got != bytes {
+        return Err(format!(
+            "checkpoint {epoch}: {got} of {bytes} bytes before the stream ended; \
+             {} is not published",
+            staging.display()
+        ));
+    }
+    f.sync_all()
+        .map_err(|e| format!("{}: fsync: {e}", staging.display()))?;
+    fs::rename(&staging, &published).map_err(|e| format!("{}: {e}", published.display()))?;
+    let link = dir.join(format!("{CURRENT}.staging"));
+    symlink(&name, &link).map_err(|e| format!("{}: {e}", link.display()))?;
+    fs::rename(&link, dir.join(CURRENT)).map_err(|e| format!("{}: {e}", link.display()))?;
+    File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| format!("{}: fsync: {e}", dir.display()))?;
+    Ok(published)
+}
+
+/// The promotable checkpoint in `dir`: its epoch and path, from `current`.
+pub fn current(dir: &Path) -> Result<(u64, PathBuf)> {
+    let link = dir.join(CURRENT);
+    let target = fs::read_link(&link).map_err(|e| format!("{}: {e}", link.display()))?;
+    let name = target
+        .to_str()
+        .ok_or_else(|| format!("{}: not UTF-8", link.display()))?;
+    Ok((checkpoint::epoch_of_name(name)?, dir.join(name)))
+}
+
+/// PoC-A2: serve one supervisor connection of delta batches, applying
+/// them to the RAM file `ram`, committing into `dir`. Prints `listening`
+/// once bound; returns when the supervisor closes the connection.
+/// `plant`: once stdin says `ack-before-publication` (the receiver logs
+/// `armed <t>`), every later batch is acknowledged as soon as its header
+/// arrives, then read and thrown away: the primary releases output whose
+/// state no standby holds (TESTING.md "Guest server / PoC").
+///
+/// `crash_point` (test-only hook, `crashpoint.rs`): once stdin says
+/// [`crashpoint::ARM`] (`<t> armed`), the next batch parks at the point and
+/// logs `<t> held <point> epoch <E> parent <P>` until killed: after-commit
+/// with the batch committed and applied and its ACK not sent; mid-apply
+/// with the batch committed and the first half of its pages written
+/// (`pages <written> of <n>` follows).
+///
+/// `detect`: the standby decides promotion itself
+/// ([`Detect`], [`run_detector`]). From the detection on, no batch is
+/// committed, applied or acknowledged: the old primary releases nothing
+/// more. After promoting, the process exits 0; a closed connection does
+/// not end it before that.
+pub fn run_delta(
+    listen: SocketAddr,
+    dir: &Path,
+    ram: &Path,
+    log: &Path,
+    plant: bool,
+    crash_point: Option<CrashPoint>,
+    detect: Option<Detect>,
+) -> Result<()> {
+    if crash_point.is_some_and(|p| p.side() != crashpoint::Side::Receiver) {
+        return Err("--crash-point: that point is the supervisor's".into());
+    }
+    // Held by the main loop from commit to ack, and by the detector from
+    // the detection to the exit: no ack follows a detection.
+    let apply = Arc::new(Mutex::new(()));
+    // The generation the standby holds (0: none yet).
+    let held = Arc::new(AtomicU64::new(0));
+    let armed = Arc::new(AtomicBool::new(false));
+    if plant {
+        watch_stdin(
+            Arc::clone(&armed),
+            log.to_path_buf(),
+            "ack-before-publication",
+        );
+    }
+    if crash_point.is_some() {
+        watch_stdin(Arc::clone(&armed), log.to_path_buf(), crashpoint::ARM);
+    }
+    let listener = TcpListener::bind(listen).map_err(|e| format!("bind {listen}: {e}"))?;
+    let log_path = log;
+    let mut log = OpenOptions::new()
+        .append(true)
+        .create_new(true)
+        .open(log)
+        .map_err(|e| format!("{}: {e}", log.display()))?;
+    log_line!(
+        log,
+        "bennu-receiver-log 1\nclock realtime\nmode delta\nlisten {listen}\nram {}",
+        ram.display()
+    )
+    .map_err(|e| format!("receiver log: {e}"))?;
+    let detector = detect
+        .map(|d| start_detector(d, dir, ram, log_path, Arc::clone(&apply), Arc::clone(&held)))
+        .transpose()?;
+    let ram_file = OpenOptions::new()
+        .write(true)
+        .open(ram)
+        .map_err(|e| format!("{}: {e}", ram.display()))?;
+    println!("listening {listen}");
+    io::stdout().flush().map_err(|e| e.to_string())?;
+    let served = serve(
+        &listener,
+        dir,
+        &ram_file,
+        &mut log,
+        (plant, crash_point, &armed),
+        &apply,
+        &held,
+    );
+    let Some(detector) = detector else {
+        return served;
+    };
+    // The replication stream ended (the primary died, or a protocol error):
+    // the detector alone decides now, and ends the process.
+    let why = served.as_ref().err().map_or("closed", String::as_str);
+    log_line!(log, "{} replication-ended {why}", now_ns()).map_err(|e| e.to_string())?;
+    if let Err(e) = &served {
+        eprintln!("bennu-rig receive: {e}; the detector decides");
+    }
+    let _ = detector.join();
+    Err("the detector ended without promoting".into())
+}
+
+/// Serve one supervisor connection of delta batches (see [`run_delta`]).
+/// `plants`: the ack-before-publication plant, the crash-point hook and
+/// their stdin flag.
+fn serve(
+    listener: &TcpListener,
+    dir: &Path,
+    ram_file: &File,
+    log: &mut File,
+    plants: (bool, Option<CrashPoint>, &AtomicBool),
+    apply: &Mutex<()>,
+    held_gen: &AtomicU64,
+) -> Result<()> {
+    let (plant, crash_point, armed) = plants;
+    let (stream, peer) = listener.accept().map_err(|e| format!("accept: {e}"))?;
+    let mut reply = stream.try_clone().map_err(|e| format!("{peer}: {e}"))?;
+    let mut input = BufReader::new(stream);
+    let mut held = 0u64;
+    loop {
+        let mut line = String::new();
+        let n = input
+            .read_line(&mut line)
+            .map_err(|e| format!("{peer}: read header: {e}"))?;
+        if n == 0 {
+            log_line!(log, "{} closed {peer}", now_ns()).map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+        let recv_t = now_ns();
+        let h = delta::Header::parse(&line)?;
+        let hold = crash_point.filter(|_| armed.load(Ordering::SeqCst));
+        if plant && armed.load(Ordering::SeqCst) {
+            // Planted: ACK first, publish never.
+            reply
+                .write_all(delta::ack(h.epoch).as_bytes())
+                .map_err(|e| format!("{peer}: ack {}: {e}", h.epoch))?;
+            let mut payload = vec![0u8; h.payload_len()?];
+            input
+                .read_exact(&mut payload)
+                .map_err(|e| format!("batch {}: receive: {e}", h.epoch))?;
+            log_line!(log, "{} planted-ack-before-publication {}", recv_t, h.epoch)
+                .and_then(|()| log.flush())
+                .map_err(|e| format!("receiver log: {e}"))?;
+            continue;
+        }
+        if h.parent != held || h.epoch <= held {
+            return Err(format!(
+                "batch {} with parent {}: this standby holds generation {held}",
+                h.epoch, h.parent
+            ));
+        }
+        let mut payload = vec![0u8; h.payload_len()?];
+        input
+            .read_exact(&mut payload)
+            .map_err(|e| format!("batch {}: receive: {e}", h.epoch))?;
+        let received_t = now_ns();
+        let batch = delta::decode(&h, &payload)?;
+        // Before commit: a committed batch that cannot apply would leave no
+        // promotable generation.
+        fits(&batch, ram_file)?;
+        // A detector that fired holds this until the process exits.
+        let _applying = apply.lock().map_err(|e| format!("apply lock: {e}"))?;
+        if !batch.blocks.is_empty() {
+            // Shipped once (the seed); kept for promotion, never dropped.
+            write_whole(dir, BLOCKS, &[batch.blocks])?;
+        }
+        commit(dir, &h, &payload)?;
+        let committed_t = now_ns();
+        if hold == Some(CrashPoint::MidApply) {
+            let n = batch.pages.len();
+            apply_writes(&batch, ram_file, n / 2)?;
+            hold_at(
+                log,
+                &format!(
+                    "{} pages {} of {n}",
+                    crashpoint::held_line(CrashPoint::MidApply, h.epoch, h.parent),
+                    n / 2
+                ),
+            );
+        }
+        apply_file(&batch, ram_file)?;
+        drop_older(dir, h.epoch)?;
+        held = h.epoch;
+        held_gen.store(held, Ordering::SeqCst);
+        if hold == Some(CrashPoint::AfterCommit) {
+            hold_at(
+                log,
+                &crashpoint::held_line(CrashPoint::AfterCommit, h.epoch, h.parent),
+            );
+        }
+        let applied_t = now_ns();
+        reply
+            .write_all(delta::ack(h.epoch).as_bytes())
+            .map_err(|e| format!("{peer}: ack {}: {e}", h.epoch))?;
+        log_line!(
+            log,
+            "{applied_t} applied {} pages {} blob {} recv-t {recv_t} received-t {received_t} \
+             committed-t {committed_t}",
+            h.epoch,
+            h.pages,
+            h.blob
+        )
+        .and_then(|()| log.flush())
+        .map_err(|e| format!("receiver log: {e}"))?;
+    }
+}
+
+/// Failure detection on the standby (`bennu-rig receive --heartbeat`).
+pub struct Detect {
+    /// Bound to the standby's replication address before `listening`.
+    pub sock: UdpSocket,
+    pub timeout: Duration,
+    /// The standby QEMU's directory: the detector promotes through its
+    /// spare QMP socket ([`crate::qmp::SUPERVISOR_SOCKET`]), the rig keeps
+    /// the main one.
+    pub vm_dir: PathBuf,
+    /// Planted: once stdin says `early-detector`, the timeout drops to
+    /// [`detect::PLANTED_TIMEOUT_MS`], below the heartbeat period.
+    pub plant_early: bool,
+}
+
+/// Connect to the standby QEMU, then run [`run_detector`] on its own
+/// thread. It ends the process: exit 0 once promoted, 1 on any error.
+fn start_detector(
+    d: Detect,
+    dir: &Path,
+    ram: &Path,
+    log: &Path,
+    apply: Arc<Mutex<()>>,
+    held: Arc<AtomicU64>,
+) -> Result<std::thread::JoinHandle<()>> {
+    let qmp = Qmp::connect(
+        &d.vm_dir,
+        crate::qmp::SUPERVISOR_SOCKET,
+        &d.vm_dir.join("qmp-detector.log"),
+        "standby QEMU (detector)",
+    )?;
+    let early = Arc::new(AtomicBool::new(false));
+    if d.plant_early {
+        watch_stdin(Arc::clone(&early), log.to_path_buf(), "early-detector");
+    }
+    let (dir, ram, log) = (dir.to_path_buf(), ram.to_path_buf(), log.to_path_buf());
+    Ok(std::thread::spawn(move || {
+        let r = run_detector(&d, qmp, &dir, &ram, &log, &apply, &held, &early);
+        if let Err(e) = r {
+            eprintln!("bennu-rig receive: detector: {e}");
+            std::process::exit(1);
+        }
+        std::process::exit(0);
+    }))
+}
+
+/// Wait until heartbeats stop for the timeout while a generation is held,
+/// then, holding the apply lock (no ack from here on), log `detected`,
+/// promote ([`promote::resident`]) and log `self-promoted`.
+#[allow(clippy::too_many_arguments)]
+fn run_detector(
+    d: &Detect,
+    mut qmp: Qmp,
+    dir: &Path,
+    ram: &Path,
+    log: &Path,
+    apply: &Mutex<()>,
+    held: &AtomicU64,
+    early: &AtomicBool,
+) -> Result<()> {
+    let mut last: Option<detect::Heard> = None;
+    let mut buf = [0u8; 128];
+    let (timeout_ms, heard) = loop {
+        let timeout_ms = if early.load(Ordering::SeqCst) {
+            detect::PLANTED_TIMEOUT_MS
+        } else {
+            u64::try_from(d.timeout.as_millis()).map_err(|e| e.to_string())?
+        };
+        let wait = match detect::next(last, now_ns(), timeout_ms * 1_000_000) {
+            detect::Next::WaitFirst => None,
+            detect::Next::Wait(ns) => Some(Duration::from_nanos(ns)),
+            detect::Next::Expired => {
+                let h = last.expect("expired after a heartbeat");
+                if held.load(Ordering::SeqCst) == 0 {
+                    return Err(format!(
+                        "no heartbeat since {} ({timeout_ms} ms) and no generation held: \
+                         nothing to promote",
+                        h.recv_t
+                    ));
+                }
+                break (timeout_ms, h);
+            }
+        };
+        d.sock
+            .set_read_timeout(wait)
+            .map_err(|e| format!("heartbeat socket: {e}"))?;
+        match d.sock.recv(&mut buf) {
+            Ok(n) => {
+                let recv_t = now_ns();
+                let (seq, sent_t) = detect::parse(&buf[..n])?;
+                last = Some(detect::Heard {
+                    seq,
+                    sent_t,
+                    recv_t,
+                });
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) => {}
+            Err(e) => return Err(format!("heartbeat socket: {e}")),
+        }
+    };
+    let _no_more_acks = apply.lock().map_err(|e| format!("apply lock: {e}"))?;
+    let detected_t = append(log, &detect::render_detected(&heard, timeout_ms))?;
+    let p = promote::resident(
+        &mut qmp,
+        dir,
+        ram,
+        log,
+        true,
+        None,
+        ("split-detect-ms", detected_t),
+        |_| Ok(now_ns()),
+    )?;
+    append(log, &detect::render_self_promoted(&p)).map(drop)
+}
+
+/// Append `<t> <line>` to the log through its own handle; returns `t`.
+fn append(log: &Path, line: &str) -> Result<u64> {
+    let t = now_ns();
+    OpenOptions::new()
+        .append(true)
+        .open(log)
+        .and_then(|mut f| log_line!(f, "{t} {line}"))
+        .map_err(|e| format!("{}: {e}", log.display()))?;
+    Ok(t)
+}
+
+/// The acks a receiver log records, as (epoch, stamp) in log order: the
+/// `stored`, `applied` and planted `planted-ack-before-publication` lines,
+/// each stamped just before its ack was sent. The gate oracle's `acks`.
+/// Pure.
+pub fn acks_of_log(text: &str) -> Vec<(u64, u64)> {
+    text.lines()
+        .filter_map(|l| {
+            let mut w = l.split(' ');
+            let t = w.next()?.parse().ok()?;
+            match w.next()? {
+                "stored" | "applied" | "planted-ack-before-publication" => {
+                    Some((w.next()?.parse().ok()?, t))
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// Crash-point hook: log `<t> <line>` and park until killed. A log that
+/// cannot be written still parks: the rig then sees no `held` line and
+/// reports the point not reached.
+fn hold_at(log: &mut File, line: &str) -> ! {
+    if let Err(e) = log_line!(log, "{} {line}", now_ns()).and_then(|()| log.flush()) {
+        eprintln!("bennu-rig receive: receiver log: {e}");
+    }
+    crashpoint::park()
+}
+
+/// Set `armed` once stdin says `word` and append `<t> armed` to `log` (the
+/// rig waits for that line). Anything else on stdin is reported and
+/// ignored.
+fn watch_stdin(armed: Arc<AtomicBool>, log: PathBuf, word: &'static str) {
+    std::thread::spawn(move || {
+        for line in io::stdin().lock().lines().map_while(|l| l.ok()) {
+            if line.trim() != word {
+                eprintln!("bennu-rig receive: ignoring stdin line '{line}'");
+                continue;
+            }
+            armed.store(true, Ordering::SeqCst);
+            let noted = OpenOptions::new()
+                .append(true)
+                .open(&log)
+                .and_then(|mut f| log_line!(f, "{} armed", now_ns()));
+            if let Err(e) = noted {
+                eprintln!("bennu-rig receive: {}: {e}", log.display());
+            }
+        }
+    });
+}
+
+/// The non-shared RAM blocks (ROMs) of the seed batch, in the store: the
+/// promoted standby loads them with `x-bennu-load-blocks`.
+pub const BLOCKS: &str = "blocks";
+
+/// Write the batch (header line and payload) as `batch-<epoch>`, whole.
+fn commit(dir: &Path, h: &delta::Header, payload: &[u8]) -> Result<PathBuf> {
+    write_whole(
+        dir,
+        &delta::batch_name(h.epoch),
+        &[h.line().as_bytes(), payload],
+    )
+}
+
+/// Write `parts` as `dir/name`, whole: staging file, fsync, rename, fsync
+/// the directory.
+fn write_whole(dir: &Path, name: &str, parts: &[&[u8]]) -> Result<PathBuf> {
+    let staging = dir.join(format!("{name}.staging"));
+    let committed = dir.join(name);
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staging)
+        .map_err(|e| format!("{}: {e}", staging.display()))?;
+    parts
+        .iter()
+        .try_for_each(|p| f.write_all(p))
+        .and_then(|()| f.sync_all())
+        .map_err(|e| format!("{}: {e}", staging.display()))?;
+    fs::rename(&staging, &committed).map_err(|e| format!("{}: {e}", committed.display()))?;
+    File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| format!("{}: fsync: {e}", dir.display()))?;
+    Ok(committed)
+}
+
+/// Every page of `batch` lies inside the RAM file (pages are ascending,
+/// checked by `delta::decode`, so the last one decides).
+fn fits(batch: &delta::Batch, ram: &File) -> Result<()> {
+    let size = ram.metadata().map_err(|e| e.to_string())?.len();
+    match batch.writes().map(|(off, _)| off).last() {
+        Some(off) if off + delta::PAGE as u64 > size => Err(format!(
+            "batch {}: page at {off:#x} is past the RAM file ({size:#x})",
+            batch.header.epoch
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn apply_file(batch: &delta::Batch, ram: &File) -> Result<()> {
+    apply_writes(batch, ram, batch.pages.len())
+}
+
+/// Write the first `n` pages of `batch` into the RAM file.
+fn apply_writes(batch: &delta::Batch, ram: &File, n: usize) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    fits(batch, ram)?;
+    for (off, data) in batch.writes().take(n) {
+        ram.write_all_at(data, off)
+            .map_err(|e| format!("batch {}: write {off:#x}: {e}", batch.header.epoch))?;
+    }
+    Ok(())
+}
+
+/// Committed batches in `dir`, ascending by epoch.
+fn committed(dir: &Path) -> Result<Vec<u64>> {
+    let mut v: Vec<u64> = fs::read_dir(dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+        .filter_map(|e| delta::epoch_of_batch_name(e.ok()?.file_name().to_str()?))
+        .collect();
+    v.sort_unstable();
+    Ok(v)
+}
+
+fn drop_older(dir: &Path, epoch: u64) -> Result<()> {
+    for e in committed(dir)?.into_iter().filter(|&e| e < epoch) {
+        let p = dir.join(delta::batch_name(e));
+        fs::remove_file(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    }
+    Ok(())
+}
+
+/// Promotion (the receiver is stopped): re-apply the newest committed
+/// batch to the RAM file `ram` and write its device state to
+/// `dev-<epoch>` in `dir`. Returns that epoch and file; an error if no
+/// batch was ever committed.
+pub fn redo_latest(dir: &Path, ram: &Path) -> Result<(u64, PathBuf)> {
+    latest(dir, ram, true)
+}
+
+/// Promotion as [`redo_latest`], logging `<t> activated <E>` to the
+/// receiver's `log`: the generation the standby goes live with. `redo`
+/// false is the planted promote-without-redo: the newest committed batch
+/// is activated without re-applying its pages (logged as
+/// `activated <E> planted-without-redo`).
+pub fn activate(dir: &Path, ram: &Path, log: &Path, redo: bool) -> Result<(u64, PathBuf)> {
+    let (epoch, dev) = latest(dir, ram, redo)?;
+    let plant = if redo { "" } else { " planted-without-redo" };
+    OpenOptions::new()
+        .append(true)
+        .open(log)
+        .and_then(|mut f| log_line!(f, "{} activated {epoch}{plant}", now_ns()))
+        .map_err(|e| format!("{}: {e}", log.display()))?;
+    Ok((epoch, dev))
+}
+
+fn latest(dir: &Path, ram: &Path, redo: bool) -> Result<(u64, PathBuf)> {
+    let epoch = *committed(dir)?
+        .last()
+        .ok_or_else(|| format!("{}: no committed batch", dir.display()))?;
+    let path = dir.join(delta::batch_name(epoch));
+    let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let nl = bytes
+        .iter()
+        .position(|&b| b == b'\n')
+        .ok_or_else(|| format!("{}: no header line", path.display()))?;
+    let line = std::str::from_utf8(&bytes[..=nl]).map_err(|e| e.to_string())?;
+    let h = delta::Header::parse(line)?;
+    let batch = delta::decode(&h, &bytes[nl + 1..])?;
+    let ram_file = OpenOptions::new()
+        .write(true)
+        .open(ram)
+        .map_err(|e| format!("{}: {e}", ram.display()))?;
+    if redo {
+        apply_file(&batch, &ram_file)?;
+    }
+    let dev = dir.join(format!("dev-{epoch}"));
+    fs::write(&dev, batch.blob).map_err(|e| format!("{}: {e}", dev.display()))?;
+    Ok((epoch, dev))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acks_are_read_from_every_ack_line() {
+        let log = "bennu-receiver-log 1\nclock realtime\nmode delta\nlisten 1.2.3.4:5\nram /r\n\
+                   10 applied 1 pages 3 blob 9 recv-t 8 received-t 9 committed-t 9\n\
+                   20 planted-ack-before-publication 2\n\
+                   25 held after-commit epoch 3 parent 2\n\
+                   30 stored 4 bytes 7 recv-t 29\n31 closed 1.2.3.4:6\n";
+        assert_eq!(acks_of_log(log), [(1, 10), (2, 20), (4, 30)]);
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        // Under target/, like the integration tests' CARGO_TARGET_TMPDIR.
+        let d = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../../target/unit-tmp/receiver-{name}-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn publishes_whole_checkpoints_under_current() {
+        let d = scratch("whole");
+        store(&d, 1, 3, &mut &b"abc"[..]).unwrap();
+        assert_eq!(current(&d).unwrap(), (1, d.join("ckpt-1")));
+        store(&d, 2, 2, &mut &b"xyz"[..]).unwrap();
+        let (e, p) = current(&d).unwrap();
+        assert_eq!((e, fs::read(p).unwrap()), (2, b"xy".to_vec()));
+    }
+
+    #[test]
+    fn a_short_stream_is_never_published() {
+        let d = scratch("short");
+        store(&d, 1, 3, &mut &b"abc"[..]).unwrap();
+        let e = store(&d, 2, 10, &mut &b"abc"[..]).unwrap_err();
+        assert!(e.contains("3 of 10 bytes"), "{e}");
+        assert_eq!(current(&d).unwrap(), (1, d.join("ckpt-1")));
+        assert!(!d.join("ckpt-2").exists());
+    }
+
+    /// Invariant 3 for delta batches: a kill after commit, mid-apply, leaves
+    /// the RAM file mixed; redo of the newest committed batch gives exactly
+    /// its generation, and doing it twice changes nothing.
+    #[test]
+    fn redo_finishes_a_half_applied_batch() {
+        use crate::delta::{self, PAGE};
+        let d = scratch("redo");
+        let ram = d.join("guest.ram");
+        let mut live = vec![0u8; 8 * PAGE];
+        let mut shadow = live.clone();
+        live[PAGE..2 * PAGE].fill(1);
+        live[5 * PAGE..6 * PAGE].fill(2);
+        let pages = delta::sync_changed(&live, &mut shadow, 2);
+        let (h, payload) = delta::encode(1, 0, &pages, &shadow, b"dev1");
+        commit(&d, &h, &payload).unwrap();
+        // Killed after the first page was written.
+        let mut half = vec![0u8; 8 * PAGE];
+        half[PAGE..2 * PAGE].fill(1);
+        fs::write(&ram, &half).unwrap();
+        let (e, dev) = redo_latest(&d, &ram).unwrap();
+        assert_eq!((e, fs::read(&dev).unwrap()), (1, b"dev1".to_vec()));
+        assert_eq!(fs::read(&ram).unwrap(), live);
+        redo_latest(&d, &ram).unwrap();
+        assert_eq!(fs::read(&ram).unwrap(), live);
+        // A staging file (killed mid-receive) is never redone.
+        fs::write(d.join("batch-2.staging"), b"partial").unwrap();
+        assert_eq!(redo_latest(&d, &ram).unwrap().0, 1);
+        let empty = scratch("redo-empty");
+        assert!(
+            redo_latest(&empty, &ram)
+                .unwrap_err()
+                .contains("no committed batch")
+        );
+    }
+
+    /// A kill between commit and drop_older leaves two committed batches:
+    /// redo must take the newest, whose parent was fully applied.
+    #[test]
+    fn redo_takes_the_newest_of_two_committed_batches() {
+        use crate::delta::{self, PAGE};
+        let d = scratch("redo-two");
+        let ram = d.join("guest.ram");
+        let mut live = vec![0u8; 4 * PAGE];
+        let mut shadow = live.clone();
+        live[PAGE..2 * PAGE].fill(1);
+        let p1 = delta::sync_changed(&live, &mut shadow, 1);
+        let (h1, b1) = delta::encode(1, 0, &p1, &shadow, b"dev1");
+        commit(&d, &h1, &b1).unwrap();
+        let gen1 = live.clone();
+        live[PAGE..2 * PAGE].fill(2);
+        live[3 * PAGE..].fill(3);
+        let p2 = delta::sync_changed(&live, &mut shadow, 1);
+        let (h2, b2) = delta::encode(2, 1, &p2, &shadow, b"dev2");
+        commit(&d, &h2, &b2).unwrap();
+        fs::write(&ram, &gen1).unwrap();
+        let (e, dev) = redo_latest(&d, &ram).unwrap();
+        assert_eq!((e, fs::read(&dev).unwrap()), (2, b"dev2".to_vec()));
+        assert_eq!(fs::read(&ram).unwrap(), live);
+    }
+
+    /// Activation logs the generation; the planted promote-without-redo
+    /// leaves a half-applied batch torn, which redo would have finished.
+    #[test]
+    fn activate_logs_the_generation_and_without_redo_leaves_ram_torn() {
+        use crate::delta::{self, PAGE};
+        let d = scratch("activate");
+        let (ram, log) = (d.join("guest.ram"), d.join("receiver.log"));
+        fs::write(&log, "").unwrap();
+        let mut live = vec![0u8; 4 * PAGE];
+        let mut shadow = live.clone();
+        live[..PAGE].fill(1);
+        live[3 * PAGE..].fill(3);
+        let pages = delta::sync_changed(&live, &mut shadow, 1);
+        let (h, payload) = delta::encode(1, 0, &pages, &shadow, b"dev1");
+        commit(&d, &h, &payload).unwrap();
+        let mut half = vec![0u8; 4 * PAGE];
+        half[..PAGE].fill(1);
+        fs::write(&ram, &half).unwrap();
+        assert_eq!(activate(&d, &ram, &log, false).unwrap().0, 1);
+        assert_eq!(fs::read(&ram).unwrap(), half);
+        assert_eq!(activate(&d, &ram, &log, true).unwrap().0, 1);
+        assert_eq!(fs::read(&ram).unwrap(), live);
+        let logged: Vec<String> = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|l| l.split_once(' ').unwrap().1.to_string())
+            .collect();
+        assert_eq!(logged, ["activated 1 planted-without-redo", "activated 1"]);
+    }
+}

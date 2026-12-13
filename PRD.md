@@ -1,4 +1,4 @@
-# PRD: Remus-style continuous checkpoint failover for QEMU
+# PRD: Bennu, continuous checkpoint failover for QEMU
 
 Status: draft. See [Decisions](#decisions) and [Open decisions](#open-decisions).
 Tentative-vs-Committed: **experimental** (backlog is planned one wave at a time).
@@ -159,7 +159,7 @@ block; accepted for v1 in exchange for no extent-splitting logic.
 
 Network: egress queue in QEMU before TAP, ordered, tagged by epoch, bounded.
 When replication stalls, apply backpressure rather than grow without bound.
-Built in PoC-E as `filter-remus` (decision 14), not yet bounded
+Built in PoC-E as `filter-bennu` (decision 14), not yet bounded
 (TASK-0061); the stock-QEMU PoCs (A, A2) still gate with `sch_plug` on the
 node uplink.
 
@@ -273,7 +273,7 @@ returning after promotion.
   "Pull the power" is cutting every link of the primary, then `SIGKILL` of
   its QEMU. Built entirely from the flake; needs no extra hardware. Fails
   loudly if `/dev/kvm` or user namespaces are unavailable; never skips and
-  passes. Code: `crates/remus-rig`; `just e2e` runs `remus-rig selftest`.
+  passes. Code: `crates/bennu-rig`; `just e2e` runs `bennu-rig selftest`.
 - **Physical lab (milestones, nightly).** Two data hosts with remote power
   control, a witness and a client host. The only place where fencing latency,
   real network takeover and real power loss are measured. The local rig cannot
@@ -428,7 +428,7 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
     upstream's, which lacks the fork branch; a commit not yet pushed there
     fails with "Failed to fetch git repository".
   - Nix recurses into nested submodules and fails on any that is not checked
-    out, so the `remus` branch drops QEMU's `roms/*` and `libvirt-ci`
+    out, so the `bennu` branch drops QEMU's `roms/*` and `libvirt-ci`
     gitlinks.
   Hence `just qemu-nix` refuses unless `qemu/` is clean and at the commit
   recorded in HEAD, where both cases build the same source; uncommitted
@@ -464,7 +464,7 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
    file. The device state in it is kept, not loaded, until promotion. Loading
    each checkpoint inside QEMU is not required (PoC-B not needed).
    Simultaneous power loss of both hosts can lose acknowledged state, as in
-   Remus. Persisting before ACK is out of scope for v1.
+   Cully et al. Persisting before ACK is out of scope for v1.
 3. **Guest: x86-64 on `q35`.** A versioned machine type (`pc-q35-X.Y`, not the
    `q35` alias), a named `-cpu` model (not `host`), `-nodefaults` with an
    explicit device list (virtio-net, serial; no block devices in the PoCs); all
@@ -498,7 +498,7 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
    Every output path counts (network now; disk and serial later), every
    frame included (bare TCP ACKs too), or correctness breaks silently. The
    trigger is the gate's first held packet of an epoch
-   (`X_REMUS_OUTPUT_HELD`, decision 14; the `sch_plug` backlog for the
+   (`X_BENNU_OUTPUT_HELD`, decision 14; the `sch_plug` backlog for the
    stock-migrate PoCs), with a stall watchdog that fails loudly if held
    output is never cut. Measured against periodic (TASK-0020,
    hyp H-51135aef): transaction hold 11–16 ms vs 38–39, nothing shipped
@@ -546,7 +546,7 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
     pages into its RAM file. At promotion: redo, one device-state load, `cont`,
     `announce-self`; about 11 ms.
 13. **Cut in the fork, receive with stock QEMU** (PoC-C). One QMP command,
-    `x-remus-cut`, on the stopped VM: device state to memory (no RAM
+    `x-bennu-cut`, on the stopped VM: device state to memory (no RAM
     sections), final dirty sync, copy of the dirty pages of the shared RAM
     block, written as one batch. A 294-line patch; it borrows migration's
     dirty sync and COLO's cut order, not COLO's code. The standby loads the
@@ -555,19 +555,19 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
 
 14. **The output gate is QEMU's epoch-tagged queue** for every fork-cut
     run (PoC-E, TASK-0050; closes former open decision 1). PoC-A/A2 cut
-    with stock `migrate` and still gate with `sch_plug`. `filter-remus` on the guest's netdev
-    holds every guest packet tagged with the filling epoch; `x-remus-cut`
-    closes the epoch, `x-remus-release` releases epochs up to E in order,
+    with stock `migrate` and still gate with `sch_plug`. `filter-bennu` on the guest's netdev
+    holds every guest packet tagged with the filling epoch; `x-bennu-cut`
+    closes the epoch, `x-bennu-release` releases epochs up to E in order,
     nothing is dropped; the first packet held in an epoch emits
-    `X_REMUS_OUTPUT_HELD`, the output policy's trigger (no backlog poll),
-    and the stall watchdog asks `x-remus-queue`. No vmstate, so the
+    `X_BENNU_OUTPUT_HELD`, the output policy's trigger (no backlog poll),
+    and the stall watchdog asks `x-bennu-queue`. No vmstate, so the
     device stream is unchanged. `sch_plug` stays on the uplink only to
     observe. The gate oracle judges the switch capture against the
     standby's own ack stamps (`acks`), never against QEMU's releases; the
     emitter capture is `filter-dump` ahead of the queue. Planted
     passthrough and release-ahead queues both give `early-frame`; the
     crash points activate whole generations behind it. Cost measured on a
-    heavily loaded host: `x-remus-release` over QMP is 1-2.5 ms slower
+    heavily loaded host: `x-bennu-release` over QMP is 1-2.5 ms slower
     than a netlink plug release, so transaction hold is a few ms longer,
     not shorter (hyp H-bc63db94, falsified at confidence 0.7). Chosen for
     design (one choke point, many epochs, no host qdisc, a path to

@@ -1,4 +1,4 @@
-From 33bea261abe193f430b83d543c84711c949cde6e Mon Sep 17 00:00:00 2001
+From d24dc93e0bd2dae6a892c01ed9c4a6a3659e2a97 Mon Sep 17 00:00:00 2001
 From: Mark Ruvald Pedersen <wabsie@gmail.com>
 Date: Sun, 13 Dec 2026 14:45:02 +0100
 Subject: [PATCH 06/10] virtio-net: reset after a load with announce-rounds 0
@@ -7,7 +7,7 @@ virtio_net_post_load() frees the self-announce timer when the
 announce-rounds migration parameter is 0 (qemu_announce_timer_del()
 leaves announce_timer.tm NULL), and virtio_net_reset() then calls
 timer_del(NULL): a guest reboot or system_reset of a VM loaded that way
-crashes QEMU (SIGSEGV in timer_del). A Remus standby loads with
+crashes QEMU (SIGSEGV in timer_del). A Bennu standby loads with
 announce-rounds 0 and must survive the promoted guest's reboot.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
@@ -16,7 +16,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 4 insertions(+), 1 deletion(-)
 
 diff --git a/hw/net/virtio-net.c b/hw/net/virtio-net.c
-index 3be1573480..edce4f4ff4 100644
+index 3be15734809..edce4f4ff4e 100644
 --- a/hw/net/virtio-net.c
 +++ b/hw/net/virtio-net.c
 @@ -4162,7 +4162,10 @@ static void virtio_net_reset(VirtIODevice *vdev)

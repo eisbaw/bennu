@@ -23,7 +23,7 @@
   </defs>
   <rect width="960" height="660" fill="#ffffff"/>
 
-  <text x="20" y="30" class="h" style="font-size:18px">PoC-E: the packet gate moves inside QEMU (filter-remus)</text>
+  <text x="20" y="30" class="h" style="font-size:18px">PoC-E: the packet gate moves inside QEMU (filter-bennu)</text>
   <text x="20" y="52" class="m">Same cut and standby as PoC-C. The host kernel's sch_plug is replaced by an epoch-tagged queue on the guest's transmit path in our fork.</text>
 
   <rect x="20" y="72" width="920" height="370" rx="10" class="host"/>
@@ -39,7 +39,7 @@
   <path d="M180,185 L220,185" class="ln" marker-end="url(#ar)"/>
 
   <rect x="220" y="140" width="430" height="140" rx="6" class="fork"/>
-  <text x="435" y="160" class="t" text-anchor="middle" font-weight="bold">filter-remus queue</text>
+  <text x="435" y="160" class="t" text-anchor="middle" font-weight="bold">filter-bennu queue</text>
   <text x="435" y="176" class="m" text-anchor="middle">each packet is tagged with the epoch it was sent in, and held</text>
   <rect x="240" y="190" width="120" height="56" rx="4" class="rel"/>
   <text x="300" y="212" class="s" text-anchor="middle">epoch E-1</text>
@@ -61,8 +61,8 @@
   <rect x="40" y="320" width="560" height="108" rx="6" class="ours"/>
   <text x="56" y="342" class="t" font-weight="bold">Supervisor (our Rust code):</text>
   <text x="56" y="362" class="s">1  QEMU event OUTPUT_HELD (a packet is waiting in epoch E)</text>
-  <text x="56" y="380" class="s">2  stop → x-remus-cut (closes E) → cont → ship batch</text>
-  <text x="56" y="398" class="s">3  standby ACKs E → x-remus-release ≤ E → packets leave</text>
+  <text x="56" y="380" class="s">2  stop → x-bennu-cut (closes E) → cont → ship batch</text>
+  <text x="56" y="398" class="s">3  standby ACKs E → x-bennu-release ≤ E → packets leave</text>
   <text x="56" y="418" class="m">No polling of a kernel queue: QEMU tells the supervisor when output is waiting.</text>
   <path d="M435,280 L435,320" class="ev" marker-end="url(#ar)"/>
   <text x="442" y="304" class="m" style="fill:#1a7f37">event</text>

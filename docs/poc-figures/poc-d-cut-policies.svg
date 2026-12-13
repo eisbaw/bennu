@@ -23,7 +23,7 @@
   <rect width="960" height="660" fill="#ffffff"/>
 
   <text x="20" y="30" class="h" style="font-size:18px">PoC-D: WHEN to take a checkpoint (cut policies on the PoC-C cut)</text>
-  <text x="20" y="52" class="m">Same machinery as PoC-C; only the trigger for x-remus-cut changes. Each blue tick is one cut. Red dots: the guest sends a packet (a reply, ARP, ACK).</text>
+  <text x="20" y="52" class="m">Same machinery as PoC-C; only the trigger for x-bennu-cut changes. Each blue tick is one cut. Red dots: the guest sends a packet (a reply, ARP, ACK).</text>
 
   <!-- time axis: x = 220 + t*230, t in 0..3 s -->
   <text x="220" y="84" class="m">0 s</text>

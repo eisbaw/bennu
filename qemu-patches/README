@@ -1,4 +1,4 @@
-Backup export of the qemu submodule's `remus` branch, from upstream v11.1.4 (d82d183997).
-The fork lives only in this checkout's qemu/.git (no remote has it).
-Regenerate with: git -C qemu format-patch d82d183997..remus -o "$PWD/qemu-patches"
-Rebuild elsewhere: git -C qemu checkout -b remus v11.1.4 && git -C qemu am ../qemu-patches/*.patch
+Backup export of the qemu submodule's `bennu` branch, from upstream v11.1.4 (d82d183997).
+The fork is published as qemu-bennu.git beside this repo's origin (.gitmodules).
+Regenerate with: git -C qemu format-patch d82d183997..bennu -o "$PWD/qemu-patches"
+Rebuild elsewhere: git -C qemu checkout -b bennu v11.1.4 && git -C qemu am ../qemu-patches/*.patch

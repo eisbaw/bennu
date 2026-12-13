@@ -1,4 +1,4 @@
-From b35015c69a8101e290d7bfadc1b85d112683022f Mon Sep 17 00:00:00 2001
+From 550610c2b59a2121a4de8eb9f880b179229511b6 Mon Sep 17 00:00:00 2001
 From: Mark Ruvald Pedersen <wabsie@gmail.com>
 Date: Sun, 13 Dec 2026 17:06:33 +0100
 Subject: [PATCH 09/10] net/dump: filter-dump x-host-clock, stamps in the
@@ -18,7 +18,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 29 insertions(+), 3 deletions(-)
 
 diff --git a/net/dump.c b/net/dump.c
-index 0c39f09892..b67d0ac670 100644
+index 0c39f09892c..b67d0ac6703 100644
 --- a/net/dump.c
 +++ b/net/dump.c
 @@ -36,6 +36,8 @@
@@ -72,7 +72,7 @@ index 0c39f09892..b67d0ac670 100644
      nfc->setup = filter_dump_setup;
      nfc->cleanup = filter_dump_cleanup;
 diff --git a/qapi/qom.json b/qapi/qom.json
-index c55776af7d..c36290b921 100644
+index c55776af7d3..c36290b9214 100644
 --- a/qapi/qom.json
 +++ b/qapi/qom.json
 @@ -446,12 +446,22 @@

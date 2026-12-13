@@ -1,9 +1,0 @@
-[package]
-name = "remus-harness"
-version = "0.1.0"
-edition.workspace = true
-publish.workspace = true
-description = "Acceptance client, ID query, evidence formats and survival checker"
-
-[dependencies]
-remus-wire = { path = "../remus-wire" }

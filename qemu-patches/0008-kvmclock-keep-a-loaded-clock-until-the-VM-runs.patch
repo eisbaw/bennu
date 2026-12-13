@@ -1,4 +1,4 @@
-From 138392c49cca560bb7bd2c79e64dd3e03254e891 Mon Sep 17 00:00:00 2001
+From 5537d5bd52963bd86febe485da317b6304daa783 Mon Sep 17 00:00:00 2001
 From: Mark Ruvald Pedersen <wabsie@gmail.com>
 Date: Sun, 13 Dec 2026 15:24:32 +0100
 Subject: [PATCH 08/10] kvmclock: keep a loaded clock until the VM runs
@@ -8,7 +8,7 @@ again before it ever ran (runstate paused after -S) re-read the clock in
 pre_save: runstate_paused is set only when a running VM stops, so
 kvm_update_clock() replaced the source's clock with the destination VM's
 own KVM clock, and the next cont set that value. The guest clock jumped
-(backwards by the destination's uptime in the remus rig, which re-saves a
+(backwards by the destination's uptime in the bennu rig, which re-saves a
 promoted standby before cont to compare its device state).
 
 post_load marks the clock as loaded; pre_save keeps it until the VM runs.
@@ -19,7 +19,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 19 insertions(+), 1 deletion(-)
 
 diff --git a/hw/i386/kvm/clock.c b/hw/i386/kvm/clock.c
-index e3dad136d3..ee7853fe08 100644
+index e3dad136d31..ee7853fe08f 100644
 --- a/hw/i386/kvm/clock.c
 +++ b/hw/i386/kvm/clock.c
 @@ -48,6 +48,13 @@ struct KVMClockState {

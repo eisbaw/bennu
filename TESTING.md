@@ -185,7 +185,7 @@ thresholds recorded before measuring.
   points judge the generation and the RAM and device oracles, not the
   verdict alone.
 - **A cross-check that advances on failure is blind.** The shadow moved
-  with every `x-remus-cut`, including a failed one, so a cut that lost
+  with every `x-bennu-cut`, including a failed one, so a cut that lost
   its dirty bits looked clean. The shadow now models the standby and
   advances only by applying a sealed batch. Name a quiet victim page:
   later batches repair the noisy ones.

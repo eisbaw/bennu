@@ -1,0 +1,87 @@
+From a8235796be202a30248d79753ff6b0b45c899a62 Mon Sep 17 00:00:00 2001
+From: Mark Ruvald Pedersen <wabsie@gmail.com>
+Date: Sun, 13 Dec 2026 14:08:51 +0100
+Subject: [PATCH 04/10] migration/bennu: a failed x-bennu-cut marks the cleared
+ pages dirty again
+
+Once the dirty bitmap of the shared RAM block is snapshotted and
+cleared, an error (a failed file write, the planted fault) used to lose
+every page dirtied since the previous cut: the next cut would not carry
+them and the standby would keep their old contents. The failure path now
+marks the snapshot's pages dirty again in DIRTY_MEMORY_MIGRATION, so the
+next cut carries them.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ migration/bennu.c   | 24 +++++++++++++++++++++++-
+ qapi/migration.json |  5 +++--
+ 2 files changed, 26 insertions(+), 3 deletions(-)
+
+diff --git a/migration/bennu.c b/migration/bennu.c
+index d3b8f13ae33..57af02b7dad 100644
+--- a/migration/bennu.c
++++ b/migration/bennu.c
+@@ -107,6 +107,26 @@ static GByteArray *bennu_save_devices(Error **errp)
+     return out;
+ }
+ 
++/*
++ * Mark dirty again every page of @rb that @snap holds dirty, for a cut
++ * that failed after physical_memory_snapshot_and_clear_dirty().
++ */
++static void bennu_remark_dirty(RAMBlock *rb, DirtyBitmapSnapshot *snap,
++                               uint64_t npages)
++{
++    size_t psize = qemu_target_page_size();
++    uint64_t i;
++
++    for (i = 0; i < npages; i++) {
++        ram_addr_t addr = rb->offset + i * psize;
++
++        if (physical_memory_snapshot_get_dirty(snap, addr, psize)) {
++            physical_memory_set_dirty_range(addr, psize,
++                                            1 << DIRTY_MEMORY_MIGRATION);
++        }
++    }
++}
++
+ static bool bennu_write(int fd, const void *buf, size_t len,
+                         const char *what, Error **errp)
+ {
+@@ -177,7 +197,7 @@ BennuCut *qmp_x_bennu_cut(const char *filename,
+         /* Fault for tests: the cut fails once the bitmap is cleared. */
+         error_setg(errp, "x-bennu-cut: planted failure after the dirty "
+                    "bitmap was cleared");
+-        goto out;
++        goto fail;
+     }
+ 
+     ret = g_new0(BennuCut, 1);
+@@ -232,6 +252,8 @@ BennuCut *qmp_x_bennu_cut(const char *filename,
+     goto out;
+ 
+ fail:
++    /* The bits are cleared: give them back, or the next cut misses them. */
++    bennu_remark_dirty(rb, snap, npages);
+     qapi_free_BennuCut(ret);
+     ret = NULL;
+ out:
+diff --git a/qapi/migration.json b/qapi/migration.json
+index cde7bb48334..ef14e29a43d 100644
+--- a/qapi/migration.json
++++ b/qapi/migration.json
+@@ -1594,8 +1594,9 @@
+ # memory-backend-file: device state, then the final dirty sync, then
+ # the RAM pages dirtied since the previous cut (the first cut: all),
+ # written to @filename (see migration/bennu.c for the layout).  Starts
+-# dirty tracking on first use; it is never stopped.  Any error after
+-# the bitmap was cleared loses dirty pages: treat it as fatal.
++# dirty tracking on first use; it is never stopped.  A cut that
++# fails after the bitmap was cleared marks those pages dirty again,
++# so the next cut carries them.
+ #
+ # @filename: output file, created or truncated
+ #
+-- 
+2.54.0
+

@@ -7,27 +7,27 @@ name = "acceptance-commit-rule"
 version = "0.1.0"
 
 [[package]]
-name = "remus-guest"
+name = "bennu-guest"
 version = "0.1.0"
 dependencies = [
- "remus-wire",
+ "bennu-wire",
 ]
 
 [[package]]
-name = "remus-harness"
+name = "bennu-harness"
 version = "0.1.0"
 dependencies = [
- "remus-wire",
+ "bennu-wire",
 ]
 
 [[package]]
-name = "remus-rig"
+name = "bennu-rig"
 version = "0.1.0"
 dependencies = [
- "remus-harness",
- "remus-wire",
+ "bennu-harness",
+ "bennu-wire",
 ]
 
 [[package]]
-name = "remus-wire"
+name = "bennu-wire"
 version = "0.1.0"
