@@ -4,7 +4,7 @@
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// The only clock v1 knows: CLOCK_REALTIME in ns since the Unix epoch. One
+/// The only clock defined: CLOCK_REALTIME in ns since the Unix epoch. One
 /// shared clock is what makes client and rig timestamps comparable; it is
 /// named in every timestamped file so a later clock cannot be mixed in
 /// silently.
@@ -194,6 +194,21 @@ pub fn parse_name(s: &str) -> Result<String, String> {
 /// spaces so the text can never start a new line.
 pub fn one_line(s: &str) -> String {
     s.replace(['\n', '\r'], " ")
+}
+
+/// A broken consistency rule of an evidence file: the rule's stable name
+/// (listed in acceptance/FORMATS.md), the line, and what was found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Violation {
+    pub rule: &'static str,
+    pub line: usize,
+    pub msg: String,
+}
+
+impl fmt::Display for Violation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} line {}: {}", self.rule, self.line, self.msg)
+    }
 }
 
 /// Current CLOCK_REALTIME in ns since the Unix epoch.

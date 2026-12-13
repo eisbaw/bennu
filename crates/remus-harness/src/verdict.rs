@@ -1,4 +1,4 @@
-//! Verdict v1 and the reason vocabulary (acceptance/FORMATS.md, "Verdict").
+//! Verdict v2 and the reason vocabulary (acceptance/FORMATS.md, "Verdict").
 //! The verdict is derived from the reasons, never stored next to them: no
 //! reasons is PASS; otherwise every reason has the same class, which is the
 //! verdict.
@@ -8,7 +8,7 @@ use std::fmt;
 use crate::text::{self, Doc, ParseError};
 
 pub const MAGIC: &str = "remus-verdict";
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -65,17 +65,22 @@ macro_rules! reason_codes {
 reason_codes! {
     // INVALID: a precondition failed, so the run proves nothing.
     BadEvidence = "bad-evidence", Invalid;
+    ClientLogInconsistent = "client-log-inconsistent", Invalid;
+    RigLogInconsistent = "rig-log-inconsistent", Invalid;
     NonceMismatch = "nonce-mismatch", Invalid;
     ClientLogIncomplete = "client-log-incomplete", Invalid;
     ClientConnectFailed = "client-connect-failed", Invalid;
     NoKill = "no-kill", Invalid;
     KillIncomplete = "kill-incomplete", Invalid;
+    KillTriggerMismatch = "kill-trigger-mismatch", Invalid;
     TooFewAcksBeforeKill = "too-few-acks-before-kill", Invalid;
     ClientIdleAfterKill = "client-idle-after-kill", Invalid;
     NoCaptureEvidence = "no-capture-evidence", Invalid;
+    CaptureTooEarly = "capture-too-early", Invalid;
     PrimaryEmittedAfterKill = "primary-emitted-after-kill", Invalid;
     NoQueryEvidence = "no-query-evidence", Invalid;
     QueryWrongNode = "query-wrong-node", Invalid;
+    QueryTooEarly = "query-too-early", Invalid;
     // FAIL: preconditions held and the system broke a rule.
     ConnectionReset = "connection-reset", Fail;
     ConnectionClosed = "connection-closed", Fail;
@@ -88,6 +93,7 @@ reason_codes! {
     MissingId = "missing-id", Fail;
     ChecksumMismatch = "checksum-mismatch", Fail;
     ReplyNotViaPromoted = "reply-not-via-promoted", Fail;
+    UnpromotedNodeEmitted = "unpromoted-node-emitted", Fail;
 }
 
 impl Code {
@@ -273,7 +279,7 @@ mod tests {
                 .msg
                 .contains("the reasons give PASS")
         );
-        let mixed = "remus-verdict 1\nverdict FAIL\nreason missing-id x\nreason no-kill\nacks 0\nacks-before-kill 0\nfailover-latency-ns none\n";
+        let mixed = "remus-verdict 2\nverdict FAIL\nreason missing-id x\nreason no-kill\nacks 0\nacks-before-kill 0\nfailover-latency-ns none\n";
         assert!(
             Verdict::parse(mixed, "v")
                 .unwrap_err()

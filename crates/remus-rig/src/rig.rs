@@ -558,19 +558,13 @@ impl Rig {
         // When the guest is real QEMU, drop this detach: the tap dies with
         // QEMU, and emitted-after-kill must stay able to fire.
         self.detach_guest(node)?;
-        // Format v1 has no field for the trigger; a note keeps it.
-        if let Some(seq) = after_ack {
-            self.event(|t| RigEvent::Note {
-                t,
-                text: format!("kill {node} after-ack {seq}"),
-            })?;
-        }
         let kill_t = self.event(|t| RigEvent::Kill {
             t,
             node: node.to_string(),
+            after_ack,
         })?;
         self.reap_guest(node)?;
-        self.event(|t| RigEvent::PidGone {
+        self.event(|t| RigEvent::Dead {
             t,
             node: node.to_string(),
         })?;
@@ -642,13 +636,10 @@ impl Rig {
     ) -> Result<()> {
         if let Some(s) = capture::first_reply_after(seen, topo::GUEST_MAC, topo::CLIENT_IP, kill_t)
         {
-            // Format v1 stamps this with the frame's time, which can precede
-            // events already logged (pid-gone); `append` then fails loudly
-            // rather than write a decreasing stamp.
-            self.append(RigEvent::FirstReplyAfterKill {
-                t: s.t,
-                node: s.node.clone(),
-            })?;
+            // Stamped when written; the frame's own time is a field, so a
+            // reply that precedes earlier log lines cannot break the order.
+            let (node, frame_t) = (s.node.clone(), s.t);
+            self.event(|t| RigEvent::FirstReplyAfterKill { t, node, frame_t })?;
         }
         for node in nodes {
             let count = capture::emitted_after(seen, topo::GUEST_MAC, node, kill_t);

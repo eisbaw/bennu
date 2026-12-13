@@ -3,8 +3,8 @@
 //! in the same commit.
 //!
 //! `--staged` checks the index (what `git commit` without paths records);
-//! `--commit REV` checks a commit against its parent (merge commits are
-//! reported and not checked). Renames are
+//! `--commit REV` checks a commit against its parent; a merge commit by its
+//! own changes (`git diff-tree --cc`). Renames are
 //! split into delete + add, so moving a file across the boundary is mixed.
 //! Run inside the work tree; needs `git`.
 
@@ -46,30 +46,51 @@ fn split_nul(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Paths to judge, or `None` for a merge commit: a merge only combines
-/// commits that were each checked when they were made, and against its first
-/// parent it would show both sides of a branch that kept them apart.
-fn changed_paths(target: &Target) -> Result<Option<Vec<String>>, String> {
+/// Paths a commit changed. For a merge, only the paths whose merged
+/// content differs from every parent (`git diff-tree --cc`): the merge's
+/// own edits, e.g. a conflict resolution or an "evil merge". A clean merge
+/// of commits that were each checked when made changes no path of its own.
+fn commit_paths(rev: &str) -> Result<Vec<String>, String> {
+    let parents = git_out(&["rev-list", "--parents", "-n", "1", rev, "--"])?;
+    let merge = parents.split_whitespace().count() > 2;
+    let mode = if merge { "--cc" } else { "--root" };
+    git_out(&[
+        "diff-tree",
+        "-r",
+        mode,
+        "--no-commit-id",
+        "--name-only",
+        "--no-renames",
+        "-z",
+        rev,
+    ])
+    .map(|t| split_nul(&t))
+}
+
+/// Paths the next commit records. During a merge (MERGE_HEAD present) the
+/// index is judged like the merge commit it will become: as a temporary,
+/// unreferenced commit object with HEAD and MERGE_HEAD as parents.
+fn staged_paths() -> Result<Vec<String>, String> {
+    let merge_head = git_out(&["rev-parse", "--git-path", "MERGE_HEAD"])?;
+    let merge_head = merge_head.trim_end();
+    let Ok(heads) = std::fs::read_to_string(merge_head) else {
+        return git_out(&["diff", "--cached", "--name-only", "--no-renames", "-z"])
+            .map(|t| split_nul(&t));
+    };
+    let tree = git_out(&["write-tree"])?;
+    let mut args = vec!["commit-tree", tree.trim_end(), "-p", "HEAD"];
+    for h in heads.lines().filter(|l| !l.is_empty()) {
+        args.extend(["-p", h]);
+    }
+    args.extend(["-m", "acceptance-commit-rule: pending merge"]);
+    let commit = git_out(&args)?;
+    commit_paths(commit.trim_end())
+}
+
+fn changed_paths(target: &Target) -> Result<Vec<String>, String> {
     match target {
-        Target::Staged => git_out(&["diff", "--cached", "--name-only", "--no-renames", "-z"])
-            .map(|t| Some(split_nul(&t))),
-        Target::Commit(rev) => {
-            let parents = git_out(&["rev-list", "--parents", "-n", "1", rev, "--"])?;
-            if parents.split_whitespace().count() > 2 {
-                return Ok(None);
-            }
-            git_out(&[
-                "diff-tree",
-                "-r",
-                "--root",
-                "--no-commit-id",
-                "--name-only",
-                "--no-renames",
-                "-z",
-                rev,
-            ])
-            .map(|t| Some(split_nul(&t)))
-        }
+        Target::Staged => staged_paths(),
+        Target::Commit(rev) => commit_paths(rev),
     }
 }
 
@@ -89,11 +110,7 @@ fn main() -> ExitCode {
         }
     };
     let paths = match changed_paths(&target) {
-        Ok(Some(p)) => p,
-        Ok(None) => {
-            println!("acceptance-commit-rule: {what}: merge commit, not checked");
-            return ExitCode::SUCCESS;
-        }
+        Ok(p) => p,
         Err(e) => {
             eprintln!("acceptance-commit-rule: {what}: {e}");
             return ExitCode::from(2);
