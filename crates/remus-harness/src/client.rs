@@ -1,0 +1,188 @@
+//! The acceptance client: one TCP connection, numbered transactions sent one
+//! at a time, every event appended to the client log. It never reconnects:
+//! a failover that needs a new connection is a FAIL, and the log says why
+//! the connection ended.
+
+use std::io::{self, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::Duration;
+
+use remus_wire::{Error as WireError, Frame, RecordSummary, TxnId};
+
+use crate::client_log::{ClientEvent, ClientLogHeader, EndReason};
+use crate::text::now_ns;
+
+#[derive(Debug, Clone)]
+pub struct ClientConfig {
+    pub server: String,
+    pub nonce: u64,
+    /// Transactions to send; sequence numbers run 1..=count.
+    pub count: u64,
+    /// Pause after each ACK before the next TXN.
+    pub interval: Duration,
+    pub payload_bytes: usize,
+    /// Longest wait for one reply, failover included. Longer is a FAIL.
+    pub reply_timeout: Duration,
+    pub connect_timeout: Duration,
+}
+
+/// Deterministic payload for a transaction: splitmix64 seeded from the ID,
+/// so a failing run's payloads can be regenerated from its log.
+pub fn payload(id: TxnId, len: usize) -> Vec<u8> {
+    let mut state = id.nonce ^ id.seq.rotate_left(32);
+    let mut out = Vec::with_capacity(len + 8);
+    while out.len() < len {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        out.extend_from_slice(&(z ^ (z >> 31)).to_le_bytes());
+    }
+    out.truncate(len);
+    out
+}
+
+/// Run the client, writing the log to `log` (flushed after every line).
+/// Returns how the run ended; `Err` only if the log itself cannot be
+/// written, since a run without evidence must not look like one with it.
+pub fn run<W: Write>(cfg: &ClientConfig, log: &mut W) -> io::Result<EndReason> {
+    let header = ClientLogHeader {
+        nonce: cfg.nonce,
+        server: cfg.server.clone(),
+    };
+    log.write_all(header.render().as_bytes())?;
+    log.flush()?;
+    let mut emit = |e: ClientEvent| -> io::Result<()> {
+        log.write_all(e.line().as_bytes())?;
+        log.flush()
+    };
+    let (reason, detail) = match connect(cfg) {
+        Err(detail) => (EndReason::ConnectFailed, detail),
+        Ok(mut stream) => {
+            emit(ClientEvent::Connect { t: now_ns() })?;
+            transact(cfg, &mut stream, &mut emit)?
+        }
+    };
+    emit(ClientEvent::End {
+        t: now_ns(),
+        reason,
+        detail,
+    })?;
+    Ok(reason)
+}
+
+fn connect(cfg: &ClientConfig) -> Result<TcpStream, String> {
+    let addr = cfg
+        .server
+        .to_socket_addrs()
+        .map_err(|e| format!("resolve {}: {e}", cfg.server))?
+        .next()
+        .ok_or_else(|| format!("resolve {}: no address", cfg.server))?;
+    let s = TcpStream::connect_timeout(&addr, cfg.connect_timeout)
+        .map_err(|e| format!("connect {addr}: {e}"))?;
+    // Small request/reply frames: Nagle would add delay to every reply.
+    s.set_nodelay(true)
+        .map_err(|e| format!("set TCP_NODELAY: {e}"))?;
+    s.set_read_timeout(Some(cfg.reply_timeout))
+        .map_err(|e| format!("set read timeout: {e}"))?;
+    s.set_write_timeout(Some(cfg.reply_timeout))
+        .map_err(|e| format!("set write timeout: {e}"))?;
+    Ok(s)
+}
+
+fn transact(
+    cfg: &ClientConfig,
+    stream: &mut TcpStream,
+    emit: &mut impl FnMut(ClientEvent) -> io::Result<()>,
+) -> io::Result<(EndReason, String)> {
+    for seq in 1..=cfg.count {
+        let id = TxnId {
+            nonce: cfg.nonce,
+            seq,
+        };
+        let payload = payload(id, cfg.payload_bytes);
+        let checksum = remus_wire::record_checksum(id, &payload);
+        emit(ClientEvent::Send {
+            t: now_ns(),
+            seq,
+            checksum,
+        })?;
+        let txn = Frame::Txn {
+            id,
+            checksum,
+            payload,
+        };
+        if let Err(e) = remus_wire::write_frame(stream, &txn) {
+            return Ok(classify(seq, "send", e));
+        }
+        match remus_wire::read_frame(stream) {
+            Ok(Some(Frame::Ack(got))) if got == (RecordSummary { id, checksum }) => {
+                emit(ClientEvent::Ack {
+                    t: now_ns(),
+                    seq,
+                    checksum,
+                })?;
+            }
+            Ok(Some(Frame::Ack(got))) => {
+                return Ok((
+                    EndReason::Protocol,
+                    format!(
+                        "seq {seq}: ACK for {} {:08x} does not match TXN {id} {checksum:08x}",
+                        got.id, got.checksum
+                    ),
+                ));
+            }
+            Ok(Some(Frame::Error(m))) => {
+                return Ok((
+                    EndReason::Protocol,
+                    format!("seq {seq}: server refused: {m}"),
+                ));
+            }
+            Ok(Some(other)) => {
+                return Ok((
+                    EndReason::Protocol,
+                    format!("seq {seq}: unexpected reply {other:?}"),
+                ));
+            }
+            Ok(None) => {
+                return Ok((
+                    EndReason::Closed,
+                    format!("seq {seq}: peer closed before replying"),
+                ));
+            }
+            Err(e) => return Ok(classify(seq, "reply", e)),
+        }
+        if seq < cfg.count {
+            std::thread::sleep(cfg.interval);
+        }
+    }
+    Ok((EndReason::Done, String::new()))
+}
+
+fn classify(seq: u64, what: &str, e: WireError) -> (EndReason, String) {
+    let detail = format!("seq {seq}: {what}: {e}");
+    let reason = match &e {
+        WireError::Protocol(_) => EndReason::Protocol,
+        WireError::Io(io) => match io.kind() {
+            io::ErrorKind::ConnectionReset => EndReason::Reset,
+            io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe => EndReason::Closed,
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => EndReason::Timeout,
+            _ => EndReason::Io,
+        },
+    };
+    (reason, detail)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn payload_is_deterministic_and_id_dependent() {
+        let id = |seq| TxnId { nonce: 7, seq };
+        assert_eq!(payload(id(1), 13), payload(id(1), 13));
+        assert_eq!(payload(id(1), 13).len(), 13);
+        assert_ne!(payload(id(1), 16), payload(id(2), 16));
+        assert_eq!(payload(id(1), 0), Vec::<u8>::new());
+    }
+}

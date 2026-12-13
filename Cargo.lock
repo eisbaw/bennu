@@ -3,5 +3,16 @@
 version = 4
 
 [[package]]
-name = "workspace-anchor"
-version = "0.0.0"
+name = "acceptance-commit-rule"
+version = "0.1.0"
+
+[[package]]
+name = "remus-harness"
+version = "0.1.0"
+dependencies = [
+ "remus-wire",
+]
+
+[[package]]
+name = "remus-wire"
+version = "0.1.0"

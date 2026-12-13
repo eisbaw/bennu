@@ -6,7 +6,7 @@
 default:
     @just --list
 
-# Static checks: Nix, shell, Justfile format, Rust format and clippy
+# Static checks: Nix, shell, Justfile format, Rust format and clippy, acceptance-commit rule
 lint:
     git ls-files -z '*.nix' | xargs -0 --no-run-if-empty nixfmt --check
     git ls-files -z '*.nix' | xargs -0 --no-run-if-empty deadnix --fail
@@ -15,6 +15,18 @@ lint:
     just --fmt --check --unstable
     cargo fmt --all --check
     cargo clippy --workspace --all-targets --locked -- -D warnings
+    just acceptance-commit-rule
+
+# Not run in the nix sandbox (no commit history there); it says so instead.
+# No shebang: the sandbox has no /usr/bin/env.
+# Reject a commit mixing acceptance/ with other paths: checks HEAD and the staged set
+acceptance-commit-rule:
+    @if [ -n "${REMUS_NIX_SANDBOX:-}" ]; then \
+        echo "acceptance-commit-rule: NOT RUN: the nix sandbox has no commit history; just lint in the dev shell runs it"; \
+    else \
+        cargo run -q --locked -p acceptance-commit-rule -- --commit HEAD \
+        && cargo run -q --locked -p acceptance-commit-rule -- --staged; \
+    fi
 
 # Unit and single-host integration tests
 test:

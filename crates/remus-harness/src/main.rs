@@ -1,0 +1,223 @@
+//! `remus-harness`: command-line front end of the acceptance harness.
+//! Thin IO shell over the library; see `acceptance/FORMATS.md`.
+
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::process::ExitCode;
+use std::time::Duration;
+
+use remus_harness::check::{Evidence, check};
+use remus_harness::client::{self, ClientConfig};
+use remus_harness::client_log::{ClientLog, EndReason};
+use remus_harness::manifest::Manifest;
+use remus_harness::query::{self, QueryOutcome, QueryResult};
+use remus_harness::rig_log::RigLog;
+use remus_harness::text::{self, ParseError};
+use remus_harness::verdict::{Code, Reason, Verdict};
+
+const USAGE: &str = "\
+usage:
+  remus-harness client --server ADDR --nonce HEX16 --count N --log PATH
+                       [--interval-ms 10] [--payload-bytes 64]
+                       [--reply-timeout-ms 10000] [--connect-timeout-ms 5000]
+      exit 0 if every transaction was acknowledged, 1 otherwise
+  remus-harness query --server ADDR --node NAME --out PATH [--timeout-ms 5000]
+      exit 0 if the node answered, 1 otherwise (PATH is written either way)
+  remus-harness check --client-log PATH --manifest PATH --rig-log PATH [--query PATH]
+      prints the verdict; exit 0 PASS, 1 FAIL, 2 INVALID
+  remus-harness nonce
+      prints a fresh per-run nonce from /dev/urandom
+Output files must not exist yet: evidence is never overwritten.
+Exit 64: usage error. Exit 70: harness error (e.g. cannot write evidence).";
+
+const EXIT_USAGE: u8 = 64;
+const EXIT_HARNESS: u8 = 70;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some((cmd, rest)) = args.split_first() else {
+        return usage("missing subcommand");
+    };
+    let result = match cmd.as_str() {
+        "client" => cmd_client(rest),
+        "query" => cmd_query(rest),
+        "check" => cmd_check(rest),
+        "nonce" if rest.is_empty() => cmd_nonce(),
+        "-h" | "--help" | "help" => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        other => return usage(&format!("unknown subcommand '{other}'")),
+    };
+    match result {
+        Ok(code) => ExitCode::from(code),
+        Err(CliError::Usage(m)) => usage(&m),
+        Err(CliError::Harness(m)) => {
+            eprintln!("remus-harness {cmd}: error: {m}");
+            ExitCode::from(EXIT_HARNESS)
+        }
+    }
+}
+
+enum CliError {
+    Usage(String),
+    Harness(String),
+}
+
+fn usage(msg: &str) -> ExitCode {
+    eprintln!("remus-harness: {msg}\n{USAGE}");
+    ExitCode::from(EXIT_USAGE)
+}
+
+/// `--key value` pairs; every key must be in `allowed`, at most once.
+fn options(args: &[String], allowed: &[&str]) -> Result<HashMap<String, String>, CliError> {
+    let mut out = HashMap::new();
+    let mut it = args.iter();
+    while let Some(k) = it.next() {
+        let key = k
+            .strip_prefix("--")
+            .filter(|k| allowed.contains(k))
+            .ok_or_else(|| CliError::Usage(format!("unexpected argument '{k}'")))?;
+        let v = it
+            .next()
+            .ok_or_else(|| CliError::Usage(format!("--{key} needs a value")))?;
+        if out.insert(key.to_string(), v.clone()).is_some() {
+            return Err(CliError::Usage(format!("--{key} given twice")));
+        }
+    }
+    Ok(out)
+}
+
+fn required<'a>(o: &'a HashMap<String, String>, key: &str) -> Result<&'a str, CliError> {
+    o.get(key)
+        .map(String::as_str)
+        .ok_or_else(|| CliError::Usage(format!("missing --{key}")))
+}
+
+fn number(o: &HashMap<String, String>, key: &str, default: u64) -> Result<u64, CliError> {
+    o.get(key).map_or(Ok(default), |v| {
+        text::parse_u64(v).map_err(|e| CliError::Usage(format!("--{key}: {e}")))
+    })
+}
+
+fn create_new(path: &str) -> Result<File, CliError> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| CliError::Harness(format!("create {path}: {e}")))
+}
+
+fn cmd_client(args: &[String]) -> Result<u8, CliError> {
+    let o = options(
+        args,
+        &[
+            "server",
+            "nonce",
+            "count",
+            "log",
+            "interval-ms",
+            "payload-bytes",
+            "reply-timeout-ms",
+            "connect-timeout-ms",
+        ],
+    )?;
+    let cfg = ClientConfig {
+        server: required(&o, "server")?.to_string(),
+        nonce: text::parse_nonce(required(&o, "nonce")?)
+            .map_err(|e| CliError::Usage(format!("--nonce: {e}")))?,
+        count: text::parse_u64(required(&o, "count")?)
+            .map_err(|e| CliError::Usage(format!("--count: {e}")))?,
+        interval: Duration::from_millis(number(&o, "interval-ms", 10)?),
+        payload_bytes: usize::try_from(number(&o, "payload-bytes", 64)?)
+            .map_err(|_| CliError::Usage("--payload-bytes too large".into()))?,
+        reply_timeout: Duration::from_millis(number(&o, "reply-timeout-ms", 10_000)?),
+        connect_timeout: Duration::from_millis(number(&o, "connect-timeout-ms", 5_000)?),
+    };
+    if cfg.reply_timeout.is_zero() || cfg.connect_timeout.is_zero() {
+        return Err(CliError::Usage("timeouts must be positive".into()));
+    }
+    let path = required(&o, "log")?;
+    let mut log = create_new(path)?;
+    let end = client::run(&cfg, &mut log)
+        .map_err(|e| CliError::Harness(format!("writing {path}: {e}")))?;
+    if end != EndReason::Done {
+        eprintln!("remus-harness client: ended '{}', see {path}", end.as_str());
+    }
+    Ok(u8::from(end != EndReason::Done))
+}
+
+fn cmd_query(args: &[String]) -> Result<u8, CliError> {
+    let o = options(args, &["server", "node", "out", "timeout-ms"])?;
+    let node = text::parse_name(required(&o, "node")?)
+        .map_err(|e| CliError::Usage(format!("--node: {e}")))?;
+    let timeout = Duration::from_millis(number(&o, "timeout-ms", 5_000)?);
+    if timeout.is_zero() {
+        return Err(CliError::Usage("--timeout-ms must be positive".into()));
+    }
+    let path = required(&o, "out")?;
+    let mut out = create_new(path)?;
+    let result = query::query(required(&o, "server")?, &node, timeout);
+    out.write_all(result.render().as_bytes())
+        .and_then(|()| out.sync_all())
+        .map_err(|e| CliError::Harness(format!("writing {path}: {e}")))?;
+    match &result.outcome {
+        QueryOutcome::Records(_) => Ok(0),
+        QueryOutcome::Error(e) => {
+            eprintln!("remus-harness query: {e}");
+            Ok(1)
+        }
+    }
+}
+
+fn cmd_check(args: &[String]) -> Result<u8, CliError> {
+    let o = options(args, &["client-log", "manifest", "rig-log", "query"])?;
+    let verdict = match load_evidence(&o)? {
+        Ok((client, manifest, rig, query)) => check(&Evidence {
+            client: &client,
+            manifest: &manifest,
+            rig: &rig,
+            query: query.as_ref(),
+        }),
+        // Unreadable or malformed evidence proves nothing about the system.
+        Err(e) => Verdict::new(vec![Reason::new(Code::BadEvidence, e)], 0, 0, None),
+    };
+    print!("{}", verdict.render());
+    Ok(verdict.kind().exit_code() as u8)
+}
+
+type Loaded = (ClientLog, Manifest, RigLog, Option<QueryResult>);
+
+fn load_evidence(o: &HashMap<String, String>) -> Result<Result<Loaded, String>, CliError> {
+    let paths = (
+        required(o, "client-log")?,
+        required(o, "manifest")?,
+        required(o, "rig-log")?,
+        o.get("query").map(String::as_str),
+    );
+    let read = |p: &str| fs::read_to_string(p).map_err(|e| format!("{p}: {e}"));
+    let parse = || -> Result<Loaded, String> {
+        let pe = |e: ParseError| e.to_string();
+        let client = ClientLog::parse(&read(paths.0)?, paths.0).map_err(pe)?;
+        let manifest = Manifest::parse(&read(paths.1)?, paths.1).map_err(pe)?;
+        let rig = RigLog::parse(&read(paths.2)?, paths.2).map_err(pe)?;
+        let query = match paths.3 {
+            Some(p) => Some(QueryResult::parse(&read(p)?, p).map_err(pe)?),
+            None => None,
+        };
+        Ok((client, manifest, rig, query))
+    };
+    Ok(parse())
+}
+
+fn cmd_nonce() -> Result<u8, CliError> {
+    let mut b = [0u8; 8];
+    File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut b))
+        .map_err(|e| CliError::Harness(format!("/dev/urandom: {e}")))?;
+    let mut out = io::stdout();
+    writeln!(out, "{}", text::fmt_nonce(u64::from_be_bytes(b)))
+        .map_err(|e| CliError::Harness(e.to_string()))?;
+    Ok(0)
+}

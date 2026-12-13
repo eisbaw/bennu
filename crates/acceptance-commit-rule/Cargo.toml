@@ -1,0 +1,8 @@
+[package]
+name = "acceptance-commit-rule"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "Lint: reject a commit that mixes acceptance/ with other paths"
+
+[dependencies]

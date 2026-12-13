@@ -70,6 +70,8 @@
           ++ lintTools
           ++ rustTools;
           dontConfigure = true;
+          # Recipes that need commit history (absent here) report that they did not run.
+          REMUS_NIX_SANDBOX = "1";
           buildPhase = ''
             runHook preBuild
             # Recipes list files with `git ls-files`; src is exactly the tracked set.
