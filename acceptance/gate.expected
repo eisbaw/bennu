@@ -27,3 +27,11 @@ poc-early-release FAIL release-before-ack early-frame
 poc-a2 PASS
 poc-a2-early-release FAIL release-before-ack early-frame
 poc-a2-kill-mid-ship PASS
+# poc-c, poc-c-unchecked: PoC-C batches cut in the fork; as poc-a2.
+# poc-c-early-release: planted as poc-early-release.
+poc-c PASS
+poc-c-early-release FAIL release-before-ack early-frame
+poc-c-unchecked PASS
+# poc-c-ack-before-publication: planted on the standby; every release
+# follows an ack, so the gate oracle cannot see it (only the checker can).
+poc-c-ack-before-publication PASS

@@ -30,6 +30,14 @@
 //!   changed page left out of the last batch): the oracle names exactly
 //!   that page's guest address.
 //!
+//! - `poc-c`, `poc-c-early-release`, `poc-c-ack-before-publication`,
+//!   `poc-c-unchecked`, `poc-c-oracle`, `poc-c-clear-dirty-bit` (TASK-0022):
+//!   the PoC-A2 journeys and oracle with batches cut in the QEMU fork
+//!   (`x-remus-cut`), the page compare as a cross-check (not in
+//!   `-unchecked`). `-ack-before-publication` is planted on the standby:
+//!   once armed, the receiver acks each batch on its header and never
+//!   publishes it; ID K must be reported lost.
+//!
 //! Each run writes `poc` (failover split), `supervisor.log` (per-epoch
 //! raw data), `receiver.log`, `gate.log`, `frames`, `gate-verdict` next
 //! to the journey evidence.
@@ -89,6 +97,22 @@ pub enum Variant {
     A,
     /// PoC-A2: delta batches into a resident standby.
     A2,
+    /// PoC-C: batches cut by the fork's `x-remus-cut` into the same
+    /// resident standby; `cross_check`: the PoC-A2 page compare on every
+    /// cut, failing on a changed page the batch lacks.
+    C { cross_check: bool },
+}
+
+impl Variant {
+    /// The supervisor's `--capture` (`None`: full checkpoints).
+    fn capture(self) -> Option<&'static str> {
+        match self {
+            Variant::A => None,
+            Variant::A2 => Some("delta"),
+            Variant::C { cross_check: false } => Some("cut"),
+            Variant::C { cross_check: true } => Some("cut-checked"),
+        }
+    }
 }
 
 /// What a journey does besides the plain failover.
@@ -97,20 +121,23 @@ pub enum Mode {
     Clean,
     /// Planted: epochs released before the standby holds them.
     EarlyRelease,
+    /// Planted (PoC-C): once armed, the standby acknowledges each batch
+    /// when its header arrives and never publishes it.
+    AckBeforePublication,
     /// Fault (PoC-A2): the kill lands while a batch is half sent; the
     /// standby must promote the generation before it.
     KillMidShip,
 }
 
 pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) -> Result<()> {
-    let planted = mode == Mode::EarlyRelease;
+    let planted = matches!(mode, Mode::EarlyRelease | Mode::AckBeforePublication);
     let want = journey_case(JOURNEY_EXPECTED, scenario)?;
     // The client's TCP retransmits drive the next reply after failover;
     // the positive control's timeout leaves room for several of them.
     let reply_timeout_ms = POSITIVE_REPLY_TIMEOUT_MS;
     let hold = match mode {
         Mode::Clean => HoldAt::None,
-        Mode::EarlyRelease => HoldAt::BeforeKillAck,
+        Mode::EarlyRelease | Mode::AckBeforePublication => HoldAt::BeforeKillAck,
         // Quiet from ack K on, so the stalled batch is the one in flight
         // at the kill and the client resumes only after promotion.
         Mode::KillMidShip => HoldAt::KillAck,
@@ -121,10 +148,10 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
     let primary_ram = rig.mount_tmpfs("primary-ram")?;
     let standby_ram = rig.mount_tmpfs("standby-ram")?;
     let (primary_file, standby_file) = (primary_ram.join(RAM), standby_ram.join(RAM));
-    let a2 = variant == Variant::A2;
+    let shared = variant != Variant::A;
     let (primary_shared, standby_shared) = (
-        a2.then_some(primary_file.as_path()),
-        a2.then_some(standby_file.as_path()),
+        shared.then_some(primary_file.as_path()),
+        shared.then_some(standby_file.as_path()),
     );
     let boot = rig.boot_vm(PRIMARY, GUEST_IP, GUEST_MAC, None, primary_shared)?;
     let emit_label = rig.start_node_capture(PRIMARY, GUEST_PORT)?;
@@ -136,13 +163,20 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
     }
     let resident_t = match variant {
         Variant::A => None,
-        Variant::A2 => Some(start_resident(&mut rig, out, &standby_file)?),
+        Variant::A2 | Variant::C { .. } => Some(start_resident(&mut rig, out, &standby_file)?),
     };
-    let mut recv = start_receiver(&mut rig, out, &standby_ram, standby_shared)?;
+    let mut recv = start_receiver(
+        &mut rig,
+        out,
+        &standby_ram,
+        standby_shared,
+        mode == Mode::AckBeforePublication,
+    )?;
     let sup_args = SupArgs {
         ram: primary_shared,
+        capture: variant.capture(),
         plant: match mode {
-            Mode::Clean => None,
+            Mode::Clean | Mode::AckBeforePublication => None,
             Mode::EarlyRelease => Some("early-release"),
             Mode::KillMidShip => Some("stall-mid-ship"),
         },
@@ -179,7 +213,11 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
         if let Err(e) = wait_kill_ack(&mut rig, &mut client, out, &pre) {
             return Err(sup.explain(e));
         }
-        let armed = sup.arm("early-release")?;
+        let armed = if mode == Mode::AckBeforePublication {
+            arm_receiver(&mut recv, out)?
+        } else {
+            sup.arm("early-release")?
+        };
         write_new(&release, "released\n")?;
         Some(armed)
     } else {
@@ -214,7 +252,15 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
     // the kill), then links and QEMU.
     sup.kill()?;
     let early_t = first_early_release(&rig.gate_log_path())?;
-    if planted {
+    if mode == Mode::AckBeforePublication {
+        let acked = first_planted_ack(&read(out, "receiver.log")?)?;
+        ensure(acked.is_some_and(|a| a < trigger.t), || {
+            format!(
+                "plant void: ack {} at {} does not follow an ack before publication ({acked:?})",
+                trigger.seq, trigger.t
+            )
+        })?;
+    } else if planted {
         ensure(early_t.is_some_and(|r| r < trigger.t), || {
             format!(
                 "plant void: ack {} at {} does not follow an early release ({early_t:?})",
@@ -227,7 +273,9 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
     note_kill_latency(&mut rig, trigger, kill_t)?;
     let p = match variant {
         Variant::A => promote(&mut rig, out, &mut recv, &standby_ram)?,
-        Variant::A2 => promote_resident(&mut rig, &mut recv, &standby_ram, &standby_file)?,
+        Variant::A2 | Variant::C { .. } => {
+            promote_resident(&mut rig, &mut recv, &standby_ram, &standby_file)?
+        }
     };
     if let Some(e) = stalled {
         // The half-sent batch never became promotable.
@@ -323,7 +371,14 @@ const ORACLE_EXPECTED: &str = include_str!("../../../acceptance/oracle.expected"
 /// vs the copy the standby keeps; nothing loads it here), then a bite on
 /// real streams (a cut 200 ms later differs by named fields). Writes
 /// `oracle`.
-pub fn oracle(out: &Path, scenario: &str, planted: bool) -> Result<()> {
+pub fn oracle(out: &Path, scenario: &str, variant: Variant, planted: bool) -> Result<()> {
+    let fork = matches!(variant, Variant::C { .. });
+    // The planted bug and the stdout line naming its page.
+    let (plant, plant_word) = if fork {
+        ("clear-dirty-bit", "planted-clear")
+    } else {
+        ("drop-page", "dropped-page")
+    };
     let want = oracle_case(ORACLE_EXPECTED, scenario)?;
     let mut rig = Rig::build(out)?;
     let primary_ram = rig.mount_tmpfs("primary-ram")?;
@@ -334,20 +389,29 @@ pub fn oracle(out: &Path, scenario: &str, planted: bool) -> Result<()> {
     rig.gate_install(PRIMARY, gate::LIMIT_BYTES)?;
     rig.gate_hand_over()?;
     start_resident(&mut rig, out, &standby_file)?;
-    let mut recv = start_receiver(&mut rig, out, &standby_ram, Some(&standby_file))?;
+    let mut recv = start_receiver(&mut rig, out, &standby_ram, Some(&standby_file), false)?;
     let mut sup = start_supervisor(
         &mut rig,
         out,
         &primary_ram,
         &SupArgs {
             ram: Some(&primary_file),
-            plant: planted.then_some("drop-page"),
+            capture: variant.capture(),
+            plant: planted.then_some(plant),
             epochs: Some(ORACLE_EPOCHS),
             reference: Some(&reference),
         },
     )?;
     let dropped = if planted {
-        let l = sup.wait_line("dropped-page", SUPERVISOR_TIMEOUT)?;
+        let l = sup.wait_line(plant_word, SUPERVISOR_TIMEOUT)?;
+        Some(l.rsplit(' ').next().unwrap_or_default().to_string())
+    } else {
+        None
+    };
+    // PoC-C cross-check: the supervisor names each changed page the batch
+    // lacks (after shipping it); outside the plant a miss ends it.
+    let missed = if fork && planted {
+        let l = sup.wait_line("missed-page", SUPERVISOR_TIMEOUT)?;
         Some(l.rsplit(' ').next().unwrap_or_default().to_string())
     } else {
         None
@@ -360,30 +424,22 @@ pub fn oracle(out: &Path, scenario: &str, planted: bool) -> Result<()> {
     // The standby's kept device state (redo also re-applies the pages:
     // idempotent, and the RAM was compared already).
     let (epoch, kept) = receiver::redo_latest(&standby_ram, &standby_file)?;
-    let primary_dev = primary_ram.join(DEVSTATE);
+    let primary_dev = if fork {
+        reference.with_extension("dev")
+    } else {
+        primary_ram.join(DEVSTATE)
+    };
     let primary_state = oracle::dev_state(&primary_dev)?;
     let dev_same = oracle::dev_diff(&primary_state, &oracle::dev_state(&kept)?)?;
     // Bite on real streams: the guest runs again; cut from the rig's own
-    // monitor (x-ignore-shared is set already) and compare.
+    // monitor, the same way the supervisor did, and compare.
     let later = primary_ram.join("devstate-later");
     thread::sleep(Duration::from_millis(200));
     rig.qmp(PRIMARY, r#"{"execute": "stop"}"#)?;
-    rig.qmp(
-        PRIMARY,
-        &format!(
-            r#"{{"execute": "migrate", "arguments": {{"uri": "file:{}"}}}}"#,
-            later.display()
-        ),
-    )?;
-    let deadline = Instant::now() + LOAD_TIMEOUT;
-    loop {
-        let q = rig.qmp(PRIMARY, r#"{"execute": "query-migrate"}"#)?;
-        match qmp::field(&q, "status")? {
-            "completed" => break,
-            "failed" | "cancelled" => return Err(format!("device save: {q}")),
-            _ if Instant::now() > deadline => return Err(format!("device save: {q}")),
-            _ => thread::sleep(POLL),
-        }
+    if fork {
+        later_fork_cut(&mut rig, &primary_ram.join("cut-later"), &later)?;
+    } else {
+        later_device_save(&mut rig, &later)?;
     }
     let dev_later = oracle::dev_diff(&primary_state, &oracle::dev_state(&later)?)?;
     // Not vacuous: the device state parsed to fields, and the batches after
@@ -400,12 +456,13 @@ pub fn oracle(out: &Path, scenario: &str, planted: bool) -> Result<()> {
         .sum();
     let outcome = ram_outcome(&ram_diff, dropped.as_deref());
     let text = format!(
-        "remus-oracle 1\nsupervisor {done}\nbatch-epoch {epoch}\ndropped-page {}\n\
+        "remus-oracle 1\nsupervisor {done}\nbatch-epoch {epoch}\ndropped-page {}\ncross-check-missed {}\n\
          device-fields {fields}\npages-after-seed {later_pages}\noutcome {outcome}\n\
          # RAM at the last cut (reference copy) vs the standby's RAM file\n{ram_report}\
          # transport: primary device state vs the copy the standby keeps\n{}\
          # same cut vs a cut 200 ms of guest time later (must differ)\n{}",
         dropped.as_deref().unwrap_or("none"),
+        missed.as_deref().unwrap_or("none"),
         oracle::render_dev(&dev_same),
         oracle::render_dev(&dev_later),
     );
@@ -414,6 +471,16 @@ pub fn oracle(out: &Path, scenario: &str, planted: bool) -> Result<()> {
         "{scenario}: {}",
         ram_report.trim_end().replace('\n', "; ")
     ));
+    if fork && planted {
+        // The cross-check must name the very page whose bit was dropped.
+        ensure(missed.is_some() && missed == dropped, || {
+            format!("cross-check named {missed:?}, the plant cleared {dropped:?}\n{text}")
+        })?;
+        say(&format!(
+            "{scenario}: the cross-check names the page whose dirty bit was cleared: {}",
+            missed.as_deref().unwrap_or_default()
+        ));
+    }
     ensure(fields > 0 && later_pages > 0, || {
         format!(
             "oracle vacuous: {fields} device fields, {later_pages} pages after the seed\n{text}"
@@ -437,6 +504,48 @@ pub fn oracle(out: &Path, scenario: &str, planted: bool) -> Result<()> {
         "{scenario}: outcome {outcome}, as acceptance/oracle.expected wants"
     ));
     Ok(())
+}
+
+/// Stock device-only save of the stopped primary to `file`.
+fn later_device_save(rig: &mut Rig, file: &Path) -> Result<()> {
+    rig.qmp(
+        PRIMARY,
+        &format!(
+            r#"{{"execute": "migrate", "arguments": {{"uri": "file:{}"}}}}"#,
+            file.display()
+        ),
+    )?;
+    let deadline = Instant::now() + LOAD_TIMEOUT;
+    loop {
+        let q = rig.qmp(PRIMARY, r#"{"execute": "query-migrate"}"#)?;
+        match qmp::field(&q, "status")? {
+            "completed" => return Ok(()),
+            "failed" | "cancelled" => return Err(format!("device save: {q}")),
+            _ if Instant::now() > deadline => return Err(format!("device save: {q}")),
+            _ => thread::sleep(POLL),
+        }
+    }
+}
+
+/// PoC-C: `x-remus-cut` of the stopped primary into `cut`, its device
+/// state (the payload's tail) into `dev`.
+fn later_fork_cut(rig: &mut Rig, cut: &Path, dev: &Path) -> Result<()> {
+    let reply = rig.qmp(
+        PRIMARY,
+        &format!(
+            r#"{{"execute": "x-remus-cut", "arguments": {{"filename": "{}"}}}}"#,
+            cut.display()
+        ),
+    )?;
+    let blob = usize::try_from(qmp::field_u64(&reply, "blob")?).map_err(|e| e.to_string())?;
+    let payload = fs::read(cut).map_err(|e| format!("{}: {e}", cut.display()))?;
+    let tail = payload.len().checked_sub(blob).ok_or_else(|| {
+        format!(
+            "{}: shorter than its {blob} bytes of device state",
+            cut.display()
+        )
+    })?;
+    fs::write(dev, &payload[tail..]).map_err(|e| format!("{}: {e}", dev.display()))
 }
 
 /// The RAM verdict in the words of `acceptance/oracle.expected`. Pure.
@@ -470,7 +579,14 @@ fn read(out: &Path, f: &str) -> Result<String> {
 
 /// Start the receiver in the standby's namespace, committing into
 /// `store`; with `ram`, the PoC-A2 receiver applying batches to that file.
-fn start_receiver(rig: &mut Rig, out: &Path, store: &Path, ram: Option<&Path>) -> Result<Child> {
+/// `plant`: armed later through stdin ([`arm_receiver`]).
+fn start_receiver(
+    rig: &mut Rig,
+    out: &Path,
+    store: &Path,
+    ram: Option<&Path>,
+    plant: bool,
+) -> Result<Child> {
     let exe = rig.exe().to_string_lossy().into_owned();
     let listen = format!("{}:{RECEIVER_PORT}", repl_addr());
     let (dir, log) = (
@@ -491,7 +607,15 @@ fn start_receiver(rig: &mut Rig, out: &Path, store: &Path, ram: Option<&Path>) -
     if let Some(r) = &ram {
         argv.extend(["--ram", r]);
     }
-    let mut c = rig.spawn_logged(STANDBY, &argv, &out.join("receiver.stderr"))?;
+    if plant {
+        argv.extend(["--plant", "ack-before-publication"]);
+    }
+    let stderr = out.join("receiver.stderr");
+    let mut c = if plant {
+        rig.spawn_piped(STANDBY, &argv, &stderr)?
+    } else {
+        rig.spawn_logged(STANDBY, &argv, &stderr)?
+    };
     let mut first = String::new();
     BufReader::new(c.stdout.take().expect("piped"))
         .read_line(&mut first)
@@ -505,6 +629,42 @@ fn start_receiver(rig: &mut Rig, out: &Path, store: &Path, ram: Option<&Path>) -
         ));
     }
     Ok(c)
+}
+
+/// Arm the receiver's planted ACK before publication; returns once it
+/// logged `<t> armed`, with that stamp.
+fn arm_receiver(recv: &mut Child, out: &Path) -> Result<u64> {
+    recv.stdin
+        .as_mut()
+        .ok_or("receiver started without the plant")?
+        .write_all(b"ack-before-publication\n")
+        .map_err(|e| format!("receiver stdin: {e}"))?;
+    let deadline = Instant::now() + SUPERVISOR_TIMEOUT;
+    loop {
+        let log = read(out, "receiver.log")?;
+        if let Some(t) = log.lines().find_map(|l| l.strip_suffix(" armed")) {
+            return t
+                .parse()
+                .map_err(|e| format!("receiver.log armed stamp '{t}': {e}"));
+        }
+        if Instant::now() > deadline {
+            return Err("receiver did not confirm the plant".into());
+        }
+        thread::sleep(POLL);
+    }
+}
+
+/// The first planted ACK before publication in `receiver.log`. Pure.
+fn first_planted_ack(log: &str) -> Result<Option<u64>> {
+    log.lines()
+        .find(|l| l.contains(" planted-ack-before-publication "))
+        .map(|l| {
+            l.split(' ')
+                .next()
+                .and_then(|t| t.parse().ok())
+                .ok_or_else(|| format!("receiver.log: no stamp in '{l}'"))
+        })
+        .transpose()
 }
 
 /// PoC-A2: start the standby's QEMU now, resident and paused (`-S
@@ -545,8 +705,10 @@ struct Supervisor {
 
 /// Supervisor options beyond the fixed ones.
 struct SupArgs<'a> {
-    /// PoC-A2: the primary's shared RAM file (delta batches).
+    /// PoC-A2 and PoC-C: the primary's shared RAM file.
     ram: Option<&'a Path>,
+    /// `--capture` (`None`: the supervisor's default for `ram`).
+    capture: Option<&'a str>,
     plant: Option<&'a str>,
     epochs: Option<u64>,
     /// Oracle runs: the copy of RAM at the last cut.
@@ -556,7 +718,9 @@ struct SupArgs<'a> {
 fn start_supervisor(rig: &mut Rig, out: &Path, store: &Path, a: &SupArgs) -> Result<Supervisor> {
     let exe = rig.exe().to_string_lossy().into_owned();
     let s = |p: PathBuf| p.to_string_lossy().into_owned();
-    let file = if a.ram.is_some() {
+    let file = if a.capture.is_some_and(|c| c.starts_with("cut")) {
+        store.join("cut")
+    } else if a.ram.is_some() {
         store.join(DEVSTATE)
     } else {
         store.join("checkpoint")
@@ -590,6 +754,9 @@ fn start_supervisor(rig: &mut Rig, out: &Path, store: &Path, a: &SupArgs) -> Res
     ];
     if let Some(r) = &ram {
         argv.extend(["--ram", r]);
+    }
+    if let Some(c) = a.capture {
+        argv.extend(["--capture", c]);
     }
     if let Some(p) = a.plant {
         argv.extend(["--plant", p]);

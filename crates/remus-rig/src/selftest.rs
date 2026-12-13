@@ -99,7 +99,7 @@ fn expect_refusal(out: &std::process::Output, want: &str) -> Result<()> {
 
 /// Every journey scenario of the selftest: each is re-judged by
 /// [`replay_journeys`].
-const JOURNEYS: [&str; 9] = [
+const JOURNEYS: [&str; 12] = [
     "unprotected",
     "unprotected-noop-kill",
     "migration",
@@ -109,6 +109,9 @@ const JOURNEYS: [&str; 9] = [
     "poc-a2",
     "poc-a2-early-release",
     "poc-a2-kill-mid-ship",
+    "poc-c",
+    "poc-c-early-release",
+    "poc-c-ack-before-publication",
 ];
 
 /// AC: a run is re-judged from its artifact directory alone:
@@ -408,6 +411,26 @@ pub fn selftest(out: &Path, seed: u64) -> Result<()> {
         (
             "PoC-A2 full-state oracle, planted page dropped from a batch",
             Box::new(|| scenario(out, "poc-a2-drop-page", seed)),
+        ),
+        (
+            "PoC-C: x-remus-cut in the fork, cross-checked (checker and gate oracle)",
+            Box::new(|| scenario(out, "poc-c", seed)),
+        ),
+        (
+            "PoC-C, planted release before the standby applied the batch",
+            Box::new(|| scenario(out, "poc-c-early-release", seed)),
+        ),
+        (
+            "PoC-C, planted ACK before the standby published the batch",
+            Box::new(|| scenario(out, "poc-c-ack-before-publication", seed)),
+        ),
+        (
+            "PoC-C full-state oracle: standby equals primary at the cut",
+            Box::new(|| scenario(out, "poc-c-oracle", seed)),
+        ),
+        (
+            "PoC-C, planted dirty bit cleared before the copy (cross-check and oracle)",
+            Box::new(|| scenario(out, "poc-c-clear-dirty-bit", seed)),
         ),
         (
             "journeys re-judged from their directories alone",

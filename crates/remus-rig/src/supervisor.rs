@@ -12,6 +12,14 @@
 //!   file with its shadow of what the standby holds (`delta.rs`). The
 //!   batch (changed pages + device state) is read from the shadow, which
 //!   keeps the values at the cut, so the guest may run while it ships.
+//! - cut (PoC-C, PRD stage 2): the fork's QMP `x-remus-cut` does the
+//!   cut inside QEMU with the guest stopped: device state into memory, then
+//!   the final dirty sync (KVM dirty bitmap plus QEMU's own DMA writes),
+//!   then the dirty pages, written to one file in the batch payload
+//!   layout; the supervisor seals it (`delta::seal`) after cont. No
+//!   migration, no polling, no shadow. `cut-checked` adds the PoC-A2 page
+//!   compare as a cross-check (it keeps a shadow): a changed page missing
+//!   from the batch is printed as `missed-page <gpa>` and ends the run.
 //!
 //! Per epoch, strictly in this order:
 //!
@@ -40,6 +48,10 @@
 //!   leaves out its highest changed page (`dropped-page <gpa>` on stdout),
 //!   while the shadow believes it shipped: the full-state oracle must
 //!   name that address.
+//! - `--plant clear-dirty-bit` (cut-checked, with `--epochs`): at the
+//!   last cut QEMU drops the dirty bit of the highest changed page before
+//!   the copy (`planted-clear <gpa>`); the cross-check reports it as
+//!   `missed-page <gpa>` without ending the run, so the oracle can run.
 //! - `--plant stall-mid-ship` (delta; a fault, not a bug): once armed by
 //!   `stall-mid-ship` on stdin, the next batch is sent half way, then
 //!   `stalled <epoch> <sent> <of>` on stdout and the supervisor hangs until
@@ -104,6 +116,11 @@ pub enum Plant {
     /// the supervisor hangs (`stalled <epoch>` on stdout) until killed, so
     /// the rig can kill the primary in the middle of a transfer.
     StallMidShip,
+    /// PoC-C, with the cross-check and `--epochs`/`--reference`: at the
+    /// last cut QEMU drops the dirty bit of the highest changed page before
+    /// the copy (`plant-clear-page`), a write the tracking missed. The
+    /// cross-check and the full-state oracle must both name its address.
+    ClearDirtyBit,
 }
 
 impl Plant {
@@ -112,7 +129,7 @@ impl Plant {
         match self {
             Plant::EarlyRelease => Some("early-release"),
             Plant::StallMidShip => Some("stall-mid-ship"),
-            Plant::None | Plant::DropPage => None,
+            Plant::None | Plant::DropPage | Plant::ClearDirtyBit => None,
         }
     }
 }
@@ -123,6 +140,11 @@ pub enum Capture {
     Full,
     /// PoC-A2: device state plus the changed pages of this RAM file.
     Delta { ram: PathBuf },
+    /// PoC-C: the fork's `x-remus-cut` (device state, final dirty sync,
+    /// dirty pages) on this shared RAM file; with `cross_check`, every cut
+    /// also runs the PoC-A2 page compare and fails on a changed page the
+    /// batch lacks.
+    Cut { ram: PathBuf, cross_check: bool },
 }
 
 #[derive(Debug, Clone)]
@@ -160,6 +182,22 @@ struct Delta {
     parent: u64,
 }
 
+/// Cut mode (PoC-C): QEMU finds and copies the dirty pages; the RAM file
+/// is mapped only for the reference copy and the cross-check, whose
+/// shadow (`Some` with the cross-check) follows the live RAM at each cut.
+struct Fork {
+    live: Mapped,
+    shadow: Option<Vec<u8>>,
+    parent: u64,
+}
+
+/// A sealed PoC-C batch and the changed pages it lacks (cross-check).
+struct ForkBatch {
+    header: delta::Header,
+    payload: Vec<u8>,
+    missed: Vec<u64>,
+}
+
 pub fn run(cfg: &Config) -> Result<()> {
     check_config(cfg)?;
     let mut qmp = connect_qmp(&cfg.vm_dir)?;
@@ -181,6 +219,23 @@ pub fn run(cfg: &Config) -> Result<()> {
                 parent: 0,
             })
         }
+        Capture::Cut { .. } => None,
+    };
+    let mut fork = match &cfg.capture {
+        Capture::Cut { ram, cross_check } => {
+            // The stream carries the capability in its configuration
+            // section; the standby, which sets it, refuses a mismatch.
+            qmp.execute(X_IGNORE_SHARED)?;
+            let f = File::open(ram).map_err(|e| format!("{}: {e}", ram.display()))?;
+            let live = Mapped::read_only(&f).map_err(|e| format!("map {}: {e}", ram.display()))?;
+            let shadow = cross_check.then(|| vec![0u8; live.as_slice().len()]);
+            Some(Fork {
+                live,
+                shadow,
+                parent: 0,
+            })
+        }
+        _ => None,
     };
     let migrate_params = qmp.execute(r#"{"execute": "query-migrate-parameters"}"#)?;
     let mut gate = Gate::attach(&cfg.gate_log, Vec::new())?;
@@ -219,14 +274,24 @@ pub fn run(cfg: &Config) -> Result<()> {
         thread::sleep(due.saturating_duration_since(Instant::now()));
         let last = cfg.epochs.is_some_and(|n| done + 1 >= n);
         let reference = cfg.reference.as_deref().filter(|_| last);
-        let (mut r, mut pages) = cut(&mut qmp, &mut gate, &uri, delta.as_mut(), reference)?;
+        let plant_page = last && cfg.plant == Plant::ClearDirtyBit;
+        let (mut r, mut pages, batch) = match fork.as_mut() {
+            None => {
+                let (r, p) = cut(&mut qmp, &mut gate, &uri, delta.as_mut(), reference)?;
+                (r, p, None)
+            }
+            Some(f) => {
+                let (r, b) = cut_fork(&mut qmp, &mut gate, &cfg.file, f, reference, plant_page)?;
+                (r, Vec::new(), Some(b))
+            }
+        };
         // Read once the guest is stopped: a frame produced after arming
         // belongs to this epoch or a later one, so it is never shipped.
         let armed = planted.load(Ordering::SeqCst);
         let early = armed && cfg.plant == Plant::EarlyRelease;
         let stall = armed && cfg.plant == Plant::StallMidShip;
         r.skipped = skipped;
-        if delta.is_none() {
+        if delta.is_none() && fork.is_none() {
             r.bytes = file_len(&cfg.file)?;
         }
         if last && cfg.plant == Plant::DropPage {
@@ -241,9 +306,17 @@ pub fn run(cfg: &Config) -> Result<()> {
             r.released_t = now_ns();
             gate.release(r.epoch)?;
         } else {
-            match delta.as_mut() {
-                None => ship(&mut link, &mut acks, &cfg.file, &mut r)?,
-                Some(d) => ship_delta(&mut link, &mut acks, &cfg.file, d, &pages, &mut r, stall)?,
+            match (delta.as_mut(), fork.as_mut(), &batch) {
+                (Some(d), _, _) => {
+                    ship_delta(&mut link, &mut acks, &cfg.file, d, &pages, &mut r, stall)?;
+                }
+                (None, Some(f), Some(b)) => {
+                    r.bytes = (b.header.line().len() + b.payload.len()) as u64;
+                    r.encoded_t = Some(now_ns());
+                    send_batch(&mut link, &mut acks, &b.header, &b.payload, &mut r, stall)?;
+                    f.parent = r.epoch;
+                }
+                _ => ship(&mut link, &mut acks, &cfg.file, &mut r)?,
             }
             gate.mark(Mark::Ack, r.epoch)?;
             r.released_t = now_ns();
@@ -252,6 +325,24 @@ pub fn run(cfg: &Config) -> Result<()> {
         log.write_all(r.line().as_bytes())
             .and_then(|()| log.flush())
             .map_err(|e| format!("supervisor log: {e}"))?;
+        if let Some(b) = &batch
+            && !b.missed.is_empty()
+        {
+            // The batch is shipped and logged, so the oracle can still
+            // compare the standby; outside the plant this ends the run.
+            for &p in &b.missed {
+                say(&format!("missed-page {:#x}", p * delta::PAGE as u64))?;
+            }
+            if cfg.plant != Plant::ClearDirtyBit {
+                return Err(format!(
+                    "cross-check: epoch {}: {} page(s) changed since the last cut but not \
+                     reported dirty: {}",
+                    r.epoch,
+                    b.missed.len(),
+                    delta::describe(&b.missed, 20)
+                ));
+            }
+        }
         if first && !early {
             first = false;
             say(&format!("ready {}", r.epoch))?;
@@ -336,6 +427,129 @@ fn cut(
         pages,
     ))
 }
+/// PoC-C cut: stop, block, `x-remus-cut` (device state, then the final
+/// dirty sync, then the dirty pages, all into `file`), cont. With the
+/// cross-check the page compare runs while QEMU cuts (both only read guest
+/// RAM, which holds still until cont). The batch is sealed from `file`
+/// after cont. With `reference`, the whole RAM is copied there first and
+/// the device state goes to `<reference>.dev`. `plant`: QEMU drops the
+/// dirty bit of the highest changed page (`planted-clear <gpa>`).
+fn cut_fork(
+    qmp: &mut Qmp,
+    gate: &mut Gate,
+    file: &Path,
+    f: &mut Fork,
+    reference: Option<&Path>,
+    plant: bool,
+) -> Result<(EpochRecord, ForkBatch)> {
+    let epoch = gate.filling();
+    let stop_t = now_ns();
+    qmp.execute(r#"{"execute": "stop"}"#)?;
+    let stopped_t = now_ns();
+    gate.mark(Mark::Stop, epoch)?;
+    let blocked = gate.block()?;
+    if blocked != epoch {
+        return Err(format!("gate closed epoch {blocked}, expected {epoch}"));
+    }
+    let blocked_t = now_ns();
+    if let Some(p) = reference {
+        std::fs::write(p, f.live.as_slice()).map_err(|e| format!("{}: {e}", p.display()))?;
+    }
+    let plant_page = if plant {
+        let shadow = f
+            .shadow
+            .as_deref()
+            .ok_or("--plant clear-dirty-bit needs --capture cut-checked")?;
+        Some(
+            delta::highest_changed(f.live.as_slice(), shadow)
+                .ok_or("plant void: no page changed at the last cut")?,
+        )
+    } else {
+        None
+    };
+    let mut args = format!(r#""filename": "{}""#, opt_path(file)?);
+    if f.parent == 0 {
+        // The standby's RAM file starts all zero.
+        args.push_str(r#", "skip-zero": true"#);
+    }
+    if let Some(p) = plant_page {
+        args.push_str(&format!(
+            r#", "plant-clear-page": {}"#,
+            p * delta::PAGE as u64
+        ));
+    }
+    let live = f.live.as_slice();
+    let (migrate_t, completed_t, reply, compared) = thread::scope(|s| -> Result<_> {
+        let compare = f.shadow.as_mut().map(|sh| {
+            s.spawn(move || {
+                let t0 = now_ns();
+                let pages = delta::sync_changed(live, sh, COMPARE_THREADS);
+                (t0, now_ns(), pages)
+            })
+        });
+        let migrate_t = now_ns();
+        let reply = qmp.execute(&format!(
+            r#"{{"execute": "x-remus-cut", "arguments": {{{args}}}}}"#
+        ));
+        let completed_t = now_ns();
+        let compared = compare
+            .map(|h| h.join().map_err(|_| "page compare panicked".to_string()))
+            .transpose()?;
+        Ok((migrate_t, completed_t, reply?, compared))
+    })?;
+    let cont_t = gate.mark(Mark::Cont, epoch)?;
+    qmp.execute(r#"{"execute": "cont"}"#)?;
+    let resumed_t = now_ns();
+    if let Some(p) = plant_page {
+        if qmp::field(&reply, "plant-cleared")? != "true" {
+            return Err(format!(
+                "plant void: page {:#x} was not dirty at the cut: {reply}",
+                p * delta::PAGE as u64
+            ));
+        }
+        say(&format!("planted-clear {:#x}", p * delta::PAGE as u64))?;
+    }
+    let n = |k: &str| qmp::field_u64(&reply, k);
+    let payload = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let header = delta::seal(epoch, f.parent, n("pages")?, n("blob")?, &payload)?;
+    let shipped = delta::decode(&header, &payload)?;
+    let missed = compared.as_ref().map_or_else(Vec::new, |(_, _, changed)| {
+        delta::missed(changed, &shipped.pages)
+    });
+    if let Some(p) = reference {
+        let dev = p.with_extension("dev");
+        std::fs::write(&dev, shipped.blob).map_err(|e| format!("{}: {e}", dev.display()))?;
+    }
+    let r = EpochRecord {
+        epoch,
+        stop_t,
+        stopped_t,
+        blocked_t,
+        migrate_t,
+        completed_t,
+        cont_t,
+        resumed_t,
+        compare_t: compared.as_ref().map(|c| c.0),
+        compared_t: compared.as_ref().map(|c| c.1),
+        pages: Some(header.pages),
+        dirty: Some(n("dirty")?),
+        save_us: Some(n("save-us")?),
+        sync_us: Some(n("sync-us")?),
+        copy_us: Some(n("copy-us")?),
+        changed: compared.as_ref().map(|c| c.2.len() as u64),
+        missed: compared.as_ref().map(|_| missed.len() as u64),
+        ..EpochRecord::default()
+    };
+    Ok((
+        r,
+        ForkBatch {
+            header,
+            payload,
+            missed,
+        },
+    ))
+}
+
 /// Poll until the migration is `completed` and the VM `postmigrate`
 /// (QEMU sets the run state after the status, under the BQL; a `cont` in
 /// between would be overridden). Returns when `completed` was first seen
@@ -397,12 +611,23 @@ fn ship(
 /// happens.
 fn check_config(cfg: &Config) -> Result<()> {
     let delta = matches!(cfg.capture, Capture::Delta { .. });
+    let fork = matches!(cfg.capture, Capture::Cut { .. });
+    let checked = matches!(
+        cfg.capture,
+        Capture::Cut {
+            cross_check: true,
+            ..
+        }
+    );
     match cfg.plant {
         Plant::DropPage if !delta || cfg.reference.is_none() => {
             Err("--plant drop-page needs --ram, --epochs and --reference".into())
         }
-        Plant::StallMidShip if !delta => Err("--plant stall-mid-ship needs --ram".into()),
-        _ if cfg.reference.is_some() && (!delta || cfg.epochs.is_none()) => {
+        Plant::ClearDirtyBit if !checked || cfg.reference.is_none() => Err(
+            "--plant clear-dirty-bit needs --capture cut-checked, --epochs and --reference".into(),
+        ),
+        Plant::StallMidShip if !(delta || fork) => Err("--plant stall-mid-ship needs --ram".into()),
+        _ if cfg.reference.is_some() && (!(delta || fork) || cfg.epochs.is_none()) => {
             Err("--reference needs --ram and --epochs".into())
         }
         _ => Ok(()),
@@ -423,9 +648,24 @@ fn ship_delta(
 ) -> Result<()> {
     let blob = std::fs::read(blob_file).map_err(|e| format!("{}: {e}", blob_file.display()))?;
     let (h, payload) = delta::encode(r.epoch, d.parent, pages, &d.shadow, &blob);
-    let line = h.line();
-    r.bytes = (line.len() + payload.len()) as u64;
+    r.bytes = (h.line().len() + payload.len()) as u64;
     r.encoded_t = Some(now_ns());
+    send_batch(link, acks, &h, &payload, r, stall)?;
+    d.parent = r.epoch;
+    Ok(())
+}
+
+/// Send one batch and wait until the standby applied it. `stall`: send
+/// half of it, say `stalled`, and hang until killed.
+fn send_batch(
+    link: &mut TcpStream,
+    acks: &mut BufReader<TcpStream>,
+    h: &delta::Header,
+    payload: &[u8],
+    r: &mut EpochRecord,
+    stall: bool,
+) -> Result<()> {
+    let line = h.line();
     if stall {
         let half = &payload[..payload.len() / 2];
         link.write_all(line.as_bytes())
@@ -443,7 +683,7 @@ fn ship_delta(
         }
     }
     link.write_all(line.as_bytes())
-        .and_then(|()| link.write_all(&payload))
+        .and_then(|()| link.write_all(payload))
         .map_err(|e| format!("ship batch {}: {e}", r.epoch))?;
     r.shipped_t = Some(now_ns());
     let mut ack = String::new();
@@ -451,7 +691,6 @@ fn ship_delta(
         .map_err(|e| format!("ack of batch {}: {e}", r.epoch))?;
     delta::check_ack(&ack, r.epoch)?;
     r.acked_t = Some(now_ns());
-    d.parent = r.epoch;
     Ok(())
 }
 

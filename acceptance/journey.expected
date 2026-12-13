@@ -73,3 +73,25 @@ poc-early-release FAIL reply-timeout missing-id
 poc-a2 PASS
 poc-a2-early-release FAIL reply-timeout missing-id
 poc-a2-kill-mid-ship PASS
+#
+# poc-c: PoC-C, PRD stage 2 in the QEMU fork. As poc-a2 (shared RAM file,
+# resident paused standby, same batch format, receiver and promotion), but
+# the primary's cut is one QMP command, x-remus-cut: with the guest
+# stopped QEMU saves device state into memory, then does the final dirty
+# sync (KVM dirty bitmap and QEMU's own DMA writes), copies the dirty
+# pages and clears the bitmap. Every cut also runs PoC-A2's page compare
+# as a cross-check; a changed page the batch lacks ends the run. Every
+# acknowledged ID survives on the same connection.
+# poc-c-early-release: planted as poc-a2-early-release (release before
+# ack). ID K is missing on the promoted standby.
+# poc-c-unchecked: poc-c without the cross-check (measurement runs).
+poc-c PASS
+poc-c-early-release FAIL reply-timeout missing-id
+poc-c-unchecked PASS
+# poc-c-ack-before-publication: planted on the standby. The client holds
+# after ack K-1; the rig arms the receiver, which from then on sends
+# "applied E" as soon as a batch header arrives and never publishes the
+# batch; the client is released. The reply to K is released on that ack
+# and the kill fires on ack K. The standby promotes the last published
+# batch, which lacks K.
+poc-c-ack-before-publication FAIL reply-timeout missing-id

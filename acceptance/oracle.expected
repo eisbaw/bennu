@@ -14,3 +14,12 @@
 # that page's guest address.
 poc-a2-oracle equal
 poc-a2-drop-page names-dropped-page
+#
+# poc-c-oracle: as poc-a2-oracle with PoC-C batches (x-remus-cut in the
+# fork, cross-check on): the standby's RAM file must equal the copy.
+# poc-c-clear-dirty-bit: planted, at the last cut QEMU drops the dirty bit
+# of the highest changed page before the copy (a write the dirty tracking
+# missed). The cross-check must name that address (checked in the run) and
+# the oracle must name exactly that page.
+poc-c-oracle equal
+poc-c-clear-dirty-bit names-dropped-page

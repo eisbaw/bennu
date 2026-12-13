@@ -31,6 +31,8 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use remus_harness::text::now_ns;
 
@@ -139,7 +141,21 @@ pub fn current(dir: &Path) -> Result<(u64, PathBuf)> {
 /// PoC-A2: serve one supervisor connection of delta batches, applying
 /// them to the RAM file `ram`, committing into `dir`. Prints `listening`
 /// once bound; returns when the supervisor closes the connection.
-pub fn run_delta(listen: SocketAddr, dir: &Path, ram: &Path, log: &Path) -> Result<()> {
+/// `plant`: once stdin says `ack-before-publication` (the receiver logs
+/// `armed <t>`), every later batch is acknowledged as soon as its header
+/// arrives, then read and thrown away: the primary releases output whose
+/// state no standby holds (TESTING.md "Guest server / PoC").
+pub fn run_delta(
+    listen: SocketAddr,
+    dir: &Path,
+    ram: &Path,
+    log: &Path,
+    plant: bool,
+) -> Result<()> {
+    let armed = Arc::new(AtomicBool::new(false));
+    if plant {
+        watch_stdin(Arc::clone(&armed), log.to_path_buf());
+    }
     let listener = TcpListener::bind(listen).map_err(|e| format!("bind {listen}: {e}"))?;
     let mut log = OpenOptions::new()
         .append(true)
@@ -173,6 +189,20 @@ pub fn run_delta(listen: SocketAddr, dir: &Path, ram: &Path, log: &Path) -> Resu
         }
         let recv_t = now_ns();
         let h = delta::Header::parse(&line)?;
+        if armed.load(Ordering::SeqCst) {
+            // Planted: ACK first, publish never.
+            reply
+                .write_all(delta::ack(h.epoch).as_bytes())
+                .map_err(|e| format!("{peer}: ack {}: {e}", h.epoch))?;
+            let mut payload = vec![0u8; h.payload_len()?];
+            input
+                .read_exact(&mut payload)
+                .map_err(|e| format!("batch {}: receive: {e}", h.epoch))?;
+            writeln!(log, "{} planted-ack-before-publication {}", recv_t, h.epoch)
+                .and_then(|()| log.flush())
+                .map_err(|e| format!("receiver log: {e}"))?;
+            continue;
+        }
         if h.parent != held || h.epoch <= held {
             return Err(format!(
                 "batch {} with parent {}: this standby holds generation {held}",
@@ -206,6 +236,28 @@ pub fn run_delta(listen: SocketAddr, dir: &Path, ram: &Path, log: &Path) -> Resu
         .and_then(|()| log.flush())
         .map_err(|e| format!("receiver log: {e}"))?;
     }
+}
+
+/// Set `armed` once stdin says `ack-before-publication` and append
+/// `<t> armed` to `log` (the rig waits for that line). Anything else on
+/// stdin is reported and ignored.
+fn watch_stdin(armed: Arc<AtomicBool>, log: PathBuf) {
+    std::thread::spawn(move || {
+        for line in io::stdin().lock().lines().map_while(|l| l.ok()) {
+            if line.trim() != "ack-before-publication" {
+                eprintln!("remus-rig receive: ignoring stdin line '{line}'");
+                continue;
+            }
+            armed.store(true, Ordering::SeqCst);
+            let noted = OpenOptions::new()
+                .append(true)
+                .open(&log)
+                .and_then(|mut f| writeln!(f, "{} armed", now_ns()));
+            if let Err(e) = noted {
+                eprintln!("remus-rig receive: {}: {e}", log.display());
+            }
+        }
+    });
 }
 
 /// Write the batch (header line and payload) as `batch-<epoch>`, whole:

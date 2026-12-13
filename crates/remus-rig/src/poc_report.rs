@@ -75,14 +75,30 @@ pub fn add_epochs(s: &mut Samples, log: &str) -> Result<()> {
         );
         s.push("  stop-cmd-ms", ms(r.stop_t, r.stopped_t));
         s.push("  block-ms (tc plug block)", ms(r.stopped_t, r.blocked_t));
-        s.push("  migrate-ms (to postmigrate)", ms(r.migrate_t, r.cont_t));
+        s.push(
+            "  save-ms (migrate to postmigrate, or x-remus-cut)",
+            ms(r.migrate_t, r.cont_t),
+        );
+        if let (Some(sv), Some(sy), Some(cp)) = (r.save_us, r.sync_us, r.copy_us) {
+            // PoC-C: QEMU's own split of x-remus-cut.
+            s.push("    cut-save-ms (device state)", sv as f64 / 1e3);
+            s.push("    cut-sync-ms (final dirty sync)", sy as f64 / 1e3);
+            s.push("    cut-copy-ms (pages + state to file)", cp as f64 / 1e3);
+        }
         if let (Some(a), Some(b)) = (r.compare_t, r.compared_t) {
             // PoC-A2: runs while QEMU saves, so it overlaps migrate-ms.
             s.push("  compare-ms (page diff, threads)", ms(a, b));
         }
         s.push("  cont-cmd-ms", ms(r.cont_t, r.resumed_t));
         if let Some(p) = r.pages {
-            s.push("pages-changed", p as f64);
+            s.push("pages-in-batch", p as f64);
+        }
+        if let Some(d) = r.dirty {
+            s.push("pages-reported-dirty", d as f64);
+        }
+        if let (Some(c), Some(m)) = (r.changed, r.missed) {
+            s.push("cross-check-changed", c as f64);
+            s.push("cross-check-missed", m as f64);
         }
         s.push("qemu-total-ms (QEMU's own)", r.qemu_total_ms as f64);
         s.push("checkpoint-MB", r.bytes as f64 / 1e6);
