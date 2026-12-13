@@ -20,6 +20,14 @@ fix cannot quietly weaken the test that caught the bug.
   (`remus-rig scenario unprotected`, no standby) and its planted
   `unprotected-noop-kill`; the stock live-migration journey
   (`migration`) and its planted `migration-no-announce`. In `just e2e`.
+- `gate/<case>/`: hand-written output-gate evidence (`gate.log`, `frames`)
+  and the `expected.verdict` `remus-harness gate-check` must print byte for
+  byte (FORMATS.md "Output gate evidence"); every gate reason code is
+  produced by at least one case. Run by
+  `crates/remus-harness/tests/gate_fixtures.rs` in `just test`.
+- `gate.expected`: the gate verdict and reason codes of each rig gate run
+  (`remus-rig scenario gate` and its planted `gate-early-release`), in
+  `just e2e`.
 - `guest.expected`: the `remus-harness ids` result of each guest run of
   `remus-rig scenario guest` (a real KVM guest, honest and with a planted
   bug), in `just e2e`.

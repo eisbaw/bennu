@@ -1,0 +1,7 @@
+remus-gate-verdict 1
+verdict FAIL
+reason early-frame epoch 2: frame 2 (00000000000000b2 ipv4 udp 10.0.0.100 > 10.0.0.1) reached the switch at 2800, never acked, gate never opened; 1 frame(s) of epoch 2
+committed 1
+emitted 2
+at-switch 2
+held 0

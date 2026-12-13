@@ -9,7 +9,7 @@ new fixtures, in an `acceptance/`-only commit (see README.md for the
 workflow).
 
 Current versions: wire protocol 1, client log 2, rig manifest 1, rig log 2,
-query result 2, verdict 2.
+query result 2, verdict 2; gate log 1, gate frames 1, gate verdict 1.
 
 Data flow of one run:
 
@@ -323,3 +323,94 @@ PASS: no reason at all.
   synchronised clocks (TESTING.md).
 - Records the node holds for this nonce that the client never saw
   acknowledged are not reported (allowed: the ACK may have been lost).
+
+## Output gate evidence (TASK-0023)
+
+A second, separate judgment: did the output gate hold every frame until
+the standby committed the epoch that produced it (PRD invariant 1, network
+side)? Written by the rig's gate scenarios, judged by
+`remus-harness gate-check --run DIR` from `DIR/gate.log` and `DIR/frames`
+alone. Versions: gate log 1, gate frames 1, gate verdict 1. Common rules
+as above.
+
+### Gate log (`gate.log`), version 1
+
+```
+remus-gate-log 1
+clock realtime
+node <node>                  node whose uplink carries the gate
+limit <bytes>                sch_plug byte limit
+<t> install                  plug installed (starts blocked); first event
+<t> stop <E>                 guest stopped: end of epoch E's running window
+<t> block <E>                after `plug block` returned: epoch E closed
+<t> cont <E>                 stamped just before the guest resumes
+<t> ack <E>                  the standby confirmed it holds epoch E
+<t> release <E>              stamped just before `plug release` of E
+<t> open                     before `plug release_indefinite`; last event
+```
+
+Epochs start at 1 and go up by one. A frame belongs to epoch E if it was
+first seen at the emitter after `cont E-1` and not after `cont E` (a frame
+stamped exactly at `cont E` is epoch E: the stamp precedes the resume).
+Frames after the last `cont` belong to the epoch after it. `cont`, not
+`stop`, is the boundary: a frame sent before the stop may be seen at the
+emitter after it and still be counted into epoch E by the gate.
+
+### Gate frames (`frames`), version 1
+
+```
+remus-gate-frames 1
+clock realtime
+<t> emit <id> <desc>         seen where the guest's frames enter the node
+                             (its tap), before the gate
+<t> switch <id> <desc>       seen entering the switch from the gated uplink
+```
+
+`id`: 16 lowercase hex, FNV-1a 64 of the captured bytes (the gate forwards
+frames unchanged). The k-th `emit` of an id pairs with its k-th `switch`,
+each side in time order. Frames stamped before `install` are ignored.
+`desc` is free text for humans.
+
+### Gate verdict, version 1
+
+```
+remus-gate-verdict 1
+verdict PASS|FAIL|INVALID
+reason <code> <detail>       zero for PASS
+committed <n>                epochs with an ack and a release
+emitted <n>                  emitter frames at or after install
+at-switch <n>                of those, frames that reached the switch
+held <n>                     of those, frames of an epoch neither released
+                             nor opened, not at the switch
+```
+
+Exit 0 PASS, 1 FAIL, 2 INVALID. A frame of epoch E may reach the switch
+only strictly after `ack E` (a frame at the ack instant is early); without
+an ack, only after `open`; with neither, not at all.
+
+| code | class | when |
+|------|-------|------|
+| `bad-evidence` | INVALID | a file is missing or malformed; time goes back; install not first; an event after open; epochs out of sequence or a step given twice; `stop E` while epoch E-1 never resumed; `ack`/`release` before `block` of that epoch; a frame at the switch before its emission. Reported alone |
+| `vacuous` | INVALID | no other reason, and no frame of an acked epoch reached the switch: the run cannot show the gate |
+| `release-before-ack` | FAIL | `release E` with no `ack E` before it |
+| `second-block-in-flight` | FAIL | `block E` while epoch E-1 was not released (sch_plug keeps one closed-epoch count) |
+| `block-while-running` | FAIL | `block E` with no `stop E` before it, or `cont E` before `block E` |
+| `early-frame` | FAIL | a frame reached the switch at or before its epoch's ack (or open), or at all for an epoch never acked or opened; one reason per epoch naming its first such frame |
+| `missing-frame` | FAIL | a frame of an epoch that was acked and released (or of any epoch once the gate opened) never reached the switch: dropped; one reason per epoch |
+| `unknown-frame` | FAIL | a switch frame that pairs with no emission: a path around the gate, or a lost emitter frame; one reason naming the first |
+
+Order: log reasons in log order, then `early-frame` and `missing-frame` by
+epoch, then `unknown-frame`.
+
+Gate gaps:
+
+- A run that ends without `open` can report a frame as missing that the
+  gate counted into the next, never released, epoch (a frame seen at the
+  emitter just before `block` but queued just after). Rig runs end with
+  `open`.
+- Pairing by bytes needs both captures to see the same frame: segmentation
+  or offload changes between tap and uplink (large TCP sends) would show as
+  `missing-frame` plus `unknown-frame`. The reference workload sends small
+  frames.
+- The oracle judges the log's own claims: an ack the standby never sent,
+  logged anyway, is not detected here (that is the survival checker's job).

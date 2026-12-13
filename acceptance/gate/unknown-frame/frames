@@ -1,0 +1,5 @@
+remus-gate-frames 1
+clock realtime
+1500 emit 00000000000000b1 ipv4 udp 10.0.0.100 > 10.0.0.1
+1700 switch 00000000000000c1 arp who-has 10.0.0.1 tell 10.0.0.100
+2610 switch 00000000000000b1 ipv4 udp 10.0.0.100 > 10.0.0.1

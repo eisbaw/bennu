@@ -1,0 +1,7 @@
+remus-gate-verdict 1
+verdict INVALID
+reason bad-evidence frame 1 (00000000000000b1 ipv4 udp 10.0.0.100 > 10.0.0.1) reached the switch at 1400 before it was emitted
+committed 0
+emitted 0
+at-switch 0
+held 0
