@@ -50,7 +50,8 @@ internal (run by the rig inside its namespaces):
       --file FILE --log FILE [--ram FILE [--capture delta|cut|cut-checked]]
       [--policy periodic|sense|idle|output] [--period-ms N] [--min-gap-ms N]
       [--gate netlink|tc] [--epochs N --reference FILE]
-      [--plant early-release|drop-page|stall-mid-ship|clear-dirty-bit|blind-trigger]
+      [--plant early-release|drop-page|stall-mid-ship|clear-dirty-bit|blind-trigger
+               |fail-after-clear] [--victim GPA]
       checkpoint supervisor, in the primary's namespace; --ram: PoC-A2
       delta batches from that shared RAM file (cut: PoC-C, the fork's
       x-remus-cut; cut-checked: plus the page compare as a cross-check),
@@ -295,6 +296,7 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
             "policy",
             "min-gap-ms",
             "gate",
+            "victim",
         ],
     )?;
     let ms = |k: &str| -> Result<Option<Duration>, String> {
@@ -323,10 +325,11 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
         Some("stall-mid-ship") => remus_rig::supervisor::Plant::StallMidShip,
         Some("clear-dirty-bit") => remus_rig::supervisor::Plant::ClearDirtyBit,
         Some("blind-trigger") => remus_rig::supervisor::Plant::BlindTrigger,
+        Some("fail-after-clear") => remus_rig::supervisor::Plant::FailAfterClear,
         Some(p) => {
             return Err(format!(
                 "--plant {p}: known: early-release, drop-page, stall-mid-ship, clear-dirty-bit, \
-                 blind-trigger"
+                 blind-trigger, fail-after-clear"
             ));
         }
     };
@@ -348,6 +351,10 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
         capture,
         epochs,
         reference: o.get("reference").map(|r| absolute(r)).transpose()?,
+        victim: o
+            .get("victim")
+            .map(|s| remus_rig::supervisor::parse_gpa(s))
+            .transpose()?,
     })
 }
 
