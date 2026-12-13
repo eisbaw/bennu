@@ -4,6 +4,9 @@
 # Format: <scenario> <verdict> <reason code>...
 # The reason codes are the verdict's distinct codes in order, without details.
 #
+# The PoC runs cut on output, the supervisor's default, unless
+# journey.expected pins another policy for them.
+#
 # gate: the reference guest under KVM behind a plugged uplink; per epoch
 # QMP stop, block, cont, ack over the replication link, release. No frame
 # leaves before its epoch's ack; none is dropped.

@@ -5,6 +5,11 @@
 # Format: <scenario> <verdict> <reason code>...
 # The reason codes are the verdict's reasons in order, without details.
 #
+# Cut policy (PRD decision 8): every PoC journey cuts on output, the
+# supervisor's default (a cut whenever the gate holds output of the
+# filling epoch), unless its comment pins another policy. A journey that
+# needs a cut while the guest is quiet pins periodic.
+#
 # unprotected: no standby. The primary is killed on the K-th ack (links
 # cut, then SIGKILL). Nothing takes over, so the client times out and no
 # node is promoted.
@@ -65,8 +70,10 @@ poc-early-release FAIL reply-timeout missing-id
 # poc-a2-early-release: planted as poc-early-release (released right
 # after cont, never shipped, armed while the client holds after ack K-1).
 # ID K is missing on the promoted standby.
-# poc-a2-kill-mid-ship: a fault, not a bug. The client holds after ack K;
-# the next batch is sent half way and the supervisor hangs; the primary is
+# poc-a2-kill-mid-ship: a fault, not a bug, cut periodic (pinned: with
+# the client holding the guest is quiet, and output would never cut the
+# batch to stall). The client holds after ack K; the next batch is sent
+# half way and the supervisor hangs; the primary is
 # killed then. The standby promotes the generation before the half-sent
 # batch, which holds every acknowledged ID; the client is released and
 # carries on with the promoted standby.
@@ -97,11 +104,11 @@ poc-c-unchecked PASS
 poc-c-ack-before-publication FAIL reply-timeout missing-id
 #
 # poc-d-<policy>: PoC-D, PoC-C (with the cross-check) under a cut policy
-# (PRD decision 8; remus-rig supervise --policy): periodic (50 ms tick),
+# (PRD decision 8; remus-rig supervise --policy, pinned): periodic (50 ms tick),
 # sense (as soon as the previous batch is acked, 10 ms after its release),
 # idle (50 ms after the last cut, at the first window the vCPU thread is
-# idle, forced 50 ms later), output (only when the gate holds output of
-# the filling epoch). Every acknowledged ID survives on the same
+# idle, forced 50 ms later), output (the default; only when the gate holds
+# output of the filling epoch). Every acknowledged ID survives on the same
 # connection, whatever the policy.
 poc-d-periodic PASS
 poc-d-sense PASS
