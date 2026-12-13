@@ -27,7 +27,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 46] = [
+pub const NAMES: [&str; 47] = [
     "gate-kernel",
     "gate",
     "gate-early-release",
@@ -64,6 +64,7 @@ pub const NAMES: [&str; 46] = [
     "poc-d-idle",
     "poc-d-output",
     "poc-d-output-blind-trigger",
+    "poc-d-output-bg-quiet",
     "poc-d-output-plug",
     "poc-e-queue-passthrough",
     "poc-e-release-ahead",
@@ -161,6 +162,16 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
             Pc::D {
                 policy: "output",
                 plug: true,
+            },
+        ),
+        "poc-d-output-bg-quiet" => crate::poc::run(
+            out,
+            seed,
+            name,
+            Mode::BackgroundQuiet,
+            Pc::D {
+                policy: "output-bg",
+                plug: false,
             },
         ),
         "poc-e-queue-passthrough" => crate::poc::queue_passthrough(out, seed, name),

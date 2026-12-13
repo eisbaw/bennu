@@ -220,7 +220,7 @@ poc-policies n="3" first="1": qemu-bin guest
     echo "runs in $dir; $bad failed"
     [ "$bad" -eq 0 ]
 
-# First reply after a silence (TASK-0049): silence-<plain|bg>-<none|walk|set>-<T>s
+# First reply after a silence: silence-<plain|bg>-<none|walk|set>-<T>s
 # for each T (seconds) in TS and seeds FIRST..FIRST+N-1, cells interleaved per
 # seed so host load spreads over all of them; prints remus-rig silence-report
 # and keeps it with the runs

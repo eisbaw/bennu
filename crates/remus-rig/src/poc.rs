@@ -140,7 +140,7 @@ impl Variant {
         }
     }
 
-    /// The supervisor's `--policy` (`None`: its default, output).
+    /// The supervisor's `--policy` (`None`: its default, output-bg).
     fn policy(self) -> Option<&'static str> {
         match self {
             Variant::D { policy, .. } => Some(policy),
@@ -245,7 +245,15 @@ pub enum Mode {
     /// released. Reply K leaves before any cut holds it; the kill fires
     /// on ack K. Must FAIL naming ID K, and the gate oracle must see it.
     ReleaseAhead,
+    /// PoC-D, policy output-bg: the client holds after ack K, so the
+    /// guest is silent; the kill waits for [`QUIET_BACKGROUND`] background
+    /// batches. The standby must promote a background batch, no older than
+    /// the last one seen; the client is released after promotion.
+    BackgroundQuiet,
 }
+
+/// [`Mode::BackgroundQuiet`]: background batches acknowledged before the kill.
+const QUIET_BACKGROUND: usize = 2;
 
 pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) -> Result<()> {
     // Plants the rig arms while the client holds after ack K-1, so that
@@ -265,7 +273,7 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
         }
         // Quiet from ack K on, so the stalled batch is the one in flight
         // at the kill and the client resumes only after promotion.
-        Mode::KillMidShip | Mode::BlindTrigger => HoldAt::KillAck,
+        Mode::KillMidShip | Mode::BlindTrigger | Mode::BackgroundQuiet => HoldAt::KillAck,
     };
     let sched = journey_setup(out, seed, scenario, reply_timeout_ms, hold)?;
     let mut rig = Rig::build(out)?;
@@ -318,7 +326,7 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
         ram: primary_shared,
         capture: variant.capture(),
         plant: match mode {
-            Mode::Clean | Mode::AckBeforePublication | Mode::Reboot => None,
+            Mode::Clean | Mode::AckBeforePublication | Mode::Reboot | Mode::BackgroundQuiet => None,
             Mode::EarlyRelease => Some("early-release"),
             Mode::KillMidShip => Some("stall-mid-ship"),
             Mode::BlindTrigger => Some("blind-trigger"),
@@ -424,6 +432,22 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
     } else {
         None
     };
+    // Background while quiet: the client holds after ack K; wait for the
+    // background batches before pulling the power.
+    let quiet_bg = if mode == Mode::BackgroundQuiet {
+        match background_after(out, trigger.t, QUIET_BACKGROUND) {
+            Ok(e) => {
+                say(&format!(
+                    "{scenario}: background batch {e} acknowledged while the client is quiet; \
+                     killing the primary now"
+                ));
+                Some(e)
+            }
+            Err(e) => return Err(sup.explain(e)),
+        }
+    } else {
+        None
+    };
     // Blind trigger: the client holds after ack K. Blind the output
     // trigger, then release the client: its next reply waits in the gate
     // and triggers no cut. The watchdog must name the stalled epoch and
@@ -503,6 +527,26 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
         write_new(&release, "released\n")?;
         say(&format!(
             "{scenario}: promoted batch {} (batch {e} was half sent); client released",
+            p.epoch
+        ));
+    }
+    if let Some(seen) = quiet_bg {
+        let cut = epoch_records(out)?
+            .into_iter()
+            .find(|r| r.epoch == p.epoch)
+            .ok_or_else(|| format!("supervisor.log: no promoted epoch {}", p.epoch))?;
+        ensure(
+            p.epoch >= seen && cut.trigger.as_deref() == Some("background"),
+            || {
+                format!(
+                    "promoted epoch {} (cut by {:?}), want a background batch no older than {seen}",
+                    p.epoch, cut.trigger
+                )
+            },
+        )?;
+        write_new(&release, "released\n")?;
+        say(&format!(
+            "{scenario}: promoted background batch {}; client released",
             p.epoch
         ));
     }
@@ -796,27 +840,34 @@ pub const WALK: crate::qemu::Writer = crate::qemu::Writer {
 pub const SILENCE_ACK: u64 = 20;
 pub const SILENCE_AFTER: u64 = 5;
 
-/// A `silence-<plain|bg>-<none|walk|set>-<T>s[-early-release]` scenario:
-/// the cut policy (`plain`: output; `bg`: output-bg), the guest writer
-/// (none, [`WALK`], [`WRITER`]), the silence and whether the planted
-/// early release is armed during it.
+/// A `silence-<plain|bg>-<none|walk|set>-<T>s[-early-release|-release-ahead]`
+/// scenario: the cut policy (`plain`: output; `bg`: output-bg), the guest
+/// writer (none, [`WALK`], [`WRITER`]), the silence and the plant armed
+/// when it starts, if any.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Silence {
     pub policy: &'static str,
     pub writer: Option<crate::qemu::Writer>,
     pub writer_word: &'static str,
     pub silence: Duration,
-    pub early_release: bool,
+    /// Armed when the silence starts: `-early-release`, `-release-ahead`.
+    pub plant: Option<MeasurePlant>,
 }
 
 /// Parse a `silence-` scenario name. Pure.
 pub fn parse_silence(scenario: &str) -> Result<Silence> {
-    let want =
-        || format!("{scenario}: want silence-<plain|bg>-<none|walk|set>-<T>s[-early-release]");
+    let want = || {
+        format!(
+            "{scenario}: want silence-<plain|bg>-<none|walk|set>-<T>s[-early-release|-release-ahead]"
+        )
+    };
     let rest = scenario.strip_prefix("silence-").ok_or_else(want)?;
-    let (rest, early_release) = match rest.strip_suffix("-early-release") {
-        Some(r) => (r, true),
-        None => (rest, false),
+    let (rest, plant) = if let Some(r) = rest.strip_suffix("-early-release") {
+        (r, Some(MeasurePlant::EarlyRelease))
+    } else if let Some(r) = rest.strip_suffix("-release-ahead") {
+        (r, Some(MeasurePlant::ReleaseAhead))
+    } else {
+        (rest, None)
     };
     let mut f = rest.split('-');
     let (Some(p), Some(w), Some(t), None) = (f.next(), f.next(), f.next(), f.next()) else {
@@ -847,7 +898,7 @@ pub fn parse_silence(scenario: &str) -> Result<Silence> {
         writer,
         writer_word,
         silence: Duration::from_secs(secs),
-        early_release,
+        plant,
     })
 }
 /// Length of an idle measurement window.
@@ -924,8 +975,8 @@ pub fn measure(out: &Path, seed: u64, scenario: &str) -> Result<()> {
     )
 }
 
-/// `silence-<plain|bg>-<none|walk|set>-<T>s[-early-release]`
-/// ([`parse_silence`], TASK-0049): the first reply after a silence. A
+/// `silence-<plain|bg>-<none|walk|set>-<T>s[-early-release|-release-ahead]`
+/// ([`parse_silence`]): the first reply after a silence. A
 /// measurement run behind the queue, no failover: [`SILENCE_ACK`]
 /// transactions, the client silent for T after the last of them (it sends
 /// nothing and has acknowledged every reply, so the guest has nothing to
@@ -935,7 +986,10 @@ pub fn measure(out: &Path, seed: u64, scenario: &str) -> Result<()> {
 /// The gate oracle must PASS. `-early-release`: the supervisor's planted
 /// early release is armed when the silence starts, so every batch cut
 /// during it (background ones too) and the reply's are released without
-/// being shipped; the oracle must say what `acceptance/gate.expected`
+/// being shipped. `-release-ahead`: the queue's planted release-ahead is
+/// armed when the silence starts; the next release, which must be a
+/// background batch's (checked), lets the client's next reply out with
+/// it. With a plant the oracle must say what `acceptance/gate.expected`
 /// says.
 pub fn silence(out: &Path, seed: u64, scenario: &str) -> Result<()> {
     let s = parse_silence(scenario)?;
@@ -949,7 +1003,7 @@ pub fn silence(out: &Path, seed: u64, scenario: &str) -> Result<()> {
             gate: GateKind::Queue,
             writer: s.writer,
             silence: Some((s.silence, s.writer_word)),
-            plant: s.early_release.then_some(MeasurePlant::EarlyRelease),
+            plant: s.plant,
         },
     )
 }
@@ -957,11 +1011,25 @@ pub fn silence(out: &Path, seed: u64, scenario: &str) -> Result<()> {
 /// A planted bug in a measurement run; the gate oracle must then say what
 /// `acceptance/gate.expected` says for the scenario.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MeasurePlant {
+pub enum MeasurePlant {
     /// The queue holds nothing (`x-plant-passthrough`).
     Passthrough,
     /// The supervisor's early release, armed when the silence starts.
     EarlyRelease,
+    /// The queue's release-ahead, armed when the silence starts: the
+    /// next release, a background batch's, lets the reply out too.
+    ReleaseAhead,
+}
+
+impl MeasurePlant {
+    /// The supervisor's `--plant` (`None`: planted in the queue itself).
+    fn supervisor_word(self) -> Option<&'static str> {
+        match self {
+            MeasurePlant::Passthrough => None,
+            MeasurePlant::EarlyRelease => Some("early-release"),
+            MeasurePlant::ReleaseAhead => Some("release-ahead"),
+        }
+    }
 }
 
 /// What a measurement run does.
@@ -1027,7 +1095,7 @@ fn measure_run(out: &Path, seed: u64, scenario: &str, spec: &Spec) -> Result<()>
         &SupArgs {
             ram: Some(&primary_file),
             capture: Some("cut"),
-            plant: (spec.plant == Some(MeasurePlant::EarlyRelease)).then_some("early-release"),
+            plant: spec.plant.and_then(MeasurePlant::supervisor_word),
             policy: Some(policy),
             gate: Some(gate_kind.word()),
             epochs: None,
@@ -1041,6 +1109,7 @@ fn measure_run(out: &Path, seed: u64, scenario: &str, spec: &Spec) -> Result<()>
     sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
     let start = now_ns();
     let mut silence_lines = String::new();
+    let mut planted_ahead = None;
     let (end, acks) = match workload {
         Workload::Idle => {
             thread::sleep(IDLE_WINDOW);
@@ -1058,15 +1127,15 @@ fn measure_run(out: &Path, seed: u64, scenario: &str, spec: &Spec) -> Result<()>
                 spec.silence.map(|_| (SILENCE_ACK, release.as_path())),
             )?;
             if let Some((t, writer)) = spec.silence {
-                let early = spec.plant == Some(MeasurePlant::EarlyRelease);
-                let (quiet_t, end_t) =
-                    match keep_silent(&mut client, &mut sup, out, &release, t, early) {
+                let (quiet_t, end_t, ahead) =
+                    match keep_silent(&mut client, &mut sup, out, &release, t, spec.plant) {
                         Ok(v) => v,
                         Err(e) => {
                             let _ = client.kill();
                             return Err(sup.explain(e));
                         }
                     };
+                planted_ahead = ahead;
                 silence_lines = format!(
                     "silence-start-t {quiet_t}\nsilence-end-t {end_t}\nsilence-ms {}\nwriter {writer}\n\
                      transactions {}\nsilence-after-ack {SILENCE_ACK}\n",
@@ -1112,6 +1181,19 @@ fn measure_run(out: &Path, seed: u64, scenario: &str, spec: &Spec) -> Result<()>
         gate_kind.word(),
     );
     write_new(&out.join("measure"), &text)?;
+    if let Some(e) = planted_ahead {
+        // The plant is about a background batch's release.
+        let rec = epoch_records(out)?
+            .into_iter()
+            .find(|r| r.epoch == e)
+            .ok_or_else(|| format!("supervisor.log: no epoch {e}"))?;
+        ensure(rec.trigger.as_deref() == Some("background"), || {
+            format!(
+                "plant void: the release-ahead fired on epoch {e}, cut by {:?}, not a background cut",
+                rec.trigger
+            )
+        })?;
+    }
     if spec.plant.is_some() {
         return expect_gate(scenario, &gate_text, gate_exit);
     }
@@ -1135,19 +1217,57 @@ fn measure_run(out: &Path, seed: u64, scenario: &str, spec: &Spec) -> Result<()>
     Ok(())
 }
 
+/// The epoch records of `supervisor.log` so far (complete lines only: the
+/// supervisor may be writing one).
+fn epoch_records(out: &Path) -> Result<Vec<EpochRecord>> {
+    let text = read(out, "supervisor.log")?;
+    let complete = &text[..text.rfind('\n').map_or(0, |i| i + 1)];
+    complete
+        .lines()
+        .filter(|l| l.starts_with("epoch "))
+        .map(EpochRecord::parse)
+        .collect()
+}
+
+/// Wait until `supervisor.log` holds `n` background batches cut after
+/// `after_t` (a logged epoch was shipped, acknowledged and released);
+/// returns the epoch of the n-th. At most [`SUPERVISOR_TIMEOUT`].
+fn background_after(out: &Path, after_t: u64, n: usize) -> Result<u64> {
+    let deadline = Instant::now() + SUPERVISOR_TIMEOUT;
+    loop {
+        let bg: Vec<u64> = epoch_records(out)?
+            .into_iter()
+            .filter(|r| r.stop_t > after_t && r.trigger.as_deref() == Some("background"))
+            .map(|r| r.epoch)
+            .collect();
+        if let Some(&e) = bg.get(n - 1) {
+            return Ok(e);
+        }
+        if Instant::now() > deadline {
+            return Err(format!(
+                "{} of {n} background batches within {SUPERVISOR_TIMEOUT:?} of the client going quiet",
+                bg.len()
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// A silence run's quiet phase: wait for the client's ack [`SILENCE_ACK`]
-/// (it then holds), arm the early release if `early`, keep the client
-/// silent for `t`, let it go. Returns the ack's stamp (the silence
-/// starts: the guest's reply has reached the client) and when the client
-/// was let go.
+/// (it then holds), arm `plant` if any, keep the client silent for `t`,
+/// let it go. Returns the ack's stamp (the silence starts: the guest's
+/// reply has reached the client), when the client was let go, and for
+/// the release-ahead the epoch whose release let the reply out. That
+/// plant lets the client go once the supervisor waits for it, before `t`
+/// if need be.
 fn keep_silent(
     client: &mut Child,
     sup: &mut Supervisor,
     out: &Path,
     release: &Path,
     t: Duration,
-    early: bool,
-) -> Result<(u64, u64)> {
+    plant: Option<MeasurePlant>,
+) -> Result<(u64, u64, Option<u64>)> {
     let deadline = Instant::now() + MEASURE_CLIENT_TIMEOUT;
     let log = out.join("client.log");
     let quiet_t = loop {
@@ -1171,15 +1291,29 @@ fn keep_silent(
         }
         thread::sleep(Duration::from_millis(1));
     };
-    if early {
-        sup.arm("early-release")?;
+    match plant {
+        Some(MeasurePlant::ReleaseAhead) => {
+            sup.arm("release-ahead")?;
+            // The next release (the guest is silent: a background
+            // batch's) waits until the reply is held in the filling epoch.
+            let l = sup.wait_line("release-ahead-wait", SUPERVISOR_TIMEOUT)?;
+            let end_t = now_ns();
+            write_new(release, "released\n")?;
+            let p = sup.wait_line("planted-release-ahead", SUPERVISOR_TIMEOUT)?;
+            say(&format!("silence: supervisor {l}, client released, {p}"));
+            return Ok((quiet_t, end_t, Some(stalled_epoch(&p)?)));
+        }
+        Some(MeasurePlant::EarlyRelease) => {
+            sup.arm("early-release")?;
+        }
+        Some(MeasurePlant::Passthrough) | None => {}
     }
     // The silence is measured from the ack; arming took part of it.
     let until = quiet_t + u64::try_from(t.as_nanos()).map_err(|e| e.to_string())?;
     thread::sleep(Duration::from_nanos(until.saturating_sub(now_ns())));
     let end_t = now_ns();
     write_new(release, "released\n")?;
-    Ok((quiet_t, end_t))
+    Ok((quiet_t, end_t, None))
 }
 
 /// Expected outcome of each oracle scenario, `<scenario> <outcome>` lines.
@@ -2645,8 +2779,9 @@ pub fn crash_point(
         ram: Some(&primary_file),
         capture: Some("cut-checked"),
         plant: None,
-        // The default, output: releasing the client produces the cut.
-        policy: None,
+        // output, pinned: releasing the client produces the cut, and no
+        // cut comes while it is quiet (output-bg would cut it there).
+        policy: Some("output"),
         gate: Some(gate_kind.word()),
         epochs: None,
         reference: None,
@@ -2660,10 +2795,9 @@ pub fn crash_point(
     rig.event(|t| RigEvent::Note {
         t,
         text: format!(
-            "seed {seed}, {scenario}: crash point {}, supervisor policy {} (default), first \
-             checkpoint stored: {first}",
+            "seed {seed}, {scenario}: crash point {}, supervisor policy output, first checkpoint \
+             stored: {first}",
             point.name(),
-            crate::policy::DEFAULT
         ),
     })?;
     let release = out.join("client-release");
@@ -3146,19 +3280,19 @@ mod tests {
     fn parses_silence_names() {
         let s = parse_silence("silence-plain-walk-16s").unwrap();
         assert_eq!(
-            (
-                s.policy,
-                s.writer,
-                s.writer_word,
-                s.silence,
-                s.early_release
-            ),
-            ("output", Some(WALK), "walk", Duration::from_secs(16), false)
+            (s.policy, s.writer, s.writer_word, s.silence, s.plant),
+            ("output", Some(WALK), "walk", Duration::from_secs(16), None)
         );
         let s = parse_silence("silence-bg-none-4s-early-release").unwrap();
         assert_eq!(
-            (s.policy, s.writer, s.early_release),
-            ("output-bg", None, true)
+            (s.policy, s.writer, s.plant),
+            ("output-bg", None, Some(MeasurePlant::EarlyRelease))
+        );
+        assert_eq!(
+            parse_silence("silence-bg-none-2s-release-ahead")
+                .unwrap()
+                .plant,
+            Some(MeasurePlant::ReleaseAhead)
         );
         assert_eq!(
             parse_silence("silence-bg-set-1s").unwrap().writer,

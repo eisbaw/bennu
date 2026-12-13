@@ -406,7 +406,7 @@ pub fn policy_report(dirs: &[&Path]) -> Result<String> {
     Ok(format!("{lines}\n{}", policy_table(&runs)))
 }
 
-/// One silence run (`poc::silence`, TASK-0049) reduced: what was cut
+/// One silence run (`poc::silence`) reduced: what was cut
 /// while the guest was silent, and what the first reply after it paid.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SilenceRun {
@@ -579,7 +579,7 @@ pub fn silence_run(
     })
 }
 
-/// The TASK-0049 table: one row per (policy, writer, silence) cell with
+/// The silence table: one row per (policy, writer, silence) cell with
 /// the range over its runs. Pure.
 pub fn silence_table(runs: &[SilenceRun]) -> String {
     let mut cells: Vec<(&str, &str, u64)> = Vec::new();

@@ -30,10 +30,12 @@
 
 use std::time::Duration;
 
-/// `--policy` when none is given (PRD decision 8): cut on output. A run
-/// that needs cuts while the guest is silent (a fixed epoch count, a
-/// fault on the batch after a held client) pins `periodic`.
-pub const DEFAULT: &str = "output";
+/// `--policy` when none is given (PRD decision 8): cut on output, plus
+/// background cuts while the guest is silent.
+/// A run that needs cuts while the guest is silent at a fixed pace (a
+/// fixed epoch count, a fault on the batch after a held client) pins
+/// `periodic`; one that needs none while it is silent pins `output`.
+pub const DEFAULT: &str = "output-bg";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Policy {
@@ -340,7 +342,13 @@ mod tests {
             })
         );
         assert!(parse("output", None, None, Some(ms(250))).is_err());
-        // PRD decision 8: output unless a run pins another policy.
-        assert_eq!(parse(DEFAULT, None, None, None), Ok(output));
+        // PRD decision 8: output-bg unless a run pins another policy.
+        assert_eq!(
+            parse(DEFAULT, None, None, None),
+            Ok(Policy::Output {
+                min_gap: ms(0),
+                background: Some(BACKGROUND)
+            })
+        );
     }
 }
