@@ -1,0 +1,1 @@
+gate: FAST | 2026-12-13 | exit=0 (implementer-reported; e2e run on branch tip whose tree == merge, not on merge itself; orchestrator did not re-run). selftest 35 (0046) / 37 checks + 192 unit (0045); qemu-nix binary used for poc-c-reboot + poc-c-fail-after-clear
