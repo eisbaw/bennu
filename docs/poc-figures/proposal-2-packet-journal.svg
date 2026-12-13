@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 709" width="960" height="709" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#57606a"/>
+    </marker>
+    <style>
+      .t  { font-size: 13px; fill: #1f2328; }
+      .s  { font-size: 12px; fill: #1f2328; }
+      .m  { font-size: 11px; fill: #57606a; }
+      .h  { font-size: 14px; font-weight: bold; fill: #1f2328; }
+      .host { fill: #f6f8fa; stroke: #8c959f; stroke-width: 1.5; }
+      .qemu { fill: #ddf4ff; stroke: #0969da; stroke-width: 1.5; }
+      .fork { fill: #dafbe1; stroke: #1a7f37; stroke-width: 1.5; }
+      .ours { fill: #fff8c5; stroke: #9a6700; stroke-width: 1.5; }
+      .kern { fill: #fbefff; stroke: #8250df; stroke-width: 1.5; stroke-dasharray: 5 4; }
+      .cost { fill: #ffebe9; stroke: #cf222e; stroke-width: 1.5; }
+      .plain { fill: #ffffff; stroke: #8c959f; stroke-width: 1.2; }
+      .ln   { stroke: #57606a; stroke-width: 1.6; fill: none; }
+    </style>
+  </defs>
+  <rect width="960" height="709" fill="#ffffff"/>
+  <text x="20" y="30" class="h" style="font-size:18px">Proposal 2: a packet journal on the standby</text>
+  <text x="20" y="52" class="m">Design review, 2026-12-13. Failover today waits for a TCP retransmit (200 ms floor, then 600 ms). Replay the packets instead.</text>
+  <rect x="20" y="72" width="448" height="359" rx="10" class="host"/>
+  <rect x="492" y="72" width="448" height="359" rx="10" class="host"/>
+  <text x="34" y="94" class="h">Today</text>
+  <rect x="34" y="104" width="420" height="41" rx="6" class="plain"/>
+  <text x="46" y="122" class="s" font-weight="bold">Client sends request K+1</text>
+  <text x="46" y="138" class="m">primary dies before the request is in a committed checkpoint</text>
+  <path d="M244,145 L244,159" class="ln" marker-end="url(#ar)"/>
+  <rect x="34" y="161" width="420" height="26" rx="6" class="ours"/>
+  <text x="46" y="179" class="s" font-weight="bold">Standby detects (~50 ms) and promotes (~11 ms)</text>
+  <path d="M244,187 L244,201" class="ln" marker-end="url(#ar)"/>
+  <rect x="34" y="203" width="420" height="41" rx="6" class="cost"/>
+  <text x="46" y="221" class="s" font-weight="bold">Promoted guest never saw request K+1</text>
+  <text x="46" y="237" class="m">it waits; nothing tells the client to resend</text>
+  <path d="M244,244 L244,258" class="ln" marker-end="url(#ar)"/>
+  <rect x="34" y="260" width="420" height="41" rx="6" class="cost"/>
+  <text x="46" y="278" class="s" font-weight="bold">Client retransmits at its RTO: 200 ms, then 600 ms</text>
+  <text x="46" y="294" class="m">a promotion later than 200 ms falls to the 600 ms step</text>
+  <path d="M244,301 L244,315" class="ln" marker-end="url(#ar)"/>
+  <rect x="34" y="317" width="420" height="41" rx="6" class="cost"/>
+  <text x="46" y="335" class="s" font-weight="bold">Reply held at the dead gate, epoch already committed</text>
+  <text x="46" y="351" class="m">the guest believes it replied; its own RTO resends it</text>
+  <path d="M244,358 L244,372" class="ln" marker-end="url(#ar)"/>
+  <rect x="34" y="374" width="420" height="26" rx="6" class="plain"/>
+  <text x="46" y="392" class="s" font-weight="bold">Kill → next reply 0.24-0.30 s</text>
+  <text x="506" y="94" class="h">Proposed</text>
+  <rect x="506" y="104" width="420" height="41" rx="6" class="kern"/>
+  <text x="518" y="122" class="s" font-weight="bold">Switch mirrors guest-bound frames to the standby</text>
+  <text x="518" y="138" class="m">works for frames that arrive after the primary died</text>
+  <path d="M716,145 L716,159" class="ln" marker-end="url(#ar)"/>
+  <rect x="506" y="161" width="420" height="41" rx="6" class="ours"/>
+  <text x="518" y="179" class="s" font-weight="bold">Receiver keeps a short ring of mirrored frames</text>
+  <text x="518" y="195" class="m">trimmed at each commit; over-replay is only duplicates</text>
+  <path d="M716,202 L716,216" class="ln" marker-end="url(#ar)"/>
+  <rect x="506" y="218" width="420" height="41" rx="6" class="fork"/>
+  <text x="518" y="236" class="s" font-weight="bold">Batch E carries the frames held in epoch E</text>
+  <text x="518" y="252" class="m">filter-bennu dumps them at the cut; they are small</text>
+  <path d="M716,259 L716,273" class="ln" marker-end="url(#ar)"/>
+  <rect x="506" y="275" width="420" height="41" rx="6" class="ours"/>
+  <text x="518" y="293" class="s" font-weight="bold">Standby detects, fences, promotes</text>
+  <text x="518" y="309" class="m">unchanged</text>
+  <path d="M716,316 L716,330" class="ln" marker-end="url(#ar)"/>
+  <rect x="506" y="332" width="420" height="41" rx="6" class="ours"/>
+  <text x="518" y="350" class="s" font-weight="bold">After the fence: inject the ring, re-emit epoch E frames</text>
+  <text x="518" y="366" class="m">input the guest missed; output it already committed</text>
+  <path d="M716,373 L716,387" class="ln" marker-end="url(#ar)"/>
+  <rect x="506" y="389" width="420" height="26" rx="6" class="plain"/>
+  <text x="518" y="407" class="s" font-weight="bold">Reply leaves without waiting for any retransmit</text>
+  <text x="20" y="459" class="t" font-weight="bold">Expected</text>
+  <text x="20" y="479" class="s">Kill → next reply 0.24-0.30 s → roughly 0.07-0.12 s on a quiet host (detection-bound). Removes the 600 ms cliff from p99.</text>
+  <text x="20" y="497" class="s">Estimates from code reading and recorded numbers. Nothing here has been measured.</text>
+  <text x="20" y="525" class="t" font-weight="bold">Risk</text>
+  <text x="20" y="545" class="s">None to output commit: inputs are replayed, and re-emitted outputs belong to a committed epoch. Emission strictly after the fence.</text>
+  <text x="20" y="563" class="s">The lab needs port mirroring on the switch (unverified how easy).</text>
+  <text x="20" y="591" class="t" font-weight="bold">Judged by</text>
+  <text x="20" y="611" class="s">Falsified if kill → reply p50 is not below 150 ms with a stock client.</text>
+  <text x="20" y="629" class="s">Must bite: inject before the fence → two-emitters.</text>
+  <text x="20" y="647" class="s">Control (proposal 8): client with rto_min 5 ms shows the intrinsic failover time; measurement only, not the product.</text>
+  <rect x="20" y="679" width="14" height="14" class="qemu"/><text x="40" y="691" class="m">stock QEMU</text>
+  <rect x="130" y="679" width="14" height="14" class="fork"/><text x="150" y="691" class="m">our QEMU fork code</text>
+  <rect x="296" y="679" width="14" height="14" class="ours"/><text x="316" y="691" class="m">our Rust code</text>
+  <rect x="427" y="679" width="14" height="14" class="kern"/><text x="447" y="691" class="m">host kernel / switch</text>
+  <rect x="607" y="679" width="14" height="14" class="cost"/><text x="627" y="691" class="m">costly step today</text>
+</svg>

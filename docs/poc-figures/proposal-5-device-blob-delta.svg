@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 517" width="960" height="517" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#57606a"/>
+    </marker>
+    <style>
+      .t  { font-size: 13px; fill: #1f2328; }
+      .s  { font-size: 12px; fill: #1f2328; }
+      .m  { font-size: 11px; fill: #57606a; }
+      .h  { font-size: 14px; font-weight: bold; fill: #1f2328; }
+      .host { fill: #f6f8fa; stroke: #8c959f; stroke-width: 1.5; }
+      .qemu { fill: #ddf4ff; stroke: #0969da; stroke-width: 1.5; }
+      .fork { fill: #dafbe1; stroke: #1a7f37; stroke-width: 1.5; }
+      .ours { fill: #fff8c5; stroke: #9a6700; stroke-width: 1.5; }
+      .kern { fill: #fbefff; stroke: #8250df; stroke-width: 1.5; stroke-dasharray: 5 4; }
+      .cost { fill: #ffebe9; stroke: #cf222e; stroke-width: 1.5; }
+      .plain { fill: #ffffff; stroke: #8c959f; stroke-width: 1.2; }
+      .ln   { stroke: #57606a; stroke-width: 1.6; fill: none; }
+    </style>
+  </defs>
+  <rect width="960" height="517" fill="#ffffff"/>
+  <text x="20" y="30" class="h" style="font-size:18px">Proposal 5: delta-encode the device state blob</text>
+  <text x="20" y="52" class="m">Design review, 2026-12-13. On the txn workload the device state is ~77 KB of a 0.39 MB batch, and most of it does not change.</text>
+  <rect x="20" y="72" width="448" height="203" rx="10" class="host"/>
+  <rect x="492" y="72" width="448" height="203" rx="10" class="host"/>
+  <text x="34" y="94" class="h">Today</text>
+  <rect x="34" y="104" width="420" height="41" rx="6" class="fork"/>
+  <text x="46" y="122" class="s" font-weight="bold">x-bennu-cut saves all device state</text>
+  <text x="46" y="138" class="m">~77 KB, same layout at every cut</text>
+  <path d="M244,145 L244,159" class="ln" marker-end="url(#ar)"/>
+  <rect x="34" y="161" width="420" height="41" rx="6" class="cost"/>
+  <text x="46" y="179" class="s" font-weight="bold">Whole blob ships in every batch</text>
+  <text x="46" y="195" class="m">about a fifth of a txn batch</text>
+  <path d="M244,202 L244,216" class="ln" marker-end="url(#ar)"/>
+  <rect x="34" y="218" width="420" height="26" rx="6" class="ours"/>
+  <text x="46" y="236" class="s" font-weight="bold">Standby keeps the blob, loads it once at promotion</text>
+  <text x="506" y="94" class="h">Proposed</text>
+  <rect x="506" y="104" width="420" height="41" rx="6" class="fork"/>
+  <text x="518" y="122" class="s" font-weight="bold">x-bennu-cut saves all device state</text>
+  <text x="518" y="138" class="m">unchanged</text>
+  <path d="M716,145 L716,159" class="ln" marker-end="url(#ar)"/>
+  <rect x="506" y="161" width="420" height="41" rx="6" class="ours"/>
+  <text x="518" y="179" class="s" font-weight="bold">Sender: XOR against the previous blob, run-length the zeros</text>
+  <text x="518" y="195" class="m">raw fallback when the length differs</text>
+  <path d="M716,202 L716,216" class="ln" marker-end="url(#ar)"/>
+  <rect x="506" y="218" width="420" height="41" rx="6" class="ours"/>
+  <text x="518" y="236" class="s" font-weight="bold">Standby rebuilds the full blob, checks its checksum</text>
+  <text x="518" y="252" class="m">then keeps it as today</text>
+  <text x="20" y="303" class="t" font-weight="bold">Expected</text>
+  <text x="20" y="323" class="s">About 15-20% fewer bytes per txn batch; nothing under the RAM writer. Rust only, no QEMU change.</text>
+  <text x="20" y="341" class="s">Estimates from code reading and recorded numbers. Nothing here has been measured.</text>
+  <text x="20" y="369" class="t" font-weight="bold">Risk</text>
+  <text x="20" y="389" class="s">A wrong base blob: caught by the blob checksum and the device-state oracle.</text>
+  <text x="20" y="417" class="t" font-weight="bold">Judged by</text>
+  <text x="20" y="437" class="s">Falsified if the encoded blob exceeds 20 KB p50 on the txn workload.</text>
+  <text x="20" y="455" class="s">Must bite: XOR against the blob of epoch E-2 → checksum failure naming the epoch.</text>
+  <rect x="20" y="487" width="14" height="14" class="qemu"/><text x="40" y="499" class="m">stock QEMU</text>
+  <rect x="130" y="487" width="14" height="14" class="fork"/><text x="150" y="499" class="m">our QEMU fork code</text>
+  <rect x="296" y="487" width="14" height="14" class="ours"/><text x="316" y="499" class="m">our Rust code</text>
+  <rect x="427" y="487" width="14" height="14" class="kern"/><text x="447" y="499" class="m">host kernel / switch</text>
+  <rect x="607" y="487" width="14" height="14" class="cost"/><text x="627" y="499" class="m">costly step today</text>
+</svg>

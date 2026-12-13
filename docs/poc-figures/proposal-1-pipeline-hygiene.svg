@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 715" width="960" height="715" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#57606a"/>
+    </marker>
+    <style>
+      .t  { font-size: 13px; fill: #1f2328; }
+      .s  { font-size: 12px; fill: #1f2328; }
+      .m  { font-size: 11px; fill: #57606a; }
+      .h  { font-size: 14px; font-weight: bold; fill: #1f2328; }
+      .host { fill: #f6f8fa; stroke: #8c959f; stroke-width: 1.5; }
+      .qemu { fill: #ddf4ff; stroke: #0969da; stroke-width: 1.5; }
+      .fork { fill: #dafbe1; stroke: #1a7f37; stroke-width: 1.5; }
+      .ours { fill: #fff8c5; stroke: #9a6700; stroke-width: 1.5; }
+      .kern { fill: #fbefff; stroke: #8250df; stroke-width: 1.5; stroke-dasharray: 5 4; }
+      .cost { fill: #ffebe9; stroke: #cf222e; stroke-width: 1.5; }
+      .plain { fill: #ffffff; stroke: #8c959f; stroke-width: 1.2; }
+      .ln   { stroke: #57606a; stroke-width: 1.6; fill: none; }
+    </style>
+  </defs>
+  <rect width="960" height="715" fill="#ffffff"/>
+  <text x="20" y="30" class="h" style="font-size:18px">Proposal 1: pipeline hygiene before any wave-4 measurement</text>
+  <text x="20" y="52" class="m">Design review, 2026-12-13. A 4.6 MB batch takes ~49 ms to ship and ACK (~95 MB/s over a veth): the pipeline, not the link.</text>
+  <rect x="20" y="72" width="448" height="401" rx="10" class="host"/>
+  <rect x="492" y="72" width="448" height="401" rx="10" class="host"/>
+  <text x="34" y="94" class="h">Today</text>
+  <rect x="34" y="104" width="420" height="41" rx="6" class="cost"/>
+  <text x="46" y="122" class="s" font-weight="bold">x-bennu-cut: one write() per page and per index</text>
+  <text x="46" y="138" class="m">~4.5 µs per dirty page inside the pause</text>
+  <path d="M244,145 L244,159" class="ln" marker-end="url(#ar)"/>
+  <rect x="34" y="161" width="420" height="26" rx="6" class="ours"/>
+  <text x="46" y="179" class="s" font-weight="bold">Supervisor reads the batch file and seals it</text>
+  <path d="M244,187 L244,201" class="ln" marker-end="url(#ar)"/>
+  <rect x="34" y="203" width="420" height="41" rx="6" class="cost"/>
+  <text x="46" y="221" class="s" font-weight="bold">CRC-32, one byte at a time (sender)</text>
+  <text x="46" y="237" class="m">table lookup per byte, repeated on the receiver</text>
+  <path d="M244,244 L244,258" class="ln" marker-end="url(#ar)"/>
+  <rect x="34" y="260" width="420" height="26" rx="6" class="kern"/>
+  <text x="46" y="278" class="s" font-weight="bold">TCP over the replication link</text>
+  <path d="M244,286 L244,300" class="ln" marker-end="url(#ar)"/>
+  <rect x="34" y="302" width="420" height="41" rx="6" class="cost"/>
+  <text x="46" y="320" class="s" font-weight="bold">Receiver: CRC again, staging file, fsync, rename, dir fsync</text>
+  <text x="46" y="336" class="m">the redo record</text>
+  <path d="M244,343 L244,357" class="ln" marker-end="url(#ar)"/>
+  <rect x="34" y="359" width="420" height="26" rx="6" class="cost"/>
+  <text x="46" y="377" class="s" font-weight="bold">Apply: one write per page into the RAM file</text>
+  <path d="M244,385 L244,399" class="ln" marker-end="url(#ar)"/>
+  <rect x="34" y="401" width="420" height="41" rx="6" class="ours"/>
+  <text x="46" y="419" class="s" font-weight="bold">ACK E → release</text>
+  <text x="46" y="435" class="m">hold includes every step above</text>
+  <text x="506" y="94" class="h">Proposed</text>
+  <rect x="506" y="104" width="420" height="41" rx="6" class="fork"/>
+  <text x="518" y="122" class="s" font-weight="bold">x-bennu-cut: one vectored write, or a memfd batch buffer</text>
+  <text x="518" y="138" class="m">copy cost per page drops; pause follows the device save</text>
+  <path d="M716,145 L716,159" class="ln" marker-end="url(#ar)"/>
+  <rect x="506" y="161" width="420" height="26" rx="6" class="ours"/>
+  <text x="518" y="179" class="s" font-weight="bold">Supervisor seals the batch</text>
+  <path d="M716,187 L716,201" class="ln" marker-end="url(#ar)"/>
+  <rect x="506" y="203" width="420" height="41" rx="6" class="ours"/>
+  <text x="518" y="221" class="s" font-weight="bold">Hardware CRC32C or xxh3 (sender)</text>
+  <text x="518" y="237" class="m">GB/s instead of hundreds of MB/s</text>
+  <path d="M716,244 L716,258" class="ln" marker-end="url(#ar)"/>
+  <rect x="506" y="260" width="420" height="26" rx="6" class="kern"/>
+  <text x="518" y="278" class="s" font-weight="bold">TCP over the replication link</text>
+  <path d="M716,286 L716,300" class="ln" marker-end="url(#ar)"/>
+  <rect x="506" y="302" width="420" height="41" rx="6" class="ours"/>
+  <text x="518" y="320" class="s" font-weight="bold">Receiver: check, commit the redo record in memory</text>
+  <text x="518" y="336" class="m">whole batch, parent checked, as today</text>
+  <path d="M716,343 L716,357" class="ln" marker-end="url(#ar)"/>
+  <rect x="506" y="359" width="420" height="41" rx="6" class="ours"/>
+  <text x="518" y="377" class="s" font-weight="bold">ACK E → release</text>
+  <text x="518" y="393" class="m">hold ends here</text>
+  <path d="M716,400 L716,414" class="ln" marker-end="url(#ar)"/>
+  <rect x="506" y="416" width="420" height="41" rx="6" class="ours"/>
+  <text x="518" y="434" class="s" font-weight="bold">Apply after the ACK, in order</text>
+  <text x="518" y="450" class="m">promotion finishes a pending apply (redo exists already)</text>
+  <text x="20" y="501" class="t" font-weight="bold">Expected</text>
+  <text x="20" y="521" class="s">RAM-writer hold 59-75 ms → roughly 20-30 ms; txn hold a few ms lower; writer pause 11.3 → about 7-8 ms.</text>
+  <text x="20" y="539" class="s">Estimates from code reading and recorded numbers. Nothing here has been measured.</text>
+  <text x="20" y="567" class="t" font-weight="bold">Risk</text>
+  <text x="20" y="587" class="s">ACK before apply changes the wording of PRD decision 2, not invariant 3. Promotion grows by one pending apply.</text>
+  <text x="20" y="615" class="t" font-weight="bold">Judged by</text>
+  <text x="20" y="635" class="s">Falsified if ship + ACK for a 4.6 MB batch stays above 10 ms.</text>
+  <text x="20" y="653" class="s">Must bite: ACK before the redo record is whole, then kill → named missing ID or wrong generation.</text>
+  <rect x="20" y="685" width="14" height="14" class="qemu"/><text x="40" y="697" class="m">stock QEMU</text>
+  <rect x="130" y="685" width="14" height="14" class="fork"/><text x="150" y="697" class="m">our QEMU fork code</text>
+  <rect x="296" y="685" width="14" height="14" class="ours"/><text x="316" y="697" class="m">our Rust code</text>
+  <rect x="427" y="685" width="14" height="14" class="kern"/><text x="447" y="697" class="m">host kernel / switch</text>
+  <rect x="607" y="685" width="14" height="14" class="cost"/><text x="627" y="697" class="m">costly step today</text>
+</svg>
