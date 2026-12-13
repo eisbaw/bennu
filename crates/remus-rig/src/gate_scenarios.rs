@@ -576,7 +576,8 @@ fn metrics(log: &GateLog, frames: &Frames, tm: &Timings, repl_icmp: usize) -> Re
 }
 
 pub fn run(out: &Path, scenario: &str, planted: bool) -> Result<()> {
-    let (want_verdict, want_codes) = expected_codes(scenario)?;
+    // Fail before the run if the expectation is missing.
+    expected_codes(scenario)?;
     let mut rig = Rig::build(out)?;
     let harness = harness(&rig)?;
     rig.boot_vm(PRIMARY, GUEST_IP, GUEST_MAC, None)?;
@@ -619,18 +620,7 @@ pub fn run(out: &Path, scenario: &str, planted: bool) -> Result<()> {
     let end_t = now_ns();
     let seen = rig.stop_captures()?;
 
-    let frames = Frames {
-        emit: to_frames(rig.captured(&emit_label)?, install_t),
-        switch: to_frames(rig.captured(SWITCH_LINK)?, install_t),
-    };
-    write_new(&out.join("frames"), &frames.render())?;
-    let v = Command::new(&harness)
-        .args(["gate-check", "--run"])
-        .arg(out)
-        .output()
-        .map_err(|e| format!("gate-check: {e}"))?;
-    let verdict = String::from_utf8_lossy(&v.stdout).into_owned();
-    write_new(&out.join("gate-verdict"), &verdict)?;
+    let (frames, verdict, exit) = gate_verdict(&rig, &harness, out, &emit_label, install_t)?;
 
     let log_text =
         fs::read_to_string(out.join("gate.log")).map_err(|e| format!("gate.log: {e}"))?;
@@ -651,7 +641,42 @@ pub fn run(out: &Path, scenario: &str, planted: bool) -> Result<()> {
     );
     write_new(&out.join("gate-metrics"), &m)?;
     say(&format!("{scenario}: metrics\n{m}"));
+    expect_gate(scenario, &verdict, exit)?;
+    ensure(repl_icmp > 0, || {
+        "no ICMP on primary-repl while gated".into()
+    })
+}
 
+/// After the captures stopped: write `frames` (the emitter capture
+/// `emit_label` and the gated uplink's switch capture, from `since`), run
+/// the gate oracle (`remus-harness gate-check`) and write `gate-verdict`.
+/// Returns the frames, the verdict text and the oracle's exit code.
+pub(crate) fn gate_verdict(
+    rig: &Rig,
+    harness: &Path,
+    out: &Path,
+    emit_label: &str,
+    since: u64,
+) -> Result<(Frames, String, Option<i32>)> {
+    let frames = Frames {
+        emit: to_frames(rig.captured(emit_label)?, since),
+        switch: to_frames(rig.captured(SWITCH_LINK)?, since),
+    };
+    write_new(&out.join("frames"), &frames.render())?;
+    let v = Command::new(harness)
+        .args(["gate-check", "--run"])
+        .arg(out)
+        .output()
+        .map_err(|e| format!("gate-check: {e}"))?;
+    let verdict = String::from_utf8_lossy(&v.stdout).into_owned();
+    write_new(&out.join("gate-verdict"), &verdict)?;
+    Ok((frames, verdict, v.status.code()))
+}
+
+/// Fail unless the gate oracle's verdict and reason codes are what
+/// `acceptance/gate.expected` says for `scenario`, with the matching exit.
+pub(crate) fn expect_gate(scenario: &str, verdict: &str, exit: Option<i32>) -> Result<()> {
+    let (want_verdict, want_codes) = expected_codes(scenario)?;
     let got_verdict = verdict
         .lines()
         .find_map(|l| l.strip_prefix("verdict "))
@@ -665,24 +690,20 @@ pub fn run(out: &Path, scenario: &str, planted: bool) -> Result<()> {
         }
     }
     let exit_ok = match got_verdict.as_str() {
-        "PASS" => v.status.code() == Some(0),
-        "FAIL" => v.status.code() == Some(1),
+        "PASS" => exit == Some(0),
+        "FAIL" => exit == Some(1),
         _ => false,
     };
     ensure(
         got_verdict == want_verdict && got_codes == want_codes && exit_ok,
         || {
             format!(
-                "{scenario}: oracle says {got_verdict} {got_codes:?} (exit {:?}), acceptance/gate.expected wants {want_verdict} {want_codes:?}:\n{verdict}",
-                v.status.code()
+                "{scenario}: oracle says {got_verdict} {got_codes:?} (exit {exit:?}), acceptance/gate.expected wants {want_verdict} {want_codes:?}:\n{verdict}"
             )
         },
     )?;
-    ensure(repl_icmp > 0, || {
-        "no ICMP on primary-repl while gated".into()
-    })?;
     say(&format!(
-        "{scenario}: oracle says {got_verdict} {got_codes:?}, as acceptance/gate.expected wants"
+        "{scenario}: gate oracle says {got_verdict} {got_codes:?}, as acceptance/gate.expected wants"
     ));
     // The first finding of each code, and how many there are; all of them
     // are in gate-verdict.

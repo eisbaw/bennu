@@ -28,10 +28,17 @@ usage:
       check /dev/kvm, user namespaces and tools; exit 1 naming what is missing
   remus-rig schedule --seed N
       print the schedule a seed gives
+  remus-rig poc-report DIR...
+      PoC-A measurements (pause, size, hold, failover split) over run dirs
 internal (run by the rig inside its namespaces):
   remus-rig serve --listen ADDR [--chatter ADDR --tag NODE]
   remus-rig probe --server ADDR [--timeout-ms 1000]
   remus-rig emit --from IP --to ADDR --tag T --count N [--bytes 64]
+  remus-rig supervise --vm-dir DIR --gate-log FILE --standby ADDR --period-ms N
+      --file FILE --log FILE [--plant early-release]
+      PoC-A checkpoint supervisor, in the primary's namespace
+  remus-rig receive --listen ADDR --dir DIR --log FILE
+      PoC-A checkpoint receiver, in the standby's namespace
 Output directories must not exist yet: evidence is never overwritten.";
 
 fn main() -> ExitCode {
@@ -48,6 +55,9 @@ fn main() -> ExitCode {
         "serve" => cmd_serve(rest),
         "probe" => cmd_probe(rest),
         "emit" => cmd_emit(rest),
+        "supervise" => cmd_supervise(rest),
+        "receive" => cmd_receive(rest),
+        "poc-report" => cmd_poc_report(rest),
         "__inner" => cmd_inner(rest),
         "__exhaust-userns" => Err(holder::exhaust_userns_then_exec(rest)),
         "-h" | "--help" | "help" => {
@@ -240,5 +250,58 @@ fn cmd_emit(args: &[String]) -> Result<(), String> {
         sock.send_to(&p, to)
             .map_err(|e| format!("send {tag} {i} to {to}: {e}"))?;
     }
+    Ok(())
+}
+
+/// PoC-A supervisor (see `supervisor.rs`).
+fn cmd_supervise(args: &[String]) -> Result<(), String> {
+    let o = options(
+        args,
+        &[
+            "vm-dir",
+            "gate-log",
+            "standby",
+            "period-ms",
+            "file",
+            "log",
+            "plant",
+        ],
+    )?;
+    let period_ms: u64 = required(&o, "period-ms")?
+        .parse()
+        .map_err(|e| format!("--period-ms: {e}"))?;
+    let plant = match o.get("plant").map(String::as_str) {
+        None => remus_rig::supervisor::Plant::None,
+        Some("early-release") => remus_rig::supervisor::Plant::EarlyRelease,
+        Some(p) => return Err(format!("--plant {p}: known: early-release")),
+    };
+    remus_rig::supervisor::run(&remus_rig::supervisor::Config {
+        vm_dir: absolute(&required(&o, "vm-dir")?)?,
+        gate_log: absolute(&required(&o, "gate-log")?)?,
+        standby: addr(&required(&o, "standby")?)?,
+        period: Duration::from_millis(period_ms),
+        file: absolute(&required(&o, "file")?)?,
+        log: absolute(&required(&o, "log")?)?,
+        plant,
+    })
+}
+
+/// PoC-A receiver (see `receiver.rs`).
+fn cmd_receive(args: &[String]) -> Result<(), String> {
+    let o = options(args, &["listen", "dir", "log"])?;
+    remus_rig::receiver::run(
+        addr(&required(&o, "listen")?)?,
+        &absolute(&required(&o, "dir")?)?,
+        &absolute(&required(&o, "log")?)?,
+    )
+}
+
+/// PoC-A measurements over run directories (see `poc_report.rs`).
+fn cmd_poc_report(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err("poc-report: give one or more run directories".into());
+    }
+    let dirs: Vec<&Path> = args.iter().map(Path::new).collect();
+    print!("{}", remus_rig::poc_report::report(&dirs)?);
     Ok(())
 }

@@ -1,0 +1,652 @@
+//! PoC-A journeys (TASK-0019, PRD stage 1): full-checkpoint failover with
+//! stock QEMU, judged by the acceptance checker and the gate oracle.
+//!
+//! - `poc`: the reference guest boots on the primary behind the output
+//!   gate; the supervisor (`supervisor.rs`, its own process in the
+//!   primary's namespace) cuts periodic whole-machine checkpoints and
+//!   ships them over the replication link to the receiver
+//!   (`receiver.rs`, in the standby's namespace), releasing each epoch's
+//!   output only once the standby stored it. On the client's K-th ack the
+//!   primary is killed (supervisor, links, QEMU); the standby promotes by
+//!   starting QEMU `-S -incoming defer` from its last whole checkpoint,
+//!   then `cont`, `promoted`, `announce-self`. Must PASS.
+//! - `poc-early-release`: planted, TESTING.md "Guest server / PoC". The
+//!   client holds after ack K-1; the rig arms the supervisor, which from
+//!   then on releases each epoch right after `cont` and never ships it,
+//!   and releases the client. The reply to K leaves in such an epoch and
+//!   the kill fires on ack K: between that release and a store that never
+//!   came. Must FAIL naming ID K as lost.
+//!
+//! Each run writes `poc` (failover split), `supervisor.log` (per-epoch
+//! raw data), `receiver.log`, `gate.log`, `frames`, `gate-verdict` next
+//! to the journey evidence.
+
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use remus_harness::gate::{self as gate_oracle, GateLog};
+use remus_harness::rig_log::RigEvent;
+use remus_harness::text::now_ns;
+
+use crate::capture;
+use crate::gate;
+use crate::gate_scenarios::{expect_gate, gate_verdict};
+use crate::qmp;
+use crate::receiver;
+use crate::rig::{Result, Rig, write_new};
+use crate::scenarios::{
+    ANNOUNCE_SELF, HoldAt, JOURNEY_EXPECTED, POSITIVE_REPLY_TIMEOUT_MS, ensure, harness,
+    journey_case, journey_manifest, journey_setup, judge_journey, note_kill_latency, query_node,
+    say, single_emitter, spawn_journey_client, wait_kill_ack,
+};
+use crate::topology::{self as topo, CLIENT_IP, GUEST_IP, GUEST_MAC, GUEST_PORT, PRIMARY, STANDBY};
+use crate::trigger;
+
+/// Cut period. Remus used about 25 ms; a full 128 MiB checkpoint costs far
+/// more than that per cut, so most ticks are skipped anyway (recorded).
+pub const PERIOD_MS: u64 = 50;
+/// TCP port of the receiver on the standby's replication address.
+const RECEIVER_PORT: u16 = 4445;
+/// Bounds the supervisor's start up to its first stored checkpoint, and
+/// the wait for the planted epoch.
+const SUPERVISOR_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bounds the promoted QEMU's load of the checkpoint.
+const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
+const POLL: Duration = Duration::from_millis(1);
+
+pub fn run(out: &Path, seed: u64, scenario: &str, planted: bool) -> Result<()> {
+    let want = journey_case(JOURNEY_EXPECTED, scenario)?;
+    // The client's TCP retransmits drive the next reply after failover;
+    // the positive control's timeout leaves room for several of them.
+    let reply_timeout_ms = POSITIVE_REPLY_TIMEOUT_MS;
+    let hold = if planted {
+        HoldAt::BeforeKillAck
+    } else {
+        HoldAt::None
+    };
+    let sched = journey_setup(out, seed, scenario, reply_timeout_ms, hold)?;
+    let mut rig = Rig::build(out)?;
+    let harness = harness(&rig)?;
+    let primary_ram = rig.mount_tmpfs("primary-ram")?;
+    let standby_ram = rig.mount_tmpfs("standby-ram")?;
+    let boot = rig.boot_vm(PRIMARY, GUEST_IP, GUEST_MAC, None)?;
+    let emit_label = rig.start_node_capture(PRIMARY, GUEST_PORT)?;
+    let install_t = rig.gate_install(PRIMARY, gate::LIMIT_BYTES)?;
+    rig.gate_hand_over()?;
+    let manifest = journey_manifest(out, &harness, &sched, &[STANDBY])?;
+    if sched.repl_netem.delay_us > 0 {
+        rig.netem("primary-repl", sched.repl_netem.delay_us)?;
+    }
+    let mut recv = start_receiver(&mut rig, out, &standby_ram)?;
+    let mut sup = start_supervisor(&mut rig, out, &primary_ram, planted)?;
+    let first = sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
+    rig.event(|t| RigEvent::Note {
+        t,
+        text: format!(
+            "seed {seed}, {scenario}: guest booted on {PRIMARY} in {} ms; gate installed; \
+             supervisor period {PERIOD_MS} ms, first checkpoint stored: {first}",
+            boot.as_millis()
+        ),
+    })?;
+    let release = out.join("client-release");
+    let mut client = spawn_journey_client(
+        &mut rig,
+        &harness,
+        out,
+        &manifest,
+        &sched,
+        reply_timeout_ms,
+        hold.ack(&sched).map(|a| (a, release.as_path())),
+    )?;
+    let armed_t = if planted {
+        // The client holds after ack K-1. Arm the plant and release the
+        // client only once the supervisor confirmed: transaction K is
+        // sent after that, so the epoch carrying its reply is planted
+        // (the supervisor reads the flag after the guest stopped).
+        let mut pre = sched.clone();
+        pre.kill_after_ack -= 1;
+        if let Err(e) = wait_kill_ack(&mut rig, &mut client, out, &pre) {
+            return Err(sup.explain(e));
+        }
+        let armed = sup.arm()?;
+        write_new(&release, "released\n")?;
+        Some(armed)
+    } else {
+        None
+    };
+    // The faults fired already in the planted run (all before ack K-1).
+    let mut rest = sched.clone();
+    if planted {
+        rest.faults.clear();
+    }
+    let trigger = match wait_kill_ack(&mut rig, &mut client, out, &rest) {
+        Ok(a) => a,
+        Err(e) => return Err(sup.explain(e)),
+    };
+    if let Some(st) = client.try_wait().map_err(|e| format!("client: {e}"))? {
+        return Err(format!("client ended ({st}) before the kill"));
+    }
+    // Pull the power: the supervisor first, so no release can follow
+    // the cut (released frames would reach the switch-side capture after
+    // the kill), then links and QEMU.
+    sup.kill()?;
+    let early_t = first_early_release(&rig.gate_log_path())?;
+    if planted {
+        ensure(early_t.is_some_and(|r| r < trigger.t), || {
+            format!(
+                "plant void: ack {} at {} does not follow an early release ({early_t:?})",
+                trigger.seq, trigger.t
+            )
+        })?;
+    }
+    let kill_t = rig.kill_node(PRIMARY, Some(trigger.seq))?;
+    let dead_t = now_ns();
+    note_kill_latency(&mut rig, trigger, kill_t)?;
+    let p = promote(&mut rig, out, &mut recv, &standby_ram)?;
+    let status = client.wait().map_err(|e| format!("client wait: {e}"))?;
+    say(&format!(
+        "{scenario}: seed {seed}: killed after ack {} of {}, {STANDBY} promoted from checkpoint \
+         {} ({} bytes); client {status}",
+        trigger.seq, sched.transactions, p.epoch, p.bytes
+    ));
+    query_node(&mut rig, &harness, out, STANDBY, None)?;
+    let seen = rig.stop_captures()?;
+    rig.log_capture_evidence(&seen, &[PRIMARY, STANDBY], kill_t)?;
+    let tk = capture::takeover(&seen, GUEST_MAC, CLIENT_IP, STANDBY, kill_t);
+    let client_ack = trigger::scan(&read(out, "client.log")?)
+        .acks
+        .iter()
+        .find(|a| a.t > kill_t)
+        .map(|a| a.t);
+    let times = Times {
+        trigger,
+        armed: armed_t,
+        early_release: early_t,
+        kill: kill_t,
+        dead: dead_t,
+        client_next_ack: client_ack,
+    };
+    let text = render(&times, &p, &tk);
+    write_new(&out.join("poc"), &text)?;
+    say(&format!(
+        "{scenario}: failover split\n{}",
+        split_lines(&text)
+    ));
+
+    let (_, gate_text, gate_exit) = gate_verdict(&rig, &harness, out, &emit_label, install_t)?;
+    single_emitter(&seen)?;
+    ensure(tk.first_frame_t.is_none_or(|t| t >= kill_t), || {
+        format!(
+            "{STANDBY} emitted at {:?}, before the kill at {kill_t}",
+            tk.first_frame_t
+        )
+    })?;
+    expect_gate(scenario, &gate_text, gate_exit)?;
+    judge_journey(out, &harness, &want, true)?;
+    if planted {
+        // The plant must be caught for the right reason: the ID whose
+        // reply the early release let out is the one reported missing.
+        let id = format!(
+            "{}:{}",
+            remus_harness::text::fmt_nonce(manifest.nonce),
+            trigger.seq
+        );
+        let verdict = read(out, "verdict")?;
+        ensure(
+            verdict
+                .lines()
+                .any(|l| l == format!("reason missing-id {id}")),
+            || format!("verdict does not name the lost ID {id}:\n{verdict}"),
+        )?;
+        say(&format!("{scenario}: the verdict names the lost ID {id}"));
+    }
+    Ok(())
+}
+
+fn read(out: &Path, f: &str) -> Result<String> {
+    fs::read_to_string(out.join(f)).map_err(|e| format!("{f}: {e}"))
+}
+
+fn start_receiver(rig: &mut Rig, out: &Path, store: &Path) -> Result<Child> {
+    let exe = rig.exe().to_string_lossy().into_owned();
+    let listen = format!("{}:{RECEIVER_PORT}", repl_addr());
+    let (dir, log) = (
+        store.to_string_lossy().into_owned(),
+        out.join("receiver.log").to_string_lossy().into_owned(),
+    );
+    let mut c = rig.spawn_logged(
+        STANDBY,
+        &[
+            &exe, "receive", "--listen", &listen, "--dir", &dir, "--log", &log,
+        ],
+        &out.join("receiver.stderr"),
+    )?;
+    let mut first = String::new();
+    BufReader::new(c.stdout.take().expect("piped"))
+        .read_line(&mut first)
+        .map_err(|e| format!("receiver: {e}"))?;
+    if !first.starts_with("listening") {
+        let _ = c.kill();
+        let _ = c.wait();
+        return Err(format!(
+            "receiver did not start: {first}{}",
+            fs::read_to_string(out.join("receiver.stderr")).unwrap_or_default()
+        ));
+    }
+    Ok(c)
+}
+
+fn repl_addr() -> std::net::Ipv4Addr {
+    topo::addr(STANDBY, topo::Segment::Repl).expect("standby has a replication address")
+}
+
+/// The running supervisor: its process, its stdin (the plant trigger) and
+/// its stdout lines.
+struct Supervisor {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    lines: Receiver<String>,
+    stderr: PathBuf,
+}
+
+fn start_supervisor(rig: &mut Rig, out: &Path, ram: &Path, planted: bool) -> Result<Supervisor> {
+    let exe = rig.exe().to_string_lossy().into_owned();
+    let s = |p: PathBuf| p.to_string_lossy().into_owned();
+    let (vm_dir, gate_log, file, log) = (
+        s(out.join(format!("vm-{PRIMARY}"))),
+        s(rig.gate_log_path()),
+        s(ram.join("checkpoint")),
+        s(out.join("supervisor.log")),
+    );
+    let standby = format!("{}:{RECEIVER_PORT}", repl_addr());
+    let period = PERIOD_MS.to_string();
+    let mut argv = vec![
+        exe.as_str(),
+        "supervise",
+        "--vm-dir",
+        &vm_dir,
+        "--gate-log",
+        &gate_log,
+        "--standby",
+        &standby,
+        "--period-ms",
+        &period,
+        "--file",
+        &file,
+        "--log",
+        &log,
+    ];
+    if planted {
+        argv.extend(["--plant", "early-release"]);
+    }
+    let stderr = out.join("supervisor.stderr");
+    let mut child = rig.spawn_piped(PRIMARY, &argv, &stderr)?;
+    let stdout = child.stdout.take().expect("piped");
+    let (tx, lines) = mpsc::channel();
+    thread::spawn(move || {
+        for l in BufReader::new(stdout).lines().map_while(|l| l.ok()) {
+            if tx.send(l).is_err() {
+                break;
+            }
+        }
+    });
+    Ok(Supervisor {
+        stdin: child.stdin.take(),
+        child,
+        lines,
+        stderr,
+    })
+}
+
+impl Supervisor {
+    /// The next stdout line starting with `word`; lines of other kinds
+    /// are skipped. Fails if the supervisor exits or is silent for
+    /// `timeout`.
+    fn wait_line(&mut self, word: &str, timeout: Duration) -> Result<String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.lines.recv_timeout(left) {
+                Ok(l) if l.split(' ').next() == Some(word) => return Ok(l),
+                Ok(_) => {}
+                Err(e) => {
+                    return Err(self.explain(format!("supervisor: no '{word}' line: {e}")));
+                }
+            }
+        }
+    }
+
+    /// `e`, with the supervisor's exit status and stderr if it died: a
+    /// stalled client is usually a dead supervisor.
+    fn explain(&mut self, e: String) -> String {
+        match self.child.try_wait() {
+            Ok(Some(st)) => format!(
+                "{e}\nsupervisor exited {st}: {}",
+                fs::read_to_string(&self.stderr).unwrap_or_default()
+            ),
+            _ => e,
+        }
+    }
+
+    /// Planted: tell the supervisor to release every later epoch early;
+    /// returns once it confirmed (`armed <t>`), with that stamp.
+    fn arm(&mut self) -> Result<u64> {
+        self.stdin
+            .as_mut()
+            .expect("piped")
+            .write_all(b"early-release\n")
+            .map_err(|e| format!("supervisor stdin: {e}"))?;
+        let line = self.wait_line("armed", SUPERVISOR_TIMEOUT)?;
+        stamp(&line)
+    }
+
+    fn kill(&mut self) -> Result<()> {
+        if let Some(st) = self.child.try_wait().map_err(|e| e.to_string())? {
+            return Err(self.explain(format!("supervisor already exited ({st}) at the kill")));
+        }
+        self.child
+            .kill()
+            .and_then(|()| self.child.wait().map(drop))
+            .map_err(|e| format!("kill supervisor: {e}"))
+    }
+}
+
+/// Stamps of the promotion, CLOCK_REALTIME ns.
+struct Promotion {
+    epoch: u64,
+    bytes: u64,
+    /// The rig began promoting: the receiver stopped, the checkpoint read.
+    start: u64,
+    /// QEMU spawned, and its QMP monitor answered.
+    qemu_start: u64,
+    qmp_up: u64,
+    /// `migrate-incoming` sent; the VM `paused` with the state loaded.
+    incoming: u64,
+    loaded: u64,
+    /// `cont` sent; `promoted` logged; `announce-self` returned.
+    cont: u64,
+    promoted: u64,
+    announced: u64,
+}
+
+/// Promote the standby from its last whole checkpoint: stop the receiver
+/// (an incomplete staging file is never named by `current`), start QEMU
+/// `-S -incoming defer` with the primary's command line, load the file,
+/// `cont`, log `promoted`, announce. Announce rounds are 0 while loading,
+/// so the announce comes after `promoted`, as in the migration journey.
+fn promote(rig: &mut Rig, out: &Path, recv: &mut Child, store: &Path) -> Result<Promotion> {
+    recv.kill()
+        .and_then(|()| recv.wait().map(drop))
+        .map_err(|e| format!("stop receiver: {e}"))?;
+    let start = now_ns();
+    let (epoch, file) = receiver::current(store)?;
+    let bytes = fs::metadata(&file)
+        .map_err(|e| format!("{}: {e}", file.display()))?
+        .len();
+    let qemu_start = now_ns();
+    rig.start_incoming(STANDBY, GUEST_IP, GUEST_MAC, None)?;
+    let qmp_up = now_ns();
+    let cmdline = |n: &str| read(out, &format!("vm-{n}/qemu.cmdline"));
+    let (p, s) = (cmdline(PRIMARY)?, cmdline(STANDBY)?);
+    ensure(s == p.replace('\n', " -S -incoming defer\n"), || {
+        format!("standby command line is not the primary's plus -S -incoming defer:\n{p}{s}")
+    })?;
+    rig.qmp(
+        STANDBY,
+        r#"{"execute": "migrate-set-parameters", "arguments": {"announce-rounds": 0}}"#,
+    )?;
+    let incoming = now_ns();
+    rig.qmp(
+        STANDBY,
+        &format!(
+            r#"{{"execute": "migrate-incoming", "arguments": {{"uri": "file:{}"}}}}"#,
+            file.display()
+        ),
+    )?;
+    let deadline = Instant::now() + LOAD_TIMEOUT;
+    let loaded = loop {
+        let s = rig.qmp(STANDBY, r#"{"execute": "query-status"}"#)?;
+        match qmp::field(&s, "status")? {
+            "paused" => break now_ns(),
+            "inmigrate" if Instant::now() <= deadline => thread::sleep(POLL),
+            _ => {
+                let q = rig.qmp(STANDBY, r#"{"execute": "query-migrate"}"#)?;
+                return Err(format!(
+                    "checkpoint {epoch} ({}) not loaded on {STANDBY}: {s} {q}",
+                    file.display()
+                ));
+            }
+        }
+    };
+    let cont = now_ns();
+    rig.qmp(STANDBY, r#"{"execute": "cont"}"#)?;
+    let promoted = rig.event(|t| RigEvent::Promoted {
+        t,
+        node: STANDBY.to_string(),
+    })?;
+    rig.qmp(STANDBY, ANNOUNCE_SELF)?;
+    let announced = now_ns();
+    Ok(Promotion {
+        epoch,
+        bytes,
+        start,
+        qemu_start,
+        qmp_up,
+        incoming,
+        loaded,
+        cont,
+        promoted,
+        announced,
+    })
+}
+
+struct Times {
+    /// Ack K, the kill trigger.
+    trigger: trigger::Ack,
+    /// Planted: the supervisor armed, and its first early release.
+    armed: Option<u64>,
+    early_release: Option<u64>,
+    kill: u64,
+    /// The primary's QEMU reaped (`kill_node` returned).
+    dead: u64,
+    client_next_ack: Option<u64>,
+}
+
+/// The `poc` artifact: every stamp of the failover, then the split
+/// (`split-*`, ms) of failure to next reply. Pure.
+fn render(t: &Times, p: &Promotion, tk: &capture::Takeover) -> String {
+    let opt = |v: Option<u64>| v.map_or("none".to_string(), |x| x.to_string());
+    let ms = |a: u64, b: Option<u64>| {
+        b.map_or("none".to_string(), |b| {
+            format!("{:.3}", b.saturating_sub(a) as f64 / 1e6)
+        })
+    };
+    format!(
+        "remus-poc 1\n\
+         checkpoint-epoch {}\n\
+         checkpoint-bytes {}\n\
+         trigger-ack {}\n\
+         trigger-ack-t {}\n\
+         armed-t {}\n\
+         early-release-t {}\n\
+         kill-t {}\n\
+         dead-t {}\n\
+         promote-t {}\n\
+         qemu-start-t {}\n\
+         qmp-up-t {}\n\
+         incoming-t {}\n\
+         loaded-t {}\n\
+         cont-t {}\n\
+         promoted-t {}\n\
+         announce-t {}\n\
+         first-frame-t {}\n\
+         first-reply-t {}\n\
+         client-next-ack-t {}\n\
+         takeover-rarp {}\n\
+         takeover-rarp-before-reply {}\n\
+         takeover-arp-before-reply {}\n\
+         takeover-other-before-reply {}\n\
+         kill-latency-ms {}\n\
+         split-kill-ms {}\n\
+         split-promote-cmd-ms {}\n\
+         split-qemu-start-ms {}\n\
+         split-load-ms {}\n\
+         split-to-cont-ms {}\n\
+         split-first-packet-ms {}\n\
+         split-next-reply-ms {}\n\
+         failover-ms {}\n\
+         first-client-frame-after-cont-ms {}\n",
+        p.epoch,
+        p.bytes,
+        t.trigger.seq,
+        t.trigger.t,
+        opt(t.armed),
+        opt(t.early_release),
+        t.kill,
+        t.dead,
+        p.start,
+        p.qemu_start,
+        p.qmp_up,
+        p.incoming,
+        p.loaded,
+        p.cont,
+        p.promoted,
+        p.announced,
+        opt(tk.first_frame_t),
+        opt(tk.first_reply_t),
+        opt(t.client_next_ack),
+        tk.rarp,
+        tk.rarp_before_reply,
+        tk.arp_before_reply,
+        tk.other_before_reply,
+        // Ack K -> the kill's stamp (supervisor killed, links cut). Not
+        // part of the failover: it stands in for the failure itself.
+        ms(t.trigger.t, Some(t.kill)),
+        // The split, contiguous from the kill to the client's next ack, so
+        // its parts add up to failover-ms. kill -> primary reaped:
+        ms(t.kill, Some(t.dead)),
+        // -> QEMU spawned on the standby (receiver stopped, file found):
+        // the promote command; failure detection is not modelled.
+        ms(t.dead, Some(p.qemu_start)),
+        // -> its QMP monitor answers: QEMU start
+        ms(p.qemu_start, Some(p.qmp_up)),
+        // -> loaded and paused (parameters, migrate-incoming, load)
+        ms(p.qmp_up, Some(p.loaded)),
+        // -> cont sent
+        ms(p.loaded, Some(p.cont)),
+        // -> first standby frame at the switch: first guest packet
+        ms(p.cont, tk.first_frame_t),
+        // -> the client's next ack: next reply (TCP retransmit steps)
+        ms(tk.first_frame_t.unwrap_or(p.cont), t.client_next_ack),
+        ms(t.kill, t.client_next_ack),
+        // Informational: cont -> first frame to the client (a retransmit
+        // or a reply, whichever came first)
+        ms(p.cont, tk.first_reply_t),
+    )
+}
+
+fn split_lines(text: &str) -> String {
+    text.lines()
+        .filter(|l| {
+            l.starts_with("split-") || l.starts_with("failover-") || l.starts_with("checkpoint-")
+        })
+        .map(|l| format!("  {l}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The first release of an epoch without an ack before it, from
+/// `gate.log`: the record of the planted early release (the supervisor
+/// logs a release before running `tc`, so it is there even when the kill
+/// came right after).
+fn first_early_release(gate_log: &Path) -> Result<Option<u64>> {
+    let text = fs::read_to_string(gate_log).map_err(|e| format!("gate.log: {e}"))?;
+    let log = GateLog::parse(&text, "gate.log").map_err(|e| e.to_string())?;
+    let tl = gate_oracle::timeline(&log)?;
+    Ok(tl
+        .epochs
+        .iter()
+        .find(|e| e.ack.is_none())
+        .and_then(|e| e.release))
+}
+
+/// The stamp ending a supervisor line (`armed <t>`).
+fn stamp(line: &str) -> Result<u64> {
+    line.rsplit(' ')
+        .next()
+        .and_then(|t| t.parse().ok())
+        .ok_or_else(|| format!("supervisor: no stamp in '{line}'"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn value(text: &str, key: &str) -> f64 {
+        text.lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix(' '))
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| panic!("no number for {key} in\n{text}"))
+    }
+
+    /// The split is contiguous from the kill to the client's next ack:
+    /// its parts add up to failover-ms, so none is double counted or lost.
+    #[test]
+    fn failover_split_adds_up() {
+        let ms = 1_000_000;
+        let t = Times {
+            trigger: trigger::Ack { t: 0, seq: 12 },
+            armed: None,
+            early_release: None,
+            kill: 30 * ms,
+            dead: 60 * ms,
+            client_next_ack: Some(1900 * ms),
+        };
+        let p = Promotion {
+            epoch: 16,
+            bytes: 22_000_000,
+            start: 60 * ms,
+            qemu_start: 61 * ms,
+            qmp_up: 1061 * ms,
+            incoming: 1062 * ms,
+            loaded: 1112 * ms,
+            cont: 1113 * ms,
+            promoted: 1114 * ms,
+            announced: 1115 * ms,
+        };
+        let tk = capture::Takeover {
+            first_frame_t: Some(1116 * ms),
+            first_reply_t: Some(1500 * ms),
+            ..capture::Takeover::default()
+        };
+        let text = render(&t, &p, &tk);
+        let parts: f64 = [
+            "split-kill-ms",
+            "split-promote-cmd-ms",
+            "split-qemu-start-ms",
+            "split-load-ms",
+            "split-to-cont-ms",
+            "split-first-packet-ms",
+            "split-next-reply-ms",
+        ]
+        .iter()
+        .map(|k| value(&text, k))
+        .sum();
+        assert!((parts - value(&text, "failover-ms")).abs() < 1e-6, "{text}");
+        assert_eq!(value(&text, "failover-ms"), 1870.0);
+        assert_eq!(value(&text, "kill-latency-ms"), 30.0);
+        assert_eq!(value(&text, "split-qemu-start-ms"), 1000.0);
+    }
+
+    #[test]
+    fn supervisor_stamps_parse() {
+        assert_eq!(stamp("armed 17").unwrap(), 17);
+        assert_eq!(stamp("x 4 99").unwrap(), 99);
+        assert!(stamp("armed").is_err());
+    }
+}

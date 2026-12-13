@@ -99,11 +99,13 @@ fn expect_refusal(out: &std::process::Output, want: &str) -> Result<()> {
 
 /// Every journey scenario of the selftest: each is re-judged by
 /// [`replay_journeys`].
-const JOURNEYS: [&str; 4] = [
+const JOURNEYS: [&str; 6] = [
     "unprotected",
     "unprotected-noop-kill",
     "migration",
     "migration-no-announce",
+    "poc",
+    "poc-early-release",
 ];
 
 /// AC: a run is re-judged from its artifact directory alone:
@@ -375,6 +377,14 @@ pub fn selftest(out: &Path, seed: u64) -> Result<()> {
         (
             "output gate, planted release before ack",
             Box::new(|| scenario(out, "gate-early-release", seed)),
+        ),
+        (
+            "PoC-A: full-checkpoint failover (checker and gate oracle)",
+            Box::new(|| scenario(out, "poc", seed)),
+        ),
+        (
+            "PoC-A, planted release before the standby stored the epoch",
+            Box::new(|| scenario(out, "poc-early-release", seed)),
         ),
         (
             "journeys re-judged from their directories alone",

@@ -25,7 +25,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 13] = [
+pub const NAMES: [&str; 15] = [
     "gate-kernel",
     "gate",
     "gate-early-release",
@@ -39,6 +39,8 @@ pub const NAMES: [&str; 13] = [
     "migration-source-resumed",
     "hold",
     "guest",
+    "poc",
+    "poc-early-release",
 ];
 
 pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
@@ -53,6 +55,8 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
         "migration-source-resumed" => migration(out, seed, name, Variant::SourceResumed),
         "hold" => hold(out),
         "guest" => guest(out),
+        "poc" => crate::poc::run(out, seed, name, false),
+        "poc-early-release" => crate::poc::run(out, seed, name, true),
         "gate-kernel" => crate::gate_scenarios::kernel(out),
         "gate" => crate::gate_scenarios::run(out, name, false),
         "gate-early-release" => crate::gate_scenarios::run(out, name, true),
@@ -413,7 +417,7 @@ const REPLY_TIMEOUT_MS: u64 = 1500;
 /// and a lost transaction is retried at TCP backoff steps (0.2, 0.6, 1.4,
 /// 3.0, 6.2 s), so 1.5 s would fail the PASS path for the rig's slowness.
 /// The failover latency is recorded either way.
-const POSITIVE_REPLY_TIMEOUT_MS: u64 = 10_000;
+pub(crate) const POSITIVE_REPLY_TIMEOUT_MS: u64 = 10_000;
 const CLIENT_INTERVAL_MS: u64 = 10;
 /// Bounds a client that never reaches the kill ack (a hung guest).
 const KILL_TRIGGER_TIMEOUT: Duration = Duration::from_secs(30);
@@ -430,18 +434,18 @@ enum Kill {
 
 /// What a journey run must give: `acceptance/journey.expected`, compiled
 /// in so the rig cannot run against a different expectation.
-const JOURNEY_EXPECTED: &str = include_str!("../../../acceptance/journey.expected");
+pub(crate) const JOURNEY_EXPECTED: &str = include_str!("../../../acceptance/journey.expected");
 
 /// One line of `acceptance/journey.expected`.
 #[derive(Debug, PartialEq, Eq)]
-struct JourneyCase {
+pub(crate) struct JourneyCase {
     scenario: String,
     kind: Kind,
     /// The verdict's reason codes, in the checker's order.
     codes: Vec<Code>,
 }
 
-fn journey_case(text: &str, scenario: &str) -> Result<JourneyCase> {
+pub(crate) fn journey_case(text: &str, scenario: &str) -> Result<JourneyCase> {
     let mut found = Vec::new();
     for l in text
         .lines()
@@ -552,13 +556,34 @@ fn noop_kill(rig: &mut Rig, node: &str, after_ack: u64) -> Result<u64> {
     Ok(kill_t)
 }
 
+/// Where a journey's client pauses its workload until the rig releases
+/// it (`--hold-after-ack`), relative to the kill ack K.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HoldAt {
+    None,
+    /// After ack K: the guest is quiet at the kill.
+    KillAck,
+    /// After ack K-1: the rig acts before transaction K is sent.
+    BeforeKillAck,
+}
+
+impl HoldAt {
+    pub(crate) fn ack(self, sched: &schedule::Schedule) -> Option<u64> {
+        match self {
+            HoldAt::None => None,
+            HoldAt::KillAck => Some(sched.kill_after_ack),
+            HoldAt::BeforeKillAck => Some(sched.kill_after_ack - 1),
+        }
+    }
+}
+
 /// Write `schedule` and `params` of a journey run; the schedule of `seed`.
-fn journey_setup(
+pub(crate) fn journey_setup(
     out: &Path,
     seed: u64,
     scenario: &str,
     reply_timeout_ms: u64,
-    hold: bool,
+    hold: HoldAt,
 ) -> Result<schedule::Schedule> {
     // Witness links may flap: losing one does not stop the client.
     let wit = topo::segment_links(topo::Segment::Wit);
@@ -572,7 +597,7 @@ fn journey_setup(
         remus_commit: &remus_commit()?,
         client_interval_ms: CLIENT_INTERVAL_MS,
         client_reply_timeout_ms: reply_timeout_ms,
-        client_hold_after_ack: hold.then_some(sched.kill_after_ack),
+        client_hold_after_ack: hold.ack(&sched),
     };
     write_new(&out.join("params"), &params.render())?;
     Ok(sched)
@@ -581,7 +606,7 @@ fn journey_setup(
 /// The manifest of a journey with `standbys`, written to the run
 /// directory. Only the primary's links are listed: those are the links
 /// the kill takes down.
-fn journey_manifest(
+pub(crate) fn journey_manifest(
     out: &Path,
     harness: &Path,
     sched: &schedule::Schedule,
@@ -603,14 +628,14 @@ fn journey_manifest(
 
 /// Start the journey's client in the client namespace, logging to
 /// `client.log`.
-fn spawn_journey_client(
+pub(crate) fn spawn_journey_client(
     rig: &mut Rig,
     harness: &Path,
     out: &Path,
     manifest: &Manifest,
     sched: &schedule::Schedule,
     reply_timeout_ms: u64,
-    hold: Option<&Path>,
+    hold: Option<(u64, &Path)>,
 ) -> Result<Child> {
     let exe = harness.to_string_lossy().into_owned();
     let server = format!("{GUEST_IP}:{}", topo::GUEST_PORT_TCP);
@@ -639,12 +664,9 @@ fn spawn_journey_client(
         "--reply-timeout-ms",
         &timeout,
     ];
-    let (k, file) = (
-        sched.kill_after_ack.to_string(),
-        hold.map(|p| p.to_string_lossy().into_owned()),
-    );
-    if let Some(f) = &file {
-        argv.extend(["--hold-after-ack", &k, "--hold-file", f]);
+    let held = hold.map(|(k, p)| (k.to_string(), p.to_string_lossy().into_owned()));
+    if let Some((k, f)) = &held {
+        argv.extend(["--hold-after-ack", k, "--hold-file", f]);
     }
     rig.spawn_logged(CLIENT, &argv, &out.join("client.stderr"))
 }
@@ -653,7 +675,7 @@ fn spawn_journey_client(
 /// until the K-th ack (the kill trigger). Returns that ack. A client
 /// that ends first, or no K-th ack within [`KILL_TRIGGER_TIMEOUT`], is an
 /// error (and the client is stopped).
-fn wait_kill_ack(
+pub(crate) fn wait_kill_ack(
     rig: &mut Rig,
     client: &mut Child,
     out: &Path,
@@ -701,7 +723,12 @@ fn wait_kill_ack(
 /// `just replay` re-judges it), write `verdict`, and fail unless the
 /// verdict is `want` and the directory holds every TESTING.md artifact
 /// field (and, with `query`, the query result).
-fn judge_journey(out: &Path, harness: &Path, want: &JourneyCase, query: bool) -> Result<()> {
+pub(crate) fn judge_journey(
+    out: &Path,
+    harness: &Path,
+    want: &JourneyCase,
+    query: bool,
+) -> Result<()> {
     let scenario = &want.scenario;
     let checked = Command::new(harness)
         .arg("check")
@@ -750,7 +777,7 @@ fn judge_journey(out: &Path, harness: &Path, want: &JourneyCase, query: bool) ->
 /// hold every field TESTING.md "Failure artifacts" lists.
 fn unprotected(out: &Path, seed: u64, scenario: &str, kill: Kill) -> Result<()> {
     let want = journey_case(JOURNEY_EXPECTED, scenario)?;
-    let sched = journey_setup(out, seed, scenario, REPLY_TIMEOUT_MS, false)?;
+    let sched = journey_setup(out, seed, scenario, REPLY_TIMEOUT_MS, HoldAt::None)?;
     let mut rig = Rig::build(out)?;
     let harness = harness(&rig)?;
     let boot = rig.boot_vm(PRIMARY, GUEST_IP, GUEST_MAC, None)?;
@@ -798,7 +825,7 @@ fn unprotected(out: &Path, seed: u64, scenario: &str, kill: Kill) -> Result<()> 
 
 /// Record in the rig log how long the kill took to land after the ack
 /// that triggered it: the transactions after K must outlast it.
-fn note_kill_latency(rig: &mut Rig, ack: trigger::Ack, kill_t: u64) -> Result<()> {
+pub(crate) fn note_kill_latency(rig: &mut Rig, ack: trigger::Ack, kill_t: u64) -> Result<()> {
     rig.event(|t| RigEvent::Note {
         t,
         text: format!(
@@ -815,7 +842,7 @@ fn note_kill_latency(rig: &mut Rig, ack: trigger::Ack, kill_t: u64) -> Result<()
 /// emitting the guest's frames in turn (A, B, A). The checker only sees
 /// frames after the kill; this covers the whole run, before the kill
 /// included.
-fn single_emitter(seen: &[Seen]) -> Result<()> {
+pub(crate) fn single_emitter(seen: &[Seen]) -> Result<()> {
     match capture::two_emitters(seen, GUEST_MAC) {
         None => Ok(()),
         Some(e) => Err(format!(
@@ -834,7 +861,7 @@ const MIGRATION_TIMEOUT: Duration = Duration::from_secs(30);
 const MIGRATION_POLL: Duration = Duration::from_millis(5);
 /// QEMU's default announce parameters (migration parameters announce-*),
 /// sent explicitly with `announce-self` at promotion.
-const ANNOUNCE_SELF: &str = r#"{"execute": "announce-self", "arguments": {"initial": 50, "max": 550, "rounds": 5, "step": 100}}"#;
+pub(crate) const ANNOUNCE_SELF: &str = r#"{"execute": "announce-self", "arguments": {"initial": 50, "max": 550, "rounds": 5, "step": 100}}"#;
 /// Query timeout of the planted no-announce run. The quiet guest emits
 /// nothing until its ARP neighbour probe, 5 s (Linux
 /// delay_first_probe_time) after its last frame; the client's reply
@@ -1045,7 +1072,11 @@ fn migration(out: &Path, seed: u64, scenario: &str, variant: Variant) -> Result<
         seed,
         scenario,
         reply_timeout_ms,
-        variant == Variant::NoAnnounce,
+        if variant == Variant::NoAnnounce {
+            HoldAt::KillAck
+        } else {
+            HoldAt::None
+        },
     )?;
     let mut rig = Rig::build(out)?;
     let harness = harness(&rig)?;
@@ -1084,7 +1115,8 @@ fn migration(out: &Path, seed: u64, scenario: &str, variant: Variant) -> Result<
         rig.netem("primary-repl", sched.repl_netem.delay_us)?;
     }
     let release = out.join("client-release");
-    let hold = (variant == Variant::NoAnnounce).then_some(release.as_path());
+    let hold =
+        (variant == Variant::NoAnnounce).then_some((sched.kill_after_ack, release.as_path()));
     let mut client = spawn_journey_client(
         &mut rig,
         &harness,
@@ -1135,7 +1167,7 @@ fn migration(out: &Path, seed: u64, scenario: &str, variant: Variant) -> Result<
         _ => None,
     };
     let released = match hold {
-        Some(p) => {
+        Some((_, p)) => {
             write_new(p, "released\n")?;
             Some(now_ns())
         }
@@ -1254,7 +1286,7 @@ fn migration(out: &Path, seed: u64, scenario: &str, variant: Variant) -> Result<
 /// Run the ID query against `node` from the client namespace, writing
 /// `query` into the run directory. A query that did not complete is
 /// evidence too (`error` in the file, exit 1); anything else is an error.
-fn query_node(
+pub(crate) fn query_node(
     rig: &mut Rig,
     harness: &Path,
     out: &Path,
@@ -1591,6 +1623,12 @@ mod tests {
         assert_eq!(off.kind, Kind::Fail);
         assert_eq!(off.codes, [Code::ReplyTimeout, Code::QueryFailed]);
         assert!(NAMES.contains(&"migration") && NAMES.contains(&"migration-no-announce"));
+        let poc = journey_case(JOURNEY_EXPECTED, "poc").unwrap();
+        assert_eq!((poc.kind, poc.codes.len()), (Kind::Pass, 0));
+        let early = journey_case(JOURNEY_EXPECTED, "poc-early-release").unwrap();
+        assert_eq!(early.kind, Kind::Fail);
+        assert_eq!(early.codes, [Code::ReplyTimeout, Code::MissingId]);
+        assert!(NAMES.contains(&"poc") && NAMES.contains(&"poc-early-release"));
     }
 
     #[test]

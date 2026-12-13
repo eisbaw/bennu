@@ -35,3 +35,19 @@ unprotected-noop-kill INVALID primary-emitted-after-kill
 # without one.
 migration PASS
 migration-no-announce FAIL reply-timeout query-failed
+#
+# poc: PoC-A, PRD stage 1 with stock QEMU. The primary's uplink is gated;
+# per epoch the supervisor stops the guest, closes the gate epoch, saves
+# the whole machine to a file, resumes, ships the file over the
+# replication link and releases the epoch once the standby stored it. On
+# the K-th ack the primary is killed; the standby starts QEMU -incoming
+# from its last whole checkpoint, cont, announce-self. Every acknowledged
+# ID survives and the same connection carries on.
+# poc-early-release: planted, the supervisor releases epochs right after
+# cont and never ships them, armed while the client holds after ack K-1.
+# Reply K leaves unstored; the kill fires on ack K. The standby promotes
+# an older checkpoint: ID K is missing. The client also times out: it
+# already holds data the restored guest has not sent yet, so their TCP
+# states disagree (observed; the mechanism is not analysed further).
+poc PASS
+poc-early-release FAIL reply-timeout missing-id

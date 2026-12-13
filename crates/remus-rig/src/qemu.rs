@@ -138,6 +138,9 @@ pub fn guest_args(image: &GuestImage, vm: &Vm, start: Start) -> Result<Vec<Strin
         "chardev:console",
         "-qmp",
         &format!("unix:{},server=on,wait=off", crate::qmp::SOCKET),
+        // The checkpoint supervisor's own monitor (a separate process).
+        "-qmp",
+        &format!("unix:{},server=on,wait=off", crate::qmp::SUPERVISOR_SOCKET),
     ]));
     if start == Start::Incoming {
         a.extend(strings(&["-S", "-incoming", "defer"]));
@@ -248,7 +251,19 @@ mod tests {
     #[test]
     fn qmp_and_console_are_relative_to_the_vm_directory() {
         let a = args();
-        assert_eq!(value_of(&a, "-qmp"), "unix:qmp.sock,server=on,wait=off");
+        let qmp: Vec<&String> = a
+            .iter()
+            .zip(a.iter().skip(1))
+            .filter(|(o, _)| *o == "-qmp")
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(
+            qmp,
+            [
+                "unix:qmp.sock,server=on,wait=off",
+                "unix:supervisor.sock,server=on,wait=off"
+            ]
+        );
         assert_eq!(value_of(&a, "-chardev"), "file,id=console,path=console.log");
     }
 

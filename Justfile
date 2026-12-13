@@ -151,3 +151,28 @@ qemu-nix: qemu-check
         exit 1
     fi
     nix build .#qemu -o result-qemu
+
+# PoC-A soak: SCENARIO (poc or poc-early-release) for seeds FIRST..FIRST+N-1,
+# one run at a time; counts runs that gave their acceptance/journey.expected
+# verdict, then prints the measurement tables (remus-rig poc-report)
+poc-soak n="20" scenario="poc" first="1": qemu-bin guest
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build --workspace --locked
+    dir="target/poc-soak/$(date +%Y%m%dT%H%M%S)-$$-{{ scenario }}"
+    mkdir -p "$dir"
+    ok=0
+    bad=0
+    for seed in $(seq {{ first }} $(({{ first }} + {{ n }} - 1))); do
+        if cargo run -q --locked -p remus-rig -- scenario {{ scenario }} --out "$dir/$seed" --seed "$seed" >"$dir/$seed.log" 2>&1; then
+            ok=$((ok + 1))
+        else
+            bad=$((bad + 1))
+            echo "seed $seed: not as expected, see $dir/$seed.log" >&2
+        fi
+    done
+    echo "{{ scenario }}: $ok of {{ n }} runs as expected, $bad not; runs in $dir"
+    runs=$(for d in "$dir"/*/; do [ -f "$d/poc" ] && echo "$d"; done)
+    # shellcheck disable=SC2086
+    cargo run -q --locked -p remus-rig -- poc-report $runs | tee "$dir/report"
+    [ "$bad" -eq 0 ]
