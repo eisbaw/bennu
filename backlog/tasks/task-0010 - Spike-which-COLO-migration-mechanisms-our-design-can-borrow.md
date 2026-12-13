@@ -4,7 +4,7 @@ title: 'Spike: which COLO/migration mechanisms our design can borrow'
 status: To Do
 assignee: []
 created_date: '2026-12-12T22:35:28Z'
-updated_date: '2026-12-12T23:43:25Z'
+updated_date: '2026-12-13T00:35:00Z'
 labels:
   - spike
   - wave-1
@@ -28,6 +28,12 @@ Milestone 0. The project follows the PRD design; COLO is not adopted (PRD Non-go
 - [ ] #2 Evidence that the standby's vCPUs never ran before promotion while it received at least N checkpoints
 - [ ] #3 Patch diffstat recorded as evidence; PRD open decision 1 updated with which mechanisms to borrow and why
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+forward-carried from TASK-0003: QEMU is pinned: v11.1.4 on local branch remus, machine pc-q35-11.1, -cpu IvyBridge-v2 (use ',enforce'), -accel kvm. Use $QEMU_BIN (default build/qemu/qemu-system-x86_64 from 'just qemu-build'; parity: 'just qemu-nix' then QEMU_BIN=result-qemu/bin/qemu-system-x86_64). 'nix build .#qemu' builds the qemu commit recorded in HEAD unless something outside qemu/ is dirty (PRD pitfall), so test uncommitted QEMU edits with qemu-build only. Build has KVM+TCG, slirp, replication, colo-proxy; no audio/GUI/docs/vhost/tools (qemu-img absent). Record 'just qemu-describe' in run artifacts.
+<!-- SECTION:NOTES:END -->
 
 ## Comments
 

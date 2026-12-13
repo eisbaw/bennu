@@ -4,7 +4,7 @@ title: Minimal RAM-only x86-64 q35 guest with transaction server
 status: To Do
 assignee: []
 created_date: '2026-12-12T22:35:03Z'
-updated_date: '2026-12-12T22:54:04Z'
+updated_date: '2026-12-13T00:35:00Z'
 labels:
   - infra
   - wave-1
@@ -26,3 +26,9 @@ Reference workload guest. RAM-only: immutable initramfs root, no block devices; 
 - [ ] #2 Checker's ID query against a running guest lists exactly the IDs acknowledged in that run
 - [ ] #3 QEMU command line has no block devices and is generated in one place and recorded in run artifacts
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+forward-carried from TASK-0003: QEMU is pinned: v11.1.4 on local branch remus, machine pc-q35-11.1, -cpu IvyBridge-v2 (use ',enforce'), -accel kvm. Use $QEMU_BIN (default build/qemu/qemu-system-x86_64 from 'just qemu-build'; parity: 'just qemu-nix' then QEMU_BIN=result-qemu/bin/qemu-system-x86_64). 'nix build .#qemu' builds the qemu commit recorded in HEAD unless something outside qemu/ is dirty (PRD pitfall), so test uncommitted QEMU edits with qemu-build only. Build has KVM+TCG, slirp, replication, colo-proxy; no audio/GUI/docs/vhost/tools (qemu-img absent). Record 'just qemu-describe' in run artifacts.
+<!-- SECTION:NOTES:END -->

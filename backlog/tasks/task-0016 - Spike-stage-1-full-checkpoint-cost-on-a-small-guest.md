@@ -4,7 +4,7 @@ title: 'Spike: stage-1 full checkpoint cost on a small guest'
 status: To Do
 assignee: []
 created_date: '2026-12-12T22:35:45Z'
-updated_date: '2026-12-12T23:43:25Z'
+updated_date: '2026-12-13T00:35:01Z'
 labels:
   - spike
   - wave-1
@@ -29,3 +29,9 @@ Is PRD stage 1 (full checkpoint each cut) viable as the first protocol? Using ex
 - [ ] #3 Restored state checked with the full-state oracle, not only by booting
 - [ ] #4 hyp assessment against the thresholds with linked evidence
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+forward-carried from TASK-0003: QEMU is pinned: v11.1.4 on local branch remus, machine pc-q35-11.1, -cpu IvyBridge-v2 (use ',enforce'), -accel kvm. Use $QEMU_BIN (default build/qemu/qemu-system-x86_64 from 'just qemu-build'; parity: 'just qemu-nix' then QEMU_BIN=result-qemu/bin/qemu-system-x86_64). 'nix build .#qemu' builds the qemu commit recorded in HEAD unless something outside qemu/ is dirty (PRD pitfall), so test uncommitted QEMU edits with qemu-build only. Build has KVM+TCG, slirp, replication, colo-proxy; no audio/GUI/docs/vhost/tools (qemu-img absent). Record 'just qemu-describe' in run artifacts.
+<!-- SECTION:NOTES:END -->
