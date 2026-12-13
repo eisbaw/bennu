@@ -1,0 +1,4 @@
+gate: FAST | 2026-12-13 | implementer-reported
+2 intermediate e2e runs FAILED in capture attribution (leak judged up to link-up stamp taken after tc restore; fixed cd9c70c, hyp H-421da0a2)
+final: nix develop -c just e2e exit 0, 42 checks on branch tip (tree == merge); just qemu-nix exit 0
+crash-sweep with queue: 19/21 first run (receiver.log interleave, fixed cf79edc), rerun 21/21
