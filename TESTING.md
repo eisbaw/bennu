@@ -65,7 +65,7 @@ The checker returns one of three verdicts:
 
 | Gate | Runs | Blocks |
 |---|---|---|
-| `just lint` (Nix, shell, Rust, QEMU `checkpatch.pl`, acceptance-commit rule) | every commit | commit |
+| `just lint` (Nix, shell, Rust, acceptance-commit rule; QEMU `checkpatch.pl` not yet wired, TASK-0043) | every commit | commit |
 | `just test` (unit + single-host integration) | every commit | commit |
 | `just e2e` (depends on lint and test; local namespace rig) | every commit | commit |
 | `nix flake check` (lint + unit only; no KVM in the sandbox) | every commit | commit |
@@ -124,10 +124,12 @@ directory alone.
 
 ## Wave 1 scope
 
-Wave 1 builds infrastructure and runs spikes; it implements no checkpoint
-protocol. Its grounding is about the rig and oracles themselves: the
-negative and positive controls above, and spikes that end in a hyp
-assessment with linked evidence and thresholds recorded before measuring.
+Wave 1 builds infrastructure, runs spikes and RAM-only PoCs of the
+checkpoint protocol (PRD "Measured in wave 1"). Its grounding is the rig and
+oracles themselves (the negative and positive controls above), a planted bug
+per PoC (early release, ACK before publication, dropped page, cleared dirty
+bit), and spikes that end in a hyp assessment with linked evidence and
+thresholds recorded before measuring.
 
 ## Lessons by wave
 

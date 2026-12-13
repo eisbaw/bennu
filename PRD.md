@@ -89,9 +89,12 @@ Every design choice and test traces back to one of these.
 ### Roles
 
 - **Primary**: runs the guest, seals checkpoints, sends them, gates output.
-- **Standby**: same machine and CPU model, instantiated and kept paused. vCPUs
-  stopped, NIC disconnected, timers and I/O callbacks inert. Holds the last
-  committed generation in memory, so promotion needs no boot and no fetch.
+- **Standby**: same machine and CPU model. A resident QEMU, started before any
+  failure (`-S -incoming defer`, `announce-rounds 0`): vCPUs never run, NIC
+  silent, timers and I/O callbacks inert. Guest RAM is a shared
+  `memory-backend-file` that a receiver outside QEMU keeps at the last
+  committed generation; the device state is kept as a blob and loaded once,
+  at promotion. Promotion needs no boot and no fetch (decision 12).
 - **Witness / supervisor**: external. Replica selection, promotion decisions,
   fencing. Capture and device handling stay inside QEMU on the primary.
 
@@ -105,27 +108,58 @@ Each stage moves on only when its measurements say so.
 | 2. Cumulative dirty bitmap | Track dirty RAM pages and fixed-size disk blocks since last ACK. At the cut: park vCPUs, drain I/O, copy marked values + CPU/device state into one immutable batch, swap to a clean bitmap, resume. | Pause time per dirty MiB too high for target reply latency. |
 | 3. Concurrent capture | Copy dirty pages while the guest runs (first-write preservation). Only if stage 2 measurements demand it. | — |
 
+**Measured in wave 1.** Stage 1 (PoC-A, stock QEMU) and a RAM-only stage 2
+(PoC-A2 by page compare, PoC-C with the fork's dirty bitmap, PoC-D adding cut
+policies) all pass the acceptance journey on the local rig. p50, 128 MiB
+guest, 1 vCPU, loaded dev host, few runs each:
+
+| | A: full | A2: page diff | C: fork cut | D: output policy |
+|---|---|---|---|---|
+| Pause per cut | 72 ms | 11.5 ms | 12.9 ms | 6.7 ms |
+| Bytes per cut | 22 MB | 0.52 MB | 0.39 MB | 0.40 MB |
+| Packet hold | 204 ms | 40 ms | 40 ms | 11–16 ms |
+| Kill to next reply | 1.58 s | ~0.25 s | ~0.25 s | ~0.25 s |
+
+- A: the pause is QEMU saving all RAM; failover is starting the standby QEMU
+  (0.93 s) plus a client retransmit whose timeout the long hold inflated.
+- A2: ships changed pages only; the resident standby promotes in about 11 ms
+  (redo 2.3 + device load 8).
+- C: the dirty bitmap replaces the compare. The pause is a fixed device save
+  (3–4.4 ms) plus about 4.5 µs per dirty page; no O(RAM) step is left.
+- D: cutting on output and a netlink gate driver (0.4 ms per epoch instead of
+  8–14 ms of `tc` spawns) shorten the hold.
+- What remains of failover is the client's TCP retransmit at its 200 ms floor.
+  The rig promotes right after the kill: detection and fencing are not in
+  these numbers.
+
+Nothing measured asks for stage 3: the pause is bounded by the device save,
+not by copying.
+
 ### Stage 2 protocol (one protected standby)
 
 | Event | Primary |
 |---|---|
 | Guest runs | Set a bit per modified RAM page or disk block. Repeated writes cost nothing extra. |
-| Sender ready | Park vCPUs, drain device I/O, sync dirty tracking, freeze bitmap. Copy marked values + CPU/device state into batch `E`. Close packet FIFO `E`. Switch to clean bitmap. Resume. |
+| Cut (trigger: decision 8) | Park vCPUs, drain device I/O, close packet epoch `E`. Save CPU/device state to memory, *then* the final dirty sync (device save can dirty RAM). Copy marked pages + device state into batch `E`, clear the bitmap. Resume. |
 | Batch `E` in flight | Send asynchronously. New writes accumulate in the active bitmap. No new cut while the sender is busy. |
 | Standby ACKs `E` | Release packets through `E` in order. Retire the batch. |
 | Transfer interrupted | Keep the batch and retry. On reconnect the standby reports its committed ID. |
 
-Standby: stage batch against its named parent, verify parent/lengths/integrity,
-publish atomically, then ACK.
+Standby: receive the batch whole, verify lengths, checksum and parent, commit
+it as a redo record, apply its pages to the standby RAM file, then ACK
+(decision 2). Apply is an idempotent redo, so a crash mid-apply is finished at
+promotion, never left mixed.
 
-Promotion: discard incomplete staging, acquire exclusive authority (fence),
-activate the committed disk and devices, connect the NIC, start vCPUs.
+Promotion: discard incomplete staging, redo the newest committed batch,
+acquire exclusive authority (fence), load the device state, announce the
+guest's MAC, start vCPUs.
 
 Disk: private disk only, fixed-size blocks. A small overwrite may send a whole
 block; accepted for v1 in exchange for no extent-splitting logic.
 
 Network: egress queue in QEMU before TAP, ordered, tagged by epoch, bounded.
 When replication stalls, apply backpressure rather than grow without bound.
+The PoCs gate with `sch_plug` on the node uplink instead (open decision 1).
 
 ### Deferred and rejected alternatives
 
@@ -139,6 +173,14 @@ Kept so they are not re-proposed without new evidence.
 | Per-store journal / git-style commit graph of writes | Rejected | The dirty bitmap gives the squashed result for free. The graph idea survives only as checkpoint lineage (invariant 6). |
 | Content hashing on the write path | Rejected | Use page indices and generations. Hash sealed batches in the sender if integrity or dedup is wanted. |
 | Byte-exact disk extents with zero/discard composition | Rejected for v1 | Fixed blocks are simpler. |
+| Full checkpoint per cut (stage 1 as the protocol) | Superseded (PoC-A) | 72 ms pause and 22 MB per cut; kept only as a reference PoC. |
+| Starting the standby QEMU at promotion | Rejected (PoC-A) | 0.93 s of a 1.58 s failover. A resident standby removes it. |
+| Finding changes by comparing all RAM with a shadow | Superseded (PoC-A2 → C) | O(touched RAM) per cut and a second copy of RAM on the primary. Kept as a debug cross-check of the dirty bitmap. |
+| In-QEMU receiver that loads every checkpoint (COLO receive path, PoC-B) | Not built; not needed | The outside-QEMU receiver costs ~5 ms per 0.4 MB batch and promotion ~11 ms. Revisit only if ACK must mean "loaded in QEMU" or receiver throughput bounds the hold. COLO's secondary also restarts vCPUs after every load (code reading, untested). |
+| Cut policy "when it makes sense" (cut when the previous batch is ACKed) | Rejected (PoC-D) | Without pipelining it cuts back to back: 2–2.5x periodic's bandwidth on an idle guest; the dirty-volume arm never decides. |
+| Cut policy "on idle" | Not the default (PoC-D) | Needs a host-side idle heuristic (vCPU thread schedstat) and holds no less than periodic. |
+| `tc` process per gate operation | Superseded (PoC-D) | 8–14 ms per epoch; a persistent netlink socket does it in 0.4 ms. |
+| QEMU `filter-buffer` as the output gate | Rejected | Releases on a guest clock that stops while paused, flushes post-cut packets, has no epochs, drops packets (`docs/prior-art.md`). |
 
 ## Test methodology
 
@@ -316,11 +358,39 @@ weaken the test that caught the bug; `just lint` rejects a commit that mixes
 - **ACK durability is primary-loss only.** Simultaneous power loss of both hosts
   can lose acknowledged state. Users of the system must be told this.
 - **Standby side effects.** Timers, I/O callbacks or a connected NIC on the paused
-  standby can diverge or clobber state.
+  standby can diverge or clobber state. A stock QEMU announces the guest's MAC
+  when an incoming load ends, even while paused: the standby runs with
+  `announce-rounds 0` and sends `announce-self` at promotion.
+- **QEMU migration-path traps** (v11.1.4): `migrate-incoming` works once per
+  process, so a resident standby loads device state only at promotion; `cont`
+  is refused until the runstate is `postmigrate`, not just "completed"; the
+  default `max-bandwidth` throttles even a stopped save; `x-ignore-shared`
+  must match on both sides; a device-state load writes one guest page
+  (kvmclock), so compare standby RAM before the load; kvmclock hides pauses
+  from the guest, so time them from the host.
 - **KVM dirty logging misses some writers.** Device writes through mapped buffers
   and processor-side dirty state (dirty ring needs a vCPU exit to flush) must be
   covered at the cut, or the checkpoint silently loses pages. The full-RAM
-  comparison oracle exists to catch this.
+  comparison oracle exists to catch this. Measured (TASK-0017): the KVM bitmap
+  read through QEMU's migration bitmap missed no page for CPU stores and
+  virtio-net receive, 1 vCPU, dirty ring off, low dirty rate. Multi-vCPU, the
+  dirty ring and other writers are untested.
+- **Dirty bits are state too.** The fork's cut clears the bitmap before it
+  writes the batch, so a failed cut loses dirty pages unless they are merged
+  back or the next cut re-seeds. A stock `migrate` on the same QEMU stops
+  global dirty tracking and silently blinds later cuts (TASK-0043).
+- **Non-shared RAM blocks** (BIOS, option ROMs, ACPI blobs) are not in the
+  shared RAM file and the fork does not send them; an `-incoming` standby
+  leaves them zero, so a promoted guest that reboots finds no BIOS
+  (TASK-0043).
+- **`sch_plug` as a gate**: it tracks one epoch only (a second block before
+  release breaks the boundary), drops above its byte limit, and the block must
+  land while the guest is stopped. A stats read needs a netlink dump; a plain
+  `RTM_GETQDISC` on the root gets no reply.
+- **Failover comes in TCP retransmit steps.** After promotion the next reply
+  waits for the client's retransmit (200 ms floor, doubling); a long packet
+  hold inflates that timeout. Hold time is a failover input, not only
+  steady-state latency.
 - **Flakes and submodules.** Flakes ignore submodule contents unless told
   otherwise (`inputs.self.submodules = true`, Nix 2.27+). Verified on Nix
   2.34.8; which QEMU source `nix build .#qemu` sees depends on whether a
@@ -365,9 +435,15 @@ weaken the test that caught the bug; `just lint` rejects a commit that mixes
    proposed to intercept every guest store for first-write preservation, which is
    deferred to stage 3. TCG record/replay stays as a test oracle. If stage 3 is
    ever needed, its capture engine on KVM is userfaultfd write-protect.
-2. **ACK means "survives primary loss".** The standby ACKs once the checkpoint is
-   published in its memory. Simultaneous power loss of both hosts can lose
-   acknowledged state, as in Remus. Persisting before ACK is out of scope for v1.
+   Dirty tracking is the KVM dirty bitmap (manual protect) read through
+   QEMU's migration bitmap, which also holds QEMU's own DMA writes; the dirty
+   ring stays off (TASK-0017, PoC-C).
+2. **ACK means "survives primary loss"**: the batch is staged whole,
+   checked against its parent, committed and applied to the standby RAM
+   file. The device state in it is kept, not loaded, until promotion. Loading
+   each checkpoint inside QEMU is not required (PoC-B not needed).
+   Simultaneous power loss of both hosts can lose acknowledged state, as in
+   Remus. Persisting before ACK is out of scope for v1.
 3. **Guest: x86-64 on `q35`.** A versioned machine type (`pc-q35-X.Y`, not the
    `q35` alias), a named `-cpu` model (not `host`), `-nodefaults` with an
    explicit device list (virtio-net, serial; no block devices in the PoCs); all
@@ -395,22 +471,22 @@ weaken the test that caught the bug; `just lint` rejects a commit that mixes
    client, acceptance checker, rig driver and oracle tooling. Exception: QEMU's
    own `scripts/analyze-migration.py` is reused for parsing the migration
    stream rather than rewritten.
-8. **Cut policy is a setting**, compared by measurement (TASK-0020):
-   - *periodic*: fixed interval, skip if the sender is busy;
-   - *when it makes sense*: previous batch ACKed, or dirty volume over a
-     threshold, with a minimum gap;
-   - *on idle*: when the guest is idle;
-   - *on external observation*: only when output is about to leave the guest.
-     If nothing has been observed externally, no client depends on the state,
-     so no commit is needed (Kemari used this trigger). Every output path
-     counts (network now; disk and serial later), or correctness breaks
-     silently.
-   The default is chosen from measured bandwidth, packet hold time and pause
-   frequency.
+8. **Cut on external observation by default**: cut only when output is
+   waiting at the gate. If nothing has been observed externally, no client
+   depends on the state, so no commit is needed (Kemari used this trigger).
+   Every output path counts (network now; disk and serial later), every
+   frame included (bare TCP ACKs too), or correctness breaks silently. The
+   PoC trigger is the gate's own backlog, with a stall watchdog that fails
+   loudly if held output is never cut. Measured against periodic (TASK-0020,
+   hyp H-51135aef): transaction hold 11–16 ms vs 38–39, nothing shipped
+   while the guest is silent, 1.2–1.4x periodic's bandwidth under a RAM-heavy
+   writer, about one cut per transaction. Periodic stays a setting; see the
+   rejected table for the other two.
 9. **Prior art is input, not direction** (see Non-goals).
 10. **Lab hardware waits** until two local QEMUs fail over correctly on the
-    namespace rig (TASK-0019). Fencing latency and the lab are deferred until
-    then.
+    namespace rig. Met in wave 1 for the acceptance journey (PoC-A to D).
+    Fencing stays an open decision; when the lab starts is a wave-2 choice
+    (see [Direction after wave 1](#direction-after-wave-1)).
 11. **Verdict-changing work merges with `--no-ff`** (proposed during
     TASK-0006, approved by the owner 2026-12-13). A change that alters
     expected verdicts is done on a local branch: the `acceptance/`-only
@@ -422,17 +498,65 @@ weaken the test that caught the bug; `just lint` rejects a commit that mixes
     judges every commit a merge brings in, and the merge itself by its own
     changes (`git diff-tree --cc`), so an "evil merge" editing `acceptance/`
     with other paths is rejected. Details: `acceptance/README.md`.
+12. **Resident standby with a receiver outside QEMU** (PoC-A2, hyp
+    H-1824b70d, H-848ef626). Both QEMUs keep guest RAM in a shared
+    `memory-backend-file` with `x-ignore-shared`. The standby QEMU is started
+    before any failure and never runs a vCPU; our receiver writes committed
+    pages into its RAM file. At promotion: redo, one device-state load, `cont`,
+    `announce-self`; about 11 ms.
+13. **Cut in the fork, receive with stock QEMU** (PoC-C). One QMP command,
+    `x-remus-cut`, on the stopped VM: device state to memory (no RAM
+    sections), final dirty sync, copy of the dirty pages of the shared RAM
+    block, written as one batch. A 294-line patch; it borrows migration's
+    dirty sync and COLO's cut order, not COLO's code. The standby loads the
+    device stream with stock `migrate-incoming`. Not reused: COLO's receiver
+    (decision 12 instead) and `filter-buffer` (rejected table).
 
 ## Open decisions
 
-1. **Which existing QEMU pieces the PRD design reuses** (code borrowed into our
-   fork, not COLO adopted). Candidates from `docs/prior-art.md`: COLO's cut
-   order and receiver staging (`colo_cache`, buffered device blob), `NetQueue`
-   and the netfilter attach point for our own epoch-tagged gate, `sch_plug` +
-   IFB as a PoC gate/oracle, migration's dirty sync. Decided by spikes and the
-   PoC.
-2. **Fencing mechanism.** Deferred until local failover works (Decision 10).
-   Candidates: switch-port / SDN cut, BMC power-off, lease-based self-fencing.
+1. **Output gate implementation.** The PRD design is an epoch-tagged egress
+   queue inside QEMU (attach point and `NetQueue` of the netfilters). The PoCs
+   use host `sch_plug` with a netlink driver: it works and doubles as an
+   oracle, but it polls its backlog (0.5 ms) to trigger cuts, tracks one epoch
+   only and couples the primary to host qdisc setup. See
+   [Direction after wave 1](#direction-after-wave-1).
+2. **Fencing mechanism.** Local failover works (decision 10); fencing needs
+   the lab. Candidates: switch-port / SDN cut, BMC power-off, lease-based
+   self-fencing.
+
+## Direction after wave 1
+
+The design holds on the local rig: the stage-2 cut, the resident standby and
+the output-triggered gate pass the acceptance journey and their planted bugs
+bite. Kill to next reply is about 0.25 s, set by the client's retransmit floor.
+
+**Known gaps:**
+- ROMs and other non-shared RAM blocks are not shipped (pitfalls).
+- A failed cut loses dirty bits; a stock `migrate` blinds tracking.
+- Device state is checked in transport only (stream equals the kept copy),
+  not compared after it is loaded on the standby.
+- Crash points mid-apply and after commit are unit-tested, not swept on the
+  rig (milestone 2).
+- The cost of the first output after a long silence (the dirty set it pays
+  for at once) is unmeasured (hyp G-4be7da3c).
+- `checkpatch.pl` is not in `just lint`.
+- Local rig only: no detection, fencing, real takeover or power loss.
+
+**Options for wave 2:**
+
+| Option | Gains | Costs and risks |
+|---|---|---|
+| A. Close the correctness gaps on the local rig: ship non-shared RAM once, keep dirty bits on a failed cut, refuse stock `migrate` while tracking, compare device state after load, sweep named crash points, measure first output after silence, checkpatch in lint. | Makes "failover works" true beyond the reference journey; every later measurement rests on it. All local. | No latency gain. Mostly fork and receiver work the owner must review. |
+| B. Epoch-tagged egress queue in QEMU replacing `sch_plug` (open decision 1). | The PRD's own gate: one choke point, an event instead of a 0.5 ms poll, backpressure through `sent_cb`, no host qdisc setup. `sch_plug` stays as its oracle. | More fork code. Hold gains are under 1 ms; the value is design, not speed. |
+| C. Failure detection and fencing on the lab (TASK-0011, TASK-0012). | The only part of the metric not yet measured, and the one that can break the sub-second target (a slow BMC fence alone can). | Needs hardware; slow loop. Local numbers say nothing about it. |
+| D. Faster replication and wider capture coverage: transfer and apply speed (~95 MB/s now, 49 ms for a 4.6 MB batch under the RAM writer), multi-vCPU, dirty ring. | Shorter hold under RAM-heavy guests; removes the 1-vCPU scope. | Optimises a path that does not limit the target today; multi-vCPU is a v1 non-goal. |
+
+**Recommendation:** A as wave 2's main line, with C's lab definition
+(TASK-0011, paper and hardware lead time only) in parallel. Fencing
+measurement (TASK-0012) follows once hardware exists and A is done. B next
+after A, before the lab gates milestones, since the lab should test the
+PRD's gate rather than a host qdisc. D waits until a declared workload shows
+replication bounding the hold.
 
 ## Milestones
 
@@ -440,6 +564,7 @@ weaken the test that caught the bug; `just lint` rejects a commit that mixes
    can borrow; cost of full checkpoints; dirty-logging coverage; then a rough
    RAM-only PoC of checkpoint failover between two local QEMUs, and bandwidth
    per cut policy. Fencing latency on real hardware follows only after this.
+   Done in wave 1, except fencing.
 1. **Local capture and restore.** Seal checkpoints repeatedly; restore any
    retained one in a second QEMU; guest counter, checksum, timer continue from the
    same boundary. With stage 2: hold a follower at `C₀`, apply `D₀₂`, compare with
