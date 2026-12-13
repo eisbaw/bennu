@@ -1,5 +1,6 @@
 # Crash points on the composed system (PoC-C with the cross-check, cut on
-# output, the resident standby, the netlink gate): what the standby
+# output, the resident standby, QEMU's epoch-tagged queue as the gate
+# since TASK-0050; the netlink sch_plug gate before): what the standby
 # activates when the primary is killed at each named point
 # (FORMATS.md "Rig manifest", crash points; remus-rig scenario crash-*).
 # Format: <scenario> <point> <generation> <outcome>
@@ -8,7 +9,8 @@
 # is then quiet, and under the output policy a quiet guest is never cut);
 # the rig arms the point's hook in the supervisor or the receiver, then
 # releases the client. Its transaction K+1 leaves a reply in the gate,
-# which triggers cut E; that cut reaches the point and parks there
+# which triggers cut E (the queue's X_REMUS_OUTPUT_HELD event for the
+# filling epoch); that cut reaches the point and parks there
 # (`held <point> epoch <E>`). The rig notes `crash-point <point> epoch <E>`
 # and kills the primary (after-ack K) while the point is held. The client
 # is never pinned to periodic: releasing it is what produces the cut.
@@ -31,6 +33,9 @@
 #   not-reached  the point was not held within its timeout; the primary is
 #                killed anyway and the checker must say INVALID
 #                crash-point-not-reached (journey.expected).
+# after-ack: the supervisor got the standby's ack of E and logged it, and
+# has not asked the gate to release E (behind the queue: no
+# x-remus-release of E yet).
 crash-mid-cut mid-cut old whole
 crash-mid-transfer mid-transfer old whole
 crash-after-commit after-commit new whole

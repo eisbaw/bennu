@@ -161,3 +161,18 @@ crash-after-commit PASS
 crash-after-ack PASS
 crash-mid-apply PASS
 crash-unreached INVALID crash-point-not-reached
+#
+# PoC-E (TASK-0050): the PoC-C journeys above, the PoC-D ones and the
+# crash points are gated by QEMU's epoch-tagged queue (filter-remus),
+# with sch_plug on the uplink only observing (gate.expected).
+# poc-d-output-plug: poc-d-output behind the wave-1 sch_plug gate
+# (netlink), for the measurements; not in just e2e.
+poc-d-output-plug PASS
+# poc-e-release-ahead: planted in the queue, cut periodic (pinned: the
+# plant needs a cut while the client holds). The client holds after ack
+# K-1; the rig arms the supervisor. At its next cut E, once the standby
+# acked E, the supervisor waits; the rig releases the client; once the
+# reply to K is held in the filling epoch E+1, the supervisor asks QEMU to
+# release E with plant-ahead, which also lets out E+1's held frames. The
+# kill fires on ack K. The standby holds E, without K.
+poc-e-release-ahead FAIL reply-timeout missing-id

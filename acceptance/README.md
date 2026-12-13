@@ -22,14 +22,16 @@ fix cannot quietly weaken the test that caught the bug.
   (`migration`) and its planted `migration-no-announce`; the PoC-A
   full-checkpoint failover (`poc`) and its planted `poc-early-release`.
   In `just e2e`.
-- `gate/<case>/`: hand-written output-gate evidence (`gate.log`, `frames`)
+- `gate/<case>/`: hand-written output-gate evidence (`gate.log`, `frames`,
+  optional `acks`)
   and the `expected.verdict` `remus-harness gate-check` must print byte for
   byte (FORMATS.md "Output gate evidence"); every gate reason code is
   produced by at least one case. Run by
   `crates/remus-harness/tests/gate_fixtures.rs` in `just test`.
 - `gate.expected`: the gate verdict and reason codes of each rig gate run
   (`remus-rig scenario gate` and its planted `gate-early-release`; the
-  PoC-A runs `poc` and `poc-early-release`), in `just e2e`.
+  PoC runs, gated by `sch_plug` or, for cuts in the fork, by QEMU's
+  epoch-tagged queue, and its plants `poc-e-*`), in `just e2e`.
 - `ramblocks.expected`: the non-shared RAM blocks of the reference
   machine, each `static` or `mutable` and the non-migration path the
   PoC-C oracle reads it through; an unlisted block fails the run.
