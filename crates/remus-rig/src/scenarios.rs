@@ -16,6 +16,7 @@ use remus_harness::verdict::{Code, Kind, Verdict};
 
 use crate::artifacts;
 use crate::capture::{self, Seen};
+use crate::qmp;
 use crate::rig::{Result, Rig, write_new};
 use crate::schedule::{self, Action};
 use crate::topology::{
@@ -24,12 +25,14 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 7] = [
+pub const NAMES: [&str; 9] = [
     "links",
     "move",
     "capture",
     "unprotected",
     "unprotected-noop-kill",
+    "migration",
+    "migration-no-announce",
     "hold",
     "guest",
 ];
@@ -41,6 +44,8 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
         "capture" => capture_attribution(out),
         "unprotected" => unprotected(out, seed, name, Kill::Real),
         "unprotected-noop-kill" => unprotected(out, seed, name, Kill::Noop),
+        "migration" => migration(out, seed, name, Announce::Stock),
+        "migration-no-announce" => migration(out, seed, name, Announce::Off),
         "hold" => hold(out),
         "guest" => guest(out),
         _ => Err(format!(
@@ -532,15 +537,8 @@ fn noop_kill(rig: &mut Rig, node: &str, after_ack: u64) -> Result<u64> {
     Ok(kill_t)
 }
 
-/// The unprotected journey (negative control, TESTING.md "Prove the check
-/// bites", Rig): the reference guest boots under KVM on the primary, with
-/// no standby. Schedule from the seed, manifest, client; faults and then
-/// the kill fire on the client's acks; captures, rig log, then the
-/// acceptance checker. The verdict must be the one in
-/// `acceptance/journey.expected` for `scenario`, and the run directory must
-/// hold every field TESTING.md "Failure artifacts" lists.
-fn unprotected(out: &Path, seed: u64, scenario: &str, kill: Kill) -> Result<()> {
-    let want = journey_case(JOURNEY_EXPECTED, scenario)?;
+/// Write `schedule` and `params` of a journey run; the schedule of `seed`.
+fn journey_setup(out: &Path, seed: u64, scenario: &str) -> Result<schedule::Schedule> {
     // Witness links may flap: losing one does not stop the client.
     let wit = topo::segment_links(topo::Segment::Wit);
     let sched = schedule::schedule(seed, &wit);
@@ -555,31 +553,41 @@ fn unprotected(out: &Path, seed: u64, scenario: &str, kill: Kill) -> Result<()> 
         client_reply_timeout_ms: REPLY_TIMEOUT_MS,
     };
     write_new(&out.join("params"), &params.render())?;
-    let mut rig = Rig::build(out)?;
-    let harness = harness(&rig)?;
-    let boot = rig.boot_vm(PRIMARY, GUEST_IP, GUEST_MAC, None)?;
+    Ok(sched)
+}
+
+/// The manifest of a journey with `standbys`, written to the run
+/// directory. Only the primary's links are listed: those are the links
+/// the kill takes down.
+fn journey_manifest(
+    out: &Path,
+    harness: &Path,
+    sched: &schedule::Schedule,
+    standbys: &[&str],
+) -> Result<Manifest> {
     let manifest = Manifest {
-        nonce: fresh_nonce(&harness)?,
+        nonce: fresh_nonce(harness)?,
         min_acks_before_kill: sched.kill_after_ack,
         primary: PRIMARY.into(),
-        standbys: vec![],
+        standbys: standbys.iter().map(|s| s.to_string()).collect(),
         links: topo::links_of(PRIMARY)
             .into_iter()
             .map(|l| (l, PRIMARY.to_string()))
             .collect(),
     };
     write_new(&out.join("manifest"), &manifest.render())?;
-    rig.event(|t| RigEvent::Note {
-        t,
-        text: format!(
-            "seed {seed}, {scenario}: guest booted on {PRIMARY} in {} ms, no standby",
-            boot.as_millis()
-        ),
-    })?;
-    if sched.repl_netem.delay_us > 0 {
-        rig.netem("primary-repl", sched.repl_netem.delay_us)?;
-    }
-    let client_log = out.join("client.log");
+    Ok(manifest)
+}
+
+/// Start the journey's client in the client namespace, logging to
+/// `client.log`.
+fn spawn_journey_client(
+    rig: &mut Rig,
+    harness: &Path,
+    out: &Path,
+    manifest: &Manifest,
+    sched: &schedule::Schedule,
+) -> Result<Child> {
     let exe = harness.to_string_lossy().into_owned();
     let server = format!("{GUEST_IP}:{}", topo::GUEST_PORT_TCP);
     let (nonce, count, bytes) = (
@@ -587,9 +595,9 @@ fn unprotected(out: &Path, seed: u64, scenario: &str, kill: Kill) -> Result<()> 
         sched.transactions.to_string(),
         sched.payload_bytes.to_string(),
     );
-    let log = client_log.to_string_lossy().into_owned();
+    let log = out.join("client.log").to_string_lossy().into_owned();
     let (interval, timeout) = (CLIENT_INTERVAL_MS.to_string(), REPLY_TIMEOUT_MS.to_string());
-    let mut client = rig.spawn_logged(
+    rig.spawn_logged(
         CLIENT,
         &[
             &exe,
@@ -610,11 +618,23 @@ fn unprotected(out: &Path, seed: u64, scenario: &str, kill: Kill) -> Result<()> 
             &timeout,
         ],
         &out.join("client.stderr"),
-    )?;
-    // Event triggers: faults and then the kill, on the client's acks.
+    )
+}
+
+/// Follow the client log, firing the schedule's faults on their acks,
+/// until the K-th ack (the kill trigger). Returns that ack's seq. A client
+/// that ends first, or no K-th ack within [`KILL_TRIGGER_TIMEOUT`], is an
+/// error (and the client is stopped).
+fn wait_kill_ack(
+    rig: &mut Rig,
+    client: &mut Child,
+    out: &Path,
+    sched: &schedule::Schedule,
+) -> Result<u64> {
+    let client_log = out.join("client.log");
     let deadline = Instant::now() + KILL_TRIGGER_TIMEOUT;
     let mut pending = sched.faults.iter().peekable();
-    let kill_t = loop {
+    loop {
         // The client creates its log once connected; until then, no acks.
         let text = match fs::read_to_string(&client_log) {
             Ok(t) => t,
@@ -630,11 +650,7 @@ fn unprotected(out: &Path, seed: u64, scenario: &str, kill: Kill) -> Result<()> 
             }
         }
         if acks >= sched.kill_after_ack {
-            let seq = p.acks[sched.kill_after_ack as usize - 1];
-            break match kill {
-                Kill::Real => rig.kill_node(PRIMARY, Some(seq))?,
-                Kill::Noop => noop_kill(&mut rig, PRIMARY, seq)?,
-            };
+            return Ok(p.acks[sched.kill_after_ack as usize - 1]);
         }
         if let Some(end) = p.end {
             let _ = client.kill();
@@ -650,25 +666,16 @@ fn unprotected(out: &Path, seed: u64, scenario: &str, kill: Kill) -> Result<()> 
             ));
         }
         thread::sleep(Duration::from_millis(2));
-    };
-    let status = client.wait().map_err(|e| format!("client wait: {e}"))?;
-    say(&format!(
-        "{scenario}: seed {seed}: killed ({kill:?}) after ack {} of {}; client {status}",
-        sched.kill_after_ack, sched.transactions
-    ));
-    // No node was promoted, so there is no query to run.
-    let seen = rig.stop_captures()?;
-    let nodes: Vec<&str> = std::iter::once(&manifest.primary)
-        .chain(&manifest.standbys)
-        .map(String::as_str)
-        .collect();
-    rig.log_capture_evidence(&seen, &nodes, kill_t)?;
-    if kill == Kill::Noop {
-        // The planted kill left QEMU running; stop it now the evidence is in.
-        rig.remove_guest(PRIMARY)?;
     }
-    // Judged by directory, exactly as `just replay` re-judges it.
-    let checked = Command::new(&harness)
+}
+
+/// Judge the run directory with `remus-harness check --run` (exactly as
+/// `just replay` re-judges it), write `verdict`, and fail unless the
+/// verdict is `want` and the directory holds every TESTING.md artifact
+/// field (and, with `query`, the query result).
+fn judge_journey(out: &Path, harness: &Path, want: &JourneyCase, query: bool) -> Result<()> {
+    let scenario = &want.scenario;
+    let checked = Command::new(harness)
         .arg("check")
         .arg("--run")
         .arg(out)
@@ -681,8 +688,9 @@ fn unprotected(out: &Path, seed: u64, scenario: &str, kill: Kill) -> Result<()> 
     let gaps = artifacts::gaps(
         |f| fs::read_to_string(out.join(f)).ok(),
         |f| out.join(f).is_file(),
+        query,
     );
-    let mismatch = journey_mismatch(&want, checked.status.code(), &verdict);
+    let mismatch = journey_mismatch(want, checked.status.code(), &verdict);
     let mut problems: Vec<String> = mismatch.into_iter().collect();
     if !gaps.is_empty() {
         problems.push(format!(
@@ -703,6 +711,344 @@ fn unprotected(out: &Path, seed: u64, scenario: &str, kill: Kill) -> Result<()> 
         want.codes.iter().map(|c| c.as_str()).collect::<Vec<_>>()
     ));
     Ok(())
+}
+
+/// The unprotected journey (negative control, TESTING.md "Prove the check
+/// bites", Rig): the reference guest boots under KVM on the primary, with
+/// no standby. Schedule from the seed, manifest, client; faults and then
+/// the kill fire on the client's acks; captures, rig log, then the
+/// acceptance checker. The verdict must be the one in
+/// `acceptance/journey.expected` for `scenario`, and the run directory must
+/// hold every field TESTING.md "Failure artifacts" lists.
+fn unprotected(out: &Path, seed: u64, scenario: &str, kill: Kill) -> Result<()> {
+    let want = journey_case(JOURNEY_EXPECTED, scenario)?;
+    let sched = journey_setup(out, seed, scenario)?;
+    let mut rig = Rig::build(out)?;
+    let harness = harness(&rig)?;
+    let boot = rig.boot_vm(PRIMARY, GUEST_IP, GUEST_MAC, None)?;
+    let manifest = journey_manifest(out, &harness, &sched, &[])?;
+    rig.event(|t| RigEvent::Note {
+        t,
+        text: format!(
+            "seed {seed}, {scenario}: guest booted on {PRIMARY} in {} ms, no standby",
+            boot.as_millis()
+        ),
+    })?;
+    if sched.repl_netem.delay_us > 0 {
+        rig.netem("primary-repl", sched.repl_netem.delay_us)?;
+    }
+    let mut client = spawn_journey_client(&mut rig, &harness, out, &manifest, &sched)?;
+    let seq = wait_kill_ack(&mut rig, &mut client, out, &sched)?;
+    let kill_t = match kill {
+        Kill::Real => rig.kill_node(PRIMARY, Some(seq))?,
+        Kill::Noop => noop_kill(&mut rig, PRIMARY, seq)?,
+    };
+    let status = client.wait().map_err(|e| format!("client wait: {e}"))?;
+    say(&format!(
+        "{scenario}: seed {seed}: killed ({kill:?}) after ack {} of {}; client {status}",
+        sched.kill_after_ack, sched.transactions
+    ));
+    // No node was promoted, so there is no query to run.
+    let seen = rig.stop_captures()?;
+    rig.log_capture_evidence(&seen, &[PRIMARY], kill_t)?;
+    if kill == Kill::Noop {
+        // The planted kill left QEMU running; stop it now the evidence is in.
+        rig.remove_guest(PRIMARY)?;
+    }
+    judge_journey(out, &harness, &want, false)
+}
+
+/// TCP port the migration target listens on, on the standby's
+/// replication address.
+const MIGRATION_PORT: u16 = 4444;
+/// Bounds a migration from its start to the target running. A 128 MiB
+/// guest takes well under a second; this only catches a stuck one.
+const MIGRATION_TIMEOUT: Duration = Duration::from_secs(30);
+const MIGRATION_POLL: Duration = Duration::from_millis(5);
+
+/// Whether the migration target announces the guest's new location.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Announce {
+    /// QEMU's defaults (announce-self RARPs plus the guest's own
+    /// gratuitous ARP via virtio-net's GUEST_ANNOUNCE).
+    Stock,
+    /// Planted: `announce-rounds` 0 on the target, which disables both.
+    /// The primary's switch port stays up (a cut is a tc drop, not a
+    /// link-down that would flush the bridge's learned MACs), so the switch
+    /// keeps sending the guest's traffic to the dead primary. The guest
+    /// has nothing of its own to send (the client ACKs every reply at once,
+    /// see `remus_harness::client`), so nothing relearns its MAC: the
+    /// client times out and the query cannot reach the standby.
+    Off,
+}
+
+/// What QEMU reported about one finished migration, for the `migration`
+/// artifact: the first baseline numbers for the checkpoint PoCs.
+struct Migrated {
+    /// When the rig saw the target running (CLOCK_REALTIME ns).
+    running_t: u64,
+    /// When the rig issued `migrate`.
+    start_t: u64,
+    source_query: String,
+    source_params: String,
+    target_params: String,
+}
+
+/// Live-migrate the guest from the primary to the incoming target on the
+/// standby over the replication link with stock QEMU, and return once
+/// the source reports `completed` and the target `running`.
+fn live_migrate(rig: &mut Rig, uri: &str) -> Result<Migrated> {
+    let source_params = rig.qmp(PRIMARY, r#"{"execute": "query-migrate-parameters"}"#)?;
+    let start_t = now_ns();
+    rig.qmp(
+        PRIMARY,
+        &format!(r#"{{"execute": "migrate", "arguments": {{"uri": "{uri}"}}}}"#),
+    )?;
+    let deadline = Instant::now() + MIGRATION_TIMEOUT;
+    let source_query = loop {
+        let q = rig.qmp(PRIMARY, r#"{"execute": "query-migrate"}"#)?;
+        match qmp::field(&q, "status")? {
+            "completed" => break q,
+            "failed" | "cancelled" | "cancelling" => {
+                return Err(format!("migration to {uri} ended: {q}"));
+            }
+            _ if Instant::now() > deadline => {
+                return Err(format!(
+                    "migration to {uri} not completed within {MIGRATION_TIMEOUT:?}: {q}"
+                ));
+            }
+            _ => thread::sleep(MIGRATION_POLL),
+        }
+    };
+    let running_t = loop {
+        let s = rig.qmp(STANDBY, r#"{"execute": "query-status"}"#)?;
+        if qmp::field(&s, "status")? == "running" {
+            break now_ns();
+        }
+        if Instant::now() > deadline {
+            let q = rig.qmp(STANDBY, r#"{"execute": "query-migrate"}"#)?;
+            return Err(format!(
+                "migration target on {STANDBY} not running within {MIGRATION_TIMEOUT:?}: {s} {q}"
+            ));
+        }
+        thread::sleep(MIGRATION_POLL);
+    };
+    let target_params = rig.qmp(STANDBY, r#"{"execute": "query-migrate-parameters"}"#)?;
+    Ok(Migrated {
+        running_t,
+        start_t,
+        source_query,
+        source_params,
+        target_params,
+    })
+}
+
+/// The `migration` artifact: QEMU's own numbers (query-migrate on the
+/// source: downtime, total time, transferred bytes), the rig's view of
+/// the switchover, how the traffic moved, and the raw replies.
+fn render_migration(m: &Migrated, uri: &str, tk: &capture::Takeover) -> Result<String> {
+    let q = &m.source_query;
+    let opt = |v: Option<u64>| v.map_or("none".to_string(), |t| t.to_string());
+    Ok(format!(
+        "remus-migration 1\n\
+         uri {uri}\n\
+         announce-rounds {}\n\
+         downtime-ms {}\n\
+         total-time-ms {}\n\
+         setup-time-ms {}\n\
+         ram-transferred-bytes {}\n\
+         ram-total-bytes {}\n\
+         migrate-t {}\n\
+         target-running-t {}\n\
+         takeover-rarp-before-reply {}\n\
+         takeover-arp-before-reply {}\n\
+         takeover-other-before-reply {}\n\
+         takeover-first-frame-t {}\n\
+         takeover-first-reply-t {}\n\
+         takeover-replies {}\n\
+         takeover-replies-from-others {}\n\
+         source-query-migrate {q}\n\
+         source-migrate-parameters {}\n\
+         target-migrate-parameters {}\n",
+        qmp::field_u64(&m.target_params, "announce-rounds")?,
+        qmp::field_u64(q, "downtime")?,
+        qmp::field_u64(q, "total-time")?,
+        qmp::field_u64(q, "setup-time")?,
+        qmp::field_u64(q, "transferred")?,
+        qmp::field_u64(q, "total")?,
+        m.start_t,
+        m.running_t,
+        tk.rarp_before_reply,
+        tk.arp_before_reply,
+        tk.other_before_reply,
+        opt(tk.first_frame_t),
+        opt(tk.first_reply_t),
+        tk.replies,
+        tk.replies_from_others,
+        m.source_params,
+        m.target_params,
+    ))
+}
+
+/// The migration journey (positive control, TESTING.md "Prove the check
+/// bites", Rig): the guest boots on the primary; a migration target with
+/// the same command line (plus `-incoming defer`) waits on the standby.
+/// On the client's K-th ack the rig live-migrates the guest to the standby
+/// over the replication link with stock QEMU, and kills the primary as
+/// soon as QEMU reports the migration completed and the target running.
+///
+/// How the kill composes with the migration: the kill is still "on the
+/// K-th ack" (K from the start of the run, `kill ... after-ack K`, ack K
+/// logged before the kill), but it waits for the switchover, so the
+/// primary dies only after the standby took over. The standby therefore
+/// serves from the switchover, a moment before the kill; the rig logs
+/// `promoted` after the kill (rig log v2 forbids it earlier) and records
+/// the switchover time in a note and in the `migration` artifact.
+///
+/// The verdict must be the one `acceptance/journey.expected` gives the
+/// scenario: PASS with [`Announce::Stock`], FAIL with [`Announce::Off`].
+fn migration(out: &Path, seed: u64, scenario: &str, announce: Announce) -> Result<()> {
+    let want = journey_case(JOURNEY_EXPECTED, scenario)?;
+    let sched = journey_setup(out, seed, scenario)?;
+    let mut rig = Rig::build(out)?;
+    let harness = harness(&rig)?;
+    let boot = rig.boot_vm(PRIMARY, GUEST_IP, GUEST_MAC, None)?;
+    rig.start_incoming(STANDBY, GUEST_IP, GUEST_MAC, None)?;
+    let same = |n: &str| fs::read_to_string(out.join(format!("vm-{n}/qemu.cmdline")));
+    let (p, s) = (same(PRIMARY), same(STANDBY));
+    let (p, s) = (
+        p.map_err(|e| format!("vm-{PRIMARY}/qemu.cmdline: {e}"))?,
+        s.map_err(|e| format!("vm-{STANDBY}/qemu.cmdline: {e}"))?,
+    );
+    ensure(s == p.replace('\n', " -incoming defer\n"), || {
+        format!("target command line is not the source's plus -incoming:\n{p}{s}")
+    })?;
+    if announce == Announce::Off {
+        rig.qmp(
+            STANDBY,
+            r#"{"execute": "migrate-set-parameters", "arguments": {"announce-rounds": 0}}"#,
+        )?;
+    }
+    let repl = topo::addr(STANDBY, topo::Segment::Repl).expect("standby has a repl address");
+    let uri = format!("tcp:{repl}:{MIGRATION_PORT}");
+    rig.qmp(
+        STANDBY,
+        &format!(r#"{{"execute": "migrate-incoming", "arguments": {{"uri": "{uri}"}}}}"#),
+    )?;
+    let manifest = journey_manifest(out, &harness, &sched, &[STANDBY])?;
+    rig.event(|t| RigEvent::Note {
+        t,
+        text: format!(
+            "seed {seed}, {scenario}: guest booted on {PRIMARY} in {} ms; \
+             migration target waits on {STANDBY} at {uri}, announce {announce:?}",
+            boot.as_millis()
+        ),
+    })?;
+    if sched.repl_netem.delay_us > 0 {
+        rig.netem("primary-repl", sched.repl_netem.delay_us)?;
+    }
+    let mut client = spawn_journey_client(&mut rig, &harness, out, &manifest, &sched)?;
+    let seq = wait_kill_ack(&mut rig, &mut client, out, &sched)?;
+    let migrated = match live_migrate(&mut rig, &uri) {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = client.kill();
+            return Err(e);
+        }
+    };
+    let kill_t = rig.kill_node(PRIMARY, Some(seq))?;
+    rig.event(|t| RigEvent::Promoted {
+        t,
+        node: STANDBY.to_string(),
+    })?;
+    rig.event(|t| RigEvent::Note {
+        t,
+        text: format!(
+            "{STANDBY} runs the guest since the migration switchover: target running at {}, \
+             {} us before the kill (migrate issued at {})",
+            migrated.running_t,
+            kill_t.saturating_sub(migrated.running_t) / 1000,
+            migrated.start_t
+        ),
+    })?;
+    let status = client.wait().map_err(|e| format!("client wait: {e}"))?;
+    say(&format!(
+        "{scenario}: seed {seed}: migrated on ack {} of {}, primary killed; client {status}",
+        sched.kill_after_ack, sched.transactions
+    ));
+    query_node(&mut rig, &harness, out, STANDBY)?;
+    let seen = rig.stop_captures()?;
+    rig.log_capture_evidence(&seen, &[PRIMARY, STANDBY], kill_t)?;
+    let tk = capture::takeover(&seen, GUEST_MAC, CLIENT_IP, STANDBY, migrated.start_t);
+    let text = render_migration(&migrated, &uri, &tk)?;
+    write_new(&out.join("migration"), &text)?;
+    let num = |k: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(k)?.strip_prefix(' '))
+            .unwrap_or("?")
+            .to_string()
+    };
+    say(&format!(
+        "{scenario}: QEMU reports downtime {} ms, total {} ms, {} bytes transferred; \
+         before its first reply the standby sent {} RARP, {} ARP, {} other; \
+         {} replies from it after the switchover, {} from other nodes",
+        num("downtime-ms"),
+        num("total-time-ms"),
+        num("ram-transferred-bytes"),
+        tk.rarp_before_reply,
+        tk.arp_before_reply,
+        tk.other_before_reply,
+        tk.replies,
+        tk.replies_from_others
+    ));
+    match announce {
+        // The plant took: the standby told the switch nothing before its
+        // first reply, if it ever replied.
+        Announce::Off => ensure(
+            tk.rarp_before_reply == 0 && tk.arp_before_reply == 0,
+            || format!("announce off, yet the standby sent {tk:?}"),
+        )?,
+        // An announce came first, and after the switchover the client's
+        // replies come from the standby's uplink only.
+        Announce::Stock => {
+            ensure(tk.rarp_before_reply > 0, || {
+                format!("stock announce, yet no RARP from {STANDBY} before its first reply: {tk:?}")
+            })?;
+            ensure(tk.replies > 0 && tk.replies_from_others == 0, || {
+                format!(
+                    "after the switchover: {} replies via {STANDBY}-up, {} via other uplinks",
+                    tk.replies, tk.replies_from_others
+                )
+            })?;
+        }
+    }
+    judge_journey(out, &harness, &want, true)
+}
+
+/// Run the ID query against `node` from the client namespace, writing
+/// `query` into the run directory. A query that did not complete is
+/// evidence too (`error` in the file, exit 1); anything else is an error.
+fn query_node(rig: &mut Rig, harness: &Path, out: &Path, node: &str) -> Result<()> {
+    let exe = harness.to_string_lossy().into_owned();
+    let server = format!("{GUEST_IP}:{}", topo::GUEST_PORT_TCP);
+    let path = out.join("query").to_string_lossy().into_owned();
+    let q = rig
+        .spawn(
+            CLIENT,
+            &[
+                &exe, "query", "--server", &server, "--node", node, "--out", &path,
+            ],
+        )?
+        .wait_with_output()
+        .map_err(|e| format!("query wait: {e}"))?;
+    match q.status.code() {
+        Some(0) | Some(1) => Ok(()),
+        _ => Err(format!(
+            "remus-harness query {}: {}",
+            q.status,
+            String::from_utf8_lossy(&q.stderr)
+        )),
+    }
 }
 
 /// Build a full rig, say so in `ready`, then wait to be killed: the target
@@ -990,7 +1336,7 @@ mod tests {
     }
 
     #[test]
-    fn journey_expectations_cover_both_scenarios() {
+    fn journey_expectations_cover_every_journey() {
         let real = journey_case(JOURNEY_EXPECTED, "unprotected").unwrap();
         assert_eq!(real.kind, Kind::Fail);
         assert_eq!(real.codes, [Code::ReplyTimeout, Code::NoPromotedNode]);
@@ -998,6 +1344,12 @@ mod tests {
         assert_eq!(noop.kind, Kind::Invalid);
         assert_eq!(noop.codes, [Code::PrimaryEmittedAfterKill]);
         assert!(NAMES.contains(&"unprotected") && NAMES.contains(&"unprotected-noop-kill"));
+        let migration = journey_case(JOURNEY_EXPECTED, "migration").unwrap();
+        assert_eq!((migration.kind, migration.codes.len()), (Kind::Pass, 0));
+        let off = journey_case(JOURNEY_EXPECTED, "migration-no-announce").unwrap();
+        assert_eq!(off.kind, Kind::Fail);
+        assert_eq!(off.codes, [Code::ReplyTimeout, Code::QueryFailed]);
+        assert!(NAMES.contains(&"migration") && NAMES.contains(&"migration-no-announce"));
     }
 
     #[test]

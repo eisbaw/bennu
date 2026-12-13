@@ -6,7 +6,7 @@
 
 use std::fmt::Write as _;
 
-use remus_harness::{client_log, manifest, rig_log, verdict};
+use remus_harness::{client_log, manifest, query, rig_log, verdict};
 
 use crate::qemu;
 use crate::topology as topo;
@@ -74,10 +74,23 @@ pub fn fields() -> Vec<Field> {
 /// Every field of [`fields`], and every per-link capture, that the run
 /// directory lacks, one line each. `read` returns a text file by its path
 /// relative to the run directory (`None` if missing or unreadable);
-/// `exists` says whether a (binary) capture file is there.
-pub fn gaps(read: impl Fn(&str) -> Option<String>, exists: impl Fn(&str) -> bool) -> Vec<String> {
+/// `exists` says whether a (binary) capture file is there. With `query`
+/// (a run that promoted a node), the query result is required too.
+pub fn gaps(
+    read: impl Fn(&str) -> Option<String>,
+    exists: impl Fn(&str) -> bool,
+    query: bool,
+) -> Vec<String> {
     let mut out = Vec::new();
-    for f in fields() {
+    let mut fields = fields();
+    if query {
+        fields.push(field(
+            "query result",
+            "query",
+            &header(query::MAGIC, query::VERSION),
+        ));
+    }
+    for f in fields {
         match read(f.file) {
             None => out.push(format!("{}: no {}", f.name, f.file)),
             Some(t) if !t.lines().any(|l| l.starts_with(&f.line)) => out.push(format!(
@@ -180,7 +193,7 @@ mod tests {
     }
 
     fn gaps_of(m: &BTreeMap<String, String>) -> Vec<String> {
-        gaps(|f| m.get(f).cloned(), |f| m.contains_key(f))
+        gaps(|f| m.get(f).cloned(), |f| m.contains_key(f), false)
     }
 
     #[test]
@@ -197,6 +210,21 @@ mod tests {
             assert!(!g.is_empty(), "removing {file} went unnoticed");
             assert!(g.iter().all(|l| l.contains(file.as_str())), "{file}: {g:?}");
         }
+    }
+
+    #[test]
+    fn a_promoted_run_needs_its_query_result() {
+        let mut m = complete();
+        let with_query =
+            |m: &BTreeMap<String, String>| gaps(|f| m.get(f).cloned(), |f| m.contains_key(f), true);
+        assert_eq!(with_query(&m), ["query result: no query"]);
+        m.insert("query".into(), "remus-query 1\n".into());
+        assert_eq!(
+            with_query(&m),
+            ["query result: query has no line 'remus-query 2...'"]
+        );
+        m.insert("query".into(), "remus-query 2\nclock realtime\n".into());
+        assert!(with_query(&m).is_empty());
     }
 
     #[test]

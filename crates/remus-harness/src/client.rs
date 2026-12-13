@@ -2,6 +2,14 @@
 //! at a time, every event appended to the client log. It never reconnects:
 //! a failover that needs a new connection is a FAIL, and the log says why
 //! the connection ended.
+//!
+//! Every reply is acknowledged at the TCP level at once (`TCP_QUICKACK`),
+//! not piggybacked on the next transaction 10 ms later. Then between
+//! transactions the guest holds no unacknowledged data, and a guest that
+//! moved hosts has no TCP retransmit of its own to send: only an announce
+//! (or the client's own traffic reaching it) tells the switch where it is.
+//! With delayed ACKs that retransmit relearned the switch about 200 ms
+//! after a migration and masked a missing announce.
 
 use std::io::{self, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -125,6 +133,9 @@ fn transact(
         }
         match remus_wire::read_frame(stream) {
             Ok(Some(Frame::Ack(got))) if got == (RecordSummary { id, checksum }) => {
+                if let Err(e) = quickack(stream) {
+                    return Ok((EndReason::Io, format!("seq {seq}: set TCP_QUICKACK: {e}")));
+                }
                 emit(ClientEvent::Ack {
                     t: now_ns(),
                     seq,
@@ -179,6 +190,35 @@ fn classify(seq: u64, what: &str, e: WireError) -> (EndReason, String) {
         },
     };
     (reason, detail)
+}
+
+/// Send any pending TCP ACK now and ACK the next segments at once.
+/// Linux clears `TCP_QUICKACK` on its own, so it is set again after every
+/// reply. std has no binding for it; this is the one `setsockopt`.
+fn quickack(s: &TcpStream) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // <netinet/in.h> IPPROTO_TCP, <netinet/tcp.h> TCP_QUICKACK (Linux).
+    const IPPROTO_TCP: i32 = 6;
+    const TCP_QUICKACK: i32 = 12;
+    unsafe extern "C" {
+        fn setsockopt(fd: i32, level: i32, name: i32, val: *const i32, len: u32) -> i32;
+    }
+    let one: i32 = 1;
+    // SAFETY: a valid open socket fd, a pointer to a live i32 and its size.
+    let r = unsafe {
+        setsockopt(
+            s.as_raw_fd(),
+            IPPROTO_TCP,
+            TCP_QUICKACK,
+            &one,
+            size_of::<i32>() as u32,
+        )
+    };
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 #[cfg(test)]
