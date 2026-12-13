@@ -37,7 +37,8 @@
 //! One epoch in flight: the next cut waits for the release, and periodic
 //! ticks that pass meanwhile are skipped (`checkpoint::next_tick`). When
 //! to cut is the `--policy` (`policy.rs`, PRD decision 8): periodic,
-//! sense, idle or output; every policy but periodic cuts the seed at once.
+//! sense, idle or output (the default); every policy but periodic cuts
+//! the seed at once.
 //! The gate is driven through one netlink socket (`--gate tc`: `tc`
 //! processes, for comparison).
 //!

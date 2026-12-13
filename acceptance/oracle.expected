@@ -5,6 +5,11 @@
 # page differs and it is the one the supervisor dropped), anything else is
 # reported as differs-<n>-pages.
 #
+# The oracle and drop/clear plants cut periodic (pinned: they stop after
+# a fixed number of cuts and run no client, so the guest is quiet and
+# output, the default, would never cut). The tracking runs
+# (fail-after-clear, migrate-refused) pin output and query the guest.
+#
 # poc-a2-oracle: a few delta batches; at the last cut the supervisor copies
 # the whole RAM file (plain copy, guest stopped), resumes and ships as on
 # any cut; once that batch is applied the standby's RAM file must equal

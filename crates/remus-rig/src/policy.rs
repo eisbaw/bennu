@@ -23,6 +23,11 @@
 
 use std::time::Duration;
 
+/// `--policy` when none is given (PRD decision 8): cut on output. A run
+/// that needs cuts while the guest is silent (a fixed epoch count, a
+/// fault on the batch after a held client) pins `periodic`.
+pub const DEFAULT: &str = "output";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Policy {
     Periodic {
@@ -243,5 +248,10 @@ mod tests {
             Ok(Policy::Periodic { period: ms(25) })
         );
         assert!(parse("sometimes", None, None).is_err());
+        // PRD decision 8: output unless a run pins another policy.
+        assert_eq!(
+            parse(DEFAULT, None, None),
+            Ok(Policy::Output { min_gap: ms(0) })
+        );
     }
 }

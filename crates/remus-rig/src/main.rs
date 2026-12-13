@@ -48,7 +48,7 @@ internal (run by the rig inside its namespaces):
   remus-rig emit --from IP --to ADDR --tag T --count N [--bytes 64]
   remus-rig supervise --vm-dir DIR --gate-log FILE --standby ADDR
       --file FILE --log FILE [--ram FILE [--capture delta|cut|cut-checked]]
-      [--policy periodic|sense|idle|output] [--period-ms N] [--min-gap-ms N]
+      [--policy periodic|sense|idle|output(default)] [--period-ms N] [--min-gap-ms N]
       [--gate netlink|tc] [--epochs N --reference FILE]
       [--plant early-release|drop-page|stall-mid-ship|clear-dirty-bit|blind-trigger
                |fail-after-clear] [--victim GPA]
@@ -309,7 +309,8 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
             .transpose()
     };
     let policy = remus_rig::policy::parse(
-        o.get("policy").map_or("periodic", String::as_str),
+        o.get("policy")
+            .map_or(remus_rig::policy::DEFAULT, String::as_str),
         ms("period-ms")?,
         ms("min-gap-ms")?,
     )?;
