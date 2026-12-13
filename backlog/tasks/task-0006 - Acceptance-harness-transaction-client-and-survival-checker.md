@@ -1,11 +1,11 @@
 ---
 id: TASK-0006
 title: 'Acceptance harness: transaction client and survival checker'
-status: In Progress
+status: Done
 assignee:
   - '@claude'
 created_date: '2026-12-12T22:35:04Z'
-updated_date: '2026-12-13T04:33:53Z'
+updated_date: '2026-12-13T04:57:17Z'
 labels:
   - infra
   - wave-1
@@ -56,10 +56,12 @@ Gotchas: perl in-place edits with '|' delimiters mangled code twice (caught by r
 Filed TASK-0030..0033 (hardening). TASK-0028 absorbed and closed. Left In Progress for the orchestrator's deep gate.
 
 Round 3 (branch task-0006-formats-v2b, not merged; worktree): 3fb46a0 acceptance, 127ef9f code. Commit rule also judges each non-merge commit a merge brings in (HEAD^1..HEAD; pending: HEAD..MERGE_HEAD). New INVALID ack-before-reply-frame; rig log rule reply-counted; after-ack must equal K (the rig already kills on seq K: scenarios.rs takes p.acks[K-1] and seqs are contiguous from 1); capture-too-early covers first-reply-after-kill; query duplicates (same checksum bad-evidence, differing checksum-mismatch, sorted); query 'clock realtime' line without a version bump (no artifacts existed). Mutants killed: K tie, trigger tie, reply tie, ack-before-frame, query start == end, reply-counted, unsorted duplicate checksums, after-ack != K. Gotcha: in a worktree the flake needs qemu/ to be a git repo once the tree is dirty; a 'git clone --shared' of the main qemu at the recorded commit works without touching shared .git/config.
+
+Deep gate: round 2 NO-GO (QA + MPED), round 3 QA GO for freezing formats v2 (82 tests, 58 fixtures, 65/74 mutants killed; survivors then pinned by 7 fixtures). Merged as 3526e09 (branch rebased onto TASK-0004 + ids_cli clock-line fix). Orchestrator ran e2e on the merged tree: exit 0, 104 tests ok, selftest 11 checks. Remaining findings filed as TASK-0035. PRD decision 11 (--no-ff workflow) needs owner sign-off: it lets branch commits fail tests.
 <!-- SECTION:NOTES:END -->
 
 ## Final Summary
 
 <!-- SECTION:FINAL_SUMMARY:BEGIN -->
-Acceptance formats v1 in acceptance/FORMATS.md (wire protocol with per-run nonce + CRC-32, ID query, client log, rig manifest, rig log, query result, verdict and reason vocabulary, checker rules); remus-wire (guest-reusable server pieces), remus-harness (client/query/check/nonce, pure checker), acceptance-commit-rule lint. Proven by hand-written fixtures covering every reason code and by loopback fakes (honest PASS, lossy FAIL missing-id, resetting FAIL connection-reset, stale FAIL missing-id for previous-run IDs). Commits 0b6353d (acceptance only) and ef2f97e (code).
+Acceptance harness with formats v2 frozen: wire protocol, client, ID query, checker with client/rig-log consistency rules, tie rules, reply-counted, ack-before-reply-frame; commit rule judges every commit a merge brings in. Deep-gated over three rounds.
 <!-- SECTION:FINAL_SUMMARY:END -->
