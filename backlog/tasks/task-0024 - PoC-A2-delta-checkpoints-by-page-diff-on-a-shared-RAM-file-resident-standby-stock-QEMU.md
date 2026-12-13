@@ -6,7 +6,7 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-12T23:42:14Z'
-updated_date: '2026-12-13T08:14:50Z'
+updated_date: '2026-12-13T08:23:02Z'
 labels:
   - poc
   - wave-1
@@ -44,4 +44,6 @@ forward-carried from TASK-0023: reuse the output gate as in TASK-0019's note (Ri
 forward-carried from TASK-0018 (rework): promotion = cont + QMP announce-self after the kill; a resident standby must keep announce-rounds 0 while it loads (QEMU announces at load end even when paused). The planted 'promotion without announce' is deterministic only with a quiet guest (client hold) and a query inside the guest's 5 s ARP-probe window; under real traffic a guest's pending reply or retransmit relearns the switch by itself.
 
 COMPASS: run the resident-standby feasibility probe (-kernel + virtio-net tap, -incoming on v11.1.4, repeated loads while paused) first; result goes in hyp.
+
+Feasibility probe (orchestrator side probe, 2026-12-13, QEMU 11.1.4, scratch evidence in session scratchpad a2probe/runs): RESULT: mechanism (b) is the A2 design: resident standby '-S -incoming defer' + memory-backend-file share=on (/dev/shm) + announce-rounds=0; our own page writer keeps the standby RAM file current; at promotion QEMU loads ONLY the device-state stream (x-ignore-shared on, primary RAM also on a shared memory-backend-file), then announce-self + cont. Facts: (1) migrate-incoming is ONE-SHOT per process (error 'The incoming migration has already been started'; static once in migration.c) so the standby can load only once, at promotion. (2) Device-only stream with x-ignore-shared: ~327 KB (about 200 KB is non-shared ROM/BIOS RAM), stop->completed 18-57 ms. Full stream is 22.1 MB. (3) Promotion (b): migrate-incoming+announce-self+cont 10-95 ms; restart-QEMU option (a) 91-173 ms (~100 ms is QEMU machine init). First reply after (b) 12-137 ms (once 231, unexplained; hypothesis: announce vs stale bridge entry). (4) Correctness smoke: 3 page-diff cuts then promotion -> ids-match 20/20; 30 more txns OK. (5) Device-only LOAD writes one guest page (0x198a000, likely kvmclock): the RAM oracle must compare the standby file before load or mask that page. (6) cont on the source is refused until runstate is postmigrate (0.8-4.8 ms after 'completed'): poll query-status. (7) Paused target's announce is queued until cont; announce-rounds=0 suppresses; guest's own ARP after cont relearns the bridge (masks a missing announce). Delta per cut at 20 txns: ~105 dirty pages (~430 KB) + 327 KB blob; pause 151-178 ms dominated by a Python 128 MiB compare: the real page writer must use KVM dirty log (QEMU dirty bitmap) or a fast native compare, measure.
 <!-- SECTION:NOTES:END -->
