@@ -1,11 +1,11 @@
 ---
 id: TASK-0018
 title: 'Journey: positive control via stock live migration'
-status: In Progress
+status: Done
 assignee:
   - '@claude'
 created_date: '2026-12-12T22:42:20Z'
-updated_date: '2026-12-13T07:23:36Z'
+updated_date: '2026-12-13T08:11:55Z'
 labels:
   - journey
   - wave-1
@@ -69,6 +69,31 @@ Baseline (stock migration, 128 MiB guest, default parameters: max-bandwidth 128 
 Limitations: the takeover counters and the 'migration' artifact are rig evidence, not checker input (formats untouched). The 'migration' artifact is not in artifacts::fields (scenario-specific). No independent review subagents were run by the implementer.
 
 Reopened by orchestrator: QA NO-GO, gate step migration-no-announce flaky (~5-10% wrong verdict over 200 seeds); honest migration INVALID 3/10 under load (ack-before-reply-frame race: standby serves before kill). Fix dispatched.
+
+Rework after QA NO-GO (orchestrator directions A-E).
+
+A. Composition in the PoC shape. The target starts with '-S -incoming defer' and announce-rounds 0: QEMU announces when an incoming load finishes, even while paused, which would make a paused standby emit. On ack K: stock migration; the rig waits until the source is postmigrate and the target loaded and paused. Then the kill per rig log v2 (cuts, 'kill primary after-ack K', SIGKILL, dead), then promotion: cont, 'promoted standby', QMP announce-self with QEMU's default rounds (50/550/5/100). Asserted: the standby emits nothing before the kill. This removes QA's ack-before-reply-frame INVALID. The 'migration' artifact (v2) records ack-k, migrate, loaded, kill, promoted, announce and release times, the service gap (last primary reply to first standby reply at the switch) and the takeover counters.
+
+B. migration-no-announce is deterministic by design and stays in the gate. Promotion without announce-self. The client holds after ack K until promotion (new client options --hold-after-ack/--hold-file; params records client-hold-after-ack), so the moved guest has nothing in flight and nothing of its own to send. The query uses a 1 s timeout and finishes 2.7-3.1 s after ack K, at least 1.9 s before the guest's ARP neighbour probe (5 s after its last frame, QA cause (b)). The rig asserts the standby emitted nothing before the query's own 'done' stamp. It uses the file's stamp, not the process exit: under disk load the query process exited about 11 s after its 'done'. What AC3 proves now (journey.expected wording): a promotion that does not relearn the guest's MAC at the switch gives FAIL. It does not prove that a missing announce always fails: a guest that sends on its own relearns the switch without one (hyp H-b87cb530).
+
+C. Rig-side single-emitter check (capture::two_emitters must be absent) in every journey (unprotected, migration, migration-no-announce). Plant: migration-source-resumed (both copies cont and announce before the kill). The rig must flag it naming primary and standby; the checker does not judge it (it only looks after the kill).
+
+D. Kill latency: Rig::cut_all applies all of a node's cuts with one 'tc -batch' (TASK-0037 AC1 in part), and every journey logs 'kill latency: ack K at t, kill at t: N us'. In the migration journey the client stalls at the switchover (its transaction is lost in the stopped source), so it cannot run out of transactions after the switchover. Before it, the rig fails at once, naming the cause, if the client ended during the migration. The positive control uses the client's default 10 s reply timeout. Under load average ~146 one honest run with 1.5 s gave FAIL reply-timeout: the rig took 1.67 s from target loaded to the kill, and TCP backoff only retries at 0.2/0.6/1.4/3.0/6.2 s. The planted run keeps 1.5 s (it must end inside the quiet window).
+
+E. params: 'client-ack quickack' and 'client-hold-after-ack <K|none>'.
+
+Also: honest runs show the target can send a pending reply at 'cont', before announce-self. The RARP assert is now "a RARP after promotion"; the before-first-reply counters only record the order.
+
+Commits: acceptance 6a97346, code e110ff6, merge --no-ff 7f6bd71. Gate: nix develop -c just e2e exit 0, selftest 19 checks, 2m06s.
+
+Soaks (frozen binaries, run in parallel, host load average 53-146):
+- migration-no-announce: 200/200 FAIL reply-timeout query-failed (seeds 1001-1200, four parallel streams); the standby emitted no frame in any run; query done 2.7-3.1 s after ack K. With the final binary: 20 more under 48 extra busy loops plus 10 more, all FAIL.
+- migration: 20/20 PASS (seeds 2001-2020, 1.5 s timeout binary). Under 48 extra busy loops: 19/20 with the 1.5 s timeout (the one FAIL is described under D), then 30/30 PASS with the final 10 s timeout binary (seeds 4001-4030).
+- migration-source-resumed: 10/10 flagged.
+- A first batch with two over-strict asserts (RARP before the first reply; query end taken at process exit) aborted 4 runs; those asserts are fixed. That batch had 162/162 judged planted runs FAIL; its 3 planted aborts had query done 2.3 s before the guest's ARP probe.
+Numbers, unloaded (20 runs): downtime 6-38 ms, total 140-216 ms, about 22.4 MB, ack K to kill 162-407 ms, service gap 213-430 ms, failover latency 92-329 ms. Loaded (30 runs): downtime 9-95 ms, total 165-592 ms, ack K to kill 214-2632 ms, failover latency 34-1177 ms. The service gap is mostly the client's TCP retransmit timeout for the transaction lost in the stopped source.
+
+Known gaps: the plant's quiet window rests on Linux delay_first_probe_time (5 s) in the guest kernel, about 1.9 s of margin as measured; a guest kernel or sysctl change could narrow it. The rig's own latency under extreme load now shows only in failover latency, not in the verdict. The checker itself still cannot see two emitters before the kill; that is a rig check, not a format rule (a checker rule would mean rig log v3).
 <!-- SECTION:NOTES:END -->
 
 ## Comments
@@ -86,5 +111,5 @@ PoC review, unverified: AC 3 may not bite as written. If stopping the primary ta
 ## Final Summary
 
 <!-- SECTION:FINAL_SUMMARY:BEGIN -->
-Stock live migration is the rig's positive control: scenario 'migration' (PASS on the same connection, every acked ID in the standby's query) and the planted 'migration-no-announce' (announce-rounds 0, primary's switch port up: FAIL reply-timeout query-failed), both in just e2e and in the replay list. The kill waits for the switchover and stays 'after-ack K'. QMP client and -incoming defer through start_vm/start_incoming; argv identical except -incoming. The client now ACKs each reply at once (TCP_QUICKACK); without that, the guest's own TCP retransmit relearned the switch and masked the missing announce (7/9 PASS). Baseline per run in the 'migration' artifact: downtime about 4-12 ms (up to 60 under load), total 133-227 ms, 22.4 MB.
+Reworked after QA NO-GO. The migration journey runs in the PoC shape: paused target (-S, silent while loading), stock migration on ack K, kill per v2, then cont + promoted + announce-self, so the standby emits nothing before the kill. migration-no-announce promotes without announce while the client holds after ack K (quiet guest) and the query runs inside the guest's 5 s ARP-probe window: 200/200 FAIL reply-timeout query-failed in the soak, plus 30 more. It proves that a promotion that does not relearn the guest's MAC gives FAIL; it does not prove that a missing announce always fails. Rig-side single-emitter check in every journey, with the migration-source-resumed plant (flagged 10/10). Cuts in one tc -batch with the ack-K-to-kill latency logged; params records client-ack quickack and the hold. Positive control: 20/20 PASS idle with the 1.5 s reply-timeout build; under 48 extra busy loops 19/20 with 1.5 s (the rig took 1.67 s to kill), hence the 10 s timeout, then 30/30 PASS with the final build. Gate 19 checks, 2m06s.
 <!-- SECTION:FINAL_SUMMARY:END -->

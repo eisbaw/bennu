@@ -6,7 +6,7 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-12T23:42:14Z'
-updated_date: '2026-12-13T07:21:08Z'
+updated_date: '2026-12-13T08:11:41Z'
 labels:
   - poc
   - wave-1
@@ -40,4 +40,6 @@ forward-carried from TASK-0018: (1) A stock target announces when an incoming lo
 CORRECTION from TASK-0018 architect review (orchestrator): the forwarded note 'without announce nothing relearns the switch because the client QUICKACKs every reply' holds for live migration only. A promoted checkpoint always contains the released-but-unACKed last reply (output commit), so the promoted guest retransmits it and that retransmit relearns the switch, likely masking a missing announce (cf. hyp H-b87cb530). A PoC no-announce plant needs its own expected verdict measured from evidence. announce-rounds=0 + explicit announce-self at promotion matters for TASK-0024's resident standby, not TASK-0019 (which loads only at promotion). Also: supervisor should be a separate process with its own QMP monitor (Rig::qmp holds the monitor; Rig is single-threaded); ship checkpoints over the replication link, not the shared FS; switch QMP JSON to serde_json rather than growing qmp::field; client failure-to-next-reply comes in client RTO steps (~+200/+600/+1400 ms).
 
 forward-carried from TASK-0023: reuse the output gate as in TASK-0019's note (Rig::gate_* in crates/remus-rig/src/rig.rs, oracle remus-harness gate-check). Delta cuts shorten the epoch but the gate cost is fixed per epoch: block ~4.5 ms + release with drop check ~8.8 ms (nsenter+tc spawns), so with short epochs the driver dominates; hyp H-4ab51b6f (persistent netlink socket or tc -batch, < 1 ms) is the lever if hold time matters. Node bridges are now built with mcast_snooping 0 (otherwise br0 emits IGMP through the gate).
+
+forward-carried from TASK-0018 (rework): promotion = cont + QMP announce-self after the kill; a resident standby must keep announce-rounds 0 while it loads (QEMU announces at load end even when paused). The planted 'promotion without announce' is deterministic only with a quiet guest (client hold) and a query inside the guest's 5 s ARP-probe window; under real traffic a guest's pending reply or retransmit relearns the switch by itself.
 <!-- SECTION:NOTES:END -->
