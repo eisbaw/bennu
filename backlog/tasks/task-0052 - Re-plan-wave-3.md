@@ -4,13 +4,15 @@ title: 'Re-plan: wave 3'
 status: To Do
 assignee: []
 created_date: '2026-12-13T12:35:00Z'
+updated_date: '2026-12-13T12:39:28Z'
 labels:
   - replan
   - wave-2
 dependencies:
   - TASK-0051
   - TASK-0049
-  - TASK-0047
+  - TASK-0050
+  - TASK-0011
 ordinal: 52000
 ---
 
@@ -25,4 +27,6 @@ Re-plan task, not feature code. Re-invoke phase2-backlog-snowball with PRD.md, T
 - [ ] #1 Wave 3 tasks exist in the backlog
 - [ ] #2 Wave 3 ends with its own re-plan task unless the project is firm enough for a full breakdown
 - [ ] #3 TESTING.md Lessons by wave updated with wave 2
+- [ ] #4 TASK-0010, TASK-0021 and TASK-0012 each closed, carried or re-scoped with a reason; lab status recorded (inventory, or no lab yet)
+- [ ] #5 Decided whether local failure detection (witness heartbeat on the rig) belongs in wave 3, with the reason; PRD 'Direction after wave 1' replaced by 'Direction after wave 2'
 <!-- AC:END -->

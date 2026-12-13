@@ -1,10 +1,10 @@
 ---
 id: TASK-0015
 title: 'Re-plan: wave 2'
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-12T22:35:30Z'
-updated_date: '2026-12-13T12:33:10Z'
+updated_date: '2026-12-13T12:39:29Z'
 labels:
   - replan
   - wave-1
@@ -22,9 +22,9 @@ Re-plan task — not feature code. Re-invoke phase2-backlog-snowball with: PRD.m
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 Wave 2 tasks exist in the backlog
-- [ ] #2 Wave 2 ends with its own re-plan task unless the project is now firm enough for a full breakdown
-- [ ] #3 TESTING.md updated with what wave 1 taught
+- [x] #1 Wave 2 tasks exist in the backlog
+- [x] #2 Wave 2 ends with its own re-plan task unless the project is now firm enough for a full breakdown
+- [x] #3 TESTING.md updated with what wave 1 taught
 <!-- AC:END -->
 
 ## Implementation Notes
@@ -34,3 +34,9 @@ forward-carried from TASK-0020: next PoC step suggested by the policy measuremen
 
 forward-carried from TASK-0013: PRD now has 'Direction after wave 1' (known gaps, options A-D). Recommendation: A (correctness gaps on the local rig: non-shared RAM shipped, dirty bits kept on a failed cut, refuse stock migrate while tracking, device state compared after load, crash-point sweep, first-output-after-silence measured, checkpatch in lint) as the main line, with TASK-0011 lab definition in parallel; then B (in-QEMU egress queue, open decision 1) before the lab gates milestones; TASK-0012 fencing once hardware exists; D (replication speed, multi-vCPU, dirty ring) waits for a workload where replication bounds the hold. TASK-0024 is still In Progress on AC4 (live-guest squash demo). TESTING 'Lessons by wave' is still empty for the re-plan to fill.
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Wave 2 planned (TASK-0045..0054) from the PRD's 'Direction after wave 1': option A main line, then B, a hardening block and the wave-3 re-plan TASK-0052. Reviewed by mped-architect and qa-test-runner (both NO-GO as written, GO after AC rewrites); every finding folded in: exact crash-point triggering, whole-generation oracle, de-blinded cross-check for the failed cut, reboot trap (-no-reboot), independent ROM read path, observe-only sch_plug for PoC-E, ACs for hardening; checkpatch and the output default split into their own tasks. TESTING.md has the wave-1 lessons.
+<!-- SECTION:FINAL_SUMMARY:END -->

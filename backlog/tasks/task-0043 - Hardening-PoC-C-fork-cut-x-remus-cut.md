@@ -4,6 +4,7 @@ title: 'Hardening: PoC-C fork cut (x-remus-cut)'
 status: To Do
 assignee: []
 created_date: '2026-12-13T11:12:16Z'
+updated_date: '2026-12-13T12:39:28Z'
 labels:
   - hardening
   - wave-1
@@ -24,3 +25,9 @@ Consolidated hardening from TASK-0022 (PoC-C), out of PoC scope:
 - The supervisor ignores QEMU's 'ram-block' name and assumes the RAM file offset is the GPA (true below 0xb0000000 on q35, oracle.rs).
 - Receiver plant arming confirms through receiver.log polling (1 ms), not a pipe line.
 <!-- SECTION:DESCRIPTION:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Orchestrator (wave-2 plan): bullets absorbed elsewhere. ROMs not shipped and block keying by ram-block name go to TASK-0045; dirty bits lost on a failed cut and stock migrate blinding tracking go to TASK-0046; checkpatch in lint goes to TASK-0053. The rest stays here for the hardening triage in TASK-0051.
+<!-- SECTION:NOTES:END -->

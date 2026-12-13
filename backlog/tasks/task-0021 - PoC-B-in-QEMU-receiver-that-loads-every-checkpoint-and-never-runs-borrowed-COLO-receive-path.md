@@ -3,10 +3,10 @@ id: TASK-0021
 title: >-
   PoC-B: in-QEMU receiver that loads every checkpoint and never runs (borrowed
   COLO receive path)
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-12T23:31:11Z'
-updated_date: '2026-12-13T12:26:45Z'
+updated_date: '2026-12-13T12:39:28Z'
 labels:
   - spike
   - wave-1
@@ -40,3 +40,9 @@ forward-carried from TASK-0020: measured on PoC-C with the output cut policy and
 
 Orchestrator 2026-12-13: parked and not built. PoC-C used PoC-A2's outside-QEMU receiver (this task's fallback clause), and that receiver costs about 5 ms per batch with a promotion of about 11 ms. An in-QEMU per-checkpoint load would only matter if ACK must mean 'loaded in QEMU'; revisit in the TASK-0013 PRD review (decision 2).
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Not built, not needed: PoC-C used PoC-A2's outside-QEMU receiver (PRD decision 12, and the rejected table). Closed without implementation.
+<!-- SECTION:FINAL_SUMMARY:END -->

@@ -1,10 +1,10 @@
 ---
 id: TASK-0010
 title: 'Spike: which COLO/migration mechanisms our design can borrow'
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-12T22:35:28Z'
-updated_date: '2026-12-13T12:33:10Z'
+updated_date: '2026-12-13T12:39:29Z'
 labels:
   - research
   - wave-1
@@ -51,3 +51,9 @@ PoC review, checked against the submodule (v11.1.4), not only v11.2.0-rc4: migra
 
 ---
 <!-- COMMENTS:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Closed without a spike: PRD decision 13 settles what is borrowed from QEMU (migration's dirty sync, COLO's cut order, not COLO's code). PoC-B is not needed.
+<!-- SECTION:FINAL_SUMMARY:END -->
