@@ -58,8 +58,8 @@ a local branch and merged with `git merge --no-ff`:
 
 1. The `acceptance/`-only commit (FORMATS.md, fixtures) comes first. Only
    its tests may fail on their own (the code they describe is not there
-   yet); every branch commit must still pass `just lint`, the commit rule
-   included.
+   yet). Lint, the commit rule included, does not block commits (PRD
+   decision 11), but this order is the recommended flow.
 2. The code commit follows.
 3. `git merge --no-ff` brings both onto the main branch. The gate
    (`just e2e`) must pass on every first-parent commit of the main branch,
