@@ -1,7 +1,7 @@
 From 550610c2b59a2121a4de8eb9f880b179229511b6 Mon Sep 17 00:00:00 2001
 From: Mark Ruvald Pedersen <wabsie@gmail.com>
 Date: Sun, 13 Dec 2026 17:06:33 +0100
-Subject: [PATCH 09/10] net/dump: filter-dump x-host-clock, stamps in the
+Subject: [PATCH 09/12] net/dump: filter-dump x-host-clock, stamps in the
  host's real time
 
 filter-dump stamps packets with QEMU_CLOCK_VIRTUAL plus the wall-clock

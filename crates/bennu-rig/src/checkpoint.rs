@@ -138,6 +138,9 @@ pub struct EpochRecord {
     pub trigger: Option<String>,
     pub trigger_t: Option<u64>,
     pub held: Option<u64>,
+    /// PoC-C: bytes of the whole device state (the batch may carry it as
+    /// a shorter delta).
+    pub dev_bytes: Option<u64>,
     /// The gate's release call (release plus the drop check), microseconds.
     pub release_us: Option<u64>,
 }
@@ -152,7 +155,8 @@ impl EpochRecord {
             "epoch {} skipped {} stop-t {} stopped-t {} blocked-t {} migrate-t {} completed-t {} \
              cont-t {} resumed-t {} bytes {} qemu-total-ms {} qemu-downtime-ms {} shipped-t {} \
              acked-t {} released-t {} compare-t {} compared-t {} pages {} encoded-t {} dirty {} save-us {} \
-             sync-us {} copy-us {} changed {} missed {} trigger {} trigger-t {} held {} release-us {}",
+             sync-us {} copy-us {} changed {} missed {} trigger {} trigger-t {} held {} release-us {} \
+             dev-bytes {}",
             self.epoch,
             self.skipped,
             self.stop_t,
@@ -181,7 +185,8 @@ impl EpochRecord {
             self.trigger.as_deref().unwrap_or("none"),
             opt(self.trigger_t),
             opt(self.held),
-            opt(self.release_us)
+            opt(self.release_us),
+            opt(self.dev_bytes)
         );
         s
     }
@@ -247,6 +252,7 @@ impl EpochRecord {
             trigger_t: new("trigger-t")?,
             held: new("held")?,
             release_us: new("release-us")?,
+            dev_bytes: new("dev-bytes")?,
         })
     }
 
@@ -333,6 +339,7 @@ mod tests {
             trigger_t: Some(95),
             held: Some(2),
             release_us: Some(80),
+            dev_bytes: Some(77_000),
         };
         assert_eq!(EpochRecord::parse(r.line().trim_end()), Ok(r.clone()));
         assert_eq!((r.pause_ns(), r.pause_min_ns()), (90, 71));

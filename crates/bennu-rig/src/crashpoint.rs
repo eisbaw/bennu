@@ -20,12 +20,15 @@ pub enum CrashPoint {
     MidCut,
     /// Supervisor: half of batch E sent.
     MidTransfer,
-    /// Receiver: batch E committed and applied, its ACK not sent.
+    /// Receiver: batch E committed, its ACK not sent (nor applied).
     AfterCommit,
     /// Supervisor: ACK of E received, epoch E not released.
     AfterAck,
-    /// Receiver: batch E committed, half of its pages written.
+    /// Receiver: batch E committed and ACKed, half of its pages written.
     MidApply,
+    /// Planted, receiver: the ACK of E sent before its redo record was
+    /// written (a bug: nothing of E survives the kill).
+    AckBeforeCommit,
 }
 
 /// Which process holds the hook.
@@ -36,12 +39,13 @@ pub enum Side {
 }
 
 impl CrashPoint {
-    pub const ALL: [CrashPoint; 5] = [
+    pub const ALL: [CrashPoint; 6] = [
         CrashPoint::MidCut,
         CrashPoint::MidTransfer,
         CrashPoint::AfterCommit,
         CrashPoint::AfterAck,
         CrashPoint::MidApply,
+        CrashPoint::AckBeforeCommit,
     ];
 
     pub fn name(self) -> &'static str {
@@ -51,7 +55,13 @@ impl CrashPoint {
             CrashPoint::AfterCommit => "after-commit",
             CrashPoint::AfterAck => "after-ack",
             CrashPoint::MidApply => "mid-apply",
+            CrashPoint::AckBeforeCommit => "ack-before-commit",
         }
+    }
+
+    /// A point that exists only through a planted bug.
+    pub fn planted(self) -> bool {
+        self == CrashPoint::AckBeforeCommit
     }
 
     pub fn parse(s: &str) -> Result<CrashPoint> {
@@ -67,7 +77,9 @@ impl CrashPoint {
     pub fn side(self) -> Side {
         match self {
             CrashPoint::MidCut | CrashPoint::MidTransfer | CrashPoint::AfterAck => Side::Supervisor,
-            CrashPoint::AfterCommit | CrashPoint::MidApply => Side::Receiver,
+            CrashPoint::AfterCommit | CrashPoint::MidApply | CrashPoint::AckBeforeCommit => {
+                Side::Receiver
+            }
         }
     }
 }
@@ -136,7 +148,7 @@ pub struct Case {
     pub outcome: String,
 }
 
-pub const OUTCOMES: [&str; 3] = ["whole", "torn", "not-reached"];
+pub const OUTCOMES: [&str; 4] = ["whole", "torn", "not-reached", "wrong-generation"];
 
 /// The case of `scenario` in the text of `acceptance/crashpoint.expected`.
 pub fn case(text: &str, scenario: &str) -> Result<Case> {
@@ -156,7 +168,9 @@ pub fn case(text: &str, scenario: &str) -> Result<Case> {
             _ => return Err(bad("generation is old, new or none")),
         };
         if !OUTCOMES.contains(&o) {
-            return Err(bad("outcome is whole, torn or not-reached"));
+            return Err(bad(
+                "outcome is whole, torn, not-reached or wrong-generation",
+            ));
         }
         if (generation == Generation::None) != (o == "not-reached") {
             return Err(bad(
@@ -224,10 +238,11 @@ mod tests {
         assert_eq!(Generation::None.epoch(&h), None);
     }
 
-    /// Every point has a clean case; the acceptance file parses.
+    /// Every point that exists without a plant has a clean case; the
+    /// acceptance file parses.
     #[test]
     fn the_acceptance_file_covers_every_point() {
-        for p in CrashPoint::ALL {
+        for p in CrashPoint::ALL.into_iter().filter(|p| !p.planted()) {
             let c = case(EXPECTED, &format!("crash-{}", p.name())).unwrap();
             assert_eq!((c.point, c.outcome.as_str()), (p, "whole"));
         }
@@ -235,6 +250,15 @@ mod tests {
         assert_eq!(
             (plant.point, plant.generation, plant.outcome.as_str()),
             (CrashPoint::MidApply, Generation::New, "torn")
+        );
+        let early = case(EXPECTED, "crash-ack-before-commit").unwrap();
+        assert_eq!(
+            (early.point, early.generation, early.outcome.as_str()),
+            (
+                CrashPoint::AckBeforeCommit,
+                Generation::New,
+                "wrong-generation"
+            )
         );
         assert_eq!(
             case(EXPECTED, "crash-unreached").unwrap().outcome,

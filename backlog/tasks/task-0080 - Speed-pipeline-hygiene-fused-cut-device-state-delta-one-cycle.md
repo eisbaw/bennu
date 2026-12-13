@@ -1,9 +1,11 @@
 ---
 id: TASK-0080
 title: 'Speed: pipeline hygiene, fused cut, device-state delta (one cycle)'
-status: To Do
-assignee: []
+status: In Progress
+assignee:
+  - '@claude'
 created_date: '2026-12-13T20:42:25Z'
+updated_date: '2026-12-13T21:12:38Z'
 labels:
   - poc
   - wave-4
@@ -24,3 +26,15 @@ From the Fable review (2026-12-13): the ship/apply pipeline is our own bottlenec
 - [ ] #2 Planted 'ACK before the redo record is whole', with a kill there, gives a named failure; planted wrong device-delta base is caught by the device-state compare; both shown red then green
 - [ ] #3 All existing journeys, plants and the crash sweep keep their verdicts
 <!-- AC:END -->
+
+## Implementation Plan
+
+<!-- SECTION:PLAN:BEGIN -->
+Baseline first (measure-output-txn/writer x3, load noted, ship+ack from supervisor.log stamps; device save profiled per device with vmstate_downtime_save). Branch task-0080-speed: acceptance commit (crash point ack-before-commit planted, dev-delta-base oracle plant, FORMATS ack/crash wording), then code: (a) CRC-32C (SSE4.2) for batches, one CRC on the sender; (b) x-bennu-cut one writev straight from guest RAM; (c) receiver commits, ACKs, then applies; (d) x-bennu-cut resume (fused stop/cut/resume) and vmdesc off outside device-compare runs; (e) device-state XOR delta against the parent with a whole-state CRC. Re-measure, crash sweep, e2e, merge --no-ff.
+<!-- SECTION:PLAN:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Baseline (target/poc-policies/t80-before, measure-output-{txn,writer} seeds 1-3, scratch copy of the master binary, old fork; host load 4-6 of 48 cores): txn pause p50 9.5-14.3 ms, hold p50 17.8-26.0 ms, KB/ckpt 412, save 4.3-6.2 ms, seal 2.7-5.2 ms, ship+ack 2.7-4.1 ms; writer pause 17.2-23.5 ms, hold p50 94.7-132.1 ms, KB/ckpt 4634, seal 41-60 ms, ship+ack 33-47 ms. ship+ack = encoded-t -> acked-t (send, standby check, commit, apply as it was, ack); seal = resumed-t -> encoded-t (read the cut file, CRC, sender's second CRC). Device save profile (vmstate_downtime_save tracepoint via a QEMU wrapper, txn, 138 cuts): 2.9 ms of sections per cut; virtio-net 1.19 ms, ICH9LPC 0.66, ich9_ahci 0.42, cpu 0.19, vmmouse 0.08, the rest under 0.03 each; save-us 3.7 ms incl. header and vmdesc close. The tracepoint does fire on this path for non-early sections (early_setup sections are not traced).
+<!-- SECTION:NOTES:END -->

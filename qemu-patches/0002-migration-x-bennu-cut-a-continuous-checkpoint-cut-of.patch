@@ -1,7 +1,7 @@
 From a7cb0797220280a9b357383415dc0970b2040049 Mon Sep 17 00:00:00 2001
 From: Mark Ruvald Pedersen <wabsie@gmail.com>
 Date: Sun, 13 Dec 2026 12:04:27 +0100
-Subject: [PATCH 02/10] migration: x-bennu-cut, a continuous checkpoint cut of
+Subject: [PATCH 02/12] migration: x-bennu-cut, a continuous checkpoint cut of
  a stopped VM
 
 One QMP command does the whole cut with the VM stopped: device state

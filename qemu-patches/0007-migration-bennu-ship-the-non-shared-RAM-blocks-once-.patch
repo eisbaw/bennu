@@ -1,7 +1,7 @@
 From 8245b6ce51be62fa545251c2a713a09532cf2470 Mon Sep 17 00:00:00 2001
 From: Mark Ruvald Pedersen <wabsie@gmail.com>
 Date: Sun, 13 Dec 2026 14:45:02 +0100
-Subject: [PATCH 07/10] migration/bennu: ship the non-shared RAM blocks once;
+Subject: [PATCH 07/12] migration/bennu: ship the non-shared RAM blocks once;
  x-bennu-load-blocks
 
 A standby started with -incoming leaves its BIOS and option ROMs empty

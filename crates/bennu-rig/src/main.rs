@@ -356,10 +356,11 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
         Some("fail-after-clear") => bennu_rig::supervisor::Plant::FailAfterClear,
         Some("dev-field") => bennu_rig::supervisor::Plant::DevField,
         Some("release-ahead") => bennu_rig::supervisor::Plant::ReleaseAhead,
+        Some("dev-delta-base") => bennu_rig::supervisor::Plant::DevDeltaBase,
         Some(p) => {
             return Err(format!(
                 "--plant {p}: known: early-release, drop-page, stall-mid-ship, clear-dirty-bit, \
-                 blind-trigger, fail-after-clear, dev-field, release-ahead"
+                 blind-trigger, fail-after-clear, dev-field, release-ahead, dev-delta-base"
             ));
         }
     };

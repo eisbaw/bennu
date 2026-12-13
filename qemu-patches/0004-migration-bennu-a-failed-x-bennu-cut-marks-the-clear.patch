@@ -1,7 +1,7 @@
 From a8235796be202a30248d79753ff6b0b45c899a62 Mon Sep 17 00:00:00 2001
 From: Mark Ruvald Pedersen <wabsie@gmail.com>
 Date: Sun, 13 Dec 2026 14:08:51 +0100
-Subject: [PATCH 04/10] migration/bennu: a failed x-bennu-cut marks the cleared
+Subject: [PATCH 04/12] migration/bennu: a failed x-bennu-cut marks the cleared
  pages dirty again
 
 Once the dirty bitmap of the shared RAM block is snapshotted and

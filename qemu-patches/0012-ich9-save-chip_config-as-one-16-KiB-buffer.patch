@@ -1,0 +1,34 @@
+From b7909e1b22df87bc0cefd5cbca827770ec89c614 Mon Sep 17 00:00:00 2001
+From: Mark Ruvald Pedersen <wabsie@gmail.com>
+Date: Sun, 13 Dec 2026 22:18:56 +0100
+Subject: [PATCH 12/12] ich9: save chip_config as one 16 KiB buffer
+
+VMSTATE_UINT8_ARRAY puts the 16 KiB of chipset configuration registers
+one byte at a time; VMSTATE_BUFFER writes the same bytes with one put,
+so the stream is unchanged and stock QEMU loads it. Only the vmdesc
+describes the field differently (a buffer, not 16384 uint8). ICH9LPC was
+the second largest section of the device save in the x-bennu-cut profile
+(0.66 ms of 2.9 ms on a quiet host).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ hw/isa/lpc_ich9.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/hw/isa/lpc_ich9.c b/hw/isa/lpc_ich9.c
+index edf9783ec8d..c04646d9260 100644
+--- a/hw/isa/lpc_ich9.c
++++ b/hw/isa/lpc_ich9.c
+@@ -820,7 +820,8 @@ static const VMStateDescription vmstate_ich9_lpc = {
+         VMSTATE_PCI_DEVICE(d, ICH9LPCState),
+         VMSTATE_STRUCT(apm, ICH9LPCState, 0, vmstate_apm, APMState),
+         VMSTATE_STRUCT(pm, ICH9LPCState, 0, vmstate_ich9_pm, ICH9LPCPMRegs),
+-        VMSTATE_UINT8_ARRAY(chip_config, ICH9LPCState, ICH9_CC_SIZE),
++        /* One 16 KiB put, not one per byte: the same bytes on the wire. */
++        VMSTATE_BUFFER(chip_config, ICH9LPCState),
+         VMSTATE_UINT32(sci_level, ICH9LPCState),
+         VMSTATE_END_OF_LIST()
+     },
+-- 
+2.54.0
+
