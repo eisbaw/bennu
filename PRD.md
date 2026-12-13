@@ -411,15 +411,17 @@ weaken the test that caught the bug; `just lint` rejects a commit that mixes
 10. **Lab hardware waits** until two local QEMUs fail over correctly on the
     namespace rig (TASK-0019). Fencing latency and the lab are deferred until
     then.
-11. **Verdict-changing work merges with `--no-ff`** (decided by the
-    orchestrator while the owner was away, during TASK-0006). A change that
-    alters expected verdicts is done on a local branch: the `acceptance/`-only
-    commit first (it may fail the gate on its own), then the code commit,
-    then `git merge --no-ff` onto the main branch. The gate must pass on
+11. **Verdict-changing work merges with `--no-ff`** (proposed during
+    TASK-0006, approved by the owner 2026-12-13). A change that alters
+    expected verdicts is done on a local branch: the `acceptance/`-only
+    commit first, then the code commit, then `git merge --no-ff` onto the
+    main branch. This is the one exception to "`just e2e` before every
+    commit": branch commits must pass `just lint` (including the
+    acceptance-commit rule) but may fail tests; the full gate must pass on
     every first-parent commit of the main branch. The acceptance-commit rule
-    judges a merge by its own changes (`git diff-tree --cc`), so an "evil
-    merge" editing `acceptance/` with other paths is rejected. Details:
-    `acceptance/README.md`.
+    judges every commit a merge brings in, and the merge itself by its own
+    changes (`git diff-tree --cc`), so an "evil merge" editing `acceptance/`
+    with other paths is rejected. Details: `acceptance/README.md`.
 
 ## Open decisions
 
