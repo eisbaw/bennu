@@ -4,11 +4,12 @@ title: 'PoC-F: stream dirty pages between cuts (KVM dirty ring), staged on the s
 status: To Do
 assignee: []
 created_date: '2026-12-13T19:35:07Z'
-updated_date: '2026-12-13T19:50:36Z'
+updated_date: '2026-12-13T20:42:27Z'
 labels:
   - poc
   - wave-4
-dependencies: []
+dependencies:
+  - TASK-0080
 ordinal: 75000
 ---
 
@@ -34,4 +35,6 @@ Owner idea, 2026-12-13: trace guest memory writes continuously and squash the tr
 Owner framing (2026-12-13): the stream is a layer with a retention policy, which turns latency against bandwidth into a continuum. Each dirty page is held for a retention time tau before it is sent, and a rewrite inside tau squashes it and restarts the clock. tau = infinity means nothing is sent before the cut, which is exactly today's PoC-C/D' (perfect squash, bursty, least bytes), so the layer can never do worse than today. tau = 0 is immediate streaming (lowest hold, most bytes). tau can be set per page or region, or adapted from how hot a page is, link load, or output waiting (e.g. drop to 0 when a reply is held). Device state per cut is small and out of the question. The trace itself (dirtied page addresses) is negligible next to the page contents it describes.
 
 CORRECTION (owner, 2026-12-13): tau = infinity would mean 'never sent' (never in sync), which is wrong. Effective retention is min(tau, time to the next cut): every page dirty at a cut must ship with that cut, or the checkpoint is inconsistent. Today's PoC is tau >= the cut interval. Amortizing hot-page churn over long periods (e.g. 10 s) therefore needs long epochs. Under the output policy every held reply forces a cut, so long epochs exist only while the guest emits nothing, and there the background-cut interval B (1 s today, TASK-0049) is the dial: larger B amortizes more churn but gives a larger burst, which the first reply after the silence pays (TASK-0049: 442 vs 175 ms). Two dials, both bounded by output: tau (when within an epoch a page ships) and B (how long a silent epoch lasts).
+
+Re-scoped after the Fable review: build on the existing dirty bitmap as pause-free pre-ship rounds (2-bit hot counter per page, tau = k rounds), not the dirty ring. This host has no PML, so the ring costs a write-protect fault per hot page. Start rounds from a dirty-byte budget. Add guest work rate as a metric: a slowdown above 5% falsifies it. Do it after the speed cycle.
 <!-- SECTION:NOTES:END -->

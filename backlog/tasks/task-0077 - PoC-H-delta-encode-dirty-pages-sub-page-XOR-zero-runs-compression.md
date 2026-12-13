@@ -4,6 +4,7 @@ title: 'PoC-H: delta-encode dirty pages (sub-page XOR, zero runs, compression)'
 status: To Do
 assignee: []
 created_date: '2026-12-13T20:09:10Z'
+updated_date: '2026-12-13T20:42:27Z'
 labels:
   - poc
   - wave-4
@@ -24,3 +25,9 @@ Generalization dial 3. Today each dirty page ships whole (4 KiB). The other end 
 - [ ] #3 Planted 'XOR against the wrong base version' is caught by the full-state oracle naming the guest address, shown red then green
 - [ ] #4 Bytes per cut, pause (encode CPU time inside or outside the pause), and standby apply time measured per encoding; recommendation recorded
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+From the Fable review: the RAM writer rewrites whole pages while changing almost no bytes, so it would flatter XOR delta about 1000x. Build a realistic writer workload first. Try zero-page markers and lz4 before XOR; XOR only against a bounded hot-page cache.
+<!-- SECTION:NOTES:END -->

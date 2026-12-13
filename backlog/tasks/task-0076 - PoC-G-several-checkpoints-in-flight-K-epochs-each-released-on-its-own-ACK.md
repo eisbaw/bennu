@@ -4,9 +4,10 @@ title: 'PoC-G: several checkpoints in flight (K epochs), each released on its ow
 status: To Do
 assignee: []
 created_date: '2026-12-13T20:09:08Z'
+updated_date: '2026-12-13T20:42:28Z'
 labels:
   - poc
-  - wave-4
+  - wave-5
 dependencies: []
 ordinal: 76000
 ---
@@ -23,3 +24,9 @@ Generalization dial 1. Today K = 1: no new cut is shipped and released while the
 - [ ] #2 Planted 'ACK E+1 before E is applied' or 'release E+1 on ACK E', with a kill while both are in flight, gives a named FAIL (missing ID or wrong generation), shown red then green
 - [ ] #3 A sweep of K (1, 2, 4) on a link with added delay (netem, e.g. 0, 5, 20 ms RTT) and the txn and RAM-writer workloads gives hold and throughput per setting; staging memory recorded
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Deferred to wave 5 (Fable review): it helps mainly on delayed links (WAN, lab). Variant to try: K=2 in flight with squash-on-queue.
+<!-- SECTION:NOTES:END -->

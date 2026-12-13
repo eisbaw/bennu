@@ -6,9 +6,10 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-13T20:09:12Z'
+updated_date: '2026-12-13T20:42:28Z'
 labels:
   - poc
-  - wave-4
+  - wave-5
 dependencies: []
 ordinal: 78000
 ---
@@ -26,3 +27,9 @@ Generalization dial 4 (PRD milestone 6: archive followers with independent curso
 - [ ] #3 Planted 'compaction drops a page whose last write is in a later delta' (wrong squash order) is caught by the oracle naming the guest address, shown red then green
 - [ ] #4 A delayed follower runs N epochs behind and can be promoted to that generation; log growth and compaction cost measured over a few minutes of the txn and RAM-writer workloads
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Deferred to wave 5 (Fable review): serves none of the four current goals; PRD milestone 6.
+<!-- SECTION:NOTES:END -->
