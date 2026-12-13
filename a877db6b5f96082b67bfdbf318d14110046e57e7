@@ -1,0 +1,1 @@
+gate: LIGHT (implementer-reported) TASK-0018 | e2e exit=0 2m35s, 15 selftest checks; migration PASS 21/21, planted no-announce FAIL 18/18. QA+MPED review pending (client TCP_QUICKACK change).
