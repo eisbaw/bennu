@@ -1,3 +1,7 @@
+# url is relative so that, on a clean checkout, Nix fetches the recorded
+# commit from this checkout's own qemu/ (or from <origin>/qemu in a clone)
+# instead of from upstream, which lacks the remus branch. Upstream is
+# https://gitlab.com/qemu-project/qemu.git (the `origin` remote inside qemu/).
 [submodule "qemu"]
 	path = qemu
-	url = https://gitlab.com/qemu-project/qemu.git
+	url = ./qemu
