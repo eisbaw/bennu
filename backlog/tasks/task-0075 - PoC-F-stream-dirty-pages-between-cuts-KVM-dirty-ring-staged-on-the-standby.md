@@ -4,7 +4,7 @@ title: 'PoC-F: stream dirty pages between cuts (KVM dirty ring), staged on the s
 status: To Do
 assignee: []
 created_date: '2026-12-13T19:35:07Z'
-updated_date: '2026-12-13T19:45:28Z'
+updated_date: '2026-12-13T19:50:36Z'
 labels:
   - poc
   - wave-4
@@ -24,12 +24,14 @@ Owner idea, 2026-12-13: trace guest memory writes continuously and squash the tr
 - [ ] #2 The journey passes with streaming on; the existing debug cross-check (full compare) reports zero missed pages, including virtio-net receive writes
 - [ ] #3 Planted 'apply streamed pages before commit' plus a kill mid-epoch gives a named failure (torn generation or wrong-generation oracle), shown red then green
 - [ ] #4 Measured (a few runs) against the current system on the txn and RAM-writer workloads: hold, pause, bytes per epoch, amplification; recommendation recorded
-- [ ] #5 Retention tau is a setting; tau = infinity reproduces today's bytes per epoch and hold within noise (regression anchor against PoC-C/D')
-- [ ] #6 A tau sweep (e.g. 0, 5, 20, 100 ms, infinity) on the txn and RAM-writer workloads gives the hold vs bytes-per-second curve; one adaptive heuristic (e.g. hot-page holdback, or tau=0 while output is held) is placed on that curve
+- [ ] #5 Retention tau is a setting; tau >= the cut interval (send nothing before the cut) reproduces today's bytes per epoch and hold within noise (regression anchor against PoC-C/D')
+- [ ] #6 A sweep of tau (e.g. 0, 5, 20 ms, and >= the cut interval) and of the background-cut interval B (e.g. 1 s, 10 s) on the txn and RAM-writer workloads gives the hold vs bytes-per-second curve, including the first reply after a silence; one adaptive heuristic is placed on that curve
 <!-- AC:END -->
 
 ## Implementation Notes
 
 <!-- SECTION:NOTES:BEGIN -->
 Owner framing (2026-12-13): the stream is a layer with a retention policy, which turns latency against bandwidth into a continuum. Each dirty page is held for a retention time tau before it is sent, and a rewrite inside tau squashes it and restarts the clock. tau = infinity means nothing is sent before the cut, which is exactly today's PoC-C/D' (perfect squash, bursty, least bytes), so the layer can never do worse than today. tau = 0 is immediate streaming (lowest hold, most bytes). tau can be set per page or region, or adapted from how hot a page is, link load, or output waiting (e.g. drop to 0 when a reply is held). Device state per cut is small and out of the question. The trace itself (dirtied page addresses) is negligible next to the page contents it describes.
+
+CORRECTION (owner, 2026-12-13): tau = infinity would mean 'never sent' (never in sync), which is wrong. Effective retention is min(tau, time to the next cut): every page dirty at a cut must ship with that cut, or the checkpoint is inconsistent. Today's PoC is tau >= the cut interval. Amortizing hot-page churn over long periods (e.g. 10 s) therefore needs long epochs. Under the output policy every held reply forces a cut, so long epochs exist only while the guest emits nothing, and there the background-cut interval B (1 s today, TASK-0049) is the dial: larger B amortizes more churn but gives a larger burst, which the first reply after the silence pays (TASK-0049: 442 vs 175 ms). Two dials, both bounded by output: tau (when within an epoch a page ships) and B (how long a silent epoch lasts).
 <!-- SECTION:NOTES:END -->
