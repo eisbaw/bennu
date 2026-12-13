@@ -35,7 +35,11 @@
 //! 5. gate `release` of E.
 //!
 //! One epoch in flight: the next cut waits for the release, and periodic
-//! ticks that pass meanwhile are skipped (`checkpoint::next_tick`).
+//! ticks that pass meanwhile are skipped (`checkpoint::next_tick`). When
+//! to cut is the `--policy` (`policy.rs`, PRD decision 8): periodic,
+//! sense, idle or output; every policy but periodic cuts the seed at once.
+//! The gate is driven through one netlink socket (`--gate tc`: `tc`
+//! processes, for comparison).
 //!
 //! Planted bugs:
 //! - `--plant early-release` (TESTING.md "Guest server / PoC"): once the
@@ -52,6 +56,10 @@
 //!   last cut QEMU drops the dirty bit of the highest changed page before
 //!   the copy (`planted-clear <gpa>`); the cross-check reports it as
 //!   `missed-page <gpa>` without ending the run, so the oracle can run.
+//! - `--plant blind-trigger` (`--policy output`): once armed by
+//!   `blind-trigger` on stdin, the output trigger reads no held frames, so
+//!   a held frame never causes a cut; the stall watchdog (real backlog)
+//!   prints `stalled-epoch <E> frames <n> held-ms <t>` and ends the run.
 //! - `--plant stall-mid-ship` (delta; a fault, not a bug): once armed by
 //!   `stall-mid-ship` on stdin, the next batch is sent half way, then
 //!   `stalled <epoch> <sent> <of>` on stdout and the supervisor hangs until
@@ -84,8 +92,9 @@ use remus_harness::text::now_ns;
 
 use crate::checkpoint::{self, EpochRecord};
 use crate::delta;
-use crate::gate_io::Gate;
+use crate::gate_io::{Driver, Gate};
 use crate::mapping::Mapped;
+use crate::policy::{self, Obs, Policy, Trigger};
 use crate::qmp::{self, Qmp};
 use crate::rig::Result;
 
@@ -121,6 +130,12 @@ pub enum Plant {
     /// the copy (`plant-clear-page`), a write the tracking missed. The
     /// cross-check and the full-state oracle must both name its address.
     ClearDirtyBit,
+    /// PoC-D, `--policy output`: once armed by `blind-trigger` on stdin,
+    /// the cut trigger no longer sees what the gate holds (it reads 0
+    /// held frames). A held frame then never causes a cut: the stall
+    /// watchdog, which reads the real backlog, must report the stalled
+    /// epoch (`stalled-epoch <E> frames <n> held-ms <t>`) and end the run.
+    BlindTrigger,
 }
 
 impl Plant {
@@ -129,6 +144,7 @@ impl Plant {
         match self {
             Plant::EarlyRelease => Some("early-release"),
             Plant::StallMidShip => Some("stall-mid-ship"),
+            Plant::BlindTrigger => Some("blind-trigger"),
             Plant::None | Plant::DropPage | Plant::ClearDirtyBit => None,
         }
     }
@@ -155,7 +171,11 @@ pub struct Config {
     pub gate_log: PathBuf,
     /// The receiver on the standby's replication address.
     pub standby: SocketAddr,
-    pub period: Duration,
+    /// When to cut (PRD decision 8).
+    pub policy: Policy,
+    /// Drive the gate with `tc` processes instead of one netlink socket
+    /// (for comparing the two).
+    pub gate_tc: bool,
     /// The migration stream file on the primary's tmpfs (whole machine or
     /// device state only); overwritten per epoch.
     pub file: PathBuf,
@@ -238,7 +258,19 @@ pub fn run(cfg: &Config) -> Result<()> {
         _ => None,
     };
     let migrate_params = qmp.execute(r#"{"execute": "query-migrate-parameters"}"#)?;
-    let mut gate = Gate::attach(&cfg.gate_log, Vec::new())?;
+    let driver = if cfg.gate_tc {
+        Driver::Tc(Vec::new())
+    } else {
+        Driver::netlink()?
+    };
+    let mut gate = Gate::attach(&cfg.gate_log, driver)?;
+    // idle: the vCPU thread whose CPU time tells an idle guest.
+    let vcpu = match cfg.policy {
+        Policy::Idle { .. } => Some(vcpu_thread(
+            &qmp.execute(r#"{"execute": "query-cpus-fast"}"#)?,
+        )?),
+        _ => None,
+    };
     let mut link = connect_receiver(cfg.standby)?;
     let mut acks = BufReader::new(link.try_clone().map_err(|e| e.to_string())?);
     let mut log = OpenOptions::new()
@@ -249,9 +281,10 @@ pub fn run(cfg: &Config) -> Result<()> {
     let uri = format!("file:{}", opt_path(&cfg.file)?);
     write!(
         log,
-        "remus-supervisor-log 1\nclock realtime\nperiod-ns {}\nplant {:?}\ncapture {:?}\nuri {uri}\n\
+        "remus-supervisor-log 1\nclock realtime\npolicy {:?}\ngate-driver {}\nplant {:?}\ncapture {:?}\nuri {uri}\n\
          standby {}\nmigrate-parameters {}\n",
-        cfg.period.as_nanos(),
+        cfg.policy,
+        if cfg.gate_tc { "tc" } else { "netlink" },
         cfg.plant,
         cfg.capture,
         cfg.standby,
@@ -267,11 +300,31 @@ pub fn run(cfg: &Config) -> Result<()> {
     let mut tick = 0;
     let mut first = true;
     let mut done = 0u64;
+    let (mut last_cut, mut last_release) = (start, start);
     loop {
-        let (next, skipped) = checkpoint::next_tick(tick, start.elapsed(), cfg.period);
-        tick = next;
-        let due = start + cfg.period * u32::try_from(tick).map_err(|e| e.to_string())?;
-        thread::sleep(due.saturating_duration_since(Instant::now()));
+        let w = match cfg.policy {
+            Policy::Periodic { period } => {
+                let (next, skipped) = checkpoint::next_tick(tick, start.elapsed(), period);
+                tick = next;
+                let due = start + period * u32::try_from(tick).map_err(|e| e.to_string())?;
+                thread::sleep(due.saturating_duration_since(Instant::now()));
+                Wait {
+                    trigger: if first { Trigger::Seed } else { Trigger::Tick },
+                    skipped,
+                    held: None,
+                }
+            }
+            _ if first => Wait {
+                trigger: Trigger::Seed,
+                skipped: 0,
+                held: None,
+            },
+            p => wait_for_cut(&p, &mut gate, vcpu, last_cut, last_release, || {
+                cfg.plant == Plant::BlindTrigger && planted.load(Ordering::SeqCst)
+            })?,
+        };
+        let trigger_t = now_ns();
+        last_cut = Instant::now();
         let last = cfg.epochs.is_some_and(|n| done + 1 >= n);
         let reference = cfg.reference.as_deref().filter(|_| last);
         let plant_page = last && cfg.plant == Plant::ClearDirtyBit;
@@ -290,7 +343,10 @@ pub fn run(cfg: &Config) -> Result<()> {
         let armed = planted.load(Ordering::SeqCst);
         let early = armed && cfg.plant == Plant::EarlyRelease;
         let stall = armed && cfg.plant == Plant::StallMidShip;
-        r.skipped = skipped;
+        r.skipped = w.skipped;
+        r.trigger = Some(w.trigger.word().to_string());
+        r.trigger_t = Some(trigger_t);
+        r.held = w.held;
         if delta.is_none() && fork.is_none() {
             r.bytes = file_len(&cfg.file)?;
         }
@@ -305,6 +361,7 @@ pub fn run(cfg: &Config) -> Result<()> {
             // produced it is never shipped.
             r.released_t = now_ns();
             gate.release(r.epoch)?;
+            last_release = Instant::now();
         } else {
             match (delta.as_mut(), fork.as_mut(), &batch) {
                 (Some(d), _, _) => {
@@ -321,6 +378,8 @@ pub fn run(cfg: &Config) -> Result<()> {
             gate.mark(Mark::Ack, r.epoch)?;
             r.released_t = now_ns();
             gate.release(r.epoch)?;
+            r.release_us = Some((now_ns() - r.released_t) / 1000);
+            last_release = Instant::now();
         }
         log.write_all(r.line().as_bytes())
             .and_then(|()| log.flush())
@@ -352,6 +411,92 @@ pub fn run(cfg: &Config) -> Result<()> {
             say(&format!("done {}", r.epoch))?;
             return Ok(());
         }
+    }
+}
+
+/// Why and how the supervisor stopped waiting for the next cut.
+struct Wait {
+    trigger: Trigger,
+    /// periodic: ticks skipped while the previous epoch was busy.
+    skipped: u64,
+    /// output: frames the trigger saw held.
+    held: Option<u64>,
+}
+
+/// Observe until `policy` says cut (not for periodic, which sleeps to its
+/// tick). Under `output` every observation reads the gate's backlog; a
+/// stall watchdog reads the same backlog for itself (the trigger's view is
+/// blinded by the planted `blind-trigger`, the watchdog's is not): frames
+/// held for [`policy::STALL`] without a cut print `stalled-epoch` and end
+/// the run with an error. Under `idle` each window reads the vCPU thread's
+/// CPU time (`/proc/<tid>/schedstat`).
+fn wait_for_cut(
+    p: &Policy,
+    gate: &mut Gate,
+    vcpu: Option<u64>,
+    last_cut: Instant,
+    last_release: Instant,
+    blind: impl Fn() -> bool,
+) -> Result<Wait> {
+    let schedstat = vcpu.map(|tid| format!("/proc/{tid}/schedstat"));
+    let cpu_ns = |path: &str| -> Result<u64> {
+        policy::parse_schedstat(&std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?)
+    };
+    let mut prev = match &schedstat {
+        Some(s) => Some((Instant::now(), cpu_ns(s)?)),
+        None => None,
+    };
+    let mut held_since: Option<Instant> = None;
+    let poll = match p {
+        Policy::Idle { .. } => policy::IDLE_WINDOW,
+        _ => policy::POLL,
+    };
+    loop {
+        let now = Instant::now();
+        let mut o = Obs {
+            since_cut: now - last_cut,
+            since_release: now - last_release,
+            ..Obs::default()
+        };
+        if let Policy::Output { .. } = p {
+            let real = gate.stats()?.backlog_pkts;
+            o.held = if blind() { 0 } else { real };
+            if real == 0 {
+                held_since = None;
+            } else {
+                let since = *held_since.get_or_insert(now);
+                if now - since >= policy::STALL {
+                    let epoch = gate.filling();
+                    let ms = (now - since).as_millis();
+                    say(&format!("stalled-epoch {epoch} frames {real} held-ms {ms}"))?;
+                    return Err(format!(
+                        "stalled epoch {epoch}: the gate has held {real} frame(s) for {ms} ms \
+                         and the output trigger did not cut (trigger saw {} held)",
+                        o.held
+                    ));
+                }
+            }
+        }
+        if let (Some(s), Some((t0, c0))) = (&schedstat, prev) {
+            let c = cpu_ns(s)?;
+            let wall = now - t0;
+            // A window too short to judge counts as busy.
+            o.busy_pct = if wall < poll / 2 {
+                100
+            } else {
+                policy::busy_pct(Duration::from_nanos(c.saturating_sub(c0)), wall)
+            };
+            prev = Some((now, c));
+        }
+        if let Some(trigger) = policy::decide(p, &o) {
+            let held = matches!(p, Policy::Output { .. }).then_some(o.held);
+            return Ok(Wait {
+                trigger,
+                skipped: 0,
+                held,
+            });
+        }
+        thread::sleep(poll);
     }
 }
 
@@ -627,6 +772,9 @@ fn check_config(cfg: &Config) -> Result<()> {
             "--plant clear-dirty-bit needs --capture cut-checked, --epochs and --reference".into(),
         ),
         Plant::StallMidShip if !(delta || fork) => Err("--plant stall-mid-ship needs --ram".into()),
+        Plant::BlindTrigger if !matches!(cfg.policy, Policy::Output { .. }) => {
+            Err("--plant blind-trigger needs --policy output".into())
+        }
         _ if cfg.reference.is_some() && (!(delta || fork) || cfg.epochs.is_none()) => {
             Err("--reference needs --ram and --epochs".into())
         }
@@ -766,4 +914,38 @@ fn opt_path(p: &Path) -> Result<String> {
         return Err(format!("{s}: checkpoint paths must not contain , \" or \\"));
     }
     Ok(s.to_string())
+}
+
+/// The host thread id of the one vCPU from a `query-cpus-fast` reply: the
+/// first `thread-id` (the CPU's `props` carry a topology `thread-id` too).
+/// Pure.
+fn vcpu_thread(reply: &str) -> Result<u64> {
+    let key = "\"thread-id\":";
+    let rest = reply
+        .split_once(key)
+        .map(|(_, r)| r.trim_start())
+        .ok_or_else(|| format!("query-cpus-fast: no thread-id in {reply}"))?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    let n = reply.matches("\"cpu-index\":").count();
+    if n != 1 {
+        return Err(format!("query-cpus-fast: want one vCPU, got {n}: {reply}"));
+    }
+    digits
+        .parse()
+        .map_err(|e| format!("query-cpus-fast: thread-id '{digits}': {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vcpu_thread_is_the_first_thread_id() {
+        let r = r#"{"return": [{"thread-id": 101, "qom-type": "IvyBridge-v2-x86_64-cpu", "props": {"core-id": 0, "thread-id": 0, "socket-id": 0}, "qom-path": "/machine/unattached/device[0]", "cpu-index": 0, "target": "x86_64"}]}"#;
+        assert_eq!(vcpu_thread(r), Ok(101));
+        let two =
+            r#"{"return": [{"thread-id": 1, "cpu-index": 0}, {"thread-id": 2, "cpu-index": 1}]}"#;
+        assert!(vcpu_thread(two).unwrap_err().contains("one vCPU"));
+        assert!(vcpu_thread(r#"{"return": []}"#).is_err());
+    }
 }

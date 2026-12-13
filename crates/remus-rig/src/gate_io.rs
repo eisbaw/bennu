@@ -1,4 +1,4 @@
-//! The output gate's IO: `tc` on the gated node's uplink and the
+//! The output gate's IO: `sch_plug` on the gated node's uplink and the
 //! `gate.log` it appends to. The bookkeeping is [`gate::Plug`] (pure).
 //!
 //! Two users: the rig installs the gate (entering the node's namespace with
@@ -7,6 +7,10 @@
 //! after [`Gate::attach`] only the supervisor touches the gate, and
 //! `attach` refuses a log that already has epochs, so a fresh [`Plug`]
 //! matches the kernel's plug.
+//!
+//! Two drivers: `tc` process spawns (the rig, from outside the namespace,
+//! about 4 ms per call) and a persistent rtnetlink socket ([`Rtnl`], the
+//! supervisor, from inside it), chosen at attach.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -17,6 +21,7 @@ use remus_harness::gate::{self as oracle, GateEvent, GateLog, Mark};
 use remus_harness::text::now_ns;
 
 use crate::gate::{self, Plug, Stats};
+use crate::netlink::{PlugAction, Rtnl};
 use crate::rig::Result;
 use crate::topology as topo;
 
@@ -24,9 +29,25 @@ pub struct Gate {
     node: String,
     plug: Plug,
     log: File,
-    /// argv prefix that runs a command in the node's network namespace:
-    /// `nsenter -t PID -n --` from the rig, empty from inside it.
-    enter: Vec<String>,
+    driver: Driver,
+}
+
+/// How the gate talks to the kernel.
+pub enum Driver {
+    /// `tc` processes, through an argv prefix that runs a command in the
+    /// node's network namespace: `nsenter -t PID -n --` from the rig,
+    /// empty from inside it.
+    Tc(Vec<String>),
+    /// One rtnetlink socket in this process's namespace (the caller runs
+    /// inside the node's).
+    Netlink(Rtnl),
+}
+
+impl Driver {
+    /// The netlink driver for the gated device of this namespace.
+    pub fn netlink() -> Result<Driver> {
+        Rtnl::open(topo::Segment::Up.name()).map(Driver::Netlink)
+    }
 }
 
 impl Gate {
@@ -48,7 +69,7 @@ impl Gate {
                 .create_new(true)
                 .open(log)
                 .map_err(|e| format!("{}: {e}", log.display()))?,
-            enter,
+            driver: Driver::Tc(enter),
         };
         g.log
             .write_all(oracle::log_header(node, limit).as_bytes())
@@ -59,7 +80,7 @@ impl Gate {
 
     /// Take over an installed gate whose `log` holds only its install:
     /// nobody has blocked or released yet. Anything else is refused.
-    pub fn attach(log: &Path, enter: Vec<String>) -> Result<Gate> {
+    pub fn attach(log: &Path, driver: Driver) -> Result<Gate> {
         let text = fs::read_to_string(log).map_err(|e| format!("{}: {e}", log.display()))?;
         let parsed = GateLog::parse(&text, &log.to_string_lossy()).map_err(|e| e.to_string())?;
         if !matches!(parsed.events.as_slice(), [(_, GateEvent::Install { .. })]) {
@@ -76,12 +97,29 @@ impl Gate {
                 .append(true)
                 .open(log)
                 .map_err(|e| format!("{}: {e}", log.display()))?,
-            enter,
+            driver,
         })
     }
 
-    fn tc(&self, argv: &[String]) -> Result<String> {
-        tc(&self.node, &self.enter, argv)
+    /// `tc qdisc change ... plug <op>`, or its netlink equivalent.
+    fn change(&mut self, action: PlugAction) -> Result<()> {
+        let node = &self.node;
+        match &mut self.driver {
+            Driver::Tc(enter) => {
+                let op = match action {
+                    PlugAction::Buffer => "block",
+                    PlugAction::ReleaseOne => "release",
+                    PlugAction::ReleaseIndefinite => "release_indefinite",
+                };
+                tc(
+                    node,
+                    enter,
+                    &gate::change_argv(topo::Segment::Up.name(), op),
+                )
+                .map(drop)
+            }
+            Driver::Netlink(n) => n.change(action).map_err(|e| format!("gate on {node}: {e}")),
+        }
     }
 
     /// Stamp a gate event now and append it to `gate.log`.
@@ -107,10 +145,10 @@ impl Gate {
     }
 
     /// Close the filling epoch (`plug block`) and return it. Refused while
-    /// an epoch is in flight. Logged after `tc` returned.
+    /// an epoch is in flight. Logged after the kernel took it.
     pub fn block(&mut self) -> Result<u64> {
         let epoch = self.plug.block()?;
-        self.tc(&gate::change_argv(topo::Segment::Up.name(), "block"))?;
+        self.change(PlugAction::Buffer)?;
         self.append(|t| GateEvent::Epoch {
             t,
             mark: Mark::Block,
@@ -120,7 +158,7 @@ impl Gate {
     }
 
     /// Release `epoch`, which must be in flight (`plug release`). Logged
-    /// before `tc` runs. Fails if the gate has dropped any frame.
+    /// before the kernel is told. Fails if the gate has dropped any frame.
     pub fn release(&mut self, epoch: u64) -> Result<()> {
         self.plug.release(epoch)?;
         self.append(|t| GateEvent::Epoch {
@@ -128,26 +166,28 @@ impl Gate {
             mark: Mark::Release,
             epoch,
         })?;
-        self.tc(&gate::change_argv(topo::Segment::Up.name(), "release"))?;
+        self.change(PlugAction::ReleaseOne)?;
         self.check_drops()
     }
 
     /// Open the gate for good (`plug release_indefinite`): everything held
-    /// leaves. Logged before `tc` runs. Fails on any dropped frame.
+    /// leaves. Logged before the kernel is told. Fails on any dropped frame.
     pub fn open(&mut self) -> Result<()> {
         self.plug.open();
         self.append(|t| GateEvent::Open { t })?;
-        self.tc(&gate::change_argv(
-            topo::Segment::Up.name(),
-            "release_indefinite",
-        ))?;
+        self.change(PlugAction::ReleaseIndefinite)?;
         self.check_drops()
     }
 
     /// The plug's counters.
     pub fn stats(&mut self) -> Result<Stats> {
-        let out = self.tc(&gate::stats_argv(topo::Segment::Up.name()))?;
-        gate::parse_stats(&out).map_err(|e| format!("gate on {}: {e}", self.node))
+        let node = &self.node;
+        match &mut self.driver {
+            Driver::Tc(enter) => tc(node, enter, &gate::stats_argv(topo::Segment::Up.name()))
+                .and_then(|out| gate::parse_stats(&out)),
+            Driver::Netlink(n) => n.stats(),
+        }
+        .map_err(|e| format!("gate on {node}: {e}"))
     }
 
     fn check_drops(&mut self) -> Result<()> {

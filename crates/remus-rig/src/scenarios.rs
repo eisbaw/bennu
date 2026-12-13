@@ -26,7 +26,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 26] = [
+pub const NAMES: [&str; 31] = [
     "gate-kernel",
     "gate",
     "gate-early-release",
@@ -53,6 +53,11 @@ pub const NAMES: [&str; 26] = [
     "poc-c-unchecked",
     "poc-c-oracle",
     "poc-c-clear-dirty-bit",
+    "poc-d-periodic",
+    "poc-d-sense",
+    "poc-d-idle",
+    "poc-d-output",
+    "poc-d-output-blind-trigger",
 ];
 
 /// PoC-C with the page compare as a cross-check on every cut.
@@ -87,6 +92,20 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
         }
         "poc-c-oracle" => crate::poc::oracle(out, name, C_CHECKED, false),
         "poc-c-clear-dirty-bit" => crate::poc::oracle(out, name, C_CHECKED, true),
+        "poc-d-periodic" => {
+            crate::poc::run(out, seed, name, Mode::Clean, Pc::D { policy: "periodic" })
+        }
+        "poc-d-sense" => crate::poc::run(out, seed, name, Mode::Clean, Pc::D { policy: "sense" }),
+        "poc-d-idle" => crate::poc::run(out, seed, name, Mode::Clean, Pc::D { policy: "idle" }),
+        "poc-d-output" => crate::poc::run(out, seed, name, Mode::Clean, Pc::D { policy: "output" }),
+        "poc-d-output-blind-trigger" => crate::poc::run(
+            out,
+            seed,
+            name,
+            Mode::BlindTrigger,
+            Pc::D { policy: "output" },
+        ),
+        n if n.starts_with("measure-") => crate::poc::measure(out, seed, n),
         "gate-kernel" => crate::gate_scenarios::kernel(out),
         "gate" => crate::gate_scenarios::run(out, name, false),
         "gate-early-release" => crate::gate_scenarios::run(out, name, true),
@@ -810,7 +829,13 @@ fn unprotected(out: &Path, seed: u64, scenario: &str, kill: Kill) -> Result<()> 
     let sched = journey_setup(out, seed, scenario, REPLY_TIMEOUT_MS, HoldAt::None)?;
     let mut rig = Rig::build(out)?;
     let harness = harness(&rig)?;
-    let boot = rig.boot_vm(PRIMARY, GUEST_IP, GUEST_MAC, None, None)?;
+    let boot = rig.boot_vm(
+        PRIMARY,
+        GUEST_IP,
+        GUEST_MAC,
+        crate::qemu::Knobs::default(),
+        None,
+    )?;
     let manifest = journey_manifest(out, &harness, &sched, &[])?;
     rig.event(|t| RigEvent::Note {
         t,
@@ -1110,8 +1135,20 @@ fn migration(out: &Path, seed: u64, scenario: &str, variant: Variant) -> Result<
     )?;
     let mut rig = Rig::build(out)?;
     let harness = harness(&rig)?;
-    let boot = rig.boot_vm(PRIMARY, GUEST_IP, GUEST_MAC, None, None)?;
-    rig.start_incoming(STANDBY, GUEST_IP, GUEST_MAC, None, None)?;
+    let boot = rig.boot_vm(
+        PRIMARY,
+        GUEST_IP,
+        GUEST_MAC,
+        crate::qemu::Knobs::default(),
+        None,
+    )?;
+    rig.start_incoming(
+        STANDBY,
+        GUEST_IP,
+        GUEST_MAC,
+        crate::qemu::Knobs::default(),
+        None,
+    )?;
     let cmdline = |n: &str| {
         fs::read_to_string(out.join(format!("vm-{n}/qemu.cmdline")))
             .map_err(|e| format!("vm-{n}/qemu.cmdline: {e}"))
@@ -1561,7 +1598,11 @@ fn guest(out: &Path) -> Result<()> {
     ];
     let mut boots = Vec::new();
     for (c, (node, ip, mac)) in cases.iter().zip(placed) {
-        let d = rig.boot_vm(node, ip, mac, c.forget_seq, None)?;
+        let knobs = crate::qemu::Knobs {
+            forget_seq: c.forget_seq,
+            ..crate::qemu::Knobs::default()
+        };
+        let d = rig.boot_vm(node, ip, mac, knobs, None)?;
         boots.push(format!("{node} ({}) {} ms", c.run, d.as_millis()));
     }
     let boots = format!(

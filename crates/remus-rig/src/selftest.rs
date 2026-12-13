@@ -99,7 +99,7 @@ fn expect_refusal(out: &std::process::Output, want: &str) -> Result<()> {
 
 /// Every journey scenario of the selftest: each is re-judged by
 /// [`replay_journeys`].
-const JOURNEYS: [&str; 12] = [
+const JOURNEYS: [&str; 14] = [
     "unprotected",
     "unprotected-noop-kill",
     "migration",
@@ -112,6 +112,8 @@ const JOURNEYS: [&str; 12] = [
     "poc-c",
     "poc-c-early-release",
     "poc-c-ack-before-publication",
+    "poc-d-output",
+    "poc-d-output-blind-trigger",
 ];
 
 /// AC: a run is re-judged from its artifact directory alone:
@@ -431,6 +433,14 @@ pub fn selftest(out: &Path, seed: u64) -> Result<()> {
         (
             "PoC-C, planted dirty bit cleared before the copy (cross-check and oracle)",
             Box::new(|| scenario(out, "poc-c-clear-dirty-bit", seed)),
+        ),
+        (
+            "PoC-D: cut only on output waiting at the gate (checker and gate oracle)",
+            Box::new(|| scenario(out, "poc-d-output", seed)),
+        ),
+        (
+            "PoC-D, planted output trigger blind to the gate: stalled epoch reported",
+            Box::new(|| scenario(out, "poc-d-output-blind-trigger", seed)),
         ),
         (
             "journeys re-judged from their directories alone",

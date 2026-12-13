@@ -176,3 +176,32 @@ poc-soak n="20" scenario="poc" first="1": qemu-bin guest
     # shellcheck disable=SC2086
     cargo run -q --locked -p remus-rig -- poc-report $runs | tee "$dir/report"
     [ "$bad" -eq 0 ]
+
+# Netlink gate driver against a real sch_plug, in a throwaway user and network namespace
+netlink-check:
+    unshare --user --map-root-user --net -- sh -c 'ip link add dev up type dummy && ip link set dev up up && ip addr add 10.9.9.1/24 dev up && tc qdisc add dev up root plug limit 100000 && cargo test -q --locked -p remus-rig --lib netlink::live -- --ignored'
+
+# PoC-D cut-policy measurements: every policy x workload cell (and the
+# tc-driven gate as a baseline) for seeds FIRST..FIRST+N-1, cells
+# interleaved per seed so host load spreads over all of them; prints
+# remus-rig policy-report and keeps it with the runs
+poc-policies n="3" first="1": qemu-bin guest
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build --workspace --locked
+    dir="target/poc-policies/$(date +%Y%m%dT%H%M%S)-$$"
+    mkdir -p "$dir"
+    bad=0
+    for seed in $(seq {{ first }} $(({{ first }} + {{ n }} - 1))); do
+        for s in measure-{periodic,sense,idle,output}-{idle,txn,writer} measure-{periodic,output}-txn-tc; do
+            if ! target/debug/remus-rig scenario "$s" --out "$dir/$s-$seed" --seed "$seed" >"$dir/$s-$seed.log" 2>&1; then
+                bad=$((bad + 1))
+                echo "$s seed $seed failed, see $dir/$s-$seed.log" >&2
+            fi
+        done
+    done
+    runs=$(for d in "$dir"/*/; do [ -f "$d/measure" ] && echo "$d"; done)
+    # shellcheck disable=SC2086
+    target/debug/remus-rig policy-report $runs | tee "$dir/report"
+    echo "runs in $dir; $bad failed"
+    [ "$bad" -eq 0 ]

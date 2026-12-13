@@ -101,6 +101,9 @@ pub enum Variant {
     /// resident standby; `cross_check`: the PoC-A2 page compare on every
     /// cut, failing on a changed page the batch lacks.
     C { cross_check: bool },
+    /// PoC-D: PoC-C with the cross-check, cut under this `--policy`
+    /// (`policy.rs`) instead of the default periodic tick.
+    D { policy: &'static str },
 }
 
 impl Variant {
@@ -110,7 +113,15 @@ impl Variant {
             Variant::A => None,
             Variant::A2 => Some("delta"),
             Variant::C { cross_check: false } => Some("cut"),
-            Variant::C { cross_check: true } => Some("cut-checked"),
+            Variant::C { cross_check: true } | Variant::D { .. } => Some("cut-checked"),
+        }
+    }
+
+    /// The supervisor's `--policy` (`None`: its default, periodic).
+    fn policy(self) -> Option<&'static str> {
+        match self {
+            Variant::D { policy } => Some(policy),
+            _ => None,
         }
     }
 }
@@ -127,6 +138,12 @@ pub enum Mode {
     /// Fault (PoC-A2): the kill lands while a batch is half sent; the
     /// standby must promote the generation before it.
     KillMidShip,
+    /// Planted (PoC-D, policy output): the client holds after ack K; the
+    /// supervisor's output trigger is blinded; the client's next
+    /// transaction leaves a reply in the gate that triggers no cut. The
+    /// stall watchdog must report the stalled epoch and end the
+    /// supervisor; then the primary is killed and the standby promoted.
+    BlindTrigger,
 }
 
 pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) -> Result<()> {
@@ -140,7 +157,7 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
         Mode::EarlyRelease | Mode::AckBeforePublication => HoldAt::BeforeKillAck,
         // Quiet from ack K on, so the stalled batch is the one in flight
         // at the kill and the client resumes only after promotion.
-        Mode::KillMidShip => HoldAt::KillAck,
+        Mode::KillMidShip | Mode::BlindTrigger => HoldAt::KillAck,
     };
     let sched = journey_setup(out, seed, scenario, reply_timeout_ms, hold)?;
     let mut rig = Rig::build(out)?;
@@ -153,7 +170,13 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
         shared.then_some(primary_file.as_path()),
         shared.then_some(standby_file.as_path()),
     );
-    let boot = rig.boot_vm(PRIMARY, GUEST_IP, GUEST_MAC, None, primary_shared)?;
+    let boot = rig.boot_vm(
+        PRIMARY,
+        GUEST_IP,
+        GUEST_MAC,
+        crate::qemu::Knobs::default(),
+        primary_shared,
+    )?;
     let emit_label = rig.start_node_capture(PRIMARY, GUEST_PORT)?;
     let install_t = rig.gate_install(PRIMARY, gate::LIMIT_BYTES)?;
     rig.gate_hand_over()?;
@@ -163,7 +186,12 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
     }
     let resident_t = match variant {
         Variant::A => None,
-        Variant::A2 | Variant::C { .. } => Some(start_resident(&mut rig, out, &standby_file)?),
+        Variant::A2 | Variant::C { .. } | Variant::D { .. } => Some(start_resident(
+            &mut rig,
+            out,
+            &standby_file,
+            crate::qemu::Knobs::default(),
+        )?),
     };
     let mut recv = start_receiver(
         &mut rig,
@@ -179,7 +207,10 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
             Mode::Clean | Mode::AckBeforePublication => None,
             Mode::EarlyRelease => Some("early-release"),
             Mode::KillMidShip => Some("stall-mid-ship"),
+            Mode::BlindTrigger => Some("blind-trigger"),
         },
+        policy: variant.policy(),
+        gate: None,
         epochs: None,
         reference: None,
     };
@@ -189,8 +220,11 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
         t,
         text: format!(
             "seed {seed}, {scenario}: guest booted on {PRIMARY} in {} ms; gate installed; \
-             supervisor period {PERIOD_MS} ms, first checkpoint stored: {first}",
-            boot.as_millis()
+             supervisor policy {}, first checkpoint stored: {first}",
+            boot.as_millis(),
+            variant
+                .policy()
+                .map_or_else(|| format!("periodic {PERIOD_MS} ms"), String::from)
         ),
     })?;
     let release = out.join("client-release");
@@ -247,10 +281,36 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
     } else {
         None
     };
-    // Pull the power: the supervisor first, so no release can follow
-    // the cut (released frames would reach the switch-side capture after
-    // the kill), then links and QEMU.
-    sup.kill()?;
+    // Blind trigger: the client holds after ack K. Blind the output
+    // trigger, then release the client: its next reply waits in the gate
+    // and triggers no cut. The watchdog must name the stalled epoch and
+    // end the supervisor with an error.
+    let blind = if mode == Mode::BlindTrigger {
+        sup.arm("blind-trigger")?;
+        write_new(&release, "released\n")?;
+        let l = sup.wait_line("stalled-epoch", SUPERVISOR_TIMEOUT)?;
+        let (e, frames) = stalled_report(&l)?;
+        let st = sup.wait_exit(SUPERVISOR_TIMEOUT)?;
+        let err = fs::read_to_string(&sup.stderr).unwrap_or_default();
+        ensure(
+            !st.success() && frames > 0 && err.contains(&format!("stalled epoch {e}:")),
+            || {
+                format!(
+                    "blind trigger not reported as a stalled epoch: {l}; supervisor {st}: {err}"
+                )
+            },
+        )?;
+        say(&format!(
+            "{scenario}: supervisor {l}, exited {st}; killing the primary now"
+        ));
+        Some(e)
+    } else {
+        // Pull the power: the supervisor first, so no release can follow
+        // the cut (released frames would reach the switch-side capture
+        // after the kill), then links and QEMU.
+        sup.kill()?;
+        None
+    };
     let early_t = first_early_release(&rig.gate_log_path())?;
     if mode == Mode::AckBeforePublication {
         let acked = first_planted_ack(&read(out, "receiver.log")?)?;
@@ -273,10 +333,16 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
     note_kill_latency(&mut rig, trigger, kill_t)?;
     let p = match variant {
         Variant::A => promote(&mut rig, out, &mut recv, &standby_ram)?,
-        Variant::A2 | Variant::C { .. } => {
+        Variant::A2 | Variant::C { .. } | Variant::D { .. } => {
             promote_resident(&mut rig, &mut recv, &standby_ram, &standby_file)?
         }
     };
+    if let Some(e) = blind {
+        // The stalled epoch was never cut: the standby holds the one before.
+        ensure(p.epoch + 1 == e, || {
+            format!("epoch {e} stalled in the gate, but promoted {}", p.epoch)
+        })?;
+    }
     if let Some(e) = stalled {
         // The half-sent batch never became promotable.
         ensure(p.epoch + 1 == e, || {
@@ -358,6 +424,195 @@ pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) 
     Ok(())
 }
 
+/// Workload of a cut-policy measurement run (`measure`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Workload {
+    /// No client: the guest only idles.
+    Idle,
+    /// The journey client's request/reply transactions.
+    Txn,
+    /// The same, with the guest's RAM writer on ([`WRITER`]).
+    Writer,
+}
+
+impl Workload {
+    pub fn word(self) -> &'static str {
+        match self {
+            Workload::Idle => "idle",
+            Workload::Txn => "txn",
+            Workload::Writer => "writer",
+        }
+    }
+}
+
+/// The RAM-heavy workload: one store into each page of a 4 MiB working
+/// set every 10 ms (about 400 MiB/s of pages dirtied, though only 100 KiB/s
+/// of stores), far faster than any cut.
+pub const WRITER: crate::qemu::Writer = crate::qemu::Writer {
+    pages: 1024,
+    period_ms: 10,
+};
+/// Length of an idle measurement window.
+const IDLE_WINDOW: Duration = Duration::from_secs(5);
+/// Bounds a measurement client (at most ~160 transactions; one per epoch
+/// cycle at worst).
+const MEASURE_CLIENT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// `(policy, workload, gate_tc)` of a `measure-<policy>-<workload>[-tc]`
+/// scenario name. Pure.
+pub fn parse_measure(scenario: &str) -> Result<(&'static str, Workload, bool)> {
+    let rest = scenario
+        .strip_prefix("measure-")
+        .ok_or_else(|| format!("{scenario}: not a measure- scenario"))?;
+    let (rest, gate_tc) = match rest.strip_suffix("-tc") {
+        Some(r) => (r, true),
+        None => (rest, false),
+    };
+    let (policy, workload) = rest
+        .split_once('-')
+        .ok_or_else(|| format!("{scenario}: want measure-<policy>-<workload>[-tc]"))?;
+    let policy: &'static str = match policy {
+        "periodic" => "periodic",
+        "sense" => "sense",
+        "idle" => "idle",
+        "output" => "output",
+        p => {
+            return Err(format!(
+                "{scenario}: policy {p}: known: periodic, sense, idle, output"
+            ));
+        }
+    };
+    let workload = match workload {
+        "idle" => Workload::Idle,
+        "txn" => Workload::Txn,
+        "writer" => Workload::Writer,
+        w => {
+            return Err(format!(
+                "{scenario}: workload {w}: known: idle, txn, writer"
+            ));
+        }
+    };
+    Ok((policy, workload, gate_tc))
+}
+
+/// `measure-<policy>-<workload>[-tc]` ([`parse_measure`]): a cut-policy
+/// measurement run, no failover. PoC-C batches (no cross-check, so the
+/// compare does not load the host) under `--policy`, the gate driven by
+/// netlink (`-tc`: tc processes). The window: idle, [`IDLE_WINDOW`] from
+/// the first checkpoint; txn and writer, from the client's start to its
+/// last ack. Writes `measure` (policy, workload, window, acks) next to
+/// `supervisor.log`, `gate.log` and `frames`, which `remus-rig
+/// policy-report` reads. The gate oracle runs too (`gate-verdict`) and must
+/// PASS (or, for a guest that emitted nothing, be vacuous): the policy must
+/// not break output commit.
+pub fn measure(out: &Path, seed: u64, scenario: &str) -> Result<()> {
+    let (policy, workload, gate_tc) = parse_measure(scenario)?;
+    let sched = journey_setup(out, seed, scenario, POSITIVE_REPLY_TIMEOUT_MS, HoldAt::None)?;
+    let mut rig = Rig::build(out)?;
+    let harness = harness(&rig)?;
+    let primary_ram = rig.mount_tmpfs("primary-ram")?;
+    let standby_ram = rig.mount_tmpfs("standby-ram")?;
+    let (primary_file, standby_file) = (primary_ram.join(RAM), standby_ram.join(RAM));
+    let knobs = crate::qemu::Knobs {
+        writer: (workload == Workload::Writer).then_some(WRITER),
+        ..crate::qemu::Knobs::default()
+    };
+    rig.boot_vm(PRIMARY, GUEST_IP, GUEST_MAC, knobs, Some(&primary_file))?;
+    let emit_label = rig.start_node_capture(PRIMARY, GUEST_PORT)?;
+    let install_t = rig.gate_install(PRIMARY, gate::LIMIT_BYTES)?;
+    rig.gate_hand_over()?;
+    let manifest = journey_manifest(out, &harness, &sched, &[STANDBY])?;
+    start_resident(&mut rig, out, &standby_file, knobs)?;
+    let mut recv = start_receiver(&mut rig, out, &standby_ram, Some(&standby_file), false)?;
+    let mut sup = start_supervisor(
+        &mut rig,
+        out,
+        &primary_ram,
+        &SupArgs {
+            ram: Some(&primary_file),
+            capture: Some("cut"),
+            plant: None,
+            policy: Some(policy),
+            gate: gate_tc.then_some("tc"),
+            epochs: None,
+            reference: None,
+        },
+    )?;
+    sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
+    let start = now_ns();
+    let (end, acks) = match workload {
+        Workload::Idle => {
+            thread::sleep(IDLE_WINDOW);
+            (now_ns(), 0)
+        }
+        Workload::Txn | Workload::Writer => {
+            let mut client = spawn_journey_client(
+                &mut rig,
+                &harness,
+                out,
+                &manifest,
+                &sched,
+                POSITIVE_REPLY_TIMEOUT_MS,
+                None,
+            )?;
+            let deadline = Instant::now() + MEASURE_CLIENT_TIMEOUT;
+            let st = loop {
+                if let Some(st) = client.try_wait().map_err(|e| format!("client: {e}"))? {
+                    break st;
+                }
+                if Instant::now() > deadline {
+                    let _ = client.kill();
+                    return Err(
+                        sup.explain(format!("client not done within {MEASURE_CLIENT_TIMEOUT:?}"))
+                    );
+                }
+                thread::sleep(Duration::from_millis(10));
+            };
+            let acks = trigger::scan(&read(out, "client.log")?).acks;
+            ensure(
+                st.success() && acks.len() as u64 == sched.transactions,
+                || {
+                    sup.explain(format!(
+                        "client {st}: {} of {} transactions acknowledged",
+                        acks.len(),
+                        sched.transactions
+                    ))
+                },
+            )?;
+            (acks.last().map_or(start, |a| a.t), acks.len() as u64)
+        }
+    };
+    sup.kill()?;
+    stop_receiver(&mut recv)?;
+    rig.stop_captures()?;
+    let (_, gate_text, gate_exit) = gate_verdict(&rig, &harness, out, &emit_label, install_t)?;
+    let text = format!(
+        "remus-measure 1\npolicy {policy}\nworkload {}\ngate {}\nwindow-start-t {start}\n\
+         window-end-t {end}\nacks {acks}\n",
+        workload.word(),
+        if gate_tc { "tc" } else { "netlink" },
+    );
+    write_new(&out.join("measure"), &text)?;
+    // An idle guest may emit nothing at all: the oracle then has nothing
+    // to judge (INVALID, vacuous), which is a result, not a failure.
+    let silent = workload == Workload::Idle
+        && gate_text.contains("verdict INVALID")
+        && gate_text.lines().any(|l| l == "emitted 0");
+    ensure(gate_exit == Some(0) || silent, || {
+        format!("{scenario}: the gate oracle did not pass:\n{gate_text}")
+    })?;
+    say(&format!(
+        "{scenario}: seed {seed}: window {:.1} s, {acks} acks; gate oracle {}",
+        (end - start) as f64 / 1e9,
+        if silent {
+            "INVALID (the guest emitted nothing)"
+        } else {
+            "PASS"
+        }
+    ));
+    Ok(())
+}
+
 /// Expected outcome of each oracle scenario, `<scenario> <outcome>` lines.
 const ORACLE_EXPECTED: &str = include_str!("../../../acceptance/oracle.expected");
 
@@ -372,7 +627,7 @@ const ORACLE_EXPECTED: &str = include_str!("../../../acceptance/oracle.expected"
 /// real streams (a cut 200 ms later differs by named fields). Writes
 /// `oracle`.
 pub fn oracle(out: &Path, scenario: &str, variant: Variant, planted: bool) -> Result<()> {
-    let fork = matches!(variant, Variant::C { .. });
+    let fork = matches!(variant, Variant::C { .. } | Variant::D { .. });
     // The planted bug and the stdout line naming its page.
     let (plant, plant_word) = if fork {
         ("clear-dirty-bit", "planted-clear")
@@ -385,10 +640,16 @@ pub fn oracle(out: &Path, scenario: &str, variant: Variant, planted: bool) -> Re
     let standby_ram = rig.mount_tmpfs("standby-ram")?;
     let (primary_file, standby_file) = (primary_ram.join(RAM), standby_ram.join(RAM));
     let reference = primary_ram.join("reference.ram");
-    rig.boot_vm(PRIMARY, GUEST_IP, GUEST_MAC, None, Some(&primary_file))?;
+    rig.boot_vm(
+        PRIMARY,
+        GUEST_IP,
+        GUEST_MAC,
+        crate::qemu::Knobs::default(),
+        Some(&primary_file),
+    )?;
     rig.gate_install(PRIMARY, gate::LIMIT_BYTES)?;
     rig.gate_hand_over()?;
-    start_resident(&mut rig, out, &standby_file)?;
+    start_resident(&mut rig, out, &standby_file, crate::qemu::Knobs::default())?;
     let mut recv = start_receiver(&mut rig, out, &standby_ram, Some(&standby_file), false)?;
     let mut sup = start_supervisor(
         &mut rig,
@@ -398,6 +659,8 @@ pub fn oracle(out: &Path, scenario: &str, variant: Variant, planted: bool) -> Re
             ram: Some(&primary_file),
             capture: variant.capture(),
             plant: planted.then_some(plant),
+            policy: None,
+            gate: None,
             epochs: Some(ORACLE_EPOCHS),
             reference: Some(&reference),
         },
@@ -672,9 +935,9 @@ fn first_planted_ack(log: &str) -> Result<Option<u64>> {
 /// keeps current; it loads only at promotion. Announce is off (QEMU
 /// announces at the end of a load even while paused) and RAM stays out of
 /// the stream it will load. Returns when QEMU was started.
-fn start_resident(rig: &mut Rig, out: &Path, ram: &Path) -> Result<u64> {
+fn start_resident(rig: &mut Rig, out: &Path, ram: &Path, knobs: crate::qemu::Knobs) -> Result<u64> {
     let t = now_ns();
-    rig.start_incoming(STANDBY, GUEST_IP, GUEST_MAC, None, Some(ram))?;
+    rig.start_incoming(STANDBY, GUEST_IP, GUEST_MAC, knobs, Some(ram))?;
     check_target_cmdline(out)?;
     rig.qmp(STANDBY, crate::supervisor::X_IGNORE_SHARED)?;
     rig.qmp(STANDBY, ANNOUNCE_OFF)?;
@@ -710,6 +973,10 @@ struct SupArgs<'a> {
     /// `--capture` (`None`: the supervisor's default for `ram`).
     capture: Option<&'a str>,
     plant: Option<&'a str>,
+    /// `--policy` (`None`: periodic).
+    policy: Option<&'a str>,
+    /// `--gate` (`None`: netlink).
+    gate: Option<&'a str>,
     epochs: Option<u64>,
     /// Oracle runs: the copy of RAM at the last cut.
     reference: Option<&'a Path>,
@@ -760,6 +1027,12 @@ fn start_supervisor(rig: &mut Rig, out: &Path, store: &Path, a: &SupArgs) -> Res
     }
     if let Some(p) = a.plant {
         argv.extend(["--plant", p]);
+    }
+    if let Some(p) = a.policy {
+        argv.extend(["--policy", p]);
+    }
+    if let Some(g) = a.gate {
+        argv.extend(["--gate", g]);
     }
     if let Some(n) = &epochs {
         argv.extend(["--epochs", n]);
@@ -828,6 +1101,20 @@ impl Supervisor {
         stamp(&line)
     }
 
+    /// Wait until the supervisor exits on its own.
+    fn wait_exit(&mut self, timeout: Duration) -> Result<std::process::ExitStatus> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(st) = self.child.try_wait().map_err(|e| e.to_string())? {
+                return Ok(st);
+            }
+            if Instant::now() > deadline {
+                return Err(format!("supervisor still running after {timeout:?}"));
+            }
+            thread::sleep(POLL);
+        }
+    }
+
     fn kill(&mut self) -> Result<()> {
         if let Some(st) = self.child.try_wait().map_err(|e| e.to_string())? {
             return Err(self.explain(format!("supervisor already exited ({st}) at the kill")));
@@ -869,7 +1156,13 @@ fn promote(rig: &mut Rig, out: &Path, recv: &mut Child, store: &Path) -> Result<
     let (epoch, file) = receiver::current(store)?;
     let bytes = file_len(&file)?;
     let qemu_start = now_ns();
-    rig.start_incoming(STANDBY, GUEST_IP, GUEST_MAC, None, None)?;
+    rig.start_incoming(
+        STANDBY,
+        GUEST_IP,
+        GUEST_MAC,
+        crate::qemu::Knobs::default(),
+        None,
+    )?;
     let qmp_up = now_ns();
     check_target_cmdline(out)?;
     rig.qmp(STANDBY, ANNOUNCE_OFF)?;
@@ -1108,6 +1401,18 @@ fn stalled_epoch(line: &str) -> Result<u64> {
         .ok_or_else(|| format!("supervisor: no epoch in '{line}'"))
 }
 
+/// `(epoch, frames)` of a `stalled-epoch <E> frames <n> held-ms <t>` line.
+fn stalled_report(line: &str) -> Result<(u64, u64)> {
+    match line.split(' ').collect::<Vec<_>>()[..] {
+        ["stalled-epoch", e, "frames", n, "held-ms", _] => e
+            .parse()
+            .ok()
+            .zip(n.parse().ok())
+            .ok_or_else(|| format!("supervisor: bad numbers in '{line}'")),
+        _ => Err(format!("supervisor: not a stalled-epoch line: '{line}'")),
+    }
+}
+
 /// The stamp ending a supervisor line (`armed <t>`).
 fn stamp(line: &str) -> Result<u64> {
     line.rsplit(' ')
@@ -1254,6 +1559,32 @@ mod tests {
         );
         assert!(oracle_case("x equal\nx equal\n", "x").is_err());
         assert!(oracle_case("# x equal\n", "x").is_err());
+    }
+
+    #[test]
+    fn measure_names_parse() {
+        assert_eq!(
+            parse_measure("measure-output-txn").unwrap(),
+            ("output", Workload::Txn, false)
+        );
+        assert_eq!(
+            parse_measure("measure-periodic-writer-tc").unwrap(),
+            ("periodic", Workload::Writer, true)
+        );
+        assert!(parse_measure("measure-often-txn").is_err());
+        assert!(parse_measure("measure-output-busy").is_err());
+        assert!(parse_measure("measure-output").is_err());
+        assert!(parse_measure("poc-c").is_err());
+    }
+
+    #[test]
+    fn stalled_epoch_lines_parse() {
+        assert_eq!(
+            stalled_report("stalled-epoch 17 frames 2 held-ms 1000").unwrap(),
+            (17, 2)
+        );
+        assert!(stalled_report("stalled 17 2 of 4").is_err());
+        assert!(stalled_report("stalled-epoch x frames 2 held-ms 1").is_err());
     }
 
     #[test]

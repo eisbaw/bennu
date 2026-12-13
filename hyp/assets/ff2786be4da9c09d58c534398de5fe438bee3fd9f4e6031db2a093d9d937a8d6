@@ -1,0 +1,61 @@
+target/poc-policies/20261213T125658-1254176/measure-idle-idle-1/: idle idle netlink: 5.00 s, 97 ckpts (forced 1, idle 96), 3.986 MB/s, 0.0 txn/s, hold p50 None max None ms, pause p50 6.55 ms
+target/poc-policies/20261213T125658-1254176/measure-idle-idle-2/: idle idle netlink: 5.00 s, 97 ckpts (forced 1, idle 96), 3.986 MB/s, 0.0 txn/s, hold p50 None max None ms, pause p50 6.57 ms
+target/poc-policies/20261213T125658-1254176/measure-idle-idle-3/: idle idle netlink: 5.00 s, 98 ckpts (forced 1, idle 97), 4.023 MB/s, 0.0 txn/s, hold p50 None max None ms, pause p50 7.16 ms
+target/poc-policies/20261213T125658-1254176/measure-idle-txn-1/: idle txn netlink: 7.04 s, 138 ckpts (forced 1, idle 137), 7.952 MB/s, 19.2 txn/s, hold p50 Some(40.91) max Some(60.55) ms, pause p50 6.91 ms
+target/poc-policies/20261213T125658-1254176/measure-idle-txn-2/: idle txn netlink: 6.44 s, 126 ckpts (forced 1, idle 125), 7.857 MB/s, 19.1 txn/s, hold p50 Some(40.92) max Some(55.08) ms, pause p50 6.78 ms
+target/poc-policies/20261213T125658-1254176/measure-idle-txn-3/: idle txn netlink: 7.21 s, 141 ckpts (forced 1, idle 140), 7.937 MB/s, 19.1 txn/s, hold p50 Some(41.12) max Some(51.68) ms, pause p50 6.88 ms
+target/poc-policies/20261213T125658-1254176/measure-idle-writer-1/: idle writer netlink: 19.68 s, 272 ckpts (forced 2, idle 270), 63.559 MB/s, 6.9 txn/s, hold p50 Some(120.54) max Some(168.7) ms, pause p50 18.63 ms
+target/poc-policies/20261213T125658-1254176/measure-idle-writer-2/: idle writer netlink: 15.38 s, 248 ckpts (forced 1, idle 247), 73.969 MB/s, 8.0 txn/s, hold p50 Some(108.2) max Some(122.09) ms, pause p50 11.00 ms
+target/poc-policies/20261213T125658-1254176/measure-idle-writer-3/: idle writer netlink: 16.23 s, 278 ckpts (forced 1, idle 277), 78.669 MB/s, 8.5 txn/s, hold p50 Some(104.38) max Some(116.69) ms, pause p50 10.51 ms
+target/poc-policies/20261213T125658-1254176/measure-output-idle-1/: output idle netlink: 5.00 s, 0 ckpts (), 0.000 MB/s, 0.0 txn/s, hold p50 None max None ms, pause p50 0.00 ms
+target/poc-policies/20261213T125658-1254176/measure-output-idle-2/: output idle netlink: 5.00 s, 0 ckpts (), 0.000 MB/s, 0.0 txn/s, hold p50 None max None ms, pause p50 0.00 ms
+target/poc-policies/20261213T125658-1254176/measure-output-idle-3/: output idle netlink: 5.00 s, 0 ckpts (), 0.000 MB/s, 0.0 txn/s, hold p50 None max None ms, pause p50 0.00 ms
+target/poc-policies/20261213T125658-1254176/measure-output-txn-1/: output txn netlink: 3.76 s, 137 ckpts (output 137), 15.134 MB/s, 35.9 txn/s, hold p50 Some(15.64) max Some(33.0) ms, pause p50 9.97 ms
+target/poc-policies/20261213T125658-1254176/measure-output-txn-2/: output txn netlink: 2.65 s, 125 ckpts (output 125), 18.945 MB/s, 46.5 txn/s, hold p50 Some(10.65) max Some(16.13) ms, pause p50 5.87 ms
+target/poc-policies/20261213T125658-1254176/measure-output-txn-3/: output txn netlink: 3.16 s, 140 ckpts (output 140), 17.971 MB/s, 43.7 txn/s, hold p50 Some(11.76) max Some(16.15) ms, pause p50 6.61 ms
+target/poc-policies/20261213T125658-1254176/measure-output-txn-tc-1/: output txn tc: 7.16 s, 136 ckpts (output 136), 7.930 MB/s, 18.9 txn/s, hold p50 Some(38.78) max Some(70.16) ms, pause p50 24.77 ms
+target/poc-policies/20261213T125658-1254176/measure-output-txn-tc-2/: output txn tc: 3.51 s, 125 ckpts (output 125), 14.340 MB/s, 35.1 txn/s, hold p50 Some(16.99) max Some(25.81) ms, pause p50 8.99 ms
+target/poc-policies/20261213T125658-1254176/measure-output-txn-tc-3/: output txn tc: 3.87 s, 140 ckpts (output 140), 14.716 MB/s, 35.7 txn/s, hold p50 Some(17.04) max Some(23.7) ms, pause p50 9.01 ms
+target/poc-policies/20261213T125658-1254176/measure-output-writer-1/: output writer netlink: 11.76 s, 137 ckpts (output 137), 54.054 MB/s, 11.5 txn/s, hold p50 Some(74.61) max Some(95.47) ms, pause p50 18.54 ms
+target/poc-policies/20261213T125658-1254176/measure-output-writer-2/: output writer netlink: 8.76 s, 125 ckpts (output 125), 66.150 MB/s, 14.0 txn/s, hold p50 Some(59.16) max Some(72.12) ms, pause p50 10.88 ms
+target/poc-policies/20261213T125658-1254176/measure-output-writer-3/: output writer netlink: 10.02 s, 140 ckpts (output 140), 64.761 MB/s, 13.8 txn/s, hold p50 Some(60.53) max Some(80.96) ms, pause p50 11.13 ms
+target/poc-policies/20261213T125658-1254176/measure-periodic-idle-1/: periodic idle netlink: 5.00 s, 100 ckpts (tick 100), 4.100 MB/s, 0.0 txn/s, hold p50 None max None ms, pause p50 6.63 ms
+target/poc-policies/20261213T125658-1254176/measure-periodic-idle-2/: periodic idle netlink: 5.00 s, 100 ckpts (tick 100), 4.084 MB/s, 0.0 txn/s, hold p50 None max None ms, pause p50 13.70 ms
+target/poc-policies/20261213T125658-1254176/measure-periodic-idle-3/: periodic idle netlink: 5.00 s, 100 ckpts (tick 100), 4.098 MB/s, 0.0 txn/s, hold p50 None max None ms, pause p50 10.01 ms
+target/poc-policies/20261213T125658-1254176/measure-periodic-txn-1/: periodic txn netlink: 6.83 s, 137 ckpts (tick 137), 8.169 MB/s, 19.8 txn/s, hold p50 Some(39.31) max Some(53.36) ms, pause p50 6.67 ms
+target/poc-policies/20261213T125658-1254176/measure-periodic-txn-2/: periodic txn netlink: 6.33 s, 127 ckpts (tick 127), 8.283 MB/s, 19.4 txn/s, hold p50 Some(38.35) max Some(64.06) ms, pause p50 13.67 ms
+target/poc-policies/20261213T125658-1254176/measure-periodic-txn-3/: periodic txn netlink: 6.99 s, 140 ckpts (tick 140), 8.143 MB/s, 19.7 txn/s, hold p50 Some(39.34) max Some(53.12) ms, pause p50 6.81 ms
+target/poc-policies/20261213T125658-1254176/measure-periodic-txn-tc-1/: periodic txn tc: 7.08 s, 138 ckpts (tick 138), 8.102 MB/s, 19.1 txn/s, hold p50 Some(38.92) max Some(87.51) ms, pause p50 18.29 ms
+target/poc-policies/20261213T125658-1254176/measure-periodic-txn-tc-2/: periodic txn tc: 6.24 s, 125 ckpts (tick 125), 8.069 MB/s, 19.7 txn/s, hold p50 Some(39.39) max Some(54.71) ms, pause p50 9.81 ms
+target/poc-policies/20261213T125658-1254176/measure-periodic-txn-tc-3/: periodic txn tc: 7.00 s, 139 ckpts (tick 139), 8.083 MB/s, 19.7 txn/s, hold p50 Some(39.19) max Some(50.31) ms, pause p50 10.01 ms
+target/poc-policies/20261213T125658-1254176/measure-periodic-writer-1/: periodic writer netlink: 13.67 s, 137 ckpts (tick 137), 46.523 MB/s, 9.9 txn/s, hold p50 Some(89.27) max Some(101.85) ms, pause p50 11.31 ms
+target/poc-policies/20261213T125658-1254176/measure-periodic-writer-2/: periodic writer netlink: 12.84 s, 128 ckpts (tick 128), 46.223 MB/s, 9.6 txn/s, hold p50 Some(89.96) max Some(161.91) ms, pause p50 17.31 ms
+target/poc-policies/20261213T125658-1254176/measure-periodic-writer-3/: periodic writer netlink: 14.00 s, 140 ckpts (tick 140), 46.387 MB/s, 9.9 txn/s, hold p50 Some(89.29) max Some(107.54) ms, pause p50 11.83 ms
+target/poc-policies/20261213T125658-1254176/measure-sense-idle-1/: sense idle netlink: 5.00 s, 254 ckpts (acked 254), 10.170 MB/s, 0.0 txn/s, hold p50 None max None ms, pause p50 6.52 ms
+target/poc-policies/20261213T125658-1254176/measure-sense-idle-2/: sense idle netlink: 5.00 s, 197 ckpts (acked 197), 7.940 MB/s, 0.0 txn/s, hold p50 None max None ms, pause p50 11.27 ms
+target/poc-policies/20261213T125658-1254176/measure-sense-idle-3/: sense idle netlink: 5.00 s, 243 ckpts (acked 243), 9.739 MB/s, 0.0 txn/s, hold p50 None max None ms, pause p50 6.66 ms
+target/poc-policies/20261213T125658-1254176/measure-sense-txn-1/: sense txn netlink: 4.95 s, 226 ckpts (acked 226), 16.494 MB/s, 27.3 txn/s, hold p50 Some(25.52) max Some(36.71) ms, pause p50 6.74 ms
+target/poc-policies/20261213T125658-1254176/measure-sense-txn-2/: sense txn netlink: 4.36 s, 177 ckpts (acked 177), 15.232 MB/s, 28.2 txn/s, hold p50 Some(16.66) max Some(50.11) ms, pause p50 7.45 ms
+target/poc-policies/20261213T125658-1254176/measure-sense-txn-3/: sense txn netlink: 3.19 s, 154 ckpts (acked 154), 19.028 MB/s, 43.3 txn/s, hold p50 Some(9.93) max Some(25.08) ms, pause p50 5.79 ms
+target/poc-policies/20261213T125658-1254176/measure-sense-writer-1/: sense writer netlink: 15.77 s, 223 ckpts (acked 223), 64.942 MB/s, 8.6 txn/s, hold p50 Some(116.82) max Some(128.61) ms, pause p50 11.26 ms
+target/poc-policies/20261213T125658-1254176/measure-sense-writer-2/: sense writer netlink: 14.05 s, 193 ckpts (acked 193), 63.115 MB/s, 8.8 txn/s, hold p50 Some(117.28) max Some(164.48) ms, pause p50 11.71 ms
+target/poc-policies/20261213T125658-1254176/measure-sense-writer-3/: sense writer netlink: 10.69 s, 151 ckpts (acked 151), 65.440 MB/s, 12.9 txn/s, hold p50 Some(59.67) max Some(135.64) ms, pause p50 11.00 ms
+
+# Ranges are min..max over the runs of a cell (one value: within 5%).
+# MB/s and KB/ckpt: batch bytes shipped (pages + device state + header).
+# hold: guest frame tap -> switch; pause: stop sent -> cont returned.
+policy | workload | gate | runs | MB/s | KB/ckpt | ckpt/s | hold p50 ms | hold max ms | pause p50 ms | txn/s | block p50 ms | release p50 ms | cut-to-release p50 ms
+idle | idle | netlink | 3 | 3.986 | 205.251 | 19.400 | - | - | 6.550..7.164 | 0.000 | 0.102..0.110 | 0.124..0.133 | 9.124..9.758
+idle | txn | netlink | 3 | 7.857 | 401.719 | 19.558 | 40.915 | 51.679..60.548 | 6.778 | 19.093 | 0.100..0.105 | 0.164 | 11.535
+idle | writer | netlink | 3 | 63.559..78.669 | 4586.451 | 13.820..17.133 | 104.376..120.540 | 116.687..168.698 | 10.510..18.627 | 6.859..8.505 | 0.059..0.112 | 0.163..0.197 | 54.556..69.471
+output | idle | netlink | 3 | 0.000 | - | 0.000 | - | - | - | 0.000 | - | - | -
+output | txn | netlink | 3 | 15.134..18.945 | 401.142 | 36.420..47.229 | 10.651..15.638 | 16.127..33.004 | 5.867..9.967 | 35.888..46.473 | 0.057..0.109 | 0.118..0.214 | 10.064..15.225
+output | txn | tc | 3 | 7.930..14.716 | 402.157 | 18.996..36.201 | 16.991..38.783 | 23.700..70.165 | 8.989..24.769 | 18.856..35.683 | 2.466..4.745 | 5.241..9.816 | 13.560..30.814
+output | writer | netlink | 3 | 54.054..66.150 | 4636.032 | 11.646..14.265 | 59.158..74.615 | 72.122..95.474 | 10.881..18.536 | 11.476..14.037 | 0.071..0.108 | 0.170..0.231 | 58.792..74.084
+periodic | idle | netlink | 3 | 4.084 | 204.187 | 19.999 | - | - | 6.634..13.696 | 0.000 | 0.101..0.124 | 0.122..0.168 | 9.260..17.018
+periodic | txn | netlink | 3 | 8.143 | 406.712 | 20.021 | 38.347 | 53.122..64.058 | 6.667..13.675 | 19.446 | 0.093..0.115 | 0.149..0.278 | 11.329..19.934
+periodic | txn | tc | 3 | 8.069 | 402.877 | 19.497 | 38.916 | 50.313..87.514 | 9.806..18.291 | 19.073 | 2.969..4.757 | 5.318..9.526 | 14.285..24.517
+periodic | writer | netlink | 3 | 46.223 | 4636.865 | 9.969 | 89.269 | 101.850..161.913 | 11.315..17.312 | 9.579 | 0.101..0.110 | 0.174..0.202 | 59.625..68.889
+sense | idle | netlink | 3 | 7.940..10.170 | 200.190 | 39.399..50.799 | - | - | 6.525..11.270 | 0.000 | 0.100..0.120 | 0.128..0.150 | 9.047..14.378
+sense | txn | netlink | 3 | 15.232..19.028 | 360.899..393.687 | 40.639..48.332 | 9.930..25.519 | 25.085..50.110 | 5.794..7.447 | 27.300..43.311 | 0.061..0.110 | 0.116..0.170 | 10.014..12.242
+sense | writer | netlink | 3 | 63.115 | 4592.587 | 13.733 | 59.666..117.275 | 128.609..164.477 | 11.003..11.715 | 8.560..12.914 | 0.077..0.106 | 0.172 | 59.715

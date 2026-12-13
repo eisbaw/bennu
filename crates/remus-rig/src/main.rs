@@ -20,7 +20,9 @@ usage:
       one scenario in its own holder; NAME: links, move, capture, hold, and
       with a VM ($REMUS_GUEST under $QEMU_BIN): guest, unprotected,
       unprotected-noop-kill, migration, migration-no-announce, gate,
-      gate-early-release; and gate-kernel (output gate, sch_plug)
+      gate-early-release; and gate-kernel (output gate, sch_plug); the PoC
+      journeys (poc, poc-a2-*, poc-c-*, poc-d-*), and cut-policy measurement
+      runs measure-<periodic|sense|idle|output>-<idle|txn|writer>[-tc]
   remus-rig qemu-smoke
       start the pinned machine under KVM with $QEMU_BIN, check KVM is on and
       there are no block devices, quit; exit 1 naming what failed
@@ -30,6 +32,9 @@ usage:
       print the schedule a seed gives
   remus-rig poc-report DIR...
       PoC-A/A2 measurements (pause, size, hold, failover split) over run dirs
+  remus-rig policy-report DIR...
+      PoC-D cut policies: bytes/s, bytes per checkpoint, checkpoints/s, hold,
+      pause per policy and workload over measure-<policy>-<workload> run dirs
   remus-rig ram-diff A B [--limit N]
       full-state oracle, RAM: every differing page of two RAM images by
       guest physical address (q35, RAM below 4 GiB); exit 1 if any differ
@@ -41,10 +46,11 @@ internal (run by the rig inside its namespaces):
   remus-rig serve --listen ADDR [--chatter ADDR --tag NODE]
   remus-rig probe --server ADDR [--timeout-ms 1000]
   remus-rig emit --from IP --to ADDR --tag T --count N [--bytes 64]
-  remus-rig supervise --vm-dir DIR --gate-log FILE --standby ADDR --period-ms N
+  remus-rig supervise --vm-dir DIR --gate-log FILE --standby ADDR
       --file FILE --log FILE [--ram FILE [--capture delta|cut|cut-checked]]
-      [--epochs N --reference FILE]
-      [--plant early-release|drop-page|stall-mid-ship|clear-dirty-bit]
+      [--policy periodic|sense|idle|output] [--period-ms N] [--min-gap-ms N]
+      [--gate netlink|tc] [--epochs N --reference FILE]
+      [--plant early-release|drop-page|stall-mid-ship|clear-dirty-bit|blind-trigger]
       checkpoint supervisor, in the primary's namespace; --ram: PoC-A2
       delta batches from that shared RAM file (cut: PoC-C, the fork's
       x-remus-cut; cut-checked: plus the page compare as a cross-check),
@@ -72,6 +78,7 @@ fn main() -> ExitCode {
         "supervise" => cmd_supervise(rest),
         "receive" => cmd_receive(rest),
         "poc-report" => cmd_poc_report(rest),
+        "policy-report" => cmd_policy_report(rest),
         "ram-diff" => cmd_ram_diff(rest),
         "dev-diff" => cmd_dev_diff(rest),
         "__inner" => cmd_inner(rest),
@@ -136,7 +143,7 @@ fn cmd_selftest(args: &[String]) -> Result<(), String> {
 /// Preflight, create the output directory, then become the holder.
 fn cmd_scenario(args: &[String]) -> Result<(), String> {
     let (name, rest) = args.split_first().ok_or("scenario: missing NAME")?;
-    if !scenarios::NAMES.contains(&name.as_str()) {
+    if !scenarios::NAMES.contains(&name.as_str()) && remus_rig::poc::parse_measure(name).is_err() {
         return Err(format!(
             "unknown scenario '{name}' (known: {})",
             scenarios::NAMES.join(", ")
@@ -285,20 +292,41 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
             "epochs",
             "reference",
             "capture",
+            "policy",
+            "min-gap-ms",
+            "gate",
         ],
     )?;
-    let period_ms: u64 = required(&o, "period-ms")?
-        .parse()
-        .map_err(|e| format!("--period-ms: {e}"))?;
+    let ms = |k: &str| -> Result<Option<Duration>, String> {
+        o.get(k)
+            .map(|s| {
+                s.parse()
+                    .map(Duration::from_millis)
+                    .map_err(|e| format!("--{k} {s}: {e}"))
+            })
+            .transpose()
+    };
+    let policy = remus_rig::policy::parse(
+        o.get("policy").map_or("periodic", String::as_str),
+        ms("period-ms")?,
+        ms("min-gap-ms")?,
+    )?;
+    let gate_tc = match o.get("gate").map(String::as_str) {
+        None | Some("netlink") => false,
+        Some("tc") => true,
+        Some(g) => return Err(format!("--gate {g}: known: netlink, tc")),
+    };
     let plant = match o.get("plant").map(String::as_str) {
         None => remus_rig::supervisor::Plant::None,
         Some("early-release") => remus_rig::supervisor::Plant::EarlyRelease,
         Some("drop-page") => remus_rig::supervisor::Plant::DropPage,
         Some("stall-mid-ship") => remus_rig::supervisor::Plant::StallMidShip,
         Some("clear-dirty-bit") => remus_rig::supervisor::Plant::ClearDirtyBit,
+        Some("blind-trigger") => remus_rig::supervisor::Plant::BlindTrigger,
         Some(p) => {
             return Err(format!(
-                "--plant {p}: known: early-release, drop-page, stall-mid-ship, clear-dirty-bit"
+                "--plant {p}: known: early-release, drop-page, stall-mid-ship, clear-dirty-bit, \
+                 blind-trigger"
             ));
         }
     };
@@ -312,7 +340,8 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
         vm_dir: absolute(&required(&o, "vm-dir")?)?,
         gate_log: absolute(&required(&o, "gate-log")?)?,
         standby: addr(&required(&o, "standby")?)?,
-        period: Duration::from_millis(period_ms),
+        policy,
+        gate_tc,
         file: absolute(&required(&o, "file")?)?,
         log: absolute(&required(&o, "log")?)?,
         plant,
@@ -383,6 +412,16 @@ fn cmd_poc_report(args: &[String]) -> Result<(), String> {
     }
     let dirs: Vec<&Path> = args.iter().map(Path::new).collect();
     print!("{}", remus_rig::poc_report::report(&dirs)?);
+    Ok(())
+}
+
+/// PoC-D cut-policy table (see `poc_report::policy_report`).
+fn cmd_policy_report(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err("policy-report: give one or more measure- run directories".into());
+    }
+    let dirs: Vec<&Path> = args.iter().map(Path::new).collect();
+    print!("{}", remus_rig::poc_report::policy_report(&dirs)?);
     Ok(())
 }
 

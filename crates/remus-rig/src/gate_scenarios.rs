@@ -580,7 +580,13 @@ pub fn run(out: &Path, scenario: &str, planted: bool) -> Result<()> {
     expected_codes(scenario)?;
     let mut rig = Rig::build(out)?;
     let harness = harness(&rig)?;
-    rig.boot_vm(PRIMARY, GUEST_IP, GUEST_MAC, None, None)?;
+    rig.boot_vm(
+        PRIMARY,
+        GUEST_IP,
+        GUEST_MAC,
+        crate::qemu::Knobs::default(),
+        None,
+    )?;
     let emit_label = rig.start_node_capture(PRIMARY, GUEST_PORT)?;
 
     // Ungated baseline.
