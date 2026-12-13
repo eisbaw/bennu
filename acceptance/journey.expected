@@ -51,3 +51,25 @@ migration-no-announce FAIL reply-timeout query-failed
 # states disagree (observed; the mechanism is not analysed further).
 poc PASS
 poc-early-release FAIL reply-timeout missing-id
+#
+# poc-a2: PoC-A2, delta checkpoints with stock QEMU. Guest RAM is a shared
+# file on both nodes; the standby QEMU is resident from the start, paused
+# (-S -incoming defer, announce off). Per epoch the supervisor stops the
+# guest, closes the gate epoch, saves device state only, finds the RAM
+# pages that changed since the last batch, resumes, ships one batch
+# (pages + device state, parent, CRC) over the replication link; the
+# standby stages it whole, applies the pages to its RAM file and acks;
+# then the epoch is released. On the K-th ack the primary is killed; the
+# standby redoes its newest batch, loads that device state, cont,
+# announce-self. Every acknowledged ID survives on the same connection.
+# poc-a2-early-release: planted as poc-early-release (released right
+# after cont, never shipped, armed while the client holds after ack K-1).
+# ID K is missing on the promoted standby.
+# poc-a2-kill-mid-ship: a fault, not a bug. The client holds after ack K;
+# the next batch is sent half way and the supervisor hangs; the primary is
+# killed then. The standby promotes the generation before the half-sent
+# batch, which holds every acknowledged ID; the client is released and
+# carries on with the promoted standby.
+poc-a2 PASS
+poc-a2-early-release FAIL reply-timeout missing-id
+poc-a2-kill-mid-ship PASS
