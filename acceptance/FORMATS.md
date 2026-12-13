@@ -26,6 +26,27 @@ bennu-harness check (manifest, rig.log, client.log, query, guest-frames) ──>
 The checker reads only files, so a run is re-judged from its artifact
 directory alone.
 
+## Vocabulary: a checkpoint's states
+
+Two parties and two kinds of ack: the client's `ack` of a transaction
+(the guest server's reply, client log) and the standby's ack of an epoch
+(replication). Unqualified, "acked E" in the rig's and gate's formats
+means the latter. An epoch E passes through these states, in this order:
+
+| word | where | means |
+|------|-------|-------|
+| stored | standby, PoC-A (`receiver.log` `stored E`) | the whole checkpoint file published under `current` (staged, fsynced, renamed); the ack is sent after it |
+| committed | standby, delta and cut PoCs (`receiver.log` `committed E`) | batch E received whole, checked (length, CRC, parent, device-state CRC) and written as its redo record `batch-E` (staged, fsynced, renamed), with the whole device state. Promotable from here on (PRD decision 2) |
+| acked | standby sends, primary reads (`gate.log` `ack E`; gate acks `ack E`) | the standby's ack of E is on the wire: stamped just before it is sent (`committed E` is that stamp), marked by the supervisor once read. The primary may release E's held output only after it |
+| applied | standby (`receiver.log` `applied E`) | E's pages written into the standby's RAM file and older records dropped; since TASK-0080 this follows the ack. A promotion that finds E committed but not applied redoes it |
+| released | primary (`gate.log` `release E`) | E's held guest frames let out of the gate |
+
+So an ack means committed, never applied: the primary can release E while
+the standby is still applying it, and promotion covers that by the redo.
+TASK-0081 adds "re-emitted" (a promoted standby sending frames of an
+epoch the old primary may already have released): a new word, not a new
+meaning of these.
+
 ## Transaction ID
 
 `(nonce, seq)`: a 64-bit per-run nonce (fresh random per run,
@@ -276,7 +297,18 @@ How the rig produces the evidence:
   its supervisor, which sends the heartbeats, lives until the cut.
 - A fence cuts the node's switch ports; `fence` is logged once the cut
   took effect. A planted fence that cuts nothing logs `fence` but no
-  `link-down`: the log records only cuts that happened.
+  `link-down`: the log records only cuts that happened. The fence agent
+  (TASK-0066) runs in the switch namespace and reports each cut to the
+  rig, which logs `link-down` per cut link (a link the fault already cut
+  is cut, and logged, again) and then `fence`, before the agent confirms
+  to the witness. So `fence` precedes the grant and any promotion it
+  allows, and a promotion seen before it is the system's bug
+  (`promoted-before-kill`), not the log's.
+- A fence run's fault is a `link-down` with `after-ack` stamped after
+  the K-th client ack; steps the rig takes between that ack and the cut
+  (holding the client, a delay on a link, waiting for the standby to
+  commit an epoch) are `note` lines, and the checker ignores a delay: it
+  judges delivered frames by cut windows only.
 - `link-down` is stamped after the cut took effect, `link-up` before the
   link is restored, so a logged cut window lies inside the real one.
 - Capture runs on the node side of each cut (between the node and the
@@ -462,7 +494,12 @@ the kill that were not delivered (`info undelivered-after-kill <node>
 - Every run needs an authority change: a fault that leaves the primary in
   charge (standby killed, witness down, a cut the system rides out) is
   INVALID `no-kill`. Such cases need a trigger on another event and a
-  reference instant other than the kill.
+  reference instant other than the kill. Until then the fence journeys
+  that expect an outage (`fence-standby-killed`, `fence-witness-unreachable`)
+  are INVALID `no-kill` by design and judged by rig checks in the run
+  (journey.expected says which). `fence-standby-killed-unprotected` shows
+  the outage check bites; the unreachable-witness check was shown red once
+  by hand (a fail-open claim, TASK-0066 notes), not in the gate.
 - Delivered frames trust the rig log's cut windows: a rig that logs a cut
   it did not make hides the frames it lets through (the planted no-op
   kill is still INVALID through `primary-emitted-after-kill`, which counts
