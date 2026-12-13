@@ -1,0 +1,1 @@
+gate: LIGHT (implementer-reported) TASK-0008 | e2e exit=0 66s, 118 tests, 13 rig checks; implementer also ran QA+MPED reviews (post-merge), fixes in b6415fb. Not re-run by orchestrator.
