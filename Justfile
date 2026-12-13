@@ -55,8 +55,9 @@ test:
 # of QEMU are outside the budget. `timeout` enforces it on the rig run only
 # (its process group: the holders' --kill-child then ends every rig process).
 # Needs /dev/kvm and user namespaces; fails (never skips) without them.
-# Commit gate: lint and test, the QEMU being committed and the guest, then the rig
-e2e: lint test qemu-gitlink-check qemu-bin guest
+# Commit gate: test, the QEMU being committed and the guest, then the rig. Lint is
+# advisory (owner: rapid R&D, PRD decision 11) and runs separately with `just lint`.
+e2e: test qemu-gitlink-check qemu-bin guest
     @# The gate tests what is being committed: the dev build of qemu/ and .#guest.
     @if [ "$QEMU_BIN" != "{{ default_qemu_bin }}" ] || [ "$REMUS_GUEST" != "{{ default_guest }}" ]; then \
         echo "error: just e2e runs the default QEMU_BIN and REMUS_GUEST only (got '$QEMU_BIN', '$REMUS_GUEST'); use just guest-run for other builds" >&2; \
