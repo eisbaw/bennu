@@ -50,12 +50,21 @@ fn split_nul(text: &str) -> Vec<String> {
 /// One set of paths to judge, named for the report.
 type Change = (String, Vec<String>);
 
-/// Paths one commit changed against its parent (or the empty tree).
+fn is_merge(rev: &str) -> Result<bool, String> {
+    let parents = git_out(&["rev-list", "--parents", "-n", "1", rev, "--"])?;
+    Ok(parents.split_whitespace().count() > 2)
+}
+
+/// Paths a commit itself changed: against its parent (or the empty tree)
+/// for a plain commit; for a merge, the paths whose merged content differs
+/// from every parent (`git diff-tree --cc`), i.e. the merge's own edits,
+/// such as an "evil merge".
 fn own_paths(rev: &str) -> Result<Vec<String>, String> {
+    let mode = if is_merge(rev)? { "--cc" } else { "--root" };
     git_out(&[
         "diff-tree",
         "-r",
-        "--root",
+        mode,
         "--no-commit-id",
         "--name-only",
         "--no-renames",
@@ -66,28 +75,20 @@ fn own_paths(rev: &str) -> Result<Vec<String>, String> {
 }
 
 /// What a commit brings, as changes to judge. A plain commit is one change.
-/// A merge is its own edits (paths whose merged content differs from every
-/// parent, `git diff-tree --cc`, e.g. an "evil merge") plus every non-merge
-/// commit it brings in (`rev^1..rev`), each on its own: a clean merge must
-/// not launder a branch commit that mixed paths.
+/// A merge is its own edits plus every commit it brings in (`rev^1..rev`),
+/// each judged by its own paths, merges among them included: a clean merge
+/// must not launder a branch commit, or a nested merge, that mixed paths.
 fn commit_changes(rev: &str, label: &str) -> Result<Vec<Change>, String> {
-    let parents = git_out(&["rev-list", "--parents", "-n", "1", rev, "--"])?;
-    if parents.split_whitespace().count() <= 2 {
+    if !is_merge(rev)? {
         return Ok(vec![(label.to_string(), own_paths(rev)?)]);
     }
-    let cc = git_out(&[
-        "diff-tree",
-        "-r",
-        "--cc",
-        "--no-commit-id",
-        "--name-only",
-        "--no-renames",
-        "-z",
-        rev,
-    ])?;
-    let mut changes = vec![(format!("{label} (merge's own edits)"), split_nul(&cc))];
+    let mut changes = vec![(format!("{label} (merge's own edits)"), own_paths(rev)?)];
+    let this = git_out(&["rev-parse", "--verify", &format!("{rev}^{{commit}}")])?;
     let range = format!("{rev}^1..{rev}");
-    for c in git_out(&["rev-list", "--no-merges", &range, "--"])?.lines() {
+    for c in git_out(&["rev-list", &range, "--"])?.lines() {
+        if c == this.trim_end() {
+            continue;
+        }
         let short = &c[..c.len().min(12)];
         changes.push((format!("{label}: merged commit {short}"), own_paths(c)?));
     }
