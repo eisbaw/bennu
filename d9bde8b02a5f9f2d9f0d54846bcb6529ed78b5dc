@@ -1,0 +1,2 @@
+gate: FAST run1 | 2026-12-13 | exit=1: capture rig check failed (chatter datagram answered through cut link; unrelated, 6 standalone reruns pass; hyp H-421da0a2)
+gate: FAST run2 | 2026-12-13 | exit=0: 38 checks, 199 cargo tests (implementer-reported, orchestrator did not re-run)
