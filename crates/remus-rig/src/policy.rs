@@ -20,6 +20,13 @@
 //!   of every protocol passes (ARP and bare ACKs included), so it sees
 //!   what the gate holds. Frames released but not yet sent also count:
 //!   that can only cause an extra cut, never a missed one.
+//! - output-bg: output, plus a background cut once `background` has
+//!   passed since the last cut with nothing held. It ships the dirty set
+//!   while the guest is silent, so the first output after a long silence
+//!   pays for at most `background` of dirtying instead of all of it. Its
+//!   release lets nothing out unless a frame was held between the
+//!   decision and the stop; the gate needs every closed epoch released
+//!   before the next, so the release is not skipped.
 
 use std::time::Duration;
 
@@ -43,6 +50,8 @@ pub enum Policy {
     },
     Output {
         min_gap: Duration,
+        /// output-bg: cut this long after the last cut with nothing held.
+        background: Option<Duration>,
     },
 }
 
@@ -64,6 +73,8 @@ pub const IDLE_WINDOW: Duration = Duration::from_millis(2);
 /// stalled epoch, and the supervisor stops with an error. Far above any
 /// cut cycle, far below the client's reply timeout.
 pub const STALL: Duration = Duration::from_secs(1);
+/// output-bg: the background interval when `--background-ms` is not given.
+pub const BACKGROUND: Duration = Duration::from_secs(1);
 
 /// What triggered a cut (`trigger` in `supervisor.log`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +86,8 @@ pub enum Trigger {
     Idle,
     Forced,
     Output,
+    /// output-bg: nothing held, `background` passed since the last cut.
+    Background,
 }
 
 impl Trigger {
@@ -86,6 +99,7 @@ impl Trigger {
             Trigger::Idle => "idle",
             Trigger::Forced => "forced",
             Trigger::Output => "output",
+            Trigger::Background => "background",
         }
     }
 }
@@ -124,9 +138,30 @@ pub fn decide(p: &Policy, o: &Obs) -> Option<Trigger> {
                 None
             }
         }
-        Policy::Output { min_gap } => {
-            (o.held > 0 && o.since_release >= min_gap).then_some(Trigger::Output)
+        Policy::Output {
+            min_gap,
+            background,
+        } => {
+            if o.held > 0 {
+                (o.since_release >= min_gap).then_some(Trigger::Output)
+            } else {
+                background
+                    .is_some_and(|b| o.since_cut >= b)
+                    .then_some(Trigger::Background)
+            }
         }
+    }
+}
+
+/// output-bg: how long from now until the background cut is due (`None`:
+/// no background). Pure; lets an event wait wake in time.
+pub fn background_due(p: &Policy, since_cut: Duration) -> Option<Duration> {
+    match *p {
+        Policy::Output {
+            background: Some(b),
+            ..
+        } => Some(b.saturating_sub(since_cut)),
+        _ => None,
     }
 }
 
@@ -151,8 +186,14 @@ pub fn parse(
     name: &str,
     period: Option<Duration>,
     min_gap: Option<Duration>,
+    background: Option<Duration>,
 ) -> Result<Policy, String> {
     let period = period.unwrap_or(PERIOD);
+    if background.is_some() && name != "output-bg" {
+        return Err(format!(
+            "--background-ms needs --policy output-bg, not {name}"
+        ));
+    }
     match name {
         "periodic" => Ok(Policy::Periodic { period }),
         "sense" => Ok(Policy::Sense {
@@ -165,9 +206,14 @@ pub fn parse(
         }),
         "output" => Ok(Policy::Output {
             min_gap: min_gap.unwrap_or(Duration::ZERO),
+            background: None,
+        }),
+        "output-bg" => Ok(Policy::Output {
+            min_gap: min_gap.unwrap_or(Duration::ZERO),
+            background: Some(background.unwrap_or(BACKGROUND)),
         }),
         p => Err(format!(
-            "--policy {p}: known: periodic, sense, idle, output"
+            "--policy {p}: known: periodic, sense, idle, output, output-bg"
         )),
     }
 }
@@ -182,7 +228,10 @@ mod tests {
 
     #[test]
     fn output_cuts_only_on_held_frames_after_the_gap() {
-        let p = Policy::Output { min_gap: ms(5) };
+        let p = Policy::Output {
+            min_gap: ms(5),
+            background: None,
+        };
         let o = |held, since_release| Obs {
             held,
             since_release: ms(since_release),
@@ -192,8 +241,35 @@ mod tests {
         assert_eq!(decide(&p, &o(0, 1000)), None);
         assert_eq!(decide(&p, &o(1, 4)), None);
         assert_eq!(decide(&p, &o(1, 5)), Some(Trigger::Output));
-        let no_gap = Policy::Output { min_gap: ms(0) };
+        let no_gap = Policy::Output {
+            min_gap: ms(0),
+            background: None,
+        };
         assert_eq!(decide(&no_gap, &o(1, 0)), Some(Trigger::Output));
+        assert_eq!(background_due(&p, ms(3)), None);
+    }
+
+    /// Held output always wins (and waits for min_gap, never turning into a
+    /// background cut); with nothing held the background cut comes once
+    /// `background` has passed since the last cut, not the last release.
+    #[test]
+    fn output_bg_cuts_in_the_background_only_when_nothing_is_held() {
+        let p = Policy::Output {
+            min_gap: ms(5),
+            background: Some(ms(1000)),
+        };
+        let o = |held, since_cut, since_release| Obs {
+            held,
+            since_cut: ms(since_cut),
+            since_release: ms(since_release),
+            busy_pct: 0,
+        };
+        assert_eq!(decide(&p, &o(0, 999, 5000)), None);
+        assert_eq!(decide(&p, &o(0, 1000, 0)), Some(Trigger::Background));
+        assert_eq!(decide(&p, &o(1, 5000, 4)), None);
+        assert_eq!(decide(&p, &o(1, 5000, 5)), Some(Trigger::Output));
+        assert_eq!(background_due(&p, ms(300)), Some(ms(700)));
+        assert_eq!(background_due(&p, ms(3000)), Some(ms(0)));
     }
 
     #[test]
@@ -239,19 +315,32 @@ mod tests {
 
     #[test]
     fn parses_names() {
+        let output = Policy::Output {
+            min_gap: ms(0),
+            background: None,
+        };
+        assert_eq!(parse("output", None, None, None), Ok(output));
         assert_eq!(
-            parse("output", None, None),
-            Ok(Policy::Output { min_gap: ms(0) })
-        );
-        assert_eq!(
-            parse("periodic", Some(ms(25)), None),
+            parse("periodic", Some(ms(25)), None, None),
             Ok(Policy::Periodic { period: ms(25) })
         );
-        assert!(parse("sometimes", None, None).is_err());
-        // PRD decision 8: output unless a run pins another policy.
+        assert!(parse("sometimes", None, None, None).is_err());
         assert_eq!(
-            parse(DEFAULT, None, None),
-            Ok(Policy::Output { min_gap: ms(0) })
+            parse("output-bg", None, None, None),
+            Ok(Policy::Output {
+                min_gap: ms(0),
+                background: Some(BACKGROUND)
+            })
         );
+        assert_eq!(
+            parse("output-bg", None, None, Some(ms(250))),
+            Ok(Policy::Output {
+                min_gap: ms(0),
+                background: Some(ms(250))
+            })
+        );
+        assert!(parse("output", None, None, Some(ms(250))).is_err());
+        // PRD decision 8: output unless a run pins another policy.
+        assert_eq!(parse(DEFAULT, None, None, None), Ok(output));
     }
 }

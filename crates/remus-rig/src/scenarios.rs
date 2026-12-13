@@ -190,6 +190,7 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
             crate::poc::crash_point(out, seed, n, p, CrashMode::Clean)
         }
         n if n.starts_with("measure-") => crate::poc::measure(out, seed, n),
+        n if n.starts_with("silence-") => crate::poc::silence(out, seed, n),
         "gate-kernel" => crate::gate_scenarios::kernel(out),
         "gate" => crate::gate_scenarios::run(out, name, false),
         "gate-early-release" => crate::gate_scenarios::run(out, name, true),

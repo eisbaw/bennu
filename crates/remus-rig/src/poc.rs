@@ -759,6 +759,9 @@ pub enum Workload {
     Txn,
     /// The same, with the guest's RAM writer on ([`WRITER`]).
     Writer,
+    /// [`SILENCE_ACK`] transactions, the client silent for a while, then
+    /// [`SILENCE_AFTER`] more ([`parse_silence`]).
+    Silence,
 }
 
 impl Workload {
@@ -767,6 +770,7 @@ impl Workload {
             Workload::Idle => "idle",
             Workload::Txn => "txn",
             Workload::Writer => "writer",
+            Workload::Silence => "silence",
         }
     }
 }
@@ -777,7 +781,75 @@ impl Workload {
 pub const WRITER: crate::qemu::Writer = crate::qemu::Writer {
     pages: 1024,
     period_ms: 10,
+    span: 1024,
 };
+/// A writer whose dirty set grows with time: 16 new pages every 10 ms
+/// (about 1600 pages/s, 6.5 MB/s configured) over a 32 MiB span, so the
+/// set dirtied since the last cut grows for about 5 s, then stays 8192.
+pub const WALK: crate::qemu::Writer = crate::qemu::Writer {
+    pages: 16,
+    period_ms: 10,
+    span: 8192,
+};
+/// Silence runs: transactions before the silence (the client holds after
+/// this ack) and after it (the first of them is the one measured).
+pub const SILENCE_ACK: u64 = 20;
+pub const SILENCE_AFTER: u64 = 5;
+
+/// A `silence-<plain|bg>-<none|walk|set>-<T>s[-early-release]` scenario:
+/// the cut policy (`plain`: output; `bg`: output-bg), the guest writer
+/// (none, [`WALK`], [`WRITER`]), the silence and whether the planted
+/// early release is armed during it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Silence {
+    pub policy: &'static str,
+    pub writer: Option<crate::qemu::Writer>,
+    pub writer_word: &'static str,
+    pub silence: Duration,
+    pub early_release: bool,
+}
+
+/// Parse a `silence-` scenario name. Pure.
+pub fn parse_silence(scenario: &str) -> Result<Silence> {
+    let want =
+        || format!("{scenario}: want silence-<plain|bg>-<none|walk|set>-<T>s[-early-release]");
+    let rest = scenario.strip_prefix("silence-").ok_or_else(want)?;
+    let (rest, early_release) = match rest.strip_suffix("-early-release") {
+        Some(r) => (r, true),
+        None => (rest, false),
+    };
+    let mut f = rest.split('-');
+    let (Some(p), Some(w), Some(t), None) = (f.next(), f.next(), f.next(), f.next()) else {
+        return Err(want());
+    };
+    let policy = match p {
+        "plain" => "output",
+        "bg" => "output-bg",
+        _ => return Err(want()),
+    };
+    let (writer, writer_word) = match w {
+        "none" => (None, "none"),
+        "walk" => (Some(WALK), "walk"),
+        "set" => (Some(WRITER), "set"),
+        _ => return Err(want()),
+    };
+    // The client gives up a hold at HOLD_LIMIT.
+    let limit = remus_harness::client::HOLD_LIMIT;
+    let secs: u64 = t
+        .strip_suffix('s')
+        .and_then(|s| s.parse().ok())
+        .filter(|s| *s >= 1 && Duration::from_secs(*s) < limit)
+        .ok_or_else(|| {
+            format!("{scenario}: silence {t}: want whole seconds, 1s up to below {limit:?}")
+        })?;
+    Ok(Silence {
+        policy,
+        writer,
+        writer_word,
+        silence: Duration::from_secs(secs),
+        early_release,
+    })
+}
 /// Length of an idle measurement window.
 const IDLE_WINDOW: Duration = Duration::from_secs(5);
 /// Bounds a measurement client (at most ~160 transactions; one per epoch
@@ -836,8 +908,71 @@ pub fn parse_measure(scenario: &str) -> Result<(&'static str, Workload, GateKind
 /// PASS (or, for a guest that emitted nothing, be vacuous): the policy must
 /// not break output commit.
 pub fn measure(out: &Path, seed: u64, scenario: &str) -> Result<()> {
-    let (policy, workload, gate_kind) = parse_measure(scenario)?;
-    measure_run(out, seed, scenario, (policy, workload, gate_kind), false)
+    let (policy, workload, gate) = parse_measure(scenario)?;
+    measure_run(
+        out,
+        seed,
+        scenario,
+        &Spec {
+            policy,
+            workload,
+            gate,
+            writer: (workload == Workload::Writer).then_some(WRITER),
+            silence: None,
+            plant: None,
+        },
+    )
+}
+
+/// `silence-<plain|bg>-<none|walk|set>-<T>s[-early-release]`
+/// ([`parse_silence`], TASK-0049): the first reply after a silence. A
+/// measurement run behind the queue, no failover: [`SILENCE_ACK`]
+/// transactions, the client silent for T after the last of them (it sends
+/// nothing and has acknowledged every reply, so the guest has nothing to
+/// send), then [`SILENCE_AFTER`] more. `measure` adds the silence
+/// (`silence-start-t`: the last ack before it; `silence-end-t`: the
+/// client let go) and the writer; `remus-rig silence-report` reduces it.
+/// The gate oracle must PASS. `-early-release`: the supervisor's planted
+/// early release is armed when the silence starts, so every batch cut
+/// during it (background ones too) and the reply's are released without
+/// being shipped; the oracle must say what `acceptance/gate.expected`
+/// says.
+pub fn silence(out: &Path, seed: u64, scenario: &str) -> Result<()> {
+    let s = parse_silence(scenario)?;
+    measure_run(
+        out,
+        seed,
+        scenario,
+        &Spec {
+            policy: s.policy,
+            workload: Workload::Silence,
+            gate: GateKind::Queue,
+            writer: s.writer,
+            silence: Some((s.silence, s.writer_word)),
+            plant: s.early_release.then_some(MeasurePlant::EarlyRelease),
+        },
+    )
+}
+
+/// A planted bug in a measurement run; the gate oracle must then say what
+/// `acceptance/gate.expected` says for the scenario.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MeasurePlant {
+    /// The queue holds nothing (`x-plant-passthrough`).
+    Passthrough,
+    /// The supervisor's early release, armed when the silence starts.
+    EarlyRelease,
+}
+
+/// What a measurement run does.
+struct Spec {
+    policy: &'static str,
+    workload: Workload,
+    gate: GateKind,
+    writer: Option<crate::qemu::Writer>,
+    /// [`Workload::Silence`]: how long, and the writer's name for `measure`.
+    silence: Option<(Duration, &'static str)>,
+    plant: Option<MeasurePlant>,
 }
 
 /// `poc-e-queue-passthrough` (PoC-E): planted, the in-QEMU queue holds
@@ -852,26 +987,31 @@ pub fn queue_passthrough(out: &Path, seed: u64, scenario: &str) -> Result<()> {
         out,
         seed,
         scenario,
-        ("output", Workload::Txn, GateKind::Queue),
-        true,
+        &Spec {
+            policy: "output",
+            workload: Workload::Txn,
+            gate: GateKind::Queue,
+            writer: None,
+            silence: None,
+            plant: Some(MeasurePlant::Passthrough),
+        },
     )
 }
 
-fn measure_run(
-    out: &Path,
-    seed: u64,
-    scenario: &str,
-    (policy, workload, gate_kind): (&'static str, Workload, GateKind),
-    passthrough: bool,
-) -> Result<()> {
-    let sched = journey_setup(out, seed, scenario, POSITIVE_REPLY_TIMEOUT_MS, HoldAt::None)?;
+fn measure_run(out: &Path, seed: u64, scenario: &str, spec: &Spec) -> Result<()> {
+    let (policy, workload, gate_kind) = (spec.policy, spec.workload, spec.gate);
+    let passthrough = spec.plant == Some(MeasurePlant::Passthrough);
+    let mut sched = journey_setup(out, seed, scenario, POSITIVE_REPLY_TIMEOUT_MS, HoldAt::None)?;
+    if workload == Workload::Silence {
+        sched.transactions = SILENCE_ACK + SILENCE_AFTER;
+    }
     let mut rig = Rig::build(out)?;
     let harness = harness(&rig)?;
     let primary_ram = rig.mount_tmpfs("primary-ram")?;
     let standby_ram = rig.mount_tmpfs("standby-ram")?;
     let (primary_file, standby_file) = (primary_ram.join(RAM), standby_ram.join(RAM));
     let knobs = crate::qemu::Knobs {
-        writer: (workload == Workload::Writer).then_some(WRITER),
+        writer: spec.writer,
         ..crate::qemu::Knobs::default()
     };
     rig.boot_vm(PRIMARY, GUEST_IP, GUEST_MAC, knobs, Some(&primary_file))?;
@@ -887,7 +1027,7 @@ fn measure_run(
         &SupArgs {
             ram: Some(&primary_file),
             capture: Some("cut"),
-            plant: None,
+            plant: (spec.plant == Some(MeasurePlant::EarlyRelease)).then_some("early-release"),
             policy: Some(policy),
             gate: Some(gate_kind.word()),
             epochs: None,
@@ -900,12 +1040,14 @@ fn measure_run(
     )?;
     sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
     let start = now_ns();
+    let mut silence_lines = String::new();
     let (end, acks) = match workload {
         Workload::Idle => {
             thread::sleep(IDLE_WINDOW);
             (now_ns(), 0)
         }
-        Workload::Txn | Workload::Writer => {
+        Workload::Txn | Workload::Writer | Workload::Silence => {
+            let release = out.join("client-release");
             let mut client = spawn_journey_client(
                 &mut rig,
                 &harness,
@@ -913,8 +1055,25 @@ fn measure_run(
                 &manifest,
                 &sched,
                 POSITIVE_REPLY_TIMEOUT_MS,
-                None,
+                spec.silence.map(|_| (SILENCE_ACK, release.as_path())),
             )?;
+            if let Some((t, writer)) = spec.silence {
+                let early = spec.plant == Some(MeasurePlant::EarlyRelease);
+                let (quiet_t, end_t) =
+                    match keep_silent(&mut client, &mut sup, out, &release, t, early) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let _ = client.kill();
+                            return Err(sup.explain(e));
+                        }
+                    };
+                silence_lines = format!(
+                    "silence-start-t {quiet_t}\nsilence-end-t {end_t}\nsilence-ms {}\nwriter {writer}\n\
+                     transactions {}\nsilence-after-ack {SILENCE_ACK}\n",
+                    t.as_millis(),
+                    sched.transactions
+                );
+            }
             let deadline = Instant::now() + MEASURE_CLIENT_TIMEOUT;
             let st = loop {
                 if let Some(st) = client.try_wait().map_err(|e| format!("client: {e}"))? {
@@ -948,12 +1107,12 @@ fn measure_run(
     let (gate_text, gate_exit) = judge_gate(&rig, &harness, out, &emitter, install_t)?;
     let text = format!(
         "remus-measure 1\npolicy {policy}\nworkload {}\ngate {}\nwindow-start-t {start}\n\
-         window-end-t {end}\nacks {acks}\n",
+         window-end-t {end}\nacks {acks}\n{silence_lines}",
         workload.word(),
         gate_kind.word(),
     );
     write_new(&out.join("measure"), &text)?;
-    if passthrough {
+    if spec.plant.is_some() {
         return expect_gate(scenario, &gate_text, gate_exit);
     }
     // An idle guest may emit nothing at all: the oracle then has nothing
@@ -974,6 +1133,53 @@ fn measure_run(
         }
     ));
     Ok(())
+}
+
+/// A silence run's quiet phase: wait for the client's ack [`SILENCE_ACK`]
+/// (it then holds), arm the early release if `early`, keep the client
+/// silent for `t`, let it go. Returns the ack's stamp (the silence
+/// starts: the guest's reply has reached the client) and when the client
+/// was let go.
+fn keep_silent(
+    client: &mut Child,
+    sup: &mut Supervisor,
+    out: &Path,
+    release: &Path,
+    t: Duration,
+    early: bool,
+) -> Result<(u64, u64)> {
+    let deadline = Instant::now() + MEASURE_CLIENT_TIMEOUT;
+    let log = out.join("client.log");
+    let quiet_t = loop {
+        // The client creates its log once it runs.
+        let text = match fs::read_to_string(&log) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(format!("{}: {e}", log.display())),
+        };
+        let p = trigger::scan(&text);
+        if let Some(a) = p.acks.iter().find(|a| a.seq == SILENCE_ACK) {
+            break a.t;
+        }
+        if let Some(st) = client.try_wait().map_err(|e| format!("client: {e}"))? {
+            return Err(format!("client ended ({st}) before ack {SILENCE_ACK}"));
+        }
+        if Instant::now() > deadline {
+            return Err(format!(
+                "no ack {SILENCE_ACK} within {MEASURE_CLIENT_TIMEOUT:?}"
+            ));
+        }
+        thread::sleep(Duration::from_millis(1));
+    };
+    if early {
+        sup.arm("early-release")?;
+    }
+    // The silence is measured from the ack; arming took part of it.
+    let until = quiet_t + u64::try_from(t.as_nanos()).map_err(|e| e.to_string())?;
+    thread::sleep(Duration::from_nanos(until.saturating_sub(now_ns())));
+    let end_t = now_ns();
+    write_new(release, "released\n")?;
+    Ok((quiet_t, end_t))
 }
 
 /// Expected outcome of each oracle scenario, `<scenario> <outcome>` lines.
@@ -2934,6 +3140,43 @@ mod tests {
         assert!(parse_measure("measure-output-busy").is_err());
         assert!(parse_measure("measure-output").is_err());
         assert!(parse_measure("poc-c").is_err());
+    }
+
+    #[test]
+    fn parses_silence_names() {
+        let s = parse_silence("silence-plain-walk-16s").unwrap();
+        assert_eq!(
+            (
+                s.policy,
+                s.writer,
+                s.writer_word,
+                s.silence,
+                s.early_release
+            ),
+            ("output", Some(WALK), "walk", Duration::from_secs(16), false)
+        );
+        let s = parse_silence("silence-bg-none-4s-early-release").unwrap();
+        assert_eq!(
+            (s.policy, s.writer, s.early_release),
+            ("output-bg", None, true)
+        );
+        assert_eq!(
+            parse_silence("silence-bg-set-1s").unwrap().writer,
+            Some(WRITER)
+        );
+        for bad in [
+            "silence-plain-walk",
+            "silence-often-walk-4s",
+            "silence-plain-busy-4s",
+            "silence-plain-walk-0s",
+            "silence-plain-walk-60s",
+            "silence-plain-walk-4",
+            "silence-plain-walk-4s-x",
+            "measure-output-txn",
+        ] {
+            assert!(parse_silence(bad).is_err(), "{bad}");
+        }
+        assert!(parse_silence("silence-plain-walk-59s").is_ok());
     }
 
     #[test]
