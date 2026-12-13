@@ -1,0 +1,14 @@
+# Expected gate-oracle verdict of each output-gate run through the rig
+# (crates/remus-rig/src/gate_scenarios.rs, in `just e2e`; the oracle is
+# `remus-harness gate-check`, FORMATS.md "Gate verdict").
+# Format: <scenario> <verdict> <reason code>...
+# The reason codes are the verdict's distinct codes in order, without details.
+#
+# gate: the reference guest under KVM behind a plugged uplink; per epoch
+# QMP stop, block, cont, ack over the replication link, release. No frame
+# leaves before its epoch's ack; none is dropped.
+# gate-early-release: planted, the supervisor releases each epoch before
+# its ack. The log shows it and the switch capture shows frames of each
+# epoch leaving before the ack.
+gate PASS
+gate-early-release FAIL release-before-ack early-frame

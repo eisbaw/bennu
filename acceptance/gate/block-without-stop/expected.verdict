@@ -1,0 +1,7 @@
+remus-gate-verdict 1
+verdict FAIL
+reason block-while-running epoch 1: block at 2100 without the guest stopped
+committed 1
+emitted 1
+at-switch 1
+held 0

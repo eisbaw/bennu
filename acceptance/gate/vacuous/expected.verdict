@@ -1,0 +1,7 @@
+remus-gate-verdict 1
+verdict INVALID
+reason vacuous no frame of a committed epoch reached the switch: the run cannot show the gate
+committed 1
+emitted 0
+at-switch 0
+held 0

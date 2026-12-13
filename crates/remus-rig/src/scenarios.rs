@@ -25,7 +25,10 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 9] = [
+pub const NAMES: [&str; 12] = [
+    "gate-kernel",
+    "gate",
+    "gate-early-release",
     "links",
     "move",
     "capture",
@@ -48,6 +51,9 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
         "migration-no-announce" => migration(out, seed, name, Announce::Off),
         "hold" => hold(out),
         "guest" => guest(out),
+        "gate-kernel" => crate::gate_scenarios::kernel(out),
+        "gate" => crate::gate_scenarios::run(out, name, false),
+        "gate-early-release" => crate::gate_scenarios::run(out, name, true),
         _ => Err(format!(
             "unknown scenario '{name}' (known: {})",
             NAMES.join(", ")
@@ -55,11 +61,11 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
     }
 }
 
-fn say(msg: &str) {
+pub(crate) fn say(msg: &str) {
     eprintln!("remus-rig: {msg}");
 }
 
-fn ensure(cond: bool, msg: impl FnOnce() -> String) -> Result<()> {
+pub(crate) fn ensure(cond: bool, msg: impl FnOnce() -> String) -> Result<()> {
     if cond { Ok(()) } else { Err(msg()) }
 }
 
@@ -372,7 +378,7 @@ fn capture_attribution(out: &Path) -> Result<()> {
 }
 
 /// The `remus-harness` binary built next to this one.
-fn harness(rig: &Rig) -> Result<PathBuf> {
+pub(crate) fn harness(rig: &Rig) -> Result<PathBuf> {
     let p = rig.exe().with_file_name("remus-harness");
     if p.is_file() {
         Ok(p)
@@ -384,7 +390,7 @@ fn harness(rig: &Rig) -> Result<PathBuf> {
     }
 }
 
-fn fresh_nonce(harness: &Path) -> Result<u64> {
+pub(crate) fn fresh_nonce(harness: &Path) -> Result<u64> {
     let out = Command::new(harness)
         .arg("nonce")
         .output()

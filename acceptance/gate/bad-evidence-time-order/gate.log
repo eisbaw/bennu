@@ -1,0 +1,7 @@
+remus-gate-log 1
+clock realtime
+node primary
+limit 4194304
+1000 install
+2000 stop 1
+1900 block 1

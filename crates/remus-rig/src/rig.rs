@@ -26,10 +26,12 @@ use std::process::{Child, Command, Stdio};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use remus_harness::gate::{GateEvent, Mark};
 use remus_harness::rig_log::{self, RigEvent};
 use remus_harness::text::now_ns;
 
 use crate::capture::{self, Seen};
+use crate::gate;
 use crate::pcap;
 use crate::qemu::{self, Start};
 use crate::qmp::Qmp;
@@ -65,7 +67,10 @@ enum Guest {
 }
 
 struct Capture {
-    link: String,
+    /// Link name for a switch-side capture, `<ns>-<ifname>` for another.
+    label: String,
+    /// Whether it is a switch-side link capture (attributed to a node).
+    switch: bool,
     child: Child,
     path: PathBuf,
     stderr: JoinHandle<String>,
@@ -80,6 +85,17 @@ pub struct Rig {
     commands: File,
     /// `rig.log` and the stamp of its last event.
     rig_log: (File, u64),
+    /// Frames of every stopped capture, by label.
+    captured: BTreeMap<String, Vec<pcap::Frame>>,
+    /// The output gate, once installed (`gate_install`).
+    gate: Option<GateIo>,
+}
+
+/// An installed output gate: its node, its epochs, and `gate.log`.
+struct GateIo {
+    node: String,
+    plug: gate::Plug,
+    log: File,
 }
 
 impl Rig {
@@ -99,6 +115,8 @@ impl Rig {
             captures: Vec::new(),
             commands,
             rig_log,
+            captured: BTreeMap::new(),
+            gate: None,
         };
         for ns in topo::NAMESPACES {
             rig.add_namespace(ns)?;
@@ -111,7 +129,23 @@ impl Rig {
             rig.run(topo::SWITCH, &["ip", "link", "set", "dev", &br, "up"])?;
         }
         for node in topo::GUEST_NODES {
-            rig.run(node, &["ip", "link", "add", NODE_BRIDGE, "type", "bridge"])?;
+            // No snooping: with it the bridge joins 224.0.0.106 (multicast router
+            // discovery) and sends IGMP reports out of the uplink, through the
+            // output gate if one is installed. The node has no address on the
+            // guest segment and must send nothing there.
+            rig.run(
+                node,
+                &[
+                    "ip",
+                    "link",
+                    "add",
+                    NODE_BRIDGE,
+                    "type",
+                    "bridge",
+                    "mcast_snooping",
+                    "0",
+                ],
+            )?;
             rig.run(node, &["ip", "link", "set", "dev", NODE_BRIDGE, "up"])?;
         }
         for l in topo::links() {
@@ -119,7 +153,7 @@ impl Rig {
         }
         fs::create_dir(out.join("capture")).map_err(|e| format!("capture dir: {e}"))?;
         for l in topo::links() {
-            rig.start_capture(&l.name)?;
+            rig.start_capture(topo::SWITCH, &l.name, &l.name)?;
         }
         Ok(rig)
     }
@@ -286,8 +320,9 @@ impl Rig {
 
     // ---- captures -------------------------------------------------------
 
-    fn start_capture(&mut self, link: &str) -> Result<()> {
-        let path = self.out.join("capture").join(format!("{link}.pcap"));
+    /// Capture frames entering `ifname` in `ns` into `capture/<label>.pcap`.
+    fn start_capture(&mut self, ns: &str, ifname: &str, label: &str) -> Result<()> {
+        let path = self.out.join("capture").join(format!("{label}.pcap"));
         let p = path.to_string_lossy().into_owned();
         // -Q in on the switch-side port: frames the node sent toward the
         // switch, captured before the cut's tc ingress drop.
@@ -301,11 +336,11 @@ impl Rig {
         let snaplen = CAPTURE_SNAPLEN.to_string();
         let buffer = CAPTURE_BUFFER_KIB.to_string();
         let mut child = self.spawn(
-            topo::SWITCH,
+            ns,
             &[
                 "tcpdump",
                 "-i",
-                link,
+                ifname,
                 "-Q",
                 "in",
                 "-n",
@@ -339,7 +374,7 @@ impl Rig {
                 _ => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(format!("capture on {link}: tcpdump exited: {head}"));
+                    return Err(format!("capture on {label}: tcpdump exited: {head}"));
                 }
             }
         }
@@ -352,7 +387,8 @@ impl Rig {
             rest
         });
         self.captures.push(Capture {
-            link: link.to_string(),
+            label: label.to_string(),
+            switch: ns == topo::SWITCH,
             child,
             path,
             stderr,
@@ -377,17 +413,20 @@ impl Rig {
                 .status()
                 .map_err(|e| format!("kill -TERM {pid}: {e}"))?;
             if !st.success() {
-                return Err(format!("capture on {}: kill -TERM {pid}: {st}", c.link));
+                return Err(format!("capture on {}: kill -TERM {pid}: {st}", c.label));
             }
             let st = c.child.wait().map_err(|e| format!("tcpdump wait: {e}"))?;
             let stderr = c.stderr.join().unwrap_or_default();
             if !st.success() {
-                return Err(format!("capture on {}: tcpdump {st}: {stderr}", c.link));
+                return Err(format!("capture on {}: tcpdump {st}: {stderr}", c.label));
             }
-            check_no_drops(&c.link, &stderr)?;
+            check_no_drops(&c.label, &stderr)?;
             let bytes = fs::read(&c.path).map_err(|e| format!("{}: {e}", c.path.display()))?;
             let frames = pcap::parse(&bytes).map_err(|e| format!("{}: {e}", c.path.display()))?;
-            per_link.push((c.link, frames));
+            if c.switch {
+                per_link.push((c.label.clone(), frames.clone()));
+            }
+            self.captured.insert(c.label, frames);
         }
         let seen = capture::attribute(&per_link, topo::node_of)?;
         write_new(
@@ -823,6 +862,150 @@ impl Rig {
 
     pub fn exe(&self) -> &Path {
         &self.exe
+    }
+
+    // ---- node captures --------------------------------------------------
+
+    /// Capture frames entering `ifname` in `node`'s namespace (for a guest
+    /// port: what the guest sent, before any gate). Label `<node>-<ifname>`;
+    /// the frames are in [`Rig::captured`] after [`Rig::stop_captures`].
+    pub fn start_node_capture(&mut self, node: &str, ifname: &str) -> Result<String> {
+        let label = format!("{node}-{ifname}");
+        if self.captures.iter().any(|c| c.label == label) {
+            return Err(format!("capture {label} already running"));
+        }
+        self.start_capture(node, ifname, &label)?;
+        Ok(label)
+    }
+
+    /// Frames of a stopped capture: a link name or a node capture's label.
+    pub fn captured(&self, label: &str) -> Result<&[pcap::Frame]> {
+        self.captured
+            .get(label)
+            .map(Vec::as_slice)
+            .ok_or_else(|| format!("no stopped capture '{label}'"))
+    }
+
+    // ---- output gate ----------------------------------------------------
+
+    /// Install the output gate on `node`'s uplink: sch_plug as the root
+    /// qdisc of its node-side `up` veth, with a byte limit. It starts
+    /// blocked: from now on every frame the node sends to the switch is
+    /// held until its epoch is released. Creates `gate.log`. One gate per
+    /// rig. Returns the install stamp.
+    pub fn gate_install(&mut self, node: &str, limit: u64) -> Result<u64> {
+        if self.gate.is_some() {
+            return Err("gate: already installed".into());
+        }
+        let dev = topo::Segment::Up.name();
+        let argv = gate::install_argv(dev, limit);
+        self.run(node, &argv.iter().map(String::as_str).collect::<Vec<_>>())?;
+        let path = self.out.join("gate.log");
+        let mut log = OpenOptions::new()
+            .append(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        log.write_all(remus_harness::gate::log_header(node, limit).as_bytes())
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        self.gate = Some(GateIo {
+            node: node.to_string(),
+            plug: gate::Plug::default(),
+            log,
+        });
+        self.gate_append(|t| GateEvent::Install { t })
+    }
+
+    fn gate_io(&mut self) -> Result<&mut GateIo> {
+        self.gate
+            .as_mut()
+            .ok_or_else(|| "gate: not installed".to_string())
+    }
+
+    /// Stamp a gate event now and append it to `gate.log`.
+    fn gate_append(&mut self, make: impl FnOnce(u64) -> GateEvent) -> Result<u64> {
+        let t = now_ns();
+        let g = self.gate_io()?;
+        g.log
+            .write_all(make(t).line().as_bytes())
+            .and_then(|()| g.log.flush())
+            .map_err(|e| format!("gate.log: {e}"))?;
+        Ok(t)
+    }
+
+    /// Log a supervisor step (stop, cont, ack) of `epoch`. `block` and
+    /// `release` are logged by [`Rig::gate_block`] and [`Rig::gate_release`].
+    pub fn gate_mark(&mut self, mark: Mark, epoch: u64) -> Result<u64> {
+        self.gate_append(|t| GateEvent::Epoch { t, mark, epoch })
+    }
+
+    /// The epoch frames are counted into now: the one the next
+    /// [`Rig::gate_block`] closes.
+    pub fn gate_filling(&mut self) -> Result<u64> {
+        Ok(self.gate_io()?.plug.filling())
+    }
+
+    fn gate_tc(&mut self, op: &str) -> Result<()> {
+        let g = self.gate_io()?;
+        let node = g.node.clone();
+        let argv = gate::change_argv(topo::Segment::Up.name(), op);
+        self.run(&node, &argv.iter().map(String::as_str).collect::<Vec<_>>())
+            .map(drop)
+    }
+
+    /// Close the filling epoch (`plug block`) and return it. Refused while
+    /// an epoch is in flight. Logged after `tc` returned.
+    pub fn gate_block(&mut self) -> Result<u64> {
+        let epoch = self.gate_io()?.plug.block()?;
+        self.gate_tc("block")?;
+        self.gate_append(|t| GateEvent::Epoch {
+            t,
+            mark: Mark::Block,
+            epoch,
+        })?;
+        Ok(epoch)
+    }
+
+    /// Release `epoch`, which must be in flight (`plug release`). Logged
+    /// before `tc` runs. Fails if the gate has dropped any frame.
+    pub fn gate_release(&mut self, epoch: u64) -> Result<()> {
+        self.gate_io()?.plug.release(epoch)?;
+        self.gate_append(|t| GateEvent::Epoch {
+            t,
+            mark: Mark::Release,
+            epoch,
+        })?;
+        self.gate_tc("release")?;
+        self.gate_check_drops()
+    }
+
+    /// Open the gate for good (`plug release_indefinite`): everything held
+    /// leaves. Logged before `tc` runs. Fails on any dropped frame.
+    pub fn gate_open(&mut self) -> Result<()> {
+        self.gate_io()?.plug.open();
+        self.gate_append(|t| GateEvent::Open { t })?;
+        self.gate_tc("release_indefinite")?;
+        self.gate_check_drops()
+    }
+
+    /// The plug's counters.
+    pub fn gate_stats(&mut self) -> Result<gate::Stats> {
+        let node = self.gate_io()?.node.clone();
+        let argv = gate::stats_argv(topo::Segment::Up.name());
+        let out = self.run(&node, &argv.iter().map(String::as_str).collect::<Vec<_>>())?;
+        gate::parse_stats(&out).map_err(|e| format!("gate on {node}: {e}"))
+    }
+
+    fn gate_check_drops(&mut self) -> Result<()> {
+        let s = self.gate_stats()?;
+        if s.dropped > 0 {
+            let g = self.gate_io()?;
+            return Err(format!(
+                "gate on {}: sch_plug dropped {} frame(s) at its limit: guest output lost ({s:?})",
+                g.node, s.dropped
+            ));
+        }
+        Ok(())
     }
 
     // ---- rig log --------------------------------------------------------

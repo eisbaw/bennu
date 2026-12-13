@@ -11,6 +11,7 @@ use std::time::Duration;
 use remus_harness::check::{Evidence, check};
 use remus_harness::client::{self, ClientConfig};
 use remus_harness::client_log::{ClientLog, EndReason};
+use remus_harness::gate;
 use remus_harness::ids;
 use remus_harness::manifest::Manifest;
 use remus_harness::query::{self, QueryOutcome, QueryResult};
@@ -40,6 +41,9 @@ usage:
   remus-harness replay --run DIR
       re-judges DIR as check --run does and compares with DIR/verdict;
       exit 0 reproduced byte for byte, 1 differs (both printed)
+  remus-harness gate-check --run DIR
+      judges an output-gate run: DIR/gate.log and DIR/frames; prints the gate
+      verdict; exit 0 PASS, 1 FAIL, 2 INVALID
   remus-harness nonce
       prints a fresh per-run nonce from /dev/urandom
 Output files must not exist yet: evidence is never overwritten.
@@ -59,6 +63,7 @@ fn main() -> ExitCode {
         "check" => cmd_check(rest),
         "replay" => cmd_replay(rest),
         "ids" => cmd_ids(rest),
+        "gate-check" => cmd_gate_check(rest),
         "nonce" if rest.is_empty() => cmd_nonce(),
         "-h" | "--help" | "help" => {
             println!("{USAGE}");
@@ -373,4 +378,28 @@ fn cmd_ids(args: &[String]) -> Result<u8, CliError> {
     } else {
         Ok(1)
     }
+}
+
+/// Judge an output-gate run directory (`gate.log`, `frames`). Unreadable
+/// or malformed evidence is INVALID `bad-evidence`, naming the file.
+fn cmd_gate_check(args: &[String]) -> Result<u8, CliError> {
+    let o = options(args, &["run"])?;
+    let dir = run_dir(&o)?;
+    let read = |name: &str| fs::read_to_string(dir.join(name)).map_err(|e| format!("{name}: {e}"));
+    let verdict = read("gate.log")
+        .and_then(|t| gate::GateLog::parse(&t, "gate.log").map_err(|e| e.to_string()))
+        .and_then(|log| {
+            let f = read("frames")?;
+            let frames = gate::Frames::parse(&f, "frames").map_err(|e| e.to_string())?;
+            Ok(gate::judge(&log, &frames))
+        })
+        .unwrap_or_else(|e| gate::GateVerdict {
+            reasons: vec![gate::Reason {
+                code: gate::Code::BadEvidence,
+                detail: e,
+            }],
+            ..gate::GateVerdict::default()
+        });
+    print!("{}", verdict.render());
+    Ok(verdict.kind().exit_code())
 }

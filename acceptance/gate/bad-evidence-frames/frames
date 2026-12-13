@@ -1,0 +1,3 @@
+remus-gate-frames 1
+clock realtime
+1500 sent 00000000000000b1 ipv4 udp 10.0.0.100 > 10.0.0.1
