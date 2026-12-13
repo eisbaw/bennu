@@ -1,0 +1,4 @@
+gate: FAST (orchestrator re-ran) | 2026-12-13 | exit=0
+ran: nix develop -c just e2e on tree of ad88471 (== merge 3526e09 tree): lint, 104 tests ok, rig selftest 11 checks (incl. KVM smoke + guest scenario)
+skipped: nix flake check on merge (implementer ran it on 91e3657, exit=0)
+deep: QA round-4 GO for freeze at 91e3657-equivalent; MPED round-2 NO-GO items all verified closed by QA
