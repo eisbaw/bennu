@@ -3,23 +3,31 @@
 //! switch, per-link captures, kill, and seed -> schedule.
 //!
 //! Pure core: [`schedule`], [`topology`], [`pcap`], [`capture`], [`qemu`],
-//! [`qmp`] (its parsing; the socket IO is thin),
-//! [`trigger`]. IO shell: [`holder`] (outside), [`vm`] (QEMU binary, guest
-//! image, KVM smoke), [`rig`] and [`scenarios`]
-//! (inside the holder), [`selftest`] (outside, drives the rest).
+//! [`qmp`] (its parsing; the socket IO is thin), [`trigger`], [`gate`],
+//! [`checkpoint`] (PoC-A protocol), [`poc_report`]. IO shell: [`holder`]
+//! (outside), [`vm`] (QEMU binary, guest image, KVM smoke), [`rig`],
+//! [`gate_io`], [`scenarios`] and [`poc`] (inside the holder), the PoC-A
+//! processes [`supervisor`] and [`receiver`], [`selftest`] (outside,
+//! drives the rest).
 
 pub mod artifacts;
 pub mod capture;
+pub mod checkpoint;
 pub mod gate;
+pub mod gate_io;
 pub mod gate_scenarios;
 pub mod holder;
 pub mod pcap;
+pub mod poc;
+pub mod poc_report;
 pub mod qemu;
 pub mod qmp;
+pub mod receiver;
 pub mod rig;
 pub mod scenarios;
 pub mod schedule;
 pub mod selftest;
+pub mod supervisor;
 pub mod topology;
 pub mod trigger;
 pub mod vm;

@@ -1,0 +1,273 @@
+//! PoC-A checkpoint protocol, pure part (PRD stage 1): the framing of a
+//! whole-machine checkpoint shipped over the replication link, the
+//! periodic cut schedule, and the supervisor's per-epoch record. The IO is
+//! in `supervisor.rs` (primary) and `receiver.rs` (standby).
+//!
+//! Transfer, one TCP connection from supervisor to receiver, one
+//! checkpoint at a time:
+//!
+//! ```text
+//! -> ckpt <epoch> <bytes>\n  then exactly <bytes> bytes of migration stream
+//! <- stored <epoch>\n        once the receiver published it (rename)
+//! ```
+//!
+//! The receiver refuses an epoch not higher than the last one it stored,
+//! so an old checkpoint can never replace a newer one.
+
+use std::fmt::Write as _;
+use std::time::Duration;
+
+/// The header line announcing one checkpoint.
+pub fn header(epoch: u64, bytes: u64) -> String {
+    format!("ckpt {epoch} {bytes}\n")
+}
+
+/// `(epoch, bytes)` of a header line (with or without its newline).
+pub fn parse_header(line: &str) -> Result<(u64, u64), String> {
+    match line.trim_end_matches('\n').split(' ').collect::<Vec<_>>()[..] {
+        ["ckpt", e, b] => Ok((num(e, line)?, num(b, line)?)),
+        _ => Err(format!(
+            "checkpoint header: want 'ckpt <epoch> <bytes>', got '{}'",
+            line.trim_end()
+        )),
+    }
+}
+
+/// The receiver's acknowledgement: `epoch` is published.
+pub fn ack(epoch: u64) -> String {
+    format!("stored {epoch}\n")
+}
+
+/// Check an acknowledgement line names `epoch`.
+pub fn check_ack(line: &str, epoch: u64) -> Result<(), String> {
+    match line.trim_end_matches('\n').split(' ').collect::<Vec<_>>()[..] {
+        ["stored", e] if num(e, line)? == epoch => Ok(()),
+        _ => Err(format!(
+            "checkpoint ack: want 'stored {epoch}', got '{}'",
+            line.trim_end()
+        )),
+    }
+}
+
+fn num(s: &str, line: &str) -> Result<u64, String> {
+    s.parse()
+        .map_err(|_| format!("'{s}' is not a number in '{}'", line.trim_end()))
+}
+
+/// File name of a stored checkpoint of `epoch` on the standby.
+pub fn stored_name(epoch: u64) -> String {
+    format!("ckpt-{epoch}")
+}
+
+/// The epoch of a stored checkpoint's file name.
+pub fn epoch_of_name(name: &str) -> Result<u64, String> {
+    name.strip_prefix("ckpt-")
+        .and_then(|e| e.parse().ok())
+        .ok_or_else(|| format!("'{name}' is not a stored checkpoint name (ckpt-<epoch>)"))
+}
+
+/// The periodic cut policy (PRD decision 8, "periodic"): ticks every
+/// `period` from the start; a tick that passes while the previous epoch is
+/// still unacknowledged is skipped, not queued.
+///
+/// Given the index of the last tick a cut was taken at and the time since
+/// the start (`elapsed`) once the supervisor is free again, returns the
+/// index of the next tick to cut at and how many ticks were skipped.
+pub fn next_tick(last: u64, elapsed: Duration, period: Duration) -> (u64, u64) {
+    let p = period.as_nanos().max(1);
+    // The first tick at or after `elapsed`, and never the same tick twice.
+    let due = elapsed.as_nanos().div_ceil(p) as u64;
+    let next = due.max(last + 1);
+    (next, next - last - 1)
+}
+
+/// What the supervisor did in one epoch, stamped with CLOCK_REALTIME ns.
+/// Every stamp is taken by the supervisor process, outside the guest
+/// (kvmclock hides pauses from the guest).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EpochRecord {
+    pub epoch: u64,
+    /// Ticks skipped before this cut because the previous epoch was busy.
+    pub skipped: u64,
+    /// QMP `stop` sent.
+    pub stop_t: u64,
+    /// QMP `stop` returned: the vCPU is stopped.
+    pub stopped_t: u64,
+    /// The gate closed the epoch (`plug block` returned).
+    pub blocked_t: u64,
+    /// QMP `migrate` to the checkpoint file sent.
+    pub migrate_t: u64,
+    /// `query-migrate` first said `completed`.
+    pub completed_t: u64,
+    /// QMP `cont` about to be sent (the gate's `cont` mark).
+    pub cont_t: u64,
+    /// QMP `cont` returned: the vCPU runs again.
+    pub resumed_t: u64,
+    /// Size of the checkpoint file.
+    pub bytes: u64,
+    /// QEMU's own `total-time` and `downtime` of the migration, ms.
+    pub qemu_total_ms: u64,
+    pub qemu_downtime_ms: u64,
+    /// Checkpoint written to the replication socket (`None`: not shipped,
+    /// the planted early release).
+    pub shipped_t: Option<u64>,
+    /// The standby's `stored` line read.
+    pub acked_t: Option<u64>,
+    /// The gate's release mark.
+    pub released_t: u64,
+}
+
+impl EpochRecord {
+    /// One line of `supervisor.log`: `epoch <n>` then `<key> <value>` pairs.
+    pub fn line(&self) -> String {
+        let opt = |v: Option<u64>| v.map_or("none".to_string(), |t| t.to_string());
+        let mut s = String::new();
+        let _ = writeln!(
+            s,
+            "epoch {} skipped {} stop-t {} stopped-t {} blocked-t {} migrate-t {} completed-t {} \
+             cont-t {} resumed-t {} bytes {} qemu-total-ms {} qemu-downtime-ms {} shipped-t {} \
+             acked-t {} released-t {}",
+            self.epoch,
+            self.skipped,
+            self.stop_t,
+            self.stopped_t,
+            self.blocked_t,
+            self.migrate_t,
+            self.completed_t,
+            self.cont_t,
+            self.resumed_t,
+            self.bytes,
+            self.qemu_total_ms,
+            self.qemu_downtime_ms,
+            opt(self.shipped_t),
+            opt(self.acked_t),
+            self.released_t
+        );
+        s
+    }
+
+    /// Parse a line written by [`EpochRecord::line`].
+    pub fn parse(line: &str) -> Result<EpochRecord, String> {
+        let w: Vec<&str> = line.split_whitespace().collect();
+        if !w.len().is_multiple_of(2) || w.first() != Some(&"epoch") {
+            return Err(format!("epoch record: bad line '{line}'"));
+        }
+        let get = |k: &str| -> Result<&str, String> {
+            w.chunks(2)
+                .find(|p| p[0] == k)
+                .map(|p| p[1])
+                .ok_or_else(|| format!("epoch record: no '{k}' in '{line}'"))
+        };
+        let n = |k: &str| -> Result<u64, String> { num(get(k)?, line) };
+        let opt = |k: &str| -> Result<Option<u64>, String> {
+            match get(k)? {
+                "none" => Ok(None),
+                v => num(v, line).map(Some),
+            }
+        };
+        Ok(EpochRecord {
+            epoch: n("epoch")?,
+            skipped: n("skipped")?,
+            stop_t: n("stop-t")?,
+            stopped_t: n("stopped-t")?,
+            blocked_t: n("blocked-t")?,
+            migrate_t: n("migrate-t")?,
+            completed_t: n("completed-t")?,
+            cont_t: n("cont-t")?,
+            resumed_t: n("resumed-t")?,
+            bytes: n("bytes")?,
+            qemu_total_ms: n("qemu-total-ms")?,
+            qemu_downtime_ms: n("qemu-downtime-ms")?,
+            shipped_t: opt("shipped-t")?,
+            acked_t: opt("acked-t")?,
+            released_t: n("released-t")?,
+        })
+    }
+
+    /// The guest's pause, timed outside it: from `stop` sent to `cont`
+    /// returned (an upper bound: the vCPU stops somewhere inside the
+    /// `stop` call and resumes inside the `cont` call).
+    pub fn pause_ns(&self) -> u64 {
+        self.resumed_t.saturating_sub(self.stop_t)
+    }
+
+    /// The lower bound of the pause: `stop` returned to `cont` sent.
+    pub fn pause_min_ns(&self) -> u64 {
+        self.cont_t.saturating_sub(self.stopped_t)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_and_ack_round_trip() {
+        assert_eq!(parse_header(&header(7, 22_000_000)), Ok((7, 22_000_000)));
+        assert!(parse_header("ckpt 7").is_err());
+        assert!(parse_header("ckpt x 1\n").is_err());
+        assert!(parse_header("stored 7\n").is_err());
+        assert_eq!(check_ack(&ack(7), 7), Ok(()));
+        let e = check_ack(&ack(6), 7).unwrap_err();
+        assert!(e.contains("want 'stored 7'"), "{e}");
+        assert!(check_ack("", 7).is_err());
+    }
+
+    #[test]
+    fn stored_names_carry_the_epoch() {
+        assert_eq!(epoch_of_name(&stored_name(12)), Ok(12));
+        assert!(epoch_of_name("ckpt-").is_err());
+        assert!(epoch_of_name("staging").is_err());
+    }
+
+    #[test]
+    fn ticks_skip_while_busy_and_never_repeat() {
+        let p = Duration::from_millis(100);
+        let ms = Duration::from_millis;
+        // Free before the next tick: cut at it, nothing skipped.
+        assert_eq!(next_tick(0, ms(30), p), (1, 0));
+        // Exactly on a tick: cut at that tick.
+        assert_eq!(next_tick(0, ms(100), p), (1, 0));
+        // Busy past ticks 1 and 2: both skipped, cut at 3.
+        assert_eq!(next_tick(0, ms(250), p), (3, 2));
+        // Still within the last tick's slot: the next tick, never the same.
+        assert_eq!(next_tick(3, ms(300), p), (4, 0));
+        assert_eq!(next_tick(3, ms(290), p), (4, 0));
+    }
+
+    #[test]
+    fn epoch_record_round_trips_and_times_the_pause() {
+        let r = EpochRecord {
+            epoch: 3,
+            skipped: 1,
+            stop_t: 100,
+            stopped_t: 110,
+            blocked_t: 120,
+            migrate_t: 121,
+            completed_t: 180,
+            cont_t: 181,
+            resumed_t: 190,
+            bytes: 22_000_000,
+            qemu_total_ms: 55,
+            qemu_downtime_ms: 54,
+            shipped_t: Some(250),
+            acked_t: Some(260),
+            released_t: 261,
+        };
+        assert_eq!(EpochRecord::parse(r.line().trim_end()), Ok(r.clone()));
+        assert_eq!((r.pause_ns(), r.pause_min_ns()), (90, 71));
+        let planted = EpochRecord {
+            shipped_t: None,
+            acked_t: None,
+            ..r
+        };
+        let back = EpochRecord::parse(&planted.line()).unwrap();
+        assert_eq!((back.shipped_t, back.acked_t), (None, None));
+        assert!(EpochRecord::parse("epoch 1 skipped").is_err());
+        assert!(
+            EpochRecord::parse("epoch 1")
+                .unwrap_err()
+                .contains("no 'skipped'")
+        );
+    }
+}

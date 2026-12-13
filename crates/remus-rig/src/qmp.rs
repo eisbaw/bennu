@@ -20,8 +20,11 @@ use std::time::Duration;
 
 use crate::rig::Result;
 
-/// File name of the QMP socket in a VM's directory.
+/// File name of the rig's QMP socket in a VM's directory.
 pub const SOCKET: &str = "qmp.sock";
+/// File name of the supervisor's QMP socket: a second monitor, so the
+/// supervisor process and the rig never share one connection.
+pub const SUPERVISOR_SOCKET: &str = "supervisor.sock";
 /// Bounds one command's reply. Migration commands return at once (the
 /// migration runs in the background), so this only catches a hung QEMU.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -108,13 +111,14 @@ pub struct Qmp {
 }
 
 impl Qmp {
-    /// Connect to `<dir>/qmp.sock`, read the greeting, enter command mode.
-    /// One attempt: the caller retries while QEMU starts up.
-    pub fn connect(dir: &Path, transcript: &Path, what: &str) -> Result<Qmp> {
+    /// Connect to `<dir>/<socket>` ([`SOCKET`] or [`SUPERVISOR_SOCKET`]),
+    /// read the greeting, enter command mode. One attempt: the caller
+    /// retries while QEMU starts up.
+    pub fn connect(dir: &Path, socket: &str, transcript: &Path, what: &str) -> Result<Qmp> {
         let d = File::open(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let path = format!("/proc/self/fd/{}/{SOCKET}", d.as_raw_fd());
+        let path = format!("/proc/self/fd/{}/{socket}", d.as_raw_fd());
         let s = UnixStream::connect(&path)
-            .map_err(|e| format!("{what}: connect {}/{SOCKET}: {e}", dir.display()))?;
+            .map_err(|e| format!("{what}: connect {}/{socket}: {e}", dir.display()))?;
         drop(d);
         s.set_read_timeout(Some(REPLY_TIMEOUT))
             .map_err(|e| format!("{what}: {e}"))?;

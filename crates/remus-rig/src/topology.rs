@@ -73,6 +73,18 @@ impl Segment {
     pub fn bridge(self) -> String {
         format!("br-{}", self.name())
     }
+
+    /// Link MTU. The replication segment carries whole-machine
+    /// checkpoints (about 22 MB per cut, back to back): jumbo frames, as
+    /// on a dedicated replication link, cut the frame rate the per-link
+    /// capture must keep up with about sixfold. The guest segment keeps
+    /// the guest NIC's 1500.
+    pub fn mtu(self) -> u32 {
+        match self {
+            Segment::Repl => 9000,
+            Segment::Up | Segment::Wit => 1500,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
