@@ -3,9 +3,10 @@ id: TASK-0085
 title: >-
   Standby commit of a 4.5 MB batch takes 6.7 ms; ship+ack of the RAM-writer
   batch is 9-12 ms, target under 10
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-13T21:23:52Z'
+updated_date: '2026-12-13T21:53:23Z'
 labels:
   - hardening
   - wave-4
@@ -25,3 +26,9 @@ TASK-0080 after-run (target/poc-policies/t80-after2, load 15-17): ship+ack p50 1
 - [ ] #1 Split of received -> committed measured per step
 - [ ] #2 ship+ack p50 of the writer batch under 10 ms on the same recipe, or the floor named
 <!-- AC:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Closed as merged into TASK-0082 (pipeline speed floor, parked; COMPASS).
+<!-- SECTION:FINAL_SUMMARY:END -->

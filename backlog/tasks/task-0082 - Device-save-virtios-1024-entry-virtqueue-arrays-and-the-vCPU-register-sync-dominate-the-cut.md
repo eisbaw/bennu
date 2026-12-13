@@ -6,6 +6,7 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-13T21:17:29Z'
+updated_date: '2026-12-13T21:53:23Z'
 labels:
   - hardening
   - wave-4
@@ -25,3 +26,9 @@ From TASK-0080's profile (vmstate_downtime_save and vm_state_notify tracepoints,
 - [ ] #1 Per-device save profile before and after on the txn workload
 - [ ] #2 txn pause p50 at or below 5 ms, or the floor named with numbers
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+COMPASS: merged with TASK-0085 as one 'pipeline speed floor' item and parked. The targets were missed by milliseconds on a loaded host, and the PRD metric is takeover time, not pause.
+<!-- SECTION:NOTES:END -->
