@@ -97,6 +97,47 @@ fn expect_refusal(out: &std::process::Output, want: &str) -> Result<()> {
     Ok(())
 }
 
+/// AC: a run is re-judged from its artifact directory alone. Each journey
+/// directory is copied elsewhere first, so a verdict that depended on where
+/// the run was written would differ; `remus-harness replay` reads only the
+/// copy and must reproduce the recorded verdict byte for byte.
+fn replay_journeys(out: &Path) -> Result<()> {
+    let harness = exe()?.with_file_name("remus-harness");
+    let copies = out.join("replayed");
+    fs::create_dir(&copies).map_err(|e| format!("{}: {e}", copies.display()))?;
+    for name in ["unprotected", "unprotected-noop-kill"] {
+        let to = copies.join(name);
+        let st = Command::new("cp")
+            .arg("-r")
+            .arg(out.join(name))
+            .arg(&to)
+            .status()
+            .map_err(|e| format!("cp {name}: {e}"))?;
+        if !st.success() {
+            return Err(format!("cp -r {name}: {st}"));
+        }
+        let r = Command::new(&harness)
+            .args(["replay", "--run"])
+            .arg(&to)
+            .output()
+            .map_err(|e| format!("{}: {e}", harness.display()))?;
+        let text = String::from_utf8_lossy(&r.stdout);
+        if r.status.code() != Some(0) || !text.starts_with("replay reproduced ") {
+            return Err(format!(
+                "{name}: replay exit {:?}:\n{text}{}",
+                r.status.code(),
+                String::from_utf8_lossy(&r.stderr)
+            ));
+        }
+        let verdict = text.lines().nth(2).unwrap_or("");
+        eprintln!(
+            "remus-rig: replay of {name} from {}: {verdict}",
+            to.display()
+        );
+    }
+    Ok(())
+}
+
 /// The pinned machine starts under KVM with $QEMU_BIN, before any VM run.
 fn kvm_smoke() -> Result<()> {
     let bin = crate::vm::qemu_bin()?;
@@ -305,8 +346,16 @@ pub fn selftest(out: &Path, seed: u64) -> Result<()> {
         ),
         ("guest VM", Box::new(|| scenario(out, "guest", seed))),
         (
-            "unprotected rehearsal",
-            Box::new(|| scenario(out, "rehearsal", seed)),
+            "unprotected journey",
+            Box::new(|| scenario(out, "unprotected", seed)),
+        ),
+        (
+            "unprotected journey, planted no-op kill",
+            Box::new(|| scenario(out, "unprotected-noop-kill", seed)),
+        ),
+        (
+            "journeys replayed from their directories alone",
+            Box::new(|| replay_journeys(out)),
         ),
         (
             "teardown: holder killed",

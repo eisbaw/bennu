@@ -7,7 +7,7 @@
 
 use std::fmt::Write as _;
 
-/// Bounds of the drawn values. Small, so a rehearsal stays well inside the
+/// Bounds of the drawn values. Small, so a journey run stays well inside the
 /// e2e time budget.
 pub const KILL_AFTER_ACK: (u64, u64) = (3, 30);
 pub const EXTRA_TRANSACTIONS: (u64, u64) = (5, 30);

@@ -7,6 +7,7 @@
 //! image, KVM smoke), [`rig`] and [`scenarios`]
 //! (inside the holder), [`selftest`] (outside, drives the rest).
 
+pub mod artifacts;
 pub mod capture;
 pub mod holder;
 pub mod pcap;

@@ -13,6 +13,7 @@ use remus_harness::manifest::Manifest;
 use remus_harness::rig_log::RigEvent;
 use remus_harness::text::{self, now_ns};
 
+use crate::artifacts;
 use crate::capture::{self, Seen};
 use crate::rig::{Result, Rig, write_new};
 use crate::schedule::{self, Action};
@@ -22,14 +23,23 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 6] = ["links", "move", "capture", "rehearsal", "hold", "guest"];
+pub const NAMES: [&str; 7] = [
+    "links",
+    "move",
+    "capture",
+    "unprotected",
+    "unprotected-noop-kill",
+    "hold",
+    "guest",
+];
 
 pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
     match name {
         "links" => links(out),
         "move" => moved_endpoint(out),
         "capture" => capture_attribution(out),
-        "rehearsal" => rehearsal(out, seed),
+        "unprotected" => unprotected(out, seed, name, Kill::Real),
+        "unprotected-noop-kill" => unprotected(out, seed, name, Kill::Noop),
         "hold" => hold(out),
         "guest" => guest(out),
         _ => Err(format!(
@@ -379,23 +389,143 @@ fn fresh_nonce(harness: &Path) -> Result<u64> {
     text::parse_nonce(String::from_utf8_lossy(&out.stdout).trim())
 }
 
-/// Client reply timeout in the rehearsal: bounds the run after the kill.
+/// Client settings of the journey. The reply timeout bounds the run after
+/// the kill; the interval is small so failover latency carries little idle
+/// time (acceptance/FORMATS.md, verdict).
 const REPLY_TIMEOUT_MS: u64 = 1500;
+const CLIENT_INTERVAL_MS: u64 = 10;
+/// Bounds a client that never reaches the kill ack (a hung guest).
+const KILL_TRIGGER_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// An unprotected run with a plain endpoint as the guest: schedule from
-/// the seed, manifest, client, faults and kill triggered by the client's
-/// acks, captures, rig log, then the acceptance checker. Shows the rig's
-/// evidence is judged as TESTING.md expects for an unprotected run (FAIL,
-/// no promoted node), not INVALID.
-fn rehearsal(out: &Path, seed: u64) -> Result<()> {
+/// How the journey kills the primary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kill {
+    /// `Rig::kill_node`: cut every link, SIGKILL QEMU, reap it.
+    Real,
+    /// Planted rig bug: the rig logs the cuts, the kill and the death, and
+    /// does none of them. The run must come out INVALID.
+    Noop,
+}
+
+/// What a journey run must give: `acceptance/journey.expected`, compiled
+/// in so the rig cannot run against a different expectation.
+const JOURNEY_EXPECTED: &str = include_str!("../../../acceptance/journey.expected");
+
+/// One line of `acceptance/journey.expected`.
+#[derive(Debug, PartialEq, Eq)]
+struct JourneyCase {
+    scenario: String,
+    verdict: String,
+    reasons: Vec<String>,
+}
+
+fn journey_case(text: &str, scenario: &str) -> Result<JourneyCase> {
+    let mut found = Vec::new();
+    for l in text
+        .lines()
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+    {
+        let mut w = l.split(' ');
+        let (Some(s), Some(v)) = (w.next(), w.next()) else {
+            return Err(format!("acceptance/journey.expected: bad line '{l}'"));
+        };
+        if !["PASS", "FAIL", "INVALID"].contains(&v) {
+            return Err(format!("acceptance/journey.expected: bad verdict in '{l}'"));
+        }
+        let reasons: Vec<String> = w.map(str::to_string).collect();
+        if (v == "PASS") != reasons.is_empty() {
+            return Err(format!(
+                "acceptance/journey.expected: PASS has no reasons, other verdicts some: '{l}'"
+            ));
+        }
+        if s == scenario {
+            found.push(JourneyCase {
+                scenario: s.to_string(),
+                verdict: v.to_string(),
+                reasons,
+            });
+        }
+    }
+    match found.len() {
+        1 => Ok(found.remove(0)),
+        n => Err(format!(
+            "acceptance/journey.expected: {n} lines for '{scenario}', want 1"
+        )),
+    }
+}
+
+/// Why the checker's output (`verdict` text, exit code) is not what `want`
+/// says, or `None` if it is: the verdict, every reason code in order, and
+/// the exit code that goes with the verdict.
+fn journey_mismatch(want: &JourneyCase, exit: Option<i32>, verdict: &str) -> Option<String> {
+    let got_verdict = verdict.lines().find_map(|l| l.strip_prefix("verdict "));
+    let got_reasons: Vec<&str> = verdict
+        .lines()
+        .filter_map(|l| l.strip_prefix("reason "))
+        .map(|r| r.split(' ').next().unwrap_or(r))
+        .collect();
+    let want_exit = match want.verdict.as_str() {
+        "PASS" => 0,
+        "FAIL" => 1,
+        _ => 2,
+    };
+    let same = got_verdict == Some(want.verdict.as_str())
+        && got_reasons == want.reasons
+        && exit == Some(want_exit);
+    (!same).then(|| {
+        format!(
+            "{}: want {} {:?} (exit {want_exit}), got {} {got_reasons:?} (exit {exit:?})",
+            want.scenario,
+            want.verdict,
+            want.reasons,
+            got_verdict.unwrap_or("no verdict line"),
+        )
+    })
+}
+
+/// Planted rig bug for [`Kill::Noop`]: the rig log says `node`'s links went
+/// down and it was killed and died, but nothing was done.
+fn noop_kill(rig: &mut Rig, node: &str, after_ack: u64) -> Result<u64> {
+    for link in topo::links_of(node) {
+        rig.event(|t| RigEvent::LinkDown { t, link })?;
+    }
+    let kill_t = rig.event(|t| RigEvent::Kill {
+        t,
+        node: node.to_string(),
+        after_ack: Some(after_ack),
+    })?;
+    rig.event(|t| RigEvent::Dead {
+        t,
+        node: node.to_string(),
+    })?;
+    Ok(kill_t)
+}
+
+/// The unprotected journey (negative control, TESTING.md "Prove the check
+/// bites", Rig): the reference guest boots under KVM on the primary, with
+/// no standby. Schedule from the seed, manifest, client; faults and then
+/// the kill fire on the client's acks; captures, rig log, then the
+/// acceptance checker. The verdict must be the one in
+/// `acceptance/journey.expected` for `scenario`, and the run directory must
+/// hold every field TESTING.md "Failure artifacts" lists.
+fn unprotected(out: &Path, seed: u64, scenario: &str, kill: Kill) -> Result<()> {
+    let want = journey_case(JOURNEY_EXPECTED, scenario)?;
     // Witness links may flap: losing one does not stop the client.
     let wit = topo::segment_links(topo::Segment::Wit);
     let sched = schedule::schedule(seed, &wit);
     write_new(&out.join("schedule"), &sched.render())?;
+    let host_kernel = fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map_err(|e| format!("/proc/sys/kernel/osrelease: {e}"))?;
+    let params = artifacts::Params {
+        scenario,
+        host_kernel: &host_kernel,
+        client_interval_ms: CLIENT_INTERVAL_MS,
+        client_reply_timeout_ms: REPLY_TIMEOUT_MS,
+    };
+    write_new(&out.join("params"), &params.render())?;
     let mut rig = Rig::build(out)?;
     let harness = harness(&rig)?;
-    rig.place_guest(PRIMARY, GUEST_IP, GUEST_MAC, false)?;
-    rig.announce(PRIMARY)?;
+    let boot = rig.boot_vm(PRIMARY, GUEST_IP, GUEST_MAC, None)?;
     let manifest = Manifest {
         nonce: fresh_nonce(&harness)?,
         min_acks_before_kill: sched.kill_after_ack,
@@ -409,7 +539,10 @@ fn rehearsal(out: &Path, seed: u64) -> Result<()> {
     write_new(&out.join("manifest"), &manifest.render())?;
     rig.event(|t| RigEvent::Note {
         t,
-        text: format!("seed {seed} (plain endpoint stands in for the guest)"),
+        text: format!(
+            "seed {seed}, {scenario}: guest booted on {PRIMARY} in {} ms, no standby",
+            boot.as_millis()
+        ),
     })?;
     if sched.repl_netem.delay_us > 0 {
         rig.netem("primary-repl", sched.repl_netem.delay_us)?;
@@ -423,7 +556,7 @@ fn rehearsal(out: &Path, seed: u64) -> Result<()> {
         sched.payload_bytes.to_string(),
     );
     let log = client_log.to_string_lossy().into_owned();
-    let timeout = REPLY_TIMEOUT_MS.to_string();
+    let (interval, timeout) = (CLIENT_INTERVAL_MS.to_string(), REPLY_TIMEOUT_MS.to_string());
     let mut client = rig.spawn_logged(
         CLIENT,
         &[
@@ -438,7 +571,7 @@ fn rehearsal(out: &Path, seed: u64) -> Result<()> {
             "--log",
             &log,
             "--interval-ms",
-            "10",
+            &interval,
             "--payload-bytes",
             &bytes,
             "--reply-timeout-ms",
@@ -447,7 +580,7 @@ fn rehearsal(out: &Path, seed: u64) -> Result<()> {
         &out.join("client.stderr"),
     )?;
     // Event triggers: faults and then the kill, on the client's acks.
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + KILL_TRIGGER_TIMEOUT;
     let mut pending = sched.faults.iter().peekable();
     let kill_t = loop {
         // The client creates its log once connected; until then, no acks.
@@ -466,7 +599,10 @@ fn rehearsal(out: &Path, seed: u64) -> Result<()> {
         }
         if acks >= sched.kill_after_ack {
             let seq = p.acks[sched.kill_after_ack as usize - 1];
-            break rig.kill_node(PRIMARY, Some(seq))?;
+            break match kill {
+                Kill::Real => rig.kill_node(PRIMARY, Some(seq))?,
+                Kill::Noop => noop_kill(&mut rig, PRIMARY, seq)?,
+            };
         }
         if let Some(end) = p.end {
             let _ = client.kill();
@@ -477,53 +613,59 @@ fn rehearsal(out: &Path, seed: u64) -> Result<()> {
         }
         if Instant::now() > deadline {
             let _ = client.kill();
-            return Err(format!("no kill trigger within 30 s ({acks} acks)"));
+            return Err(format!(
+                "no kill trigger within {KILL_TRIGGER_TIMEOUT:?} ({acks} acks)"
+            ));
         }
         thread::sleep(Duration::from_millis(2));
     };
     let status = client.wait().map_err(|e| format!("client wait: {e}"))?;
     say(&format!(
-        "rehearsal: seed {seed}: killed after ack {} of {}; client {status}",
+        "{scenario}: seed {seed}: killed ({kill:?}) after ack {} of {}; client {status}",
         sched.kill_after_ack, sched.transactions
     ));
+    // No node was promoted, so there is no query to run.
     let seen = rig.stop_captures()?;
     let nodes: Vec<&str> = std::iter::once(&manifest.primary)
         .chain(&manifest.standbys)
         .map(String::as_str)
         .collect();
     rig.log_capture_evidence(&seen, &nodes, kill_t)?;
-    let p = |f: &str| out.join(f).to_string_lossy().into_owned();
-    let verdict = Command::new(&harness)
-        .args([
-            "check",
-            "--client-log",
-            &p("client.log"),
-            "--manifest",
-            &p("manifest"),
-        ])
-        .args(["--rig-log", &p("rig.log")])
+    if kill == Kill::Noop {
+        // The planted kill left QEMU running; stop it now the evidence is in.
+        rig.remove_guest(PRIMARY)?;
+    }
+    // Judged by directory, exactly as `just replay` re-judges it.
+    let checked = Command::new(&harness)
+        .arg("check")
+        .arg("--run")
+        .arg(out)
         .output()
         .map_err(|e| format!("remus-harness check: {e}"))?;
-    let v = String::from_utf8_lossy(&verdict.stdout).into_owned();
-    write_new(&out.join("verdict"), &v)?;
-    let reasons: Vec<&str> = v
-        .lines()
-        .filter_map(|l| l.strip_prefix("reason "))
-        .map(|r| r.split(' ').next().unwrap_or(r))
-        .collect();
-    ensure(
-        verdict.status.code() == Some(1)
-            && v.contains("verdict FAIL\n")
-            && reasons == ["reply-timeout", "no-promoted-node"],
-        || {
-            format!(
-                "unprotected rehearsal: want FAIL reply-timeout + no-promoted-node, got exit {:?}:\n{v}{}",
-                verdict.status.code(),
-                String::from_utf8_lossy(&verdict.stderr)
-            )
-        },
-    )?;
-    say("rehearsal: checker says FAIL (reply-timeout, no-promoted-node), not INVALID");
+    let verdict = String::from_utf8_lossy(&checked.stdout).into_owned();
+    write_new(&out.join("verdict"), &verdict)?;
+    if let Some(why) = journey_mismatch(&want, checked.status.code(), &verdict) {
+        return Err(format!(
+            "{why}\n{verdict}{}",
+            String::from_utf8_lossy(&checked.stderr)
+        ));
+    }
+    // Lossy: the captures are binary; only their presence is checked.
+    let gaps = artifacts::gaps(|f| {
+        let bytes = fs::read(out.join(f)).ok()?;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    });
+    ensure(gaps.is_empty(), || {
+        format!(
+            "{scenario}: run directory lacks TESTING.md artifact fields:\n  {}",
+            gaps.join("\n  ")
+        )
+    })?;
+    say(&format!(
+        "{scenario}: checker says {} ({}), as acceptance/journey.expected wants; artifacts complete",
+        want.verdict,
+        want.reasons.join(", ")
+    ));
     Ok(())
 }
 
@@ -809,5 +951,61 @@ mod tests {
         assert!(guest_cases("honest - 0 y\n").is_err());
         assert!(guest_cases("honest - 0\nplanted 3 1 x\n").is_err());
         assert!(guest_cases("honest - zero y\nplanted 3 1 x\n").is_err());
+    }
+
+    #[test]
+    fn journey_expectations_cover_both_scenarios() {
+        let real = journey_case(JOURNEY_EXPECTED, "unprotected").unwrap();
+        assert_eq!(real.verdict, "FAIL");
+        assert_eq!(real.reasons, ["reply-timeout", "no-promoted-node"]);
+        let noop = journey_case(JOURNEY_EXPECTED, "unprotected-noop-kill").unwrap();
+        assert_eq!(noop.verdict, "INVALID");
+        assert!(NAMES.contains(&"unprotected") && NAMES.contains(&"unprotected-noop-kill"));
+    }
+
+    #[test]
+    fn journey_expectations_reject_bad_lines() {
+        assert!(journey_case("", "a").is_err());
+        assert!(journey_case("a FAIL x\na FAIL x\n", "a").is_err());
+        assert!(journey_case("a MAYBE x\n", "a").is_err());
+        assert!(journey_case("a FAIL\n", "a").is_err());
+        assert!(journey_case("a PASS x\n", "a").is_err());
+        assert!(journey_case("a\n", "a").is_err());
+    }
+
+    const UNPROTECTED_VERDICT: &str = "remus-verdict 2\nverdict FAIL\n\
+        reason reply-timeout seq 13: reply: io: Resource temporarily unavailable\n\
+        reason no-promoted-node\nacks 12\nacks-before-kill 12\nfailover-latency-ns none\n";
+
+    /// The comparison is the journey's whole assertion: each way of
+    /// weakening it (verdict only, reason set, exit code) is a case here.
+    #[test]
+    fn journey_mismatch_wants_verdict_every_reason_in_order_and_exit() {
+        let want = journey_case(JOURNEY_EXPECTED, "unprotected").unwrap();
+        assert_eq!(journey_mismatch(&want, Some(1), UNPROTECTED_VERDICT), None);
+        let invalid = "remus-verdict 2\nverdict INVALID\n\
+            reason primary-emitted-after-kill 5 frames\nacks 30\nacks-before-kill 12\n\
+            failover-latency-ns 9000000\n";
+        let e = journey_mismatch(&want, Some(2), invalid).unwrap();
+        assert!(
+            e.contains("got INVALID [\"primary-emitted-after-kill\"]"),
+            "{e}"
+        );
+        let one_reason = UNPROTECTED_VERDICT.replace("reason no-promoted-node\n", "");
+        assert!(journey_mismatch(&want, Some(1), &one_reason).is_some());
+        let extra = UNPROTECTED_VERDICT.replace(
+            "reason no-promoted-node\n",
+            "reason no-promoted-node\nreason missing-id x\n",
+        );
+        assert!(journey_mismatch(&want, Some(1), &extra).is_some());
+        let swapped = UNPROTECTED_VERDICT
+            .replace("reason no-promoted-node\n", "")
+            .replace("verdict FAIL\n", "verdict FAIL\nreason no-promoted-node\n");
+        assert!(journey_mismatch(&want, Some(1), &swapped).is_some());
+        // A crashed checker: right text cannot come with the wrong exit.
+        assert!(journey_mismatch(&want, Some(70), UNPROTECTED_VERDICT).is_some());
+        assert!(journey_mismatch(&want, None, UNPROTECTED_VERDICT).is_some());
+        let e = journey_mismatch(&want, Some(70), "").unwrap();
+        assert!(e.contains("no verdict line"), "{e}");
     }
 }

@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -32,7 +33,13 @@ usage:
       nothing (unreadable, inconsistent client log, client not ended done,
       no acks)
   remus-harness check --client-log PATH --manifest PATH --rig-log PATH [--query PATH]
-      prints the verdict; exit 0 PASS, 1 FAIL, 2 INVALID
+  remus-harness check --run DIR
+      prints the verdict; exit 0 PASS, 1 FAIL, 2 INVALID. --run judges a run
+      directory: client.log, manifest, rig.log, and query if present, named
+      relative to DIR, so the verdict does not depend on where DIR lives
+  remus-harness replay --run DIR
+      re-judges DIR as check --run does and compares with DIR/verdict;
+      exit 0 reproduced byte for byte, 1 differs (both printed)
   remus-harness nonce
       prints a fresh per-run nonce from /dev/urandom
 Output files must not exist yet: evidence is never overwritten.
@@ -50,6 +57,7 @@ fn main() -> ExitCode {
         "client" => cmd_client(rest),
         "query" => cmd_query(rest),
         "check" => cmd_check(rest),
+        "replay" => cmd_replay(rest),
         "ids" => cmd_ids(rest),
         "nonce" if rest.is_empty() => cmd_nonce(),
         "-h" | "--help" | "help" => {
@@ -188,8 +196,74 @@ fn cmd_query(args: &[String]) -> Result<u8, CliError> {
 }
 
 fn cmd_check(args: &[String]) -> Result<u8, CliError> {
-    let o = options(args, &["client-log", "manifest", "rig-log", "query"])?;
-    let verdict = match load_evidence(&o)? {
+    let verdict = if args.first().is_some_and(|a| a == "--run") {
+        let o = options(args, &["run"])?;
+        judge_run(Path::new(required(&o, "run")?))
+    } else {
+        let o = options(args, &["client-log", "manifest", "rig-log", "query"])?;
+        judge(
+            Path::new(""),
+            &EvidencePaths {
+                client: required(&o, "client-log")?,
+                manifest: required(&o, "manifest")?,
+                rig: required(&o, "rig-log")?,
+                query: o.get("query").map(String::as_str),
+            },
+        )
+    };
+    print!("{}", verdict.render());
+    Ok(verdict.kind().exit_code() as u8)
+}
+
+/// Re-judge a run directory and compare with the verdict recorded in it.
+fn cmd_replay(args: &[String]) -> Result<u8, CliError> {
+    let o = options(args, &["run"])?;
+    let dir = Path::new(required(&o, "run")?);
+    let recorded_path = dir.join("verdict");
+    let recorded = fs::read_to_string(&recorded_path)
+        .map_err(|e| CliError::Harness(format!("{}: {e}", recorded_path.display())))?;
+    let replayed = judge_run(dir).render();
+    if replayed == recorded {
+        print!("replay reproduced {}\n{replayed}", dir.display());
+        Ok(0)
+    } else {
+        print!(
+            "replay differs {}\n--- recorded\n{recorded}--- replayed\n{replayed}",
+            dir.display()
+        );
+        Ok(1)
+    }
+}
+
+/// Evidence file names, relative to the directory they are read from.
+struct EvidencePaths<'a> {
+    client: &'a str,
+    manifest: &'a str,
+    rig: &'a str,
+    query: Option<&'a str>,
+}
+
+/// The evidence files of a run directory. A run that promoted a node has a
+/// query file and one that did not has none; whether a missing query is
+/// missing evidence is the checker's call (`no-query-evidence`).
+fn judge_run(dir: &Path) -> Verdict {
+    let query = dir.join("query").exists().then_some("query");
+    judge(
+        dir,
+        &EvidencePaths {
+            client: "client.log",
+            manifest: "manifest",
+            rig: "rig.log",
+            query,
+        },
+    )
+}
+
+/// Parse and check the evidence under `base`. Details name files as given
+/// in `paths`, not joined with `base`, so a run directory gives the same
+/// verdict wherever it lives.
+fn judge(base: &Path, paths: &EvidencePaths) -> Verdict {
+    match load_evidence(base, paths) {
         Ok((client, manifest, rig, query)) => check(&Evidence {
             client: &client,
             manifest: &manifest,
@@ -198,33 +272,22 @@ fn cmd_check(args: &[String]) -> Result<u8, CliError> {
         }),
         // Unreadable or malformed evidence proves nothing about the system.
         Err(e) => Verdict::new(vec![Reason::new(Code::BadEvidence, e)], 0, 0, None),
-    };
-    print!("{}", verdict.render());
-    Ok(verdict.kind().exit_code() as u8)
+    }
 }
 
 type Loaded = (ClientLog, Manifest, RigLog, Option<QueryResult>);
 
-fn load_evidence(o: &HashMap<String, String>) -> Result<Result<Loaded, String>, CliError> {
-    let paths = (
-        required(o, "client-log")?,
-        required(o, "manifest")?,
-        required(o, "rig-log")?,
-        o.get("query").map(String::as_str),
-    );
-    let read = |p: &str| fs::read_to_string(p).map_err(|e| format!("{p}: {e}"));
-    let parse = || -> Result<Loaded, String> {
-        let pe = |e: ParseError| e.to_string();
-        let client = ClientLog::parse(&read(paths.0)?, paths.0).map_err(pe)?;
-        let manifest = Manifest::parse(&read(paths.1)?, paths.1).map_err(pe)?;
-        let rig = RigLog::parse(&read(paths.2)?, paths.2).map_err(pe)?;
-        let query = match paths.3 {
-            Some(p) => Some(QueryResult::parse(&read(p)?, p).map_err(pe)?),
-            None => None,
-        };
-        Ok((client, manifest, rig, query))
+fn load_evidence(base: &Path, paths: &EvidencePaths) -> Result<Loaded, String> {
+    let read = |p: &str| fs::read_to_string(base.join(p)).map_err(|e| format!("{p}: {e}"));
+    let pe = |e: ParseError| e.to_string();
+    let client = ClientLog::parse(&read(paths.client)?, paths.client).map_err(pe)?;
+    let manifest = Manifest::parse(&read(paths.manifest)?, paths.manifest).map_err(pe)?;
+    let rig = RigLog::parse(&read(paths.rig)?, paths.rig).map_err(pe)?;
+    let query = match paths.query {
+        Some(p) => Some(QueryResult::parse(&read(p)?, p).map_err(pe)?),
+        None => None,
     };
-    Ok(parse())
+    Ok((client, manifest, rig, query))
 }
 
 fn cmd_nonce() -> Result<u8, CliError> {
