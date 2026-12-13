@@ -445,8 +445,9 @@ impl Workload {
     }
 }
 
-/// The RAM-heavy workload: a 4 MiB working set rewritten every 10 ms
-/// (about 400 MB/s of guest stores), far faster than any cut.
+/// The RAM-heavy workload: one store into each page of a 4 MiB working
+/// set every 10 ms (about 400 MiB/s of pages dirtied, though only 100 KiB/s
+/// of stores), far faster than any cut.
 pub const WRITER: crate::qemu::Writer = crate::qemu::Writer {
     pages: 1024,
     period_ms: 10,
@@ -457,15 +458,6 @@ const IDLE_WINDOW: Duration = Duration::from_secs(5);
 /// cycle at worst).
 const MEASURE_CLIENT_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// `measure-<policy>-<workload>[-tc]`: a cut-policy measurement run, no
-/// failover. PoC-C batches (no cross-check, so the compare does not load
-/// the host) under `--policy`, the gate driven by netlink (`-tc`: tc
-/// processes). The window: idle, [`IDLE_WINDOW`] from the first
-/// checkpoint; txn and writer, from the client's start to its last ack.
-/// Writes `measure` (policy, workload, window, acks) next to
-/// `supervisor.log`, `gate.log` and `frames`, which `remus-rig
-/// policy-report` reads. The gate oracle runs too (`gate-verdict`) and must
-/// PASS: the policy must not break output commit.
 /// `(policy, workload, gate_tc)` of a `measure-<policy>-<workload>[-tc]`
 /// scenario name. Pure.
 pub fn parse_measure(scenario: &str) -> Result<(&'static str, Workload, bool)> {
@@ -503,7 +495,16 @@ pub fn parse_measure(scenario: &str) -> Result<(&'static str, Workload, bool)> {
     Ok((policy, workload, gate_tc))
 }
 
-/// See [`parse_measure`] for the name.
+/// `measure-<policy>-<workload>[-tc]` ([`parse_measure`]): a cut-policy
+/// measurement run, no failover. PoC-C batches (no cross-check, so the
+/// compare does not load the host) under `--policy`, the gate driven by
+/// netlink (`-tc`: tc processes). The window: idle, [`IDLE_WINDOW`] from
+/// the first checkpoint; txn and writer, from the client's start to its
+/// last ack. Writes `measure` (policy, workload, window, acks) next to
+/// `supervisor.log`, `gate.log` and `frames`, which `remus-rig
+/// policy-report` reads. The gate oracle runs too (`gate-verdict`) and must
+/// PASS (or, for a guest that emitted nothing, be vacuous): the policy must
+/// not break output commit.
 pub fn measure(out: &Path, seed: u64, scenario: &str) -> Result<()> {
     let (policy, workload, gate_tc) = parse_measure(scenario)?;
     let sched = journey_setup(out, seed, scenario, POSITIVE_REPLY_TIMEOUT_MS, HoldAt::None)?;

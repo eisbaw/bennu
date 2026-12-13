@@ -201,6 +201,9 @@ pub struct PolicyRun {
     /// (`None`: no frame).
     pub hold_p50_ms: Option<f64>,
     pub hold_max_ms: Option<f64>,
+    /// Frames emitted in the window that never reached the switch (still
+    /// held when the run ended); not in the hold numbers.
+    pub unreleased: u64,
     pub block_p50_ms: f64,
     /// The gate's release call with its drop check, p50.
     pub release_p50_ms: f64,
@@ -264,11 +267,17 @@ pub fn policy_run(measure: &str, sup_log: &str, gate_log: &str, frames: &str) ->
     let log = GateLog::parse(gate_log, "gate.log").map_err(|e| e.to_string())?;
     let frames = Frames::parse(frames, "frames").map_err(|e| e.to_string())?;
     let (paired, _) = oracle::pair(&oracle::timeline(&log)?, &frames)?;
-    let holds: Vec<f64> = paired
+    let in_window: Vec<_> = paired
         .iter()
         .filter(|p| p.emit.t >= start && p.emit.t <= end)
+        .collect();
+    let holds: Vec<f64> = in_window
+        .iter()
         .filter_map(|p| p.switch_t.map(|s| ms(p.emit.t, s)))
         .collect();
+    // Emitted in the window but never at the switch (held when the run
+    // ended): left out of the hold numbers, so counted here.
+    let unreleased = (in_window.len() - holds.len()) as u64;
     let of =
         |f: &dyn Fn(&EpochRecord) -> f64| p50(inside.iter().map(|r| f(r)).collect()).unwrap_or(0.0);
     Ok(PolicyRun {
@@ -282,8 +291,14 @@ pub fn policy_run(measure: &str, sup_log: &str, gate_log: &str, frames: &str) ->
         pause_p50_ms: of(&|r| r.pause_ns() as f64 / 1e6),
         hold_p50_ms: p50(holds.clone()),
         hold_max_ms: holds.iter().copied().reduce(f64::max),
+        unreleased,
         block_p50_ms: of(&|r| ms(r.stopped_t, r.blocked_t)),
-        release_p50_ms: of(&|r| r.release_us.map_or(0.0, |u| u as f64 / 1e3)),
+        release_p50_ms: p50(inside
+            .iter()
+            .filter_map(|r| r.release_us)
+            .map(|u| u as f64 / 1e3)
+            .collect())
+        .unwrap_or(0.0),
         cut_to_release_p50_ms: of(&|r| ms(r.stop_t, r.released_t)),
         triggers,
     })
@@ -367,7 +382,7 @@ pub fn policy_report(dirs: &[&Path]) -> Result<String> {
         let trig: Vec<String> = r.triggers.iter().map(|(t, n)| format!("{t} {n}")).collect();
         let _ = writeln!(
             lines,
-            "{}: {} {} {}: {:.2} s, {} ckpts ({}), {:.3} MB/s, {:.1} txn/s, hold p50 {:?} max {:?} ms, pause p50 {:.2} ms",
+            "{}: {} {} {}: {:.2} s, {} ckpts ({}), {:.3} MB/s, {:.1} txn/s, hold p50 {:?} max {:?} ms ({} unreleased), pause p50 {}",
             d.display(),
             r.policy,
             r.workload,
@@ -379,7 +394,12 @@ pub fn policy_report(dirs: &[&Path]) -> Result<String> {
             r.txn_per_s(),
             r.hold_p50_ms.map(|v| (v * 100.0).round() / 100.0),
             r.hold_max_ms.map(|v| (v * 100.0).round() / 100.0),
-            r.pause_p50_ms,
+            r.unreleased,
+            if r.ckpts > 0 {
+                format!("{:.2} ms", r.pause_p50_ms)
+            } else {
+                "-".to_string()
+            },
         );
         runs.push(r);
     }
@@ -436,8 +456,9 @@ mod tests {
         assert!(row("ship-ms").contains("80.000"), "{t}");
     }
 
-    /// The window keeps cuts and frames inside it, never the seed; hold
-    /// is tap to switch of each frame.
+    /// The window keeps cuts and frames inside it, never the seed (the
+    /// seed cut and a frame of epoch 4 are placed to catch either filter
+    /// going missing); hold is tap to switch of each frame.
     #[test]
     fn policy_run_counts_the_window_only() {
         let ms = 1_000_000u64;
@@ -455,7 +476,7 @@ mod tests {
         };
         let sup = format!(
             "remus-supervisor-log 1\n{}{}{}{}",
-            rec(1, 100 * ms, "seed").line(),
+            rec(1, 600 * ms, "seed").line(),
             rec(2, 1000 * ms, "output").line(),
             rec(3, 1500 * ms, "output").line(),
             rec(4, 9000 * ms, "output").line()
@@ -463,7 +484,7 @@ mod tests {
         let mut gate = String::from(
             "remus-gate-log 1\nclock realtime\nnode primary\nlimit 4194304\n1 install\n",
         );
-        for (e, t) in [(1, 100), (2, 1000), (3, 1500), (4, 9000)] {
+        for (e, t) in [(1, 600), (2, 1000), (3, 1500), (4, 9000)] {
             let t = t * ms;
             gate.push_str(&format!(
                 "{} stop {e}\n{} block {e}\n{} cont {e}\n{} ack {e}\n{} release {e}\n",
@@ -475,11 +496,14 @@ mod tests {
             ));
         }
         let frames = format!(
-            "remus-gate-frames 1\nclock realtime\n{} emit 00000000000000aa arp\n{} switch 00000000000000aa arp\n{} emit 00000000000000bb arp\n{} switch 00000000000000bb arp\n",
+            "remus-gate-frames 1\nclock realtime\n{} emit 00000000000000aa arp\n{} switch 00000000000000aa arp\n{} emit 00000000000000bb arp\n{} switch 00000000000000bb arp\n\
+{} emit 00000000000000cc arp\n{} switch 00000000000000cc arp\n",
             990 * ms,
             1012 * ms,
             1490 * ms,
-            1516 * ms
+            1516 * ms,
+            8980 * ms,
+            9011 * ms
         );
         let measure = format!(
             "remus-measure 1\npolicy output\nworkload txn\ngate netlink\nwindow-start-t {}\nwindow-end-t {}\nacks 20\n",
@@ -494,6 +518,7 @@ mod tests {
         assert!((r.txn_per_s() - 10.0).abs() < 1e-9);
         assert_eq!(r.hold_p50_ms, Some(26.0));
         assert_eq!(r.hold_max_ms, Some(26.0));
+        assert_eq!(r.unreleased, 0);
         assert_eq!(r.pause_p50_ms, 6.0);
         let t = policy_table(&[r.clone(), r]);
         assert!(

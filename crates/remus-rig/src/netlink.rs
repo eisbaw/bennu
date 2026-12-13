@@ -442,20 +442,47 @@ mod tests {
 }
 
 /// Against the kernel: run inside a network namespace whose `up` device
-/// has a root plug (`just netlink-check` sets one up).
+/// (10.9.9.1/24, no ARP) has a fresh root plug (`just netlink-check` sets
+/// one up).
 #[cfg(test)]
 mod live {
     use super::*;
+    use std::net::UdpSocket;
+    use std::time::{Duration, Instant};
+
+    /// The plug's backlog once it settles at `want` packets (release is
+    /// asynchronous: the device drains in a softirq).
+    fn settles(n: &mut Rtnl, want: u64) -> Stats {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let s = n.stats().unwrap();
+            if s.backlog_pkts == want || Instant::now() > deadline {
+                return s;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 
     #[test]
     #[ignore = "needs a namespace with a plug on 'up' (just netlink-check)"]
     fn drives_a_real_plug() {
         let mut n = Rtnl::open("up").unwrap();
-        let s = n.stats().unwrap();
-        assert_eq!((s.backlog_pkts, s.dropped), (0, 0), "{s:?}");
+        let udp = UdpSocket::bind("10.9.9.1:0").unwrap();
+        let send = || udp.send_to(b"x", "10.9.9.2:9").unwrap();
+        assert_eq!(settles(&mut n, 0).backlog_pkts, 0);
+        // A fresh plug buffers: the datagram is held.
+        send();
+        assert_eq!(settles(&mut n, 1).backlog_pkts, 1);
+        // Close the epoch, hold a second datagram in the next one, then
+        // release one epoch: exactly the first datagram leaves.
         n.change(PlugAction::Buffer).unwrap();
+        send();
+        assert_eq!(settles(&mut n, 2).backlog_pkts, 2);
         n.change(PlugAction::ReleaseOne).unwrap();
+        let s = settles(&mut n, 1);
+        assert_eq!((s.backlog_pkts, s.sent_pkts, s.dropped), (1, 1, 0), "{s:?}");
         n.change(PlugAction::ReleaseIndefinite).unwrap();
-        n.stats().unwrap();
+        let s = settles(&mut n, 0);
+        assert_eq!((s.backlog_pkts, s.sent_pkts), (0, 2), "{s:?}");
     }
 }

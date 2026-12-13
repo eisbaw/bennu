@@ -179,7 +179,7 @@ poc-soak n="20" scenario="poc" first="1": qemu-bin guest
 
 # Netlink gate driver against a real sch_plug, in a throwaway user and network namespace
 netlink-check:
-    unshare --user --map-root-user --net -- sh -c 'ip link add dev up type dummy && ip link set dev up up && tc qdisc add dev up root plug limit 1000 && cargo test -q --locked -p remus-rig --lib netlink::live -- --ignored'
+    unshare --user --map-root-user --net -- sh -c 'ip link add dev up type dummy && ip link set dev up up && ip addr add 10.9.9.1/24 dev up && tc qdisc add dev up root plug limit 100000 && cargo test -q --locked -p remus-rig --lib netlink::live -- --ignored'
 
 # PoC-D cut-policy measurements: every policy x workload cell (and the
 # tc-driven gate as a baseline) for seeds FIRST..FIRST+N-1, cells
