@@ -4,7 +4,7 @@ title: 'Journey: crash-point sweep on the composed system'
 status: To Do
 assignee: []
 created_date: '2026-12-13T12:34:58Z'
-updated_date: '2026-12-13T13:47:44Z'
+updated_date: '2026-12-13T14:39:56Z'
 labels:
   - journey
   - wave-2
@@ -34,4 +34,7 @@ Gap 4: a crash-point sweep on the composed system (x-remus-cut, output policy as
 
 <!-- SECTION:NOTES:BEGIN -->
 forward-carried from TASK-0045/0046: (1) The supervisor retries a failed x-remus-cut once in the same stopped window (same epoch, one gate block); a crash point 'mid-cut' can use --plant fail-after-clear (fires at the first cut after the seed whose read-only compare shows --victim changed; victim = the guest's remus_marker page, found by remus_wire::marker::find). (2) Under --policy output a quiet guest never cuts: poc.rs tracking() drives cuts with ID queries (query_node_to) until 'done'. (3) The cross-check shadow now models the standby (applied from the sealed batch), so a missed page stays reported at later cuts; outside the fail-after-clear/clear-dirty-bit plants the first miss ends the run. (4) Promotion of a PoC-C standby now also loads the 'blocks' file the receiver kept from the seed (x-remus-load-blocks) before the device state; a sweep that kills before the seed is committed must expect promotion to fail on a missing blocks file, which is right (no promotable generation). (5) Supervisor stdout lines of other kinds are dropped by wait_line; collect with Supervisor::drain if order matters.
+
+forward-carried from TASK-0054: output is now the supervisor default (policy::DEFAULT). A crash point that needs a cut while the client holds after ack K gets none under output (the guest is quiet): either release the client so reply K+1 triggers the cut (as AC1 plans), or pin --policy periodic as poc-a2-kill-mid-ship does. Unpinned, such runs stall until SUPERVISOR_TIMEOUT (30 s) with 'no <word> line'.
+forward-carried from TASK-0047: AC2's 'device state matches' is available: run promote_resident/load_and_cont, which re-saves the standby before cont, then promoted_dev_check(out, scenario, keep_dir/<epoch>.dev, p.resave, false); pass keep_dev in SupArgs (supervisor --keep-dev). For a point whose expected generation is the OLD one, compare against keep_dir/<old epoch>.dev: the supervisor keeps every epoch. The re-save needs the fork's kvmclock fix (qemu 138392c49c) or kvmclock/clock differs and the promoted clock moves. Re-save costs about 6 ms before cont (split-dev-resave-ms).
 <!-- SECTION:NOTES:END -->

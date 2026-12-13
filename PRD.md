@@ -367,7 +367,9 @@ weaken the test that caught the bug; `just lint` rejects a commit that mixes
   default `max-bandwidth` throttles even a stopped save; `x-ignore-shared`
   must match on both sides; a device-state load writes one guest page
   (kvmclock), so compare standby RAM before the load; kvmclock hides pauses
-  from the guest, so time them from the host.
+  from the guest, so time them from the host; saving a loaded VM before it
+  ever ran re-read kvmclock from KVM and set that clock at `cont` (fixed in
+  the fork, TASK-0047).
 - **KVM dirty logging misses some writers.** Device writes through mapped buffers
   and processor-side dirty state (dirty ring needs a vCPU exit to flush) must be
   covered at the cut, or the checkpoint silently loses pages. The full-RAM
@@ -541,8 +543,8 @@ bite. Kill to next reply is about 0.25 s, set by the client's retransmit floor.
 - Closed in wave 2: ROMs are shipped once (a promoted guest reboots);
   a failed cut keeps its dirty bits; a stock `migrate` is refused while
   tracking (TASK-0045, TASK-0046).
-- Device state is checked in transport only (stream equals the kept copy),
-  not compared after it is loaded on the standby.
+- Device state is compared after the standby loads it at promotion only
+  (TASK-0047); other cuts are checked in transport (TASK-0059).
 - Crash points mid-apply and after commit are unit-tested, not swept on the
   rig (milestone 2).
 - The cost of the first output after a long silence (the dirty set it pays

@@ -5,7 +5,7 @@ status: Done
 assignee:
   - '@claude'
 created_date: '2026-12-12T22:35:04Z'
-updated_date: '2026-12-13T10:15:22Z'
+updated_date: '2026-12-13T14:39:47Z'
 labels:
   - infra
   - wave-1
@@ -25,9 +25,9 @@ PRD oracle 1 / invariant 5; TESTING.md 'Oracle independence'. PoCs are RAM-only,
 <!-- AC:BEGIN -->
 - [x] #1 Two captures of the same paused VM compare equal
 - [x] #2 A byte flipped in the live guest (gdbstub or guest helper) is reported with its guest address; a changed device field is reported by name
-- [ ] #3 Round trip: capture A, restore into a second paused QEMU, capture B; A equals B modulo the documented ignore-list
+- [x] #3 Round trip: capture A, restore into a second paused QEMU, capture B; A equals B modulo the documented ignore-list
 - [x] #4 A fixture shows a device-field difference not on the ignore-list still fails
-- [ ] #5 Blind spots (state not visible to any capture path) listed in acceptance/
+- [x] #5 Blind spots (state not visible to any capture path) listed in acceptance/
 <!-- AC:END -->
 
 ## Implementation Plan
@@ -44,6 +44,8 @@ Scope-down (orchestrator, per COMPASS + owner steer 'core PoCs'): build only wha
 Scoped implementation (in 1f6c101, together with TASK-0024 since they share main.rs/lib.rs): crates/remus-rig/src/oracle.rs. RAM: ram_diff over two RAM images read host-side from memory-backend-file files (independent of QEMU's RAM-save code), every differing page reported as 'ram-differs <gpa> byte <first differing byte>'; gpa() maps the RAM-file offset to the guest physical address for q35 and refuses RAM that q35 splits around 4 GiB (>= 0xb0000000) instead of mis-mapping it (128 MiB: offset == GPA). Device: dev_diff runs QEMU's scripts/analyze-migration.py -d state (python3 -I, from the qemu/ submodule; works on device-only x-ignore-shared streams) and flattens its JSON with a minimal Rust parser into section/field[i] paths; 'dev-differs <path> <a> <b>'. CLI: remus-rig ram-diff A B [--limit N], remus-rig dev-diff A B (exit 1 on any difference).
 Bites: unit fixtures oracle::a_flipped_byte_is_reported_with_its_guest_address, oracle::a_changed_device_field_is_reported_by_name; live: poc-a2-drop-page (a page missing on the standby reported with its GPA, in just e2e) and poc-a2-oracle (same cut equal, a later cut differs by named fields such as timer (0)/cpu_ticks_offset, apic (6)/initial_count_load_time). AC1 met in the scoped sense: captures of the same paused cut (primary vs standby RAM file, primary vs kept device state) compare equal. AC2 met: a byte differing in the live guest's RAM (dropped from a batch) is reported with its guest address; a changed device field by name. AC4 met trivially: there is no ignore-list yet, so every field difference fails, and the fixture shows a changed field failing by name; the ignore-list itself (with a fixture that a field off the list still fails) moves to TASK-0014 with AC3 (round trip) and AC5 (blind-spot list), unchecked here per the scope-down.
 Known gaps: no ignore-list (kvmclock/TSC/timer fields differ between any two cuts, so compare device state only at the same cut); the non-shared RAM blocks inside the device stream (ROM/BIOS, ~200 KB) are listed by -d state with their sizes only, not compared byte for byte; a device-only load writes one guest page (kvmclock, 0x198a000): compare a standby's RAM before it loads (poc-a2-oracle does).
+
+AC3 and AC5 closed by TASK-0047 (merge d9bde8b): AC3, every PoC journey captures the primary's device state at a cut (A), loads it into the paused standby, re-saves it (B) before cont, and A equals B modulo acceptance/devstate.ignore; AC5, acceptance/BLINDSPOTS.md.
 <!-- SECTION:NOTES:END -->
 
 ## Final Summary

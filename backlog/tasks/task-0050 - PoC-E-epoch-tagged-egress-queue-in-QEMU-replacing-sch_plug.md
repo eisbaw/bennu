@@ -4,7 +4,7 @@ title: 'PoC-E: epoch-tagged egress queue in QEMU replacing sch_plug'
 status: To Do
 assignee: []
 created_date: '2026-12-13T12:34:59Z'
-updated_date: '2026-12-13T12:39:27Z'
+updated_date: '2026-12-13T14:39:57Z'
 labels:
   - poc
   - wave-2
@@ -26,3 +26,10 @@ PRD open decision 1, option B, scoped to the queue plus an event-driven cut trig
 - [ ] #3 A cut trigger that drops the event is caught by the stall watchdog; the e2e crash point from TASK-0048 passes with the in-QEMU gate
 - [ ] #4 Measurement (outside the gate): hold and pause against the netlink sch_plug gate; patch diffstat; open decision 1 closed, or left open with a reason
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+forward-carried from TASK-0054: with the queue in QEMU the cut trigger is an event, but output stays the default policy: keep policy::DEFAULT the single place, and keep the quiet-guest runs (oracle runs, kill-mid-ship) pinned to periodic.
+forward-carried from TASK-0047: every PoC journey now ends with a device-state compare at promotion (acceptance/devstate.ignore). A netfilter in QEMU adds vmstate only if you register some; if the queue's state lands in the device stream, either it must equal on the standby after load or it needs an ignore entry with a fixture (one field per entry, no wildcards). The supervisor's device-state blob is located with oracle::section_fields_at; the dev-field plant assumes exactly one 'serial' section.
+<!-- SECTION:NOTES:END -->
