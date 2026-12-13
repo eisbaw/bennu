@@ -16,7 +16,10 @@
 //!   cut inside QEMU with the guest stopped: device state into memory, then
 //!   the final dirty sync (KVM dirty bitmap plus QEMU's own DMA writes),
 //!   then the dirty pages, written to one file in the batch payload
-//!   layout; the supervisor seals it (`delta::seal`) after cont. No
+//!   layout; the supervisor seals it (`delta::seal`) after cont, the
+//!   device state as a delta against the parent's (`devdelta.rs`). Where
+//!   nothing needs the guest held after the cut, one fused `x-bennu-cut`
+//!   stops, cuts and resumes ([`cut_fork`]). No
 //!   migration, no polling, no shadow. `cut-checked` adds the PoC-A2 page
 //!   compare as a cross-check (it keeps a shadow): a changed page missing
 //!   from the batch is printed as `missed-page <gpa>` and ends the run.
@@ -94,6 +97,10 @@
 //!   state has [`DEV_FIELD`] changed before the seal (`planted-dev-field
 //!   <field> epoch <E>`), so its CRC holds; the standby loads it at
 //!   promotion, where the rig's device-state compare must name it.
+//! - `--plant dev-delta-base` (cut): from the first cut with a grandparent
+//!   on, the device state is encoded against the grandparent's, a base
+//!   the standby does not hold (`planted-dev-delta-base <E>`); the standby
+//!   must refuse the batch by the whole state's CRC.
 //!
 //! `--keep-ram DIR` (cut): a plain copy of the whole RAM at each cut, taken
 //! while the guest is stopped, as `DIR/<epoch>.ram`; the newest two stay.
@@ -136,10 +143,12 @@ use std::time::{Duration, Instant};
 
 use bennu_harness::gate::Mark;
 use bennu_harness::text::now_ns;
+use bennu_wire::crc32c::crc32c;
 
 use crate::checkpoint::{self, EpochRecord};
 use crate::crashpoint::{self, CrashPoint};
 use crate::delta;
+use crate::devdelta;
 use crate::gate_io::{Driver, Gate};
 use crate::mapping::Mapped;
 use crate::policy::{self, Obs, Policy, Trigger};
@@ -247,6 +256,11 @@ pub enum Plant {
     /// next release also lets out the filling epoch, inside QEMU; the log
     /// stays truthful about what the supervisor asked for.
     ReleaseAhead,
+    /// PoC-C: from the first cut with a grandparent on, the device state
+    /// is encoded as a delta against the grandparent's instead of the
+    /// parent's (`planted-dev-delta-base <E>`): a base the standby does
+    /// not hold. Its check of the whole state's CRC must refuse the batch.
+    DevDeltaBase,
 }
 
 /// The field `--plant dev-field` changes: the 16550 scratch register of
@@ -271,7 +285,8 @@ impl Plant {
             | Plant::DropPage
             | Plant::ClearDirtyBit
             | Plant::FailAfterClear
-            | Plant::DevField => None,
+            | Plant::DevField
+            | Plant::DevDeltaBase => None,
         }
     }
 }
@@ -357,6 +372,11 @@ struct Fork {
     victim: Option<u64>,
     /// The planted fault, until it fired: the victim page it waits for.
     fail_victim: Option<u64>,
+    /// The device state the standby holds (the parent's, as shipped): the
+    /// base of the next delta; `None` before the seed is acknowledged.
+    held_dev: Option<Vec<u8>>,
+    /// The one before it (grandparent's), for `--plant dev-delta-base`.
+    older_dev: Option<Vec<u8>>,
 }
 
 /// What a PoC-C cut plants.
@@ -364,6 +384,7 @@ struct Fork {
 struct ForkPlants {
     clear_page: bool,
     dev_field: bool,
+    dev_delta_base: bool,
 }
 
 /// What a PoC-C cut keeps for the rig, besides the batch.
@@ -423,6 +444,9 @@ fn dev_field_offset(blob: &[u8]) -> Result<usize> {
 struct ForkBatch {
     header: delta::Header,
     payload: Vec<u8>,
+    /// The whole device state as shipped (a plant included): the base of
+    /// the next delta once acknowledged.
+    dev: Vec<u8>,
     missed: Vec<u64>,
     carries_victim: bool,
 }
@@ -470,6 +494,8 @@ pub fn run(cfg: &Config) -> Result<()> {
                     .victim
                     .filter(|_| cfg.plant == Plant::FailAfterClear)
                     .map(|g| g / delta::PAGE as u64),
+                held_dev: None,
+                older_dev: None,
             })
         }
         _ => None,
@@ -568,6 +594,7 @@ pub fn run(cfg: &Config) -> Result<()> {
                 let plants = ForkPlants {
                     clear_page: plant_page,
                     dev_field: cfg.plant == Plant::DevField,
+                    dev_delta_base: cfg.plant == Plant::DevDeltaBase,
                 };
                 let keep = Keep {
                     reference,
@@ -618,6 +645,7 @@ pub fn run(cfg: &Config) -> Result<()> {
                         &mut link, &mut acks, &b.header, &b.payload, &mut r, stall, hold,
                     )?;
                     f.parent = r.epoch;
+                    f.older_dev = f.held_dev.replace(b.dev.clone());
                 }
                 _ => ship(&mut link, &mut acks, &cfg.file, &mut r)?,
             }
@@ -930,8 +958,8 @@ fn cut(
         pages,
     ))
 }
-/// PoC-C cut: stop, block, `x-bennu-cut` (device state, then the final
-/// dirty sync, then the dirty pages, all into `file`), cont. With the
+/// PoC-C cut: stop, `x-bennu-cut` (device state, then the final dirty
+/// sync, then the dirty pages, all into `file`), cont. With the
 /// cross-check the page compare (read-only) runs while QEMU cuts (both
 /// only read guest RAM, which holds still until cont); once the batch is
 /// sealed it is applied to the shadow, which so models the standby. With
@@ -939,20 +967,35 @@ fn cut(
 /// goes to `<reference>.dev`. `plants.clear_page`: QEMU drops the dirty
 /// bit of the highest changed page (`planted-clear <gpa>`);
 /// `plants.dev_field`: [`DEV_FIELD`] is changed after `keep_dev` kept the
-/// device state and before the seal. `keep.ram`: a plain copy of RAM as
-/// `<dir>/<epoch>.ram`, dropping the one two epochs back. `hold`
-/// ([`CrashPoint::MidCut`]): park once the cut is in memory, the guest
-/// still stopped and nothing sent.
+/// device state and before the seal; `plants.dev_delta_base`: the device
+/// state is encoded against the grandparent's (`planted-dev-delta-base
+/// <E>`). `keep.ram`: a plain copy of RAM as `<dir>/<epoch>.ram`,
+/// dropping the one two epochs back. `hold` ([`CrashPoint::MidCut`]):
+/// park once the cut is in memory, the guest still stopped and nothing
+/// sent.
 ///
-/// A failed `x-bennu-cut` is retried once in the same stopped window, so
-/// the batch of epoch E covers E and the gate keeps one closed epoch (a
-/// second `block` before the release would break `sch_plug`'s count).
-/// Behind the queue there is no block before the cut: a successful
-/// `x-bennu-cut` closes the epoch itself (`queue-epoch`), once.
-/// QEMU re-marks the dirty bits a failed cut had cleared. The planted
-/// fault (`--plant fail-after-clear`) fails the first cut after the seed
-/// whose compare shows the victim page changed (`planted-fail <E>`); the compare then
-/// runs before the cut instead of beside it.
+/// Fused: when nothing needs the guest held between the cut and cont
+/// (no cross-check, reference, RAM copy, crash point or cut plant) and
+/// the queue is the gate, one `x-bennu-cut` with `resume` stops, cuts and
+/// resumes inside QEMU, and reports when the VM stopped and resumed.
+/// The vmdesc (the stream's JSON description) is asked for only when the
+/// device state is kept for a compare (`keep.dev`, `reference`) or a plant
+/// parses it.
+///
+/// The device state ships as a delta against the parent's
+/// ([`devdelta`]), raw for the seed or when its length changed; the
+/// header carries the whole state's CRC-32C.
+///
+/// A failed `x-bennu-cut` is retried once in the same stopped window
+/// (a failed fused cut leaves the VM stopped), so the batch of epoch E
+/// covers E and the gate keeps one closed epoch (a second `block` before
+/// the release would break `sch_plug`'s count). Behind the queue there is
+/// no block before the cut: a successful `x-bennu-cut` closes the epoch
+/// itself (`queue-epoch`), once. QEMU re-marks the dirty bits a failed
+/// cut had cleared. The planted fault (`--plant fail-after-clear`) fails
+/// the first cut after the seed whose compare shows the victim page
+/// changed (`planted-fail <E>`); the compare then runs before the cut
+/// instead of beside it.
 fn cut_fork(
     qmp: &mut Qmp,
     gate: &mut Gate,
@@ -965,10 +1008,23 @@ fn cut_fork(
     let reference = keep.reference;
     let plant = plants.clear_page;
     let epoch = gate.filling();
+    let fail_planted = f.fail_victim.is_some() && f.parent != 0;
+    let fused = gate.is_queue()
+        && f.shadow.is_none()
+        && reference.is_none()
+        && keep.ram.is_none()
+        && hold.is_none()
+        && !plant
+        && !fail_planted;
     let stop_t = now_ns();
-    qmp.execute(r#"{"execute": "stop"}"#)?;
-    let stopped_t = now_ns();
-    gate.mark(Mark::Stop, epoch)?;
+    let mut stopped_t = stop_t;
+    if fused {
+        gate.mark(Mark::Stop, epoch)?;
+    } else {
+        qmp.execute(r#"{"execute": "stop"}"#)?;
+        stopped_t = now_ns();
+        gate.mark(Mark::Stop, epoch)?;
+    }
     let mut blocked_t = 0;
     if !gate.is_queue() {
         let blocked = gate.block()?;
@@ -1001,6 +1057,9 @@ fn cut_fork(
         // blocks (ROMs) empty: the seed carries them, once.
         args.push_str(r#", "skip-zero": true, "blocks": true"#);
     }
+    if keep.dev.is_none() && reference.is_none() && !plants.dev_field {
+        args.push_str(r#", "vmdesc": false"#);
+    }
     if let Some(p) = plant_page {
         args.push_str(&format!(
             r#", "plant-clear-page": {}"#,
@@ -1031,10 +1090,10 @@ fn cut_fork(
             _ => None,
         };
         let migrate_t = now_ns();
-        let extra = if fail {
-            r#", "plant-fail-after-clear": true"#
-        } else {
-            ""
+        let extra = match (fail, fused) {
+            (true, _) => r#", "plant-fail-after-clear": true"#,
+            (false, true) => r#", "resume": true"#,
+            (false, false) => "",
         };
         let first = qmp.execute(&cut_cmd(extra));
         let completed_t = now_ns();
@@ -1044,8 +1103,13 @@ fn cut_fork(
         };
         Ok((migrate_t, completed_t, first, compared))
     })?;
+    // Whether the VM runs again: a fused cut that succeeded resumed it.
+    let mut resumed = false;
     let (reply, completed_t) = match first {
-        Ok(r) if !fail => (r, completed_t),
+        Ok(r) if !fail => {
+            resumed = fused;
+            (r, completed_t)
+        }
         Ok(r) => {
             return Err(format!(
                 "plant void: x-bennu-cut did not fail as planted: {r}"
@@ -1063,6 +1127,9 @@ fn cut_fork(
             (r, now_ns())
         }
     };
+    if resumed {
+        stopped_t = qmp::field_u64(&reply, "stopped-t")?;
+    }
     if gate.is_queue() {
         gate.closed_by_cut(qmp::field_u64(&reply, "queue-epoch")?)?;
         // No block step: x-bennu-cut closed the epoch while it cut.
@@ -1071,9 +1138,14 @@ fn cut_fork(
     if hold == Some(CrashPoint::MidCut) {
         hold_at(CrashPoint::MidCut, epoch, f.parent)?;
     }
-    let cont_t = gate.mark(Mark::Cont, epoch)?;
-    qmp.execute(r#"{"execute": "cont"}"#)?;
-    let resumed_t = now_ns();
+    let (cont_t, resumed_t) = if resumed {
+        gate.mark(Mark::Cont, epoch)?;
+        (qmp::field_u64(&reply, "cont-t")?, completed_t)
+    } else {
+        let cont_t = gate.mark(Mark::Cont, epoch)?;
+        qmp.execute(r#"{"execute": "cont"}"#)?;
+        (cont_t, now_ns())
+    };
     if let Some(p) = plant_page {
         if qmp::field(&reply, "plant-cleared")? != "true" {
             return Err(format!(
@@ -1089,21 +1161,47 @@ fn cut_fork(
         .ok()
         .and_then(|b| payload.len().checked_sub(b))
         .ok_or("x-bennu-cut: payload shorter than its device state")?;
-    keep_dev_state(keep.dev, epoch, &payload[blob_at..])?;
+    let dev = payload.split_off(blob_at);
+    keep_dev_state(keep.dev, epoch, &dev)?;
+    let mut dev = dev;
     if plants.dev_field {
-        let at = blob_at + dev_field_offset(&payload[blob_at..])?;
-        payload[at] ^= DEV_FIELD_XOR;
+        let at = dev_field_offset(&dev)?;
+        dev[at] ^= DEV_FIELD_XOR;
         say(&format!("planted-dev-field {DEV_FIELD} epoch {epoch}"))?;
     }
+    let base = match (plants.dev_delta_base, &f.older_dev) {
+        (true, Some(older)) => {
+            say(&format!("planted-dev-delta-base {epoch}"))?;
+            Some(older)
+        }
+        _ => f.held_dev.as_ref(),
+    };
+    let encoded_dev = base.and_then(|b| devdelta::encode(&dev, b));
+    if plants.dev_delta_base && f.older_dev.is_some() && encoded_dev.is_none() {
+        return Err(format!(
+            "plant void: epoch {epoch}'s device state ships raw against the grandparent's"
+        ));
+    }
+    let dev_kind = if encoded_dev.is_some() {
+        delta::Dev::Xor
+    } else {
+        delta::Dev::Raw
+    };
+    payload.extend_from_slice(encoded_dev.as_deref().unwrap_or(&dev));
     let header = delta::seal(
-        epoch,
-        f.parent,
-        n("pages")?,
-        n("blocks")?,
-        n("blob")?,
+        delta::Header {
+            epoch,
+            parent: f.parent,
+            pages: n("pages")?,
+            blocks: n("blocks")?,
+            blob: (payload.len() - blob_at) as u64,
+            crc: 0,
+            dev: dev_kind,
+            dev_crc: crc32c(&dev),
+        },
         &payload,
     )?;
-    let shipped = delta::decode(&header, &payload)?;
+    let shipped = delta::layout(&header, &payload)?;
     let missed = compared.as_ref().map_or_else(Vec::new, |(_, _, changed)| {
         delta::missed(changed, &shipped.pages)
     });
@@ -1115,8 +1213,8 @@ fn cut_fork(
         .victim
         .is_some_and(|v| shipped.pages.binary_search(&v).is_ok());
     if let Some(p) = reference {
-        let dev = p.with_extension("dev");
-        std::fs::write(&dev, shipped.blob).map_err(|e| format!("{}: {e}", dev.display()))?;
+        let path = p.with_extension("dev");
+        std::fs::write(&path, &dev).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     let r = EpochRecord {
         epoch,
@@ -1136,6 +1234,7 @@ fn cut_fork(
         copy_us: Some(n("copy-us")?),
         changed: compared.as_ref().map(|c| c.2.len() as u64),
         missed: compared.as_ref().map(|_| missed.len() as u64),
+        dev_bytes: Some(dev.len() as u64),
         ..EpochRecord::default()
     };
     Ok((
@@ -1143,6 +1242,7 @@ fn cut_fork(
         ForkBatch {
             header,
             payload,
+            dev,
             missed,
             carries_victim,
         },
@@ -1241,6 +1341,9 @@ fn check_config(cfg: &Config) -> Result<()> {
         ),
         Plant::DevField if !fork || cfg.keep_dev.is_none() => {
             Err("--plant dev-field needs --capture cut or cut-checked and --keep-dev".into())
+        }
+        Plant::DevDeltaBase if !fork => {
+            Err("--plant dev-delta-base needs --capture cut or cut-checked".into())
         }
         _ if (cfg.crash_point.is_some() || cfg.keep_ram.is_some()) && !fork => {
             Err("--crash-point and --keep-ram need --capture cut or cut-checked".into())

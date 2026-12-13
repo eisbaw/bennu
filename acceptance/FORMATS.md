@@ -195,9 +195,10 @@ primary is killed while it is held):
 |------|-------|--------------------------------------|
 | `mid-cut` | supervisor: `x-bennu-cut` of epoch E returned, guest still stopped, nothing sent | E-1 (old) |
 | `mid-transfer` | supervisor: half of batch E sent | E-1 (old) |
-| `after-commit` | receiver: batch E committed and applied, its ACK not sent | E (new) |
+| `after-commit` | receiver: batch E committed (the redo record written), its ACK not sent, its pages not applied | E (new) |
 | `after-ack` | supervisor: ACK of E received and marked, epoch E not released | E (new) |
-| `mid-apply` | receiver: batch E committed, half of its pages written to the RAM file; promotion redoes it | E (new) |
+| `mid-apply` | receiver: batch E committed and ACKed, half of its pages written to the RAM file; promotion redoes it | E (new) |
+| `ack-before-commit` | planted, receiver: the ACK of E sent, its redo record not written (a bug the generation check names) | E (new); E-1 is activated |
 
 ## Rig log (`rig.log`), version 3
 

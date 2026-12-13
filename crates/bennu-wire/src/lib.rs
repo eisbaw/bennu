@@ -14,6 +14,7 @@ use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 
 pub mod crc32;
+pub mod crc32c;
 pub mod marker;
 
 /// Protocol version carried in every frame.

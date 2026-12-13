@@ -74,6 +74,9 @@ crash-after-ack PASS
 crash-mid-apply PASS
 crash-mid-apply-no-redo PASS
 crash-unreached PASS
+# crash-ack-before-commit: the planted ack is an ack by the receiver's own
+# stamp (acked-t of its held line), so the gate released E after it.
+crash-ack-before-commit PASS
 #
 # poc-d-output-plug: poc-d-output behind sch_plug driven by netlink, the
 # wave-1 gate (for comparison; not in just e2e).

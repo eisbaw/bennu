@@ -1,7 +1,7 @@
 From 8c4bec0fc7024b055a96491552fed7327a03a16c Mon Sep 17 00:00:00 2001
 From: Mark Ruvald Pedersen <wabsie@gmail.com>
 Date: Sun, 13 Dec 2026 14:01:01 +0100
-Subject: [PATCH 03/10] migration/bennu: plant-fail-after-clear, a fault knob
+Subject: [PATCH 03/12] migration/bennu: plant-fail-after-clear, a fault knob
  for x-bennu-cut
 
 Test-only: x-bennu-cut fails right after the dirty bitmap of the shared

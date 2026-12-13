@@ -27,7 +27,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 49] = [
+pub const NAMES: [&str; 51] = [
     "gate-kernel",
     "gate",
     "gate-early-release",
@@ -61,6 +61,7 @@ pub const NAMES: [&str; 49] = [
     "poc-detect",
     "poc-detect-early-detector",
     "poc-c-drop-rom-byte",
+    "poc-c-dev-delta-base",
     "poc-d-periodic",
     "poc-d-sense",
     "poc-d-idle",
@@ -77,6 +78,7 @@ pub const NAMES: [&str; 49] = [
     "crash-mid-apply",
     "crash-mid-apply-no-redo",
     "crash-unreached",
+    "crash-ack-before-commit",
 ];
 
 /// PoC-C with the page compare as a cross-check on every cut.
@@ -120,6 +122,7 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
             crate::poc::run(out, seed, name, Mode::EarlyDetector, C_CHECKED)
         }
         "poc-c-drop-rom-byte" => crate::poc::oracle(out, name, C_CHECKED, OraclePlant::RomByte),
+        "poc-c-dev-delta-base" => crate::poc::dev_delta_base(out, name, C_CHECKED),
         "poc-d-periodic" => crate::poc::run(
             out,
             seed,

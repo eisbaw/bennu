@@ -1647,6 +1647,97 @@ pub fn oracle(out: &Path, scenario: &str, variant: Variant, plant_kind: OraclePl
     Ok(())
 }
 
+/// `poc-c-dev-delta-base` (acceptance/oracle.expected): PoC-C batches, the
+/// supervisor's planted device-state delta against the grandparent's state
+/// from the first cut that has one (`planted-dev-delta-base <E>`). The
+/// standby must refuse batch E by the whole state's CRC-32C, naming E and
+/// its parent, and end: outcome `refused-dev-state`. Writes `oracle`.
+pub fn dev_delta_base(out: &Path, scenario: &str, variant: Variant) -> Result<()> {
+    let want = oracle_case(ORACLE_EXPECTED, scenario)?;
+    let mut rig = Rig::build(out)?;
+    let primary_ram = rig.mount_tmpfs("primary-ram")?;
+    let standby_ram = rig.mount_tmpfs("standby-ram")?;
+    let (primary_file, standby_file) = (primary_ram.join(RAM), standby_ram.join(RAM));
+    rig.boot_vm(
+        PRIMARY,
+        GUEST_IP,
+        GUEST_MAC,
+        crate::qemu::Knobs::default(),
+        Some(&primary_file),
+    )?;
+    install_gate(&mut rig, variant.gate(), false)?;
+    rig.gate_hand_over()?;
+    start_resident(&mut rig, out, &standby_file, crate::qemu::Knobs::default())?;
+    let mut recv = start_receiver(&mut rig, out, &standby_ram, Some(&standby_file), &[])?;
+    let mut sup = start_supervisor(
+        &mut rig,
+        out,
+        &primary_ram,
+        &SupArgs {
+            ram: Some(&primary_file),
+            capture: variant.capture(),
+            plant: Some("dev-delta-base"),
+            // No client: periodic cuts a quiet guest.
+            policy: Some("periodic"),
+            gate: Some(variant.gate().word()),
+            epochs: Some(ORACLE_EPOCHS),
+            reference: None,
+            victim: None,
+            keep_dev: None,
+            keep_ram: None,
+            crash_point: None,
+            heartbeat: false,
+        },
+    )?;
+    let planted = sup.wait_line("planted-dev-delta-base", SUPERVISOR_TIMEOUT)?;
+    let epoch: u64 = planted
+        .rsplit(' ')
+        .next()
+        .and_then(|e| e.parse().ok())
+        .ok_or_else(|| format!("supervisor: no epoch in '{planted}'"))?;
+    let deadline = Instant::now() + SUPERVISOR_TIMEOUT;
+    let status = loop {
+        if let Some(st) = recv.try_wait().map_err(|e| format!("receiver: {e}"))? {
+            break st;
+        }
+        if Instant::now() > deadline {
+            stop_receiver(&mut recv)?;
+            return Err(format!(
+                "{scenario}: the receiver took batch {epoch} with a wrong delta base and went on"
+            ));
+        }
+        thread::sleep(POLL);
+    };
+    let sup_end = sup.end()?;
+    let err = read(out, "receiver.stderr")?;
+    let named = format!(
+        "batch {epoch}: device state (xor, against parent {})",
+        epoch - 1
+    );
+    let outcome = if !status.success() && err.contains(&named) && err.contains("crc32c") {
+        "refused-dev-state".to_string()
+    } else {
+        format!("not-refused-{epoch}")
+    };
+    let text = format!(
+        "bennu-oracle 1\nplanted-epoch {epoch}\nreceiver {status}: {}\nsupervisor {sup_end}\n\
+         outcome {outcome}\n",
+        err.trim_end().replace('\n', "; ")
+    );
+    write_new(&out.join("oracle"), &text)?;
+    ensure(outcome == want, || {
+        format!("oracle outcome '{outcome}', acceptance/oracle.expected wants '{want}':\n{text}")
+    })?;
+    say(&format!(
+        "{scenario}: the standby refused batch {epoch}: {}",
+        err.lines().last().unwrap_or_default()
+    ));
+    say(&format!(
+        "{scenario}: outcome {outcome}, as acceptance/oracle.expected wants"
+    ));
+    Ok(())
+}
+
 /// What a dirty-tracking run (`tracking`) provokes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tracking {
@@ -2896,10 +2987,12 @@ pub fn crash_point(
             case.point.name()
         )
     })?;
-    // A torn guest has no deterministic verdict: the plant ends at the oracle.
-    let want = match mode {
-        CrashMode::NoRedo => None,
-        _ => Some(journey_case(JOURNEY_EXPECTED, scenario)?),
+    // A torn guest, or a planted wrong generation, has no deterministic
+    // verdict: those runs end at the oracle or the generation check.
+    let want = if mode == CrashMode::NoRedo || point.planted() {
+        None
+    } else {
+        Some(journey_case(JOURNEY_EXPECTED, scenario)?)
     };
     let reply_timeout_ms = POSITIVE_REPLY_TIMEOUT_MS;
     let hold = HoldAt::KillAck;
@@ -3017,6 +3110,12 @@ pub fn crash_point(
             point.name()
         ));
     }
+    if let Some(h) = held.as_ref().filter(|h| h.point.acked_when_held()) {
+        // The ACK of E left before the point: let the supervisor finish
+        // releasing E, or the kill can cut a release gate.log already
+        // claims (a missing-frame the rig made, not the system).
+        wait_released(out, h.epoch, CRASH_POINT_TIMEOUT)?;
+    }
     sup.kill()?;
     let kill_t = rig.kill_node(PRIMARY, Some(trigger.seq))?;
     let dead_t = now_ns();
@@ -3024,6 +3123,44 @@ pub fn crash_point(
     let expected = held.as_ref().and_then(|h| case.generation.epoch(h));
     let reference = |e: u64| ram_dir.join(format!("{e}.ram"));
     let receiver_log = out.join("receiver.log");
+    if point.planted() {
+        // The ACK left before the redo record: what the standby activates
+        // is all this run judges (and the gate, by the standby's stamps).
+        stop_receiver(&mut recv)?;
+        let (activated, _) = receiver::activate(&standby_ram, &standby_file, &receiver_log, true)?;
+        let e = expected.ok_or_else(|| format!("plant void: {} was never held", point.name()))?;
+        let outcome = if activated == e {
+            "whole"
+        } else {
+            "wrong-generation"
+        };
+        write_crash_report(
+            out,
+            scenario,
+            point,
+            held.as_ref(),
+            expected,
+            Some(activated),
+            None,
+            "not compared (planted: the run ends at the generation check)",
+            outcome,
+        )?;
+        rig.stop_captures()?;
+        let (gate_text, gate_exit) = judge_gate(&rig, &harness, out, &emitter, install_t)?;
+        expect_gate(scenario, &gate_text, gate_exit)?;
+        ensure(outcome == case.outcome, || {
+            format!(
+                "{scenario}: outcome {outcome} (activated {activated}, expected {e}), \
+                 acceptance/crashpoint.expected wants {}",
+                case.outcome
+            )
+        })?;
+        say(&format!(
+            "{scenario}: acked {e} before its redo record; the standby activated {activated}: \
+             outcome {outcome}, as acceptance/crashpoint.expected wants"
+        ));
+        return Ok(());
+    }
     if mode == CrashMode::NoRedo {
         stop_receiver(&mut recv)?;
         let (activated, _) = receiver::activate(&standby_ram, &standby_file, &receiver_log, false)?;
@@ -3043,7 +3180,7 @@ pub fn crash_point(
             held.as_ref(),
             expected,
             Some(activated),
-            &diff,
+            Some(&diff),
             "not compared (planted: the run ends at the RAM oracle)",
             outcome,
         )?;
@@ -3124,7 +3261,7 @@ pub fn crash_point(
                 None,
                 None,
                 Some(p.epoch),
-                &[],
+                None,
                 "not compared (point not reached)",
                 "not-reached",
             )?;
@@ -3157,7 +3294,7 @@ pub fn crash_point(
                 held.as_ref(),
                 expected,
                 Some(p.epoch),
-                &diff,
+                Some(&diff),
                 &dev_text,
                 outcome,
             )?;
@@ -3182,6 +3319,29 @@ pub fn crash_point(
         p.epoch
     ));
     Ok(())
+}
+
+/// Wait until `supervisor.log` holds the record of `epoch`, which the
+/// supervisor writes once the gate's release of it returned.
+fn wait_released(out: &Path, epoch: u64, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let log = read(out, "supervisor.log")?;
+        let done = log
+            .lines()
+            .filter(|l| l.starts_with("epoch "))
+            .filter_map(|l| EpochRecord::parse(l).ok())
+            .any(|r| r.epoch == epoch);
+        if done {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err(format!(
+                "the supervisor did not release epoch {epoch} within {timeout:?} of its ack"
+            ));
+        }
+        thread::sleep(POLL);
+    }
 }
 
 /// The receiver's `held` line in receiver.log, waiting up to `timeout`.
@@ -3219,7 +3379,7 @@ fn write_crash_report(
     held: Option<&crashpoint::Held>,
     expected: Option<u64>,
     activated: Option<u64>,
-    ram: &[oracle::PageDiff],
+    ram: Option<&[oracle::PageDiff]>,
     dev: &str,
     outcome: &str,
 ) -> Result<()> {
@@ -3234,11 +3394,10 @@ fn write_crash_report(
         opt(held.map(|h| h.parent)),
         opt(expected),
         opt(activated),
-        if expected.is_some() {
-            oracle::render_ram(ram, RAM_REPORT_PAGES)
-        } else {
-            "ram not compared\n".to_string()
-        },
+        ram.map_or("ram not compared\n".to_string(), |r| oracle::render_ram(
+            r,
+            RAM_REPORT_PAGES
+        )),
         point.name(),
         opt(expected),
         opt(activated),

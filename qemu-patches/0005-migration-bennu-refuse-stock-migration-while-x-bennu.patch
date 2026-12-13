@@ -1,7 +1,7 @@
 From 13c3f20fe0d7e472391b5c64abf4eff837322bc1 Mon Sep 17 00:00:00 2001
 From: Mark Ruvald Pedersen <wabsie@gmail.com>
 Date: Sun, 13 Dec 2026 14:12:23 +0100
-Subject: [PATCH 05/10] migration/bennu: refuse stock migration while
+Subject: [PATCH 05/12] migration/bennu: refuse stock migration while
  x-bennu-cut tracks pages
 
 A stock migrate (or snapshot) on a QEMU that x-bennu-cut tracks ends

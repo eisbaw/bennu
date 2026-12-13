@@ -209,6 +209,12 @@ pub struct PolicyRun {
     pub release_p50_ms: f64,
     /// Cut sent to release, p50 (the hold of a frame emitted just before the cut).
     pub cut_to_release_p50_ms: f64,
+    /// p50 of QEMU's device save (`save-us`, PoC-C), of resumed to
+    /// encoded (the supervisor reads and seals the batch), and of encoded
+    /// to acked (send, the standby's checks and commit, the ack): ship+ack.
+    pub save_p50_ms: Option<f64>,
+    pub seal_p50_ms: Option<f64>,
+    pub ship_ack_p50_ms: Option<f64>,
     /// Cuts per trigger word, e.g. `forced 3`.
     pub triggers: Vec<(String, u64)>,
 }
@@ -300,6 +306,19 @@ pub fn policy_run(measure: &str, sup_log: &str, gate_log: &str, frames: &str) ->
             .collect())
         .unwrap_or(0.0),
         cut_to_release_p50_ms: of(&|r| ms(r.stop_t, r.released_t)),
+        save_p50_ms: p50(inside
+            .iter()
+            .filter_map(|r| r.save_us)
+            .map(|u| u as f64 / 1e3)
+            .collect()),
+        seal_p50_ms: p50(inside
+            .iter()
+            .filter_map(|r| r.encoded_t.map(|e| ms(r.resumed_t, e)))
+            .collect()),
+        ship_ack_p50_ms: p50(inside
+            .iter()
+            .filter_map(|r| Some(ms(r.encoded_t?, r.acked_t?)))
+            .collect()),
         triggers,
     })
 }
@@ -331,7 +350,7 @@ pub fn policy_table(runs: &[PolicyRun]) -> String {
         "# Ranges are min..max over the runs of a cell (one value: within 5%).\n\
          # MB/s and KB/ckpt: batch bytes shipped (pages + device state + header).\n\
          # hold: guest frame tap -> switch; pause: stop sent -> cont returned.\n\
-         policy | workload | gate | runs | MB/s | KB/ckpt | ckpt/s | hold p50 ms | hold max ms | pause p50 ms | txn/s | block p50 ms | release p50 ms | cut-to-release p50 ms\n",
+         policy | workload | gate | runs | MB/s | KB/ckpt | ckpt/s | hold p50 ms | hold max ms | pause p50 ms | txn/s | block p50 ms | release p50 ms | cut-to-release p50 ms | save p50 ms | seal p50 ms | ship+ack p50 ms\n",
     );
     for (p, w, g) in cells {
         let rs: Vec<&PolicyRun> = runs
@@ -340,7 +359,7 @@ pub fn policy_table(runs: &[PolicyRun]) -> String {
             .collect();
         let _ = writeln!(
             out,
-            "{p} | {w} | {g} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {}",
+            "{p} | {w} | {g} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {}",
             rs.len(),
             range(rs.iter().map(|r| r.bytes_per_s() / 1e6)),
             range(
@@ -360,6 +379,9 @@ pub fn policy_table(runs: &[PolicyRun]) -> String {
                     .filter(|r| r.ckpts > 0)
                     .map(|r| r.cut_to_release_p50_ms)
             ),
+            range(rs.iter().filter_map(|r| r.save_p50_ms)),
+            range(rs.iter().filter_map(|r| r.seal_p50_ms)),
+            range(rs.iter().filter_map(|r| r.ship_ack_p50_ms)),
         );
     }
     out

@@ -4,7 +4,9 @@
 # PoC journey; TASK-0047). Paths are analyze-migration.py's
 # `<section> (<section id>)/<field>`, as `bennu-rig dev-diff` prints them.
 #
-# Format: <section (id)>/<field> | <reason>
+# Format: <section (id)>/<field>[ ^<mask>] | <reason>
+# With ^<mask> (hex) the entry ignores only those bits: the two values
+# may differ in the mask's bits and nowhere else.
 # Each entry names exactly one field: no wildcards, no whole sections.
 # Each has a fixture under devstate/ showing that field differs without
 # its entry (crates/bennu-rig/tests/devstate_ignore.rs, in just test).
@@ -14,3 +16,5 @@
 globalstate (41)/runstate | x-bennu-cut records "running" on purpose (global_state_store_running, the state a promotion resumes to); the standby, saved while paused after its load, records "paused". The standby is promoted with an explicit cont, never by this field.
 globalstate (41)/size | the length of the runstate string above ("running" 8, "paused" 7).
 mc146818rtc (14)/cmos_data | rtc_pre_save recomputes the clock registers (seconds etc.) from the RTC clock at save time, so a second boundary between the cut and the re-save changes them. One vmstate field holds all 128 CMOS bytes, so this entry also hides the rest of CMOS RAM (BLINDSPOTS.md).
+cpu (4)/env.segs[4]/flags ^0x00000100 | FS: the descriptor's accessed bit (DESC_A) of a null, not-present FS. KVM sets the accessed bit on every segment but LDTR when it loads segment registers into an unrestricted (VMX) guest (__vmx_set_segment, "Fix the Accessed bit ... for older qemu binaries"), so the standby's load sets it; the primary's cut has it clear whenever the guest loaded a null selector since QEMU last wrote the registers back. The guest cannot see the hidden attributes of a not-present segment. Any other flag bit still fails (devstate/cpu-segs-planted).
+cpu (4)/env.segs[5]/flags ^0x00000100 | GS: as FS above.

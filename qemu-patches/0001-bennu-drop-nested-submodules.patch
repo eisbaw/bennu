@@ -1,7 +1,7 @@
 From e611d0abced97082f183285d5213f906ea66309f Mon Sep 17 00:00:00 2001
 From: Mark Ruvald Pedersen <wabsie@gmail.com>
 Date: Sun, 13 Dec 2026 00:29:28 +0100
-Subject: [PATCH 01/10] bennu: drop nested submodules
+Subject: [PATCH 01/12] bennu: drop nested submodules
 
 Nix's flake fetcher (inputs.self.submodules = true) recurses into every
 submodule listed in .gitmodules and fails on any that is not checked out

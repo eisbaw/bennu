@@ -1,7 +1,7 @@
 From d24dc93e0bd2dae6a892c01ed9c4a6a3659e2a97 Mon Sep 17 00:00:00 2001
 From: Mark Ruvald Pedersen <wabsie@gmail.com>
 Date: Sun, 13 Dec 2026 14:45:02 +0100
-Subject: [PATCH 06/10] virtio-net: reset after a load with announce-rounds 0
+Subject: [PATCH 06/12] virtio-net: reset after a load with announce-rounds 0
 
 virtio_net_post_load() frees the self-announce timer when the
 announce-rounds migration parameter is 0 (qemu_announce_timer_del()

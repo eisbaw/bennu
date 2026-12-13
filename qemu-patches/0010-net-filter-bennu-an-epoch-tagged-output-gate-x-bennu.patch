@@ -1,7 +1,7 @@
 From 8314c6f89969392374dfea623d88cdf0817953c2 Mon Sep 17 00:00:00 2001
 From: Mark Ruvald Pedersen <wabsie@gmail.com>
 Date: Sun, 13 Dec 2026 17:06:33 +0100
-Subject: [PATCH 10/10] net: filter-bennu, an epoch-tagged output gate;
+Subject: [PATCH 10/12] net: filter-bennu, an epoch-tagged output gate;
  x-bennu-cut closes epochs
 
 The output gate of a continuously checkpointing primary, inside QEMU

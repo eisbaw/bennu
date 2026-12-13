@@ -10,23 +10,29 @@
 //! Batch on the replication link, one at a time:
 //!
 //! ```text
-//! -> batch <epoch> <parent> <pages> <blocks-bytes> <blob-bytes> <crc32>\n
+//! -> batch <epoch> <parent> <pages> <blocks-bytes> <blob-bytes> <crc32c> <dev> <dev-crc32c>\n
 //!    <pages> x u64 LE page index (ascending)
 //!    <pages> x 4096 bytes of page data, same order
 //!    <blocks-bytes> bytes of non-shared RAM blocks (PoC-C seed only: per
 //!                   block u32 LE name length, name, u64 LE length, contents)
-//!    <blob-bytes> bytes of QEMU device state (migration stream, RAM skipped)
-//! <- applied <epoch>\n   once the standby holds the whole batch (staged
-//!                        in its memory) and applied it to its RAM file
+//!    <blob-bytes> bytes of QEMU device state (migration stream, RAM
+//!                 skipped): whole (<dev> raw), or a delta against the
+//!                 parent's device state (<dev> xor, `devdelta.rs`)
+//! <- committed <epoch>\n  once the standby holds the whole batch,
+//!                         checked, as a committed redo record (it applies
+//!                         the pages to its RAM file after this)
 //! ```
 //!
-//! The CRC covers everything after the header line. The receiver refuses
-//! a batch whose parent is not the generation it holds.
+//! The CRC-32C covers everything after the header line; `<dev-crc32c>`
+//! covers the whole device state (rebuilt from a delta). The receiver
+//! refuses a batch whose parent is not the generation it holds. A
+//! committed record (the standby's `batch-<E>` file) is self-contained:
+//! the same layout with the whole device state (`raw`).
 
 use std::fmt::Write as _;
 use std::thread;
 
-use bennu_wire::crc32::Crc32;
+use bennu_wire::crc32c::{Crc32c, crc32c};
 
 /// Guest page size; the unit of comparison and of transfer.
 pub const PAGE: usize = 4096;
@@ -105,6 +111,24 @@ fn sync_range(live: &[u8], shadow: &mut [u8], first: u64) -> Vec<u64> {
     out
 }
 
+/// How a batch carries its device state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dev {
+    /// The whole stream.
+    Raw,
+    /// A delta against the parent's device state (`devdelta.rs`).
+    Xor,
+}
+
+impl Dev {
+    pub fn word(self) -> &'static str {
+        match self {
+            Dev::Raw => "raw",
+            Dev::Xor => "xor",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Header {
     pub epoch: u64,
@@ -114,37 +138,56 @@ pub struct Header {
     pub pages: u64,
     /// Bytes of non-shared RAM blocks (ROMs); only the PoC-C seed has any.
     pub blocks: u64,
+    /// Bytes of the device-state section as carried (a delta is shorter).
     pub blob: u64,
     pub crc: u32,
+    pub dev: Dev,
+    /// CRC-32C of the whole device state.
+    pub dev_crc: u32,
 }
 
 impl Header {
     pub fn line(&self) -> String {
         format!(
-            "batch {} {} {} {} {} {:08x}\n",
-            self.epoch, self.parent, self.pages, self.blocks, self.blob, self.crc
+            "batch {} {} {} {} {} {:08x} {} {:08x}\n",
+            self.epoch,
+            self.parent,
+            self.pages,
+            self.blocks,
+            self.blob,
+            self.crc,
+            self.dev.word(),
+            self.dev_crc
         )
     }
 
     pub fn parse(line: &str) -> Result<Header, String> {
         let bad = || {
             format!(
-                "batch header: want 'batch <epoch> <parent> <pages> <blocks-bytes> <blob-bytes> <crc32>', got '{}'",
+                "batch header: want 'batch <epoch> <parent> <pages> <blocks-bytes> <blob-bytes> \
+                 <crc32c> <raw|xor> <dev-crc32c>', got '{}'",
                 line.trim_end()
             )
         };
         let w: Vec<&str> = line.trim_end_matches('\n').split(' ').collect();
-        let ["batch", e, p, n, k, b, c] = w[..] else {
+        let ["batch", e, p, n, k, b, c, d, dc] = w[..] else {
             return Err(bad());
         };
         let num = |s: &str| s.parse::<u64>().map_err(|_| bad());
+        let hex = |s: &str| u32::from_str_radix(s, 16).map_err(|_| bad());
         Ok(Header {
             epoch: num(e)?,
             parent: num(p)?,
             pages: num(n)?,
             blocks: num(k)?,
             blob: num(b)?,
-            crc: u32::from_str_radix(c, 16).map_err(|_| bad())?,
+            crc: hex(c)?,
+            dev: match d {
+                "raw" => Dev::Raw,
+                "xor" => Dev::Xor,
+                _ => return Err(bad()),
+            },
+            dev_crc: hex(dc)?,
         })
     }
 
@@ -158,11 +201,17 @@ impl Header {
             .and_then(|x| x.checked_add(b))
             .ok_or_else(|| format!("batch {}: payload length overflows", self.epoch))
     }
+
+    /// Bytes before the device-state section.
+    fn blob_at(&self) -> Result<usize, String> {
+        let b = usize::try_from(self.blob).map_err(|e| e.to_string())?;
+        Ok(self.payload_len()? - b)
+    }
 }
 
 /// The payload of a batch (everything after the header line) of `pages`
 /// read from `ram` (the shadow, holding the values at the cut) and the
-/// device-state `blob`, with its header.
+/// device-state `blob` (raw), with its header.
 pub fn encode(
     epoch: u64,
     parent: u64,
@@ -179,48 +228,37 @@ pub fn encode(
         payload.extend_from_slice(&ram[o..o + PAGE]);
     }
     payload.extend_from_slice(blob);
-    let mut c = Crc32::new();
-    c.update(&payload);
     let h = Header {
         epoch,
         parent,
         pages: pages.len() as u64,
         blocks: 0,
         blob: blob.len() as u64,
-        crc: c.finish(),
+        crc: crc32c(&payload),
+        dev: Dev::Raw,
+        dev_crc: crc32c(blob),
     };
     (h, payload)
 }
 
-/// PoC-C: the header of a payload the fork's `x-bennu-cut` wrote (same
-/// layout as [`encode`]'s: indices, pages, non-shared blocks, device state),
-/// given the counts QEMU replied with. The length must add up.
-pub fn seal(
-    epoch: u64,
-    parent: u64,
-    pages: u64,
-    blocks: u64,
-    blob: u64,
-    payload: &[u8],
-) -> Result<Header, String> {
-    let mut h = Header {
-        epoch,
-        parent,
-        pages,
-        blocks,
-        blob,
-        crc: 0,
-    };
+/// PoC-C: seal a payload laid out as [`encode`]'s (indices, pages,
+/// non-shared blocks, device-state section), given its header without the
+/// CRC: the counts QEMU replied with and the device-state encoding. The
+/// length must add up; returns the header with the payload's CRC.
+pub fn seal(mut h: Header, payload: &[u8]) -> Result<Header, String> {
     let want = h.payload_len()?;
     if payload.len() != want {
         return Err(format!(
-            "cut {epoch}: QEMU wrote {} bytes, {pages} pages, {blocks} bytes of blocks and {blob} bytes of device state make {want}",
-            payload.len()
+            "cut {}: the payload is {} bytes, {} pages, {} bytes of blocks and {} bytes of \
+             device state make {want}",
+            h.epoch,
+            payload.len(),
+            h.pages,
+            h.blocks,
+            h.blob
         ));
     }
-    let mut c = Crc32::new();
-    c.update(payload);
-    h.crc = c.finish();
+    h.crc = crc32c(payload);
     Ok(h)
 }
 
@@ -251,7 +289,8 @@ pub fn highest_changed(live: &[u8], shadow: &[u8]) -> Option<u64> {
         .map(|i| i as u64)
 }
 
-/// A batch checked against its header: lengths, CRC, ascending pages.
+/// A batch checked against its header: lengths, ascending pages, and (by
+/// [`decode`]) the CRC.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Batch<'a> {
     pub header: Header,
@@ -260,25 +299,46 @@ pub struct Batch<'a> {
     pub data: &'a [u8],
     /// The non-shared RAM blocks section (empty but in a PoC-C seed).
     pub blocks: &'a [u8],
+    /// The device-state section as carried (see [`Header::dev`]).
     pub blob: &'a [u8],
 }
 
+/// [`layout`] after checking the payload's CRC.
 pub fn decode<'a>(header: &Header, payload: &'a [u8]) -> Result<Batch<'a>, String> {
+    decode_keeping_prefix(header, payload).map(|(b, _)| b)
+}
+
+/// [`decode`], also returning the CRC state over everything before the
+/// device-state section, so a receiver that rebuilds that section can
+/// checksum its record without a second pass over the pages.
+pub fn decode_keeping_prefix<'a>(
+    header: &Header,
+    payload: &'a [u8],
+) -> Result<(Batch<'a>, Crc32c), String> {
+    let b = layout(header, payload)?;
+    let mut prefix = Crc32c::new();
+    prefix.update(&payload[..header.blob_at()?]);
+    let mut c = prefix;
+    c.update(b.blob);
+    let crc = c.finish();
+    if crc != header.crc {
+        return Err(format!(
+            "batch {}: crc32c {crc:08x}, the header says {:08x}",
+            header.epoch, header.crc
+        ));
+    }
+    Ok((b, prefix))
+}
+
+/// The sections of a payload whose length matches its header, pages
+/// strictly ascending; the CRC is not checked (the sender's own payload).
+pub fn layout<'a>(header: &Header, payload: &'a [u8]) -> Result<Batch<'a>, String> {
     let want = header.payload_len()?;
     if payload.len() != want {
         return Err(format!(
             "batch {}: payload is {} bytes, the header says {want}",
             header.epoch,
             payload.len()
-        ));
-    }
-    let mut c = Crc32::new();
-    c.update(payload);
-    let crc = c.finish();
-    if crc != header.crc {
-        return Err(format!(
-            "batch {}: crc32 {crc:08x}, the header says {:08x}",
-            header.epoch, header.crc
         ));
     }
     let n = header.pages as usize;
@@ -334,9 +394,9 @@ impl Batch<'_> {
     }
 }
 
-/// The receiver's acknowledgement: the batch of `epoch` is applied.
+/// The receiver's acknowledgement: the batch of `epoch` is committed.
 pub fn ack(epoch: u64) -> String {
-    format!("applied {epoch}\n")
+    format!("committed {epoch}\n")
 }
 
 pub fn check_ack(line: &str, epoch: u64) -> Result<(), String> {
@@ -344,7 +404,7 @@ pub fn check_ack(line: &str, epoch: u64) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "batch ack: want 'applied {epoch}', got '{}'",
+            "batch ack: want 'committed {epoch}', got '{}'",
             line.trim_end()
         ))
     }
@@ -461,13 +521,16 @@ mod tests {
             blocks: 7,
             blob: 9,
             crc: 0xdead_beef,
+            dev: Dev::Xor,
+            dev_crc: 0x0102_0304,
         };
         assert_eq!(Header::parse(&h.line()), Ok(h.clone()));
         assert_eq!(h.payload_len(), Ok(2 * (8 + PAGE) + 7 + 9));
         assert!(Header::parse("batch 5 4 2 9\n").is_err());
-        assert!(Header::parse("batch 5 4 2 9 deadbeef\n").is_err());
+        assert!(Header::parse("batch 5 4 2 0 9 deadbeef\n").is_err());
+        assert!(Header::parse("batch 5 4 2 0 9 deadbeef zip 01020304\n").is_err());
         assert!(Header::parse("ckpt 5 22\n").is_err());
-        assert!(Header::parse("batch 5 4 2 0 9 zz\n").is_err());
+        assert!(Header::parse("batch 5 4 2 0 9 zz raw 0\n").is_err());
     }
 
     #[test]
@@ -477,11 +540,18 @@ mod tests {
         let mut shadow = ram(4);
         let changed = sync_changed(&live, &mut shadow, 1);
         let (h, mut payload) = encode(1, 0, &changed, &shadow, b"blob");
-        payload[20] ^= 1;
-        let e = decode(&h, &payload).unwrap_err();
-        assert!(e.contains("crc32"), "{e}");
+        for at in [20, payload.len() - 1] {
+            payload[at] ^= 1;
+            let e = decode(&h, &payload).unwrap_err();
+            assert!(e.contains("crc32c"), "{e}");
+            payload[at] ^= 1;
+        }
         let e = decode(&h, &payload[1..]).unwrap_err();
         assert!(e.contains("header says"), "{e}");
+        // The kept prefix state continues to the payload's CRC.
+        let (_, mut prefix) = decode_keeping_prefix(&h, &payload).unwrap();
+        prefix.update(b"blob");
+        assert_eq!(prefix.finish(), h.crc);
     }
 
     #[test]
@@ -516,14 +586,32 @@ mod tests {
         write(&mut live, 6, 9);
         let changed = sync_changed(&live, &mut ram(8), 2);
         let (h, payload) = encode(3, 2, &changed, &live, b"devs");
-        assert_eq!(seal(3, 2, 2, 0, 4, &payload), Ok(h));
-        let e = seal(3, 2, 2, 0, 5, &payload).unwrap_err();
+        let unsealed = Header {
+            crc: 0,
+            ..h.clone()
+        };
+        assert_eq!(seal(unsealed.clone(), &payload), Ok(h));
+        let e = seal(
+            Header {
+                blob: 5,
+                ..unsealed.clone()
+            },
+            &payload,
+        )
+        .unwrap_err();
         assert!(e.contains("make"), "{e}");
         // A seed with a blocks section between the pages and the device state.
         let mut seed = payload[..2 * (8 + PAGE)].to_vec();
         seed.extend_from_slice(b"ROMS");
         seed.extend_from_slice(b"devs");
-        let h = seal(1, 0, 2, 4, 4, &seed).unwrap();
+        let h = seal(
+            Header {
+                blocks: 4,
+                ..unsealed
+            },
+            &seed,
+        )
+        .unwrap();
         let b = decode(&h, &seed).unwrap();
         assert_eq!((b.blocks, b.blob), (&b"ROMS"[..], &b"devs"[..]));
     }

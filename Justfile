@@ -259,7 +259,7 @@ crash-sweep n="3" first="1": qemu-bin guest
     mkdir -p "$dir"
     bad=0
     for seed in $(seq {{ first }} $(({{ first }} + {{ n }} - 1))); do
-        for s in crash-{mid-cut,mid-transfer,after-commit,after-ack,mid-apply,mid-apply-no-redo,unreached}; do
+        for s in crash-{mid-cut,mid-transfer,after-commit,after-ack,mid-apply,mid-apply-no-redo,unreached,ack-before-commit}; do
             if ! target/debug/bennu-rig scenario "$s" --out "$dir/$s-$seed" --seed "$seed" >"$dir/$s-$seed.log" 2>&1; then
                 bad=$((bad + 1))
                 echo "$s seed $seed: not as expected, see $dir/$s-$seed.log" >&2
