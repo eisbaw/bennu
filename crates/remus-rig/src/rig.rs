@@ -93,6 +93,9 @@ pub struct Rig {
     rig_log: (File, u64),
     /// Frames of every stopped capture, by label.
     captured: BTreeMap<String, Vec<pcap::Frame>>,
+    /// When `stop_captures` began (every frame before it is captured) and
+    /// the switch-side links it captured.
+    capture_stop: Option<(u64, Vec<String>)>,
     /// The output gate, once installed (`gate_install`).
     gate: Option<Gate>,
 }
@@ -115,6 +118,7 @@ impl Rig {
             commands,
             rig_log,
             captured: BTreeMap::new(),
+            capture_stop: None,
             gate: None,
         };
         for ns in topo::NAMESPACES {
@@ -472,6 +476,7 @@ impl Rig {
     /// Stop every capture, check none dropped frames, and attribute them.
     /// Also writes `capture/summary`. Call once, at the end of a run.
     pub fn stop_captures(&mut self) -> Result<Vec<Seen>> {
+        let until = now_ns();
         // On SIGTERM tcpdump stops reading; frames still in the kernel ring
         // are lost without showing up in its drop counter. Give the ring a
         // moment to empty first.
@@ -501,6 +506,8 @@ impl Rig {
             }
             self.captured.insert(c.label, frames);
         }
+        let links = per_link.iter().map(|(l, _)| l.clone()).collect();
+        self.capture_stop = Some((until, links));
         let seen = capture::attribute(&per_link, topo::node_of)?;
         write_new(
             &self.out.join("capture/summary"),
@@ -519,24 +526,54 @@ impl Rig {
     /// loaded host delays the whole cut once rather than once per tc
     /// command), then log a `link-down` for each. Returns the last stamp.
     pub fn cut_all(&mut self, links: &[String]) -> Result<u64> {
+        self.cut_links(links, None)
+    }
+
+    /// Cut `link` as the fault of a fence run, triggered by client ack
+    /// `after_ack` (`link-down <link> after-ack <seq>`).
+    pub fn cut_on_ack(&mut self, link: &str, after_ack: u64) -> Result<u64> {
+        self.cut_links(&[link.to_string()], Some(after_ack))
+    }
+
+    /// `link-down` is stamped after `tc` returned, so the logged cut window
+    /// starts no earlier than the real one (FORMATS.md "Rig log").
+    fn cut_links(&mut self, links: &[String], after_ack: Option<u64>) -> Result<u64> {
         for l in links {
             topo::link(l).ok_or_else(|| format!("cut: unknown link '{l}'"))?;
         }
         self.run_stdin(topo::SWITCH, &["tc", "-batch", "-"], &cut_batch(links))?;
         let mut last = 0;
         for l in links {
-            last = self.event(|t| RigEvent::LinkDown { t, link: l.clone() })?;
+            last = self.event(|t| RigEvent::LinkDown {
+                t,
+                link: l.clone(),
+                after_ack,
+            })?;
         }
         Ok(last)
     }
 
+    /// Fence `node` by cutting its switch ports; the node keeps running.
+    /// `fence` is logged once the cut took effect. Returns its stamp.
+    pub fn fence_node(&mut self, node: &str) -> Result<u64> {
+        self.cut_all(&topo::links_of(node))?;
+        self.event(|t| RigEvent::Fence {
+            t,
+            node: node.to_string(),
+        })
+    }
+
+    /// `link-up` is stamped before the link carries traffic again, so the
+    /// logged cut window ends no later than the real one: a frame counted
+    /// dropped by the checker was dropped.
     pub fn restore(&mut self, link: &str) -> Result<u64> {
         topo::link(link).ok_or_else(|| format!("restore: unknown link '{link}'"))?;
-        self.run(topo::SWITCH, &["tc", "qdisc", "del", "dev", link, "clsact"])?;
-        self.event(|t| RigEvent::LinkUp {
+        let t = self.event(|t| RigEvent::LinkUp {
             t,
             link: link.to_string(),
-        })
+        })?;
+        self.run(topo::SWITCH, &["tc", "qdisc", "del", "dev", link, "clsact"])?;
+        Ok(t)
     }
 
     /// Delay both directions of `link` (netem shapes egress only, so it is
@@ -668,7 +705,7 @@ impl Rig {
         match self.guests.get(node) {
             None => return Err(format!("no guest on {node}")),
             // A killed QEMU sends nothing more by itself; its tap stays, so
-            // anything it did send still counts in emitted-after-kill.
+            // anything it did send is still captured after the kill.
             Some(Guest::Vm { .. }) => return Ok(()),
             Some(Guest::StandIn { .. }) => {}
         }
@@ -1133,30 +1170,16 @@ impl Rig {
     }
 
     /// The switch-capture evidence the checker needs, from the stopped
-    /// captures: the node that carried the first reply after the kill (if
-    /// any), then `emitted-after-kill` for every node in `nodes`.
-    pub fn log_capture_evidence(
-        &mut self,
-        seen: &[Seen],
-        nodes: &[&str],
-        kill_t: u64,
-    ) -> Result<()> {
-        if let Some(s) = capture::first_reply_after(seen, topo::GUEST_MAC, topo::CLIENT_IP, kill_t)
-        {
-            // Stamped when written; the frame's own time is a field, so a
-            // reply that precedes earlier log lines cannot break the order.
-            let (node, frame_t) = (s.node.clone(), s.t);
-            self.event(|t| RigEvent::FirstReplyAfterKill { t, node, frame_t })?;
-        }
-        for node in nodes {
-            let count = capture::emitted_after(seen, topo::GUEST_MAC, node, kill_t);
-            self.event(|t| RigEvent::EmittedAfterKill {
-                t,
-                node: node.to_string(),
-                count,
-            })?;
-        }
-        Ok(())
+    /// captures: `guest-frames`, listing the links of `nodes` (the
+    /// manifest's nodes) and every guest frame they carried.
+    pub fn write_guest_frames(&self, seen: &[Seen], nodes: &[&str]) -> Result<()> {
+        let (until, links) = self
+            .capture_stop
+            .as_ref()
+            .ok_or("write_guest_frames before stop_captures")?;
+        let frames =
+            capture::guest_frames(seen, topo::GUEST_MAC, topo::CLIENT_IP, *until, links, nodes)?;
+        write_new(&self.out.join("guest-frames"), &frames.render())
     }
 }
 

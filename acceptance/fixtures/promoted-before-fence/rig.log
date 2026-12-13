@@ -1,0 +1,6 @@
+remus-rig-log 3
+clock realtime
+1349 link-down primary-repl after-ack 3
+1500 link-down primary-up
+1501 fence primary
+3100 promoted standby rarp 1450

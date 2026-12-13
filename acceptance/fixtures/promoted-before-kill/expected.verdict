@@ -1,0 +1,6 @@
+remus-verdict 2
+verdict FAIL
+reason promoted-before-kill standby query-status at 1340, kill at 1350
+acks 5
+acks-before-kill 3
+failover-latency-ns 550

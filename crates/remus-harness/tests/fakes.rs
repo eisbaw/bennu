@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use remus_harness::client_log::ClientLog;
+use remus_harness::guest_frames::{FrameKind, GuestFrame, GuestFrames};
 use remus_harness::manifest::Manifest;
 use remus_harness::rig_log::{self, RigEvent};
 use remus_harness::text::now_ns;
@@ -208,6 +209,7 @@ fn run(name: &str, kind: Fake) -> Outcome {
             ("standby-up".into(), "standby".into()),
         ],
         crash_point: None,
+        expect: None,
     };
     fs::write(dir.join("manifest"), manifest.render()).unwrap();
     fs::write(dir.join("rig.log"), rig_log::header()).unwrap();
@@ -253,6 +255,7 @@ fn run(name: &str, kind: Fake) -> Outcome {
     log_event(RigEvent::LinkDown {
         t: now_ns(),
         link: "primary-up".into(),
+        after_ack: None,
     });
     let kill_t = now_ns();
     let lost = fake.fail_over(kind);
@@ -268,6 +271,7 @@ fn run(name: &str, kind: Fake) -> Outcome {
     log_event(RigEvent::Promoted {
         t: now_ns(),
         node: "standby".into(),
+        seen: None,
     });
 
     let status = client.wait().unwrap();
@@ -288,24 +292,26 @@ fn run(name: &str, kind: Fake) -> Outcome {
         .unwrap();
     assert!(q.success(), "query failed, see {}", dir.display());
 
-    // A real rig derives these from the switch capture, after the query.
-    // On loopback the "standby" is the fake itself and nothing else emits.
-    if let Some((frame_t, _, _)) = log.acks().find(|a| a.0 > kill_t) {
-        log_event(RigEvent::FirstReplyAfterKill {
-            t: now_ns(),
-            node: "standby".into(),
-            frame_t,
-        });
-    }
-    // The standby (the fake) emitted at least its ACK frames after the kill.
-    let replies = log.acks().filter(|a| a.0 > kill_t).count() as u64;
-    for (node, count) in [("primary", 0), ("standby", replies)] {
-        log_event(RigEvent::EmittedAfterKill {
-            t: now_ns(),
-            node: node.into(),
-            count,
-        });
-    }
+    // A real rig writes these from the switch capture, after the query.
+    // On loopback the "standby" is the fake itself and nothing else emits:
+    // each reply after the kill is a standby frame at its ack's time.
+    let frames = GuestFrames {
+        until: now_ns(),
+        captured: vec![
+            ("primary-up".into(), "primary".into()),
+            ("standby-up".into(), "standby".into()),
+        ],
+        frames: log
+            .acks()
+            .filter(|a| a.0 > kill_t)
+            .map(|a| GuestFrame {
+                t: a.0,
+                link: "standby-up".into(),
+                kind: FrameKind::Reply,
+            })
+            .collect(),
+    };
+    fs::write(dir.join("guest-frames"), frames.render()).unwrap();
 
     let out = Command::new(BIN)
         .arg("check")
@@ -317,6 +323,8 @@ fn run(name: &str, kind: Fake) -> Outcome {
         .arg(dir.join("rig.log"))
         .arg("--query")
         .arg(dir.join("query"))
+        .arg("--guest-frames")
+        .arg(dir.join("guest-frames"))
         .output()
         .unwrap();
     let text = String::from_utf8(out.stdout).unwrap();

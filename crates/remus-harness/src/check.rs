@@ -7,15 +7,21 @@
 //! evaluated, because a run that proves nothing cannot show a system bug
 //! either. Within a class every violated rule is reported, not just the
 //! first.
+//!
+//! "The kill" is the authority change: the kill or the fence of the
+//! primary. What the capture says about the time after it comes from the
+//! rig log 2 summaries or from the guest frames of a rig log 3 run
+//! ([`Capture`]); the rules read only that view.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use remus_wire::{RecordSummary, TxnId};
 
 use crate::client_log::{ClientLog, EndReason};
-use crate::manifest::Manifest;
+use crate::guest_frames::{self, FrameKind, GuestFrames};
+use crate::manifest::{self, Manifest};
 use crate::query::{QueryOutcome, QueryResult};
-use crate::rig_log::{RigEvent, RigLog};
+use crate::rig_log::{Authority, AuthorityKind, RigEvent, RigLog};
 use crate::text::fmt_nonce;
 use crate::verdict::{Code, Reason, Verdict};
 
@@ -23,19 +29,120 @@ pub struct Evidence<'a> {
     pub client: &'a ClientLog,
     pub manifest: &'a Manifest,
     pub rig: &'a RigLog,
-    /// Absent when the rig had no promoted node to query.
+    /// Absent when the rig had no node to query.
     pub query: Option<&'a QueryResult>,
+    /// The guest frames of a rig log 3 run; `None` with a rig log 2, whose
+    /// capture summaries are in the log itself.
+    pub frames: Option<&'a GuestFrames>,
 }
 
 /// Acks are (t, seq, checksum). An ack stamped exactly at the kill counts
 /// as before it: it cannot be a reply from the node that took over.
 type Ack = (u64, u64, u32);
 
+/// What the capture shows at and after the kill (a frame at the kill
+/// instant counts as after it), from either evidence version.
+struct Capture<'a> {
+    /// Frames each node's links carried into the switch, delivered or
+    /// not. A node without an entry has no capture evidence.
+    captured: BTreeMap<&'a str, u64>,
+    /// Of those, frames not cut by the rig log's cut windows. Version 2
+    /// has no cut windows: every captured frame counts.
+    delivered: BTreeMap<&'a str, u64>,
+    /// The first (version 3: delivered) reply to the client: node, time.
+    first_reply: Option<(&'a str, u64)>,
+    /// Some reply frame was captured, delivered or not.
+    reply_captured: bool,
+}
+
+impl<'a> Capture<'a> {
+    fn from_summaries(rig: &'a RigLog) -> Self {
+        let mut captured = BTreeMap::new();
+        let mut first_reply = None;
+        for e in &rig.events {
+            match e {
+                RigEvent::EmittedAfterKill { node, count, .. } => {
+                    captured.insert(node.as_str(), *count);
+                }
+                RigEvent::FirstReplyAfterKill { node, frame_t, .. } => {
+                    first_reply = Some((node.as_str(), *frame_t));
+                }
+                _ => {}
+            }
+        }
+        Capture {
+            delivered: captured.clone(),
+            captured,
+            first_reply,
+            reply_captured: first_reply.is_some(),
+        }
+    }
+
+    fn from_frames(frames: &'a GuestFrames, rig: &RigLog, kill_t: u64) -> Self {
+        let mut c = Capture {
+            captured: frames
+                .captured
+                .iter()
+                .map(|(_, n)| (n.as_str(), 0))
+                .collect(),
+            delivered: BTreeMap::new(),
+            first_reply: None,
+            reply_captured: false,
+        };
+        for f in frames.frames.iter().filter(|f| f.t >= kill_t) {
+            let node = frames.node_of(&f.link);
+            *c.captured.entry(node).or_default() += 1;
+            let reply = f.kind == FrameKind::Reply;
+            c.reply_captured |= reply;
+            if rig.cut_at(&f.link, f.t) {
+                continue;
+            }
+            *c.delivered.entry(node).or_default() += 1;
+            if reply && c.first_reply.is_none() {
+                c.first_reply = Some((node, f.t));
+            }
+        }
+        c
+    }
+
+    fn delivered(&self, node: &str) -> u64 {
+        self.delivered.get(node).copied().unwrap_or(0)
+    }
+}
+
+/// Delivered guest frames of the whole run as (t, node), in time order.
+fn delivered_frames<'a>(
+    frames: &'a GuestFrames,
+    rig: &'a RigLog,
+) -> impl Iterator<Item = (u64, &'a str)> + 'a {
+    frames
+        .frames
+        .iter()
+        .filter(|f| !rig.cut_at(&f.link, f.t))
+        .map(|f| (f.t, frames.node_of(&f.link)))
+}
+
+/// Per node, guest frames captured at or after the kill that were not
+/// delivered: what a fenced or cut node tried to send. Information only,
+/// never part of the verdict; empty without guest frames or a kill.
+pub fn undelivered_after_kill(ev: &Evidence) -> Vec<(String, u64)> {
+    let (Some(frames), Some(auth)) = (ev.frames, ev.rig.authority_change(&ev.manifest.primary))
+    else {
+        return vec![];
+    };
+    let c = Capture::from_frames(frames, ev.rig, auth.t);
+    c.captured
+        .iter()
+        .map(|(n, k)| (n.to_string(), k - c.delivered(n)))
+        .filter(|(_, k)| *k > 0)
+        .collect()
+}
+
 pub fn check(ev: &Evidence) -> Verdict {
     let primary = ev.manifest.primary.as_str();
     let acks: Vec<Ack> = ev.client.acks().collect();
-    let kill = ev.rig.kill_of(primary);
-    let kill_t = kill.map(|k| k.0);
+    let authority = ev.rig.authority_change(primary);
+    let kill_t = authority.map(|a| a.t);
     let acks_before_kill = kill_t.map_or(0, |k| acks.iter().filter(|a| a.0 <= k).count() as u64);
     // Time of the first ack after the kill (the reply the failover owes).
     let first_ack_after = kill_t.and_then(|k| acks.iter().find(|a| a.0 > k).map(|a| a.0));
@@ -73,29 +180,48 @@ pub fn check(ev: &Evidence) -> Verdict {
             _ => None,
         })
         .collect();
+    let capture = kill_t.map(|k| match ev.frames {
+        Some(f) => Capture::from_frames(f, ev.rig, k),
+        None => Capture::from_summaries(ev.rig),
+    });
 
     let invalid = preconditions(
         ev,
-        kill,
+        authority,
         &acks,
         acks_before_kill,
         first_ack_after,
         &promoted,
+        capture.as_ref(),
     );
     if !invalid.is_empty() {
         return verdict(invalid);
     }
-    let kill_t = kill_t.expect("preconditions guarantee a kill");
-    verdict(rules(ev, kill_t, &acks, &promoted))
+    let authority = authority.expect("preconditions guarantee a kill");
+    let capture = capture.expect("preconditions guarantee a kill");
+    verdict(rules(ev, authority, &acks, &promoted, &capture))
+}
+
+/// The node whose records are judged and that must carry the first reply
+/// after the kill, and the word naming its role in details.
+fn judged<'a>(ev: &'a Evidence, promoted: &[&'a str]) -> Option<(&'a str, &'static str)> {
+    match &ev.manifest.expect {
+        Some(e) => e.serving.as_deref().map(|n| (n, "serving")),
+        None => match promoted {
+            [node] => Some((*node, "promoted")),
+            _ => None,
+        },
+    }
 }
 
 fn preconditions(
     ev: &Evidence,
-    kill: Option<(u64, Option<u64>)>,
+    authority: Option<Authority>,
     acks: &[Ack],
     acks_before_kill: u64,
     first_ack_after: Option<u64>,
     promoted: &[&str],
+    capture: Option<&Capture>,
 ) -> Vec<Reason> {
     let ack_after_kill = first_ack_after.is_some();
     let m = ev.manifest;
@@ -120,6 +246,21 @@ fn preconditions(
             ));
         }
     }
+    if let Some(f) = ev.frames {
+        let declared: BTreeSet<&str> = m.nodes().collect();
+        for (link, node) in f
+            .captured
+            .iter()
+            .filter(|(_, n)| !declared.contains(n.as_str()))
+        {
+            r.push(Reason::new(
+                Code::BadEvidence,
+                format!(
+                    "guest-frames: captured link {link} names node '{node}', not in the manifest"
+                ),
+            ));
+        }
+    }
     let end = ev.client.end();
     match end {
         None => r.push(Reason::new(
@@ -130,53 +271,39 @@ fn preconditions(
         Some(_) => {}
     }
 
-    let Some((kill_t, trigger)) = kill else {
+    let (Some(auth), Some(capture)) = (authority, capture) else {
         r.push(Reason::new(
             Code::NoKill,
             format!("no 'kill {primary}' in the rig log"),
         ));
         return r;
     };
-    match trigger {
-        None => r.push(Reason::new(
-            Code::KillTriggerMismatch,
-            format!("'kill {primary}' has no after-ack trigger"),
-        )),
-        Some(seq) if seq != m.min_acks_before_kill => r.push(Reason::new(
-            Code::KillTriggerMismatch,
-            format!(
-                "kill after-ack {seq}, but the rig kills on ack {} (min-acks-before-kill)",
-                m.min_acks_before_kill
-            ),
-        )),
-        Some(seq) if !acks.iter().any(|a| a.1 == seq && a.0 <= kill_t) => r.push(Reason::new(
-            Code::KillTriggerMismatch,
-            format!("kill after-ack {seq}, but the client log has no ack {seq} by the kill"),
-        )),
-        Some(_) => {}
-    }
+    let kill_t = auth.t;
+    r.extend(trigger_mismatch(ev, auth, acks));
     if let Some(name) = &m.crash_point
         && !crash_point_noted(ev.rig, name, kill_t)
     {
         r.push(Reason::new(Code::CrashPointNotReached, name.clone()));
     }
-    let dead = ev
-        .rig
-        .events
-        .iter()
-        .any(|e| matches!(e, RigEvent::Dead { node, .. } if node == primary));
-    if !dead {
-        r.push(Reason::new(
-            Code::KillIncomplete,
-            format!("no 'dead {primary}' in the rig log"),
-        ));
-    }
-    for link in m.links_of(primary) {
-        if !link_ends_down(ev.rig, link) {
+    if auth.kind == AuthorityKind::Kill {
+        let dead = ev
+            .rig
+            .events
+            .iter()
+            .any(|e| matches!(e, RigEvent::Dead { node, .. } if node == primary));
+        if !dead {
             r.push(Reason::new(
                 Code::KillIncomplete,
-                format!("link {link} not down at the end of the rig log"),
+                format!("no 'dead {primary}' in the rig log"),
             ));
+        }
+        for link in m.links_of(primary) {
+            if !link_ends_down(ev.rig, link) {
+                r.push(Reason::new(
+                    Code::KillIncomplete,
+                    format!("link {link} not down at the end of the rig log"),
+                ));
+            }
         }
     }
     if acks_before_kill < m.min_acks_before_kill {
@@ -194,47 +321,73 @@ fn preconditions(
             "client finished without a transaction after the kill",
         ));
     }
-    for node in std::iter::once(primary).chain(m.standbys.iter().map(String::as_str)) {
-        match emitted_after_kill(ev.rig, node) {
+    if m.expect.is_some() && ev.frames.is_none() {
+        r.push(Reason::new(
+            Code::NoCaptureEvidence,
+            "the manifest declares an outcome, which needs guest frames (rig log 3)",
+        ));
+    }
+    for node in m.nodes() {
+        match capture.captured.get(node) {
+            None if ev.frames.is_some() => r.push(Reason::new(
+                Code::NoCaptureEvidence,
+                format!("no captured link of {node} in guest-frames"),
+            )),
             None => r.push(Reason::new(
                 Code::NoCaptureEvidence,
                 format!("no 'emitted-after-kill {node}' in the rig log"),
             )),
-            Some((_, n)) if node == primary && n > 0 => r.push(Reason::new(
-                Code::PrimaryEmittedAfterKill,
-                format!("{n} frames from {primary} after the kill"),
-            )),
+            // A killed primary is silent, whether or not its cut links
+            // dropped what it sent: the kill did not take.
+            Some(&n) if node == primary && n > 0 && auth.kind == AuthorityKind::Kill => {
+                r.push(Reason::new(
+                    Code::PrimaryEmittedAfterKill,
+                    format!("{n} frames from {primary} after the kill"),
+                ))
+            }
             Some(_) => {}
         }
     }
-    match (first_ack_after, first_reply(ev.rig)) {
-        (Some(_), None) => r.push(Reason::new(
-            Code::NoCaptureEvidence,
-            "client got a reply after the kill but the rig log has no 'first-reply-after-kill'",
-        )),
+    if let Some(ack_t) = first_ack_after {
+        if !capture.reply_captured {
+            let missing = if ev.frames.is_some() {
+                "guest-frames has no reply frame at or after it"
+            } else {
+                "the rig log has no 'first-reply-after-kill'"
+            };
+            r.push(Reason::new(
+                Code::NoCaptureEvidence,
+                format!("client got a reply after the kill but {missing}"),
+            ));
+        }
         // The client cannot receive a reply before the switch carried it: an
         // earlier ack is a reply the capture did not attribute, e.g. one the
         // primary sent before it died.
-        (Some(ack_t), Some((_, frame_t))) if ack_t < frame_t => r.push(Reason::new(
-            Code::AckBeforeReplyFrame,
-            format!("first ack after the kill at {ack_t}, first reply frame at {frame_t}"),
-        )),
-        _ => {}
+        if let Some((_, frame_t)) = capture.first_reply.filter(|f| ack_t < f.1) {
+            r.push(Reason::new(
+                Code::AckBeforeReplyFrame,
+                format!("first ack after the kill at {ack_t}, first reply frame at {frame_t}"),
+            ));
+        }
     }
     if let Some(q) = ev.query {
         r.extend(duplicate_records(q));
     }
-    if let [node] = promoted {
+    if let Some((node, role)) = judged(ev, promoted) {
         match ev.query {
             None => r.push(Reason::new(
                 Code::NoQueryEvidence,
-                format!("node {node} was promoted but not queried"),
+                if role == "promoted" {
+                    format!("node {node} was promoted but not queried")
+                } else {
+                    format!("serving node {node} was not queried")
+                },
             )),
             Some(q) => {
-                if q.node != *node {
+                if q.node != node {
                     r.push(Reason::new(
                         Code::QueryWrongNode,
-                        format!("queried {}, promoted {node}", q.node),
+                        format!("queried {}, {role} {node}", q.node),
                     ));
                 }
                 let end_t = end.map_or(0, |e| e.0);
@@ -247,27 +400,76 @@ fn preconditions(
                         ),
                     ));
                 }
-                for e in &ev.rig.events {
-                    let summary = matches!(
-                        e,
-                        RigEvent::EmittedAfterKill { .. } | RigEvent::FirstReplyAfterKill { .. }
-                    );
-                    if summary && e.t() < q.done {
-                        let line = e.line();
-                        r.push(Reason::new(
-                            Code::CaptureTooEarly,
-                            format!(
-                                "'{}' before the query was done at {}",
-                                line.trim_end(),
-                                q.done
-                            ),
-                        ));
-                    }
-                }
+                r.extend(capture_too_early(ev, q));
             }
         }
     }
     r
+}
+
+/// `kill-trigger-mismatch`: the fault (the kill, or in a fence run the
+/// triggered cut at or before the fence) was triggered by ack K.
+fn trigger_mismatch(ev: &Evidence, auth: Authority, acks: &[Ack]) -> Option<Reason> {
+    let primary = ev.manifest.primary.as_str();
+    let k = ev.manifest.min_acks_before_kill;
+    let mismatch = |d: String| Some(Reason::new(Code::KillTriggerMismatch, d));
+    let (fault_t, seq, what, verb, noun) = match auth.kind {
+        AuthorityKind::Kill => match ev.rig.kill_of(primary) {
+            Some((t, Some(seq))) => (t, seq, "kill", "kills", "kill"),
+            _ => return mismatch(format!("'kill {primary}' has no after-ack trigger")),
+        },
+        AuthorityKind::Fence => match ev.rig.triggered_cut().filter(|c| c.0 <= auth.t) {
+            Some((t, seq)) => (t, seq, "link-down", "cuts", "cut"),
+            None => {
+                return mismatch(format!(
+                    "'fence {primary}' has no link-down with an after-ack trigger at or before it"
+                ));
+            }
+        },
+    };
+    if seq != k {
+        return mismatch(format!(
+            "{what} after-ack {seq}, but the rig {verb} on ack {k} (min-acks-before-kill)"
+        ));
+    }
+    if !acks.iter().any(|a| a.1 == seq && a.0 <= fault_t) {
+        return mismatch(format!(
+            "{what} after-ack {seq}, but the client log has no ack {seq} by the {noun}"
+        ));
+    }
+    None
+}
+
+/// `capture-too-early`: the capture must cover the query.
+fn capture_too_early(ev: &Evidence, q: &QueryResult) -> Vec<Reason> {
+    let early = |d: String| Reason::new(Code::CaptureTooEarly, d);
+    if let Some(f) = ev.frames {
+        return if f.until < q.done {
+            vec![early(format!(
+                "guest-frames until {} is before the query was done at {}",
+                f.until, q.done
+            ))]
+        } else {
+            vec![]
+        };
+    }
+    ev.rig
+        .events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                RigEvent::EmittedAfterKill { .. } | RigEvent::FirstReplyAfterKill { .. }
+            ) && e.t() < q.done
+        })
+        .map(|e| {
+            early(format!(
+                "'{}' before the query was done at {}",
+                e.line().trim_end(),
+                q.done
+            ))
+        })
+        .collect()
 }
 
 /// A `note crash-point <name> epoch <E>` stamped at or before the kill: the
@@ -291,22 +493,6 @@ fn link_ends_down(rig: &RigLog, link: &str) -> bool {
         _ => state,
     });
     last == Some(false)
-}
-
-/// (stamp, count) of the node's capture summary.
-fn emitted_after_kill(rig: &RigLog, node: &str) -> Option<(u64, u64)> {
-    rig.events.iter().find_map(|e| match e {
-        RigEvent::EmittedAfterKill { t, node: n, count } if n == node => Some((*t, *count)),
-        _ => None,
-    })
-}
-
-/// (node, frame time) of the first reply after the kill.
-fn first_reply(rig: &RigLog) -> Option<(&str, u64)> {
-    rig.events.iter().find_map(|e| match e {
-        RigEvent::FirstReplyAfterKill { node, frame_t, .. } => Some((node.as_str(), *frame_t)),
-        _ => None,
-    })
 }
 
 /// Checksums the query reported per ID, in a stable order.
@@ -357,7 +543,37 @@ fn conflicting(id: TxnId, checksums: &[u32], node: &str) -> Reason {
     )
 }
 
-fn rules(ev: &Evidence, kill_t: u64, acks: &[Ack], promoted: &[&str]) -> Vec<Reason> {
+/// `promoted-before-kill`: a promotion the rig observed (never a rig
+/// promotion, which the log rules handle) seen before the kill.
+fn promoted_before_kill(rig: &RigLog, auth: Authority) -> Vec<Reason> {
+    rig.events
+        .iter()
+        .filter_map(|e| match e {
+            RigEvent::Promoted {
+                node,
+                seen: Some((how, seen_t)),
+                ..
+            } if *seen_t < auth.t => Some(Reason::new(
+                Code::PromotedBeforeKill,
+                format!(
+                    "{node} {} at {seen_t}, {} at {}",
+                    how.as_str(),
+                    auth.kind.as_str(),
+                    auth.t
+                ),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+fn rules(
+    ev: &Evidence,
+    auth: Authority,
+    acks: &[Ack],
+    promoted: &[&str],
+    capture: &Capture,
+) -> Vec<Reason> {
     let mut r = Vec::new();
     let (_, end, detail) = ev
         .client
@@ -374,32 +590,80 @@ fn rules(ev: &Evidence, kill_t: u64, acks: &[Ack], promoted: &[&str]) -> Vec<Rea
     if let Some(code) = end_code {
         r.push(Reason::new(code, detail));
     }
-    let node = match promoted {
-        [] => {
-            r.push(Reason::new(Code::NoPromotedNode, ""));
-            None
+    r.extend(promoted_before_kill(ev.rig, auth));
+    if let Some(e) = ev
+        .frames
+        .and_then(|f| guest_frames::two_emitters(delivered_frames(f, ev.rig)))
+    {
+        r.push(Reason::new(
+            Code::TwoEmitters,
+            format!("{} {} {} {} {}", e.a, e.b, e.a_t1, e.b_t, e.a_t2),
+        ));
+    }
+    match &ev.manifest.expect {
+        Some(expect) => {
+            let mut observed: Vec<String> = promoted.iter().map(|s| s.to_string()).collect();
+            observed.sort();
+            let wanted: Vec<String> = expect.promoted.iter().cloned().collect();
+            if observed != wanted {
+                r.push(Reason::new(
+                    Code::OutcomeMismatch,
+                    format!(
+                        "promoted expected {} observed {}",
+                        manifest::list_or_none(&wanted),
+                        manifest::list_or_none(&observed)
+                    ),
+                ));
+            }
+            let emitters: Vec<String> = ev
+                .manifest
+                .nodes()
+                .filter(|n| capture.delivered(n) > 0)
+                .map(str::to_string)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            if emitters != expect.emitters {
+                r.push(Reason::new(
+                    Code::OutcomeMismatch,
+                    format!(
+                        "emitters expected {} observed {}",
+                        manifest::list_or_none(&expect.emitters),
+                        manifest::list_or_none(&emitters)
+                    ),
+                ));
+            }
         }
-        [node] => Some(*node),
-        many => {
-            r.push(Reason::new(Code::MultiplePromotedNodes, many.join(" ")));
-            return r;
-        }
-    };
-    // Single authority: after the kill only the promoted node may emit.
-    for standby in &ev.manifest.standbys {
-        if Some(standby.as_str()) != node
-            && let Some((_, n)) = emitted_after_kill(ev.rig, standby).filter(|e| e.1 > 0)
-        {
-            r.push(Reason::new(
-                Code::UnpromotedNodeEmitted,
-                format!("{standby} emitted {n} frames after the kill"),
-            ));
+        None => {
+            let node = match promoted {
+                [] => {
+                    r.push(Reason::new(Code::NoPromotedNode, ""));
+                    None
+                }
+                [node] => Some(*node),
+                many => {
+                    r.push(Reason::new(Code::MultiplePromotedNodes, many.join(" ")));
+                    return r;
+                }
+            };
+            // Single authority: after the kill only the promoted node may emit.
+            for standby in &ev.manifest.standbys {
+                let n = capture.delivered(standby);
+                if Some(standby.as_str()) != node && n > 0 {
+                    r.push(Reason::new(
+                        Code::UnpromotedNodeEmitted,
+                        format!("{standby} emitted {n} frames after the kill"),
+                    ));
+                }
+            }
         }
     }
-    let Some(node) = node else { return r };
+    let Some((node, role)) = judged(ev, promoted) else {
+        return r;
+    };
     let query = ev
         .query
-        .expect("preconditions guarantee a query of the promoted node");
+        .expect("preconditions guarantee a query of the judged node");
     match &query.outcome {
         QueryOutcome::Error(e) => r.push(Reason::new(Code::QueryFailed, e.as_str())),
         QueryOutcome::Records(records) => {
@@ -430,13 +694,13 @@ fn rules(ev: &Evidence, kill_t: u64, acks: &[Ack], promoted: &[&str]) -> Vec<Rea
             }
         }
     }
-    let replied_after_kill = acks.iter().any(|a| a.0 > kill_t);
-    if let Some((via, _)) = first_reply(ev.rig).filter(|_| replied_after_kill)
+    let replied_after_kill = acks.iter().any(|a| a.0 > auth.t);
+    if let Some((via, _)) = capture.first_reply.filter(|_| replied_after_kill)
         && via != node
     {
         r.push(Reason::new(
             Code::ReplyNotViaPromoted,
-            format!("first reply after the kill via {via}, promoted {node}"),
+            format!("first reply after the kill via {via}, {role} {node}"),
         ));
     }
     r
@@ -448,6 +712,7 @@ mod tests {
     //! acceptance/fixtures and run through the binary.
     use super::*;
     use crate::client_log::{ClientEvent, ClientLogHeader};
+    use crate::guest_frames::GuestFrames;
     use crate::verdict::Kind;
     use remus_wire::RecordSummary;
 
@@ -495,6 +760,7 @@ mod tests {
             standbys: vec!["s".into(), "s2".into()],
             links: vec![("p-up".into(), "p".into())],
             crash_point: None,
+            expect: None,
         }
     }
 
@@ -507,10 +773,12 @@ mod tests {
             count,
         };
         RigLog {
+            version: 2,
             events: vec![
                 RigEvent::LinkDown {
                     t: kill_t - 1,
                     link: "p-up".into(),
+                    after_ack: None,
                 },
                 RigEvent::Kill {
                     t: kill_t,
@@ -524,6 +792,7 @@ mod tests {
                 RigEvent::Promoted {
                     t: kill_t,
                     node: "s".into(),
+                    seen: None,
                 },
                 RigEvent::FirstReplyAfterKill {
                     t: 30_000,
@@ -559,6 +828,7 @@ mod tests {
             manifest: &manifest(),
             rig: r,
             query: Some(q),
+            frames: None,
         })
     }
 
@@ -654,5 +924,84 @@ mod tests {
         }
         let v = run(&client(&[10, 60], EndReason::Done), &r, &holding(&[1, 2]));
         assert_eq!(v.kind(), Kind::Pass, "{}", v.render());
+    }
+
+    /// A fence run of `p` (triggered cut of p-repl at 40, fence at 50) with
+    /// the guest frames `frames` and extra rig log lines `rig_tail`.
+    fn fence_run(rig_tail: &str, frames: &str) -> Verdict {
+        let rig = RigLog::parse(
+            &format!(
+                "remus-rig-log 3\nclock realtime\n40 link-down p-repl after-ack 1\n\
+                 45 link-down p-up\n50 fence p\n{rig_tail}"
+            ),
+            "r",
+        )
+        .unwrap();
+        let frames = GuestFrames::parse(
+            &format!(
+                "remus-guest-frames 1\nclock realtime\nuntil 30000\ncaptured p-up p\n\
+                 captured s-up s\ncaptured s2-up s2\n{frames}"
+            ),
+            "g",
+        )
+        .unwrap();
+        let ev = Evidence {
+            client: &client(&[10, 60], EndReason::Done),
+            manifest: &manifest(),
+            rig: &rig,
+            query: Some(&holding(&[1, 2])),
+            frames: Some(&frames),
+        };
+        let undelivered = undelivered_after_kill(&ev);
+        let v = check(&ev);
+        // Information only: the verdict never depends on it.
+        assert!(undelivered.iter().all(|(n, _)| n == "p"), "{undelivered:?}");
+        v
+    }
+
+    #[test]
+    fn a_frame_at_a_cut_stamp_is_dropped_one_at_a_restore_delivered() {
+        // The primary's uplink is restored at 80 and cut again at 90.
+        let tail = "70 promoted s rarp 55\n80 link-up p-up\n90 link-down p-up\n";
+        let frames = |p_late: u64| {
+            format!(
+                "5 p-up reply\n55 s-up other\n58 s-up reply\n60 p-up other\n{p_late} p-up other\n"
+            )
+        };
+        let cut = fence_run(tail, &frames(90));
+        assert_eq!(cut.kind(), Kind::Pass, "{}", cut.render());
+        let restored = fence_run(tail, &frames(80));
+        assert_eq!(
+            codes(&restored),
+            [Code::TwoEmitters],
+            "{}",
+            restored.render()
+        );
+        assert_eq!(restored.reasons()[0].detail, "p s 5 55 80");
+    }
+
+    #[test]
+    fn attempts_of_a_fenced_node_are_information() {
+        let rig = RigLog::parse(
+            "remus-rig-log 3\nclock realtime\n40 link-down p-repl after-ack 1\n\
+             45 link-down p-up\n50 fence p\n",
+            "r",
+        )
+        .unwrap();
+        let frames = GuestFrames::parse(
+            "remus-guest-frames 1\nclock realtime\nuntil 1\ncaptured p-up p\n\
+             captured s-up s\n45 p-up other\n50 p-up other\n60 p-up reply\n61 s-up reply\n",
+            "g",
+        )
+        .unwrap();
+        let ev = Evidence {
+            client: &client(&[10, 60], EndReason::Done),
+            manifest: &manifest(),
+            rig: &rig,
+            query: None,
+            frames: Some(&frames),
+        };
+        // The frame at 45 precedes the fence; 50 is at its instant.
+        assert_eq!(undelivered_after_kill(&ev), [("p".to_string(), 2)]);
     }
 }

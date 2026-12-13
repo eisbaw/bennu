@@ -1,0 +1,6 @@
+remus-verdict 2
+verdict INVALID
+reason primary-emitted-after-kill 1 frames from primary after the kill
+acks 5
+acks-before-kill 3
+failover-latency-ns 550

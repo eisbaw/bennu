@@ -469,10 +469,9 @@ fn capture_attribution(out: &Path) -> Result<()> {
     thread::sleep(CUT_GRACE);
     let through = probe_once(&mut rig, CHATTER_RUN.as_millis() as u64)?;
     ensure(!through, || "guest answered through a cut uplink".into())?;
-    // The cut window ends when the restore starts: `rig.restore` stamps
-    // link-up once tc returned, and the link carries traffic before that.
-    let restore_t = now_ns();
-    rig.restore("primary-up")?;
+    // `rig.restore` stamps link-up before the link carries traffic again,
+    // so the cut window ends at that stamp.
+    let restore_t = rig.restore("primary-up")?;
     let kill_t = rig.kill_node(PRIMARY, None)?;
     rig.place_guest(STANDBY, GUEST_IP, GUEST_MAC, true)?;
     rig.announce(STANDBY)?;
@@ -690,7 +689,11 @@ fn remus_commit() -> Result<String> {
 /// the plant becomes a weaker lie than intended.
 fn noop_kill(rig: &mut Rig, node: &str, after_ack: u64) -> Result<u64> {
     for link in topo::links_of(node) {
-        rig.event(|t| RigEvent::LinkDown { t, link })?;
+        rig.event(|t| RigEvent::LinkDown {
+            t,
+            link,
+            after_ack: None,
+        })?;
     }
     let kill_t = rig.event(|t| RigEvent::Kill {
         t,
@@ -771,6 +774,7 @@ pub(crate) fn journey_manifest(
             .map(|l| (l, PRIMARY.to_string()))
             .collect(),
         crash_point: crash_point.map(str::to_string),
+        expect: None,
     };
     write_new(&out.join("manifest"), &manifest.render())?;
     Ok(manifest)
@@ -971,7 +975,7 @@ fn unprotected(out: &Path, seed: u64, scenario: &str, kill: Kill) -> Result<()> 
     // No node was promoted, so there is no query to run.
     let seen = rig.stop_captures()?;
     single_emitter(&seen)?;
-    rig.log_capture_evidence(&seen, &[PRIMARY], kill_t)?;
+    rig.write_guest_frames(&seen, &[PRIMARY])?;
     if kill == Kill::Noop {
         // The planted kill left QEMU running; stop it now the evidence is in.
         rig.remove_guest(PRIMARY)?;
@@ -1326,6 +1330,7 @@ fn migration(out: &Path, seed: u64, scenario: &str, variant: Variant) -> Result<
     let promoted_t = rig.event(|t| RigEvent::Promoted {
         t,
         node: STANDBY.to_string(),
+        seen: None,
     })?;
     let announced = match variant {
         Variant::Stock => {
@@ -1371,7 +1376,7 @@ fn migration(out: &Path, seed: u64, scenario: &str, variant: Variant) -> Result<
             .done
     };
     let seen = rig.stop_captures()?;
-    rig.log_capture_evidence(&seen, &[PRIMARY, STANDBY], kill_t)?;
+    rig.write_guest_frames(&seen, &[PRIMARY, STANDBY])?;
     let tk = capture::takeover(&seen, GUEST_MAC, CLIENT_IP, STANDBY, migrated.migrate_t);
     let last_primary = capture::last_reply(&seen, GUEST_MAC, CLIENT_IP, PRIMARY);
     let times = Times {

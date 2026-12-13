@@ -8,10 +8,11 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use remus_harness::check::{Evidence, check};
+use remus_harness::check::{Evidence, check, undelivered_after_kill};
 use remus_harness::client::{self, ClientConfig};
 use remus_harness::client_log::{ClientLog, EndReason};
 use remus_harness::gate;
+use remus_harness::guest_frames::GuestFrames;
 use remus_harness::ids;
 use remus_harness::manifest::Manifest;
 use remus_harness::query::{self, QueryOutcome, QueryResult};
@@ -36,10 +37,12 @@ usage:
       nothing (unreadable, inconsistent client log, client not ended done,
       no acks)
   remus-harness check --client-log PATH --manifest PATH --rig-log PATH [--query PATH]
+                      [--guest-frames PATH]
   remus-harness check --run DIR
       prints the verdict; exit 0 PASS, 1 FAIL, 2 INVALID. --run judges a run
-      directory: client.log, manifest, rig.log, and query if present, named
-      relative to DIR, so the verdict does not depend on where DIR lives
+      directory: client.log, manifest, rig.log, query if present and
+      guest-frames (rig log 3), named relative to DIR, so the verdict does
+      not depend on where DIR lives; info lines go to stderr
   remus-harness replay --run DIR
       re-judges DIR as check --run does and compares with DIR/verdict;
       exit 0 reproduced byte for byte, 1 differs (both printed)
@@ -223,7 +226,10 @@ fn cmd_check(args: &[String]) -> Result<u8, CliError> {
         let o = options(args, &["run"])?;
         judge_run(run_dir(&o)?)
     } else {
-        let o = options(args, &["client-log", "manifest", "rig-log", "query"])?;
+        let o = options(
+            args,
+            &["client-log", "manifest", "rig-log", "query", "guest-frames"],
+        )?;
         judge(
             Path::new(""),
             &EvidencePaths {
@@ -231,6 +237,7 @@ fn cmd_check(args: &[String]) -> Result<u8, CliError> {
                 manifest: required(&o, "manifest")?,
                 rig: required(&o, "rig-log")?,
                 query: o.get("query").map(String::as_str),
+                frames: o.get("guest-frames").map(String::as_str),
             },
         )
     };
@@ -264,6 +271,8 @@ struct EvidencePaths<'a> {
     manifest: &'a str,
     rig: &'a str,
     query: Option<&'a str>,
+    /// Read only with a rig log 3, which needs it.
+    frames: Option<&'a str>,
 }
 
 /// `--run DIR`: a directory, or a harness error naming it. A mistyped path
@@ -281,7 +290,8 @@ fn run_dir(o: &HashMap<String, String>) -> Result<&Path, CliError> {
 
 /// The evidence files of a run directory. A run that promoted a node has a
 /// query file and one that did not has none; whether a missing query is
-/// missing evidence is the checker's call (`no-query-evidence`).
+/// missing evidence is the checker's call (`no-query-evidence`). A missing
+/// `guest-frames` beside a rig log 3 is bad evidence.
 fn judge_run(dir: &Path) -> Verdict {
     let query = dir.join("query").exists().then_some("query");
     judge(
@@ -291,27 +301,42 @@ fn judge_run(dir: &Path) -> Verdict {
             manifest: "manifest",
             rig: "rig.log",
             query,
+            frames: Some("guest-frames"),
         },
     )
 }
 
 /// Parse and check the evidence under `base`. Details name files as given
 /// in `paths`, not joined with `base`, so a run directory gives the same
-/// verdict wherever it lives.
+/// verdict wherever it lives. Frames a node sent after the kill that its
+/// cut links dropped are printed to stderr, as information only.
 fn judge(base: &Path, paths: &EvidencePaths) -> Verdict {
     match load_evidence(base, paths) {
-        Ok((client, manifest, rig, query)) => check(&Evidence {
-            client: &client,
-            manifest: &manifest,
-            rig: &rig,
-            query: query.as_ref(),
-        }),
+        Ok((client, manifest, rig, query, frames)) => {
+            let ev = Evidence {
+                client: &client,
+                manifest: &manifest,
+                rig: &rig,
+                query: query.as_ref(),
+                frames: frames.as_ref(),
+            };
+            for (node, n) in undelivered_after_kill(&ev) {
+                eprintln!("info undelivered-after-kill {node} {n}");
+            }
+            check(&ev)
+        }
         // Unreadable or malformed evidence proves nothing about the system.
         Err(e) => Verdict::new(vec![Reason::new(Code::BadEvidence, e)], 0, 0, None),
     }
 }
 
-type Loaded = (ClientLog, Manifest, RigLog, Option<QueryResult>);
+type Loaded = (
+    ClientLog,
+    Manifest,
+    RigLog,
+    Option<QueryResult>,
+    Option<GuestFrames>,
+);
 
 fn load_evidence(base: &Path, paths: &EvidencePaths) -> Result<Loaded, String> {
     let read = |p: &str| fs::read_to_string(base.join(p)).map_err(|e| format!("{p}: {e}"));
@@ -323,7 +348,13 @@ fn load_evidence(base: &Path, paths: &EvidencePaths) -> Result<Loaded, String> {
         Some(p) => Some(QueryResult::parse(&read(p)?, p).map_err(pe)?),
         None => None,
     };
-    Ok((client, manifest, rig, query))
+    // A rig log 2 carries its capture summaries; a 3 has guest frames.
+    let frames = match (rig.version >= 3, paths.frames) {
+        (false, _) => None,
+        (true, Some(p)) => Some(GuestFrames::parse(&read(p)?, p).map_err(pe)?),
+        (true, None) => return Err(format!("{}: a rig log 3 needs --guest-frames", paths.rig)),
+    };
+    Ok((client, manifest, rig, query, frames))
 }
 
 fn cmd_nonce() -> Result<u8, CliError> {

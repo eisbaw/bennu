@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::net::Ipv4Addr;
 
+use remus_harness::guest_frames::{self, FrameKind, GuestFrame, GuestFrames};
+
 use crate::pcap::{self, Frame};
 
 /// A frame attributed to the node whose link carried it into the switch.
@@ -59,22 +61,7 @@ pub fn emitted_after(seen: &[Seen], mac: [u8; 6], node: &str, t: u64) -> u64 {
         .count() as u64
 }
 
-/// The first guest frame to `client` at or after `t`: the node whose
-/// uplink carried the first reply.
-pub fn first_reply_after(seen: &[Seen], mac: [u8; 6], client: Ipv4Addr, t: u64) -> Option<&Seen> {
-    guest(seen, mac).find(|s| s.t >= t && s.headers.ipv4.is_some_and(|(_, dst)| dst == client))
-}
-
-/// Evidence that two nodes emitted the guest's frames at the same time.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TwoEmitters {
-    /// `a` emitted at `a_t1`, then `b` at `b_t`, then `a` again at `a_t2`.
-    pub a: String,
-    pub b: String,
-    pub a_t1: u64,
-    pub b_t: u64,
-    pub a_t2: u64,
-}
+pub use remus_harness::guest_frames::TwoEmitters;
 
 /// PRD invariant 4: at most one node emits guest traffic at any time.
 ///
@@ -83,31 +70,64 @@ pub struct TwoEmitters {
 /// a direction that returns (A, B, A). A single handover (A then B, as in
 /// a failover or a migration) is not flagged. Known limit: a deliberate
 /// migration back to A is indistinguishable and would be flagged; no
-/// scenario does that yet.
+/// scenario does that yet. The checker applies the same rule to the
+/// delivered frames only (`two-emitters`); this sees every captured one.
 pub fn two_emitters(seen: &[Seen], mac: [u8; 6]) -> Option<TwoEmitters> {
-    // Last frame time of each node that has emitted, and the current one.
-    let mut last: BTreeMap<&str, u64> = BTreeMap::new();
-    let mut current: Option<(&str, u64)> = None; // (node, first t of its run)
+    guest_frames::two_emitters(guest(seen, mac).map(|s| (s.t, s.node.as_str())))
+}
+
+/// The guest frames evidence (acceptance/FORMATS.md, "Guest frames"):
+/// `links` captured up to `until`, those of `nodes` listed, and every
+/// guest frame on them. A guest frame on a link of another node is an
+/// error: the manifest would not know its emitter.
+pub fn guest_frames(
+    seen: &[Seen],
+    mac: [u8; 6],
+    client: Ipv4Addr,
+    until: u64,
+    links: &[String],
+    nodes: &[&str],
+) -> Result<GuestFrames, String> {
+    let captured: Vec<(String, String)> = links
+        .iter()
+        .filter_map(|l| {
+            let node = crate::topology::node_of(l)?;
+            nodes.contains(&node).then(|| (l.clone(), node.to_string()))
+        })
+        .collect();
+    let mut frames = Vec::new();
     for s in guest(seen, mac) {
-        match current {
-            Some((node, _)) if node == s.node => {}
-            Some((node, run_start)) => {
-                if let Some(&a_t1) = last.get(s.node.as_str()) {
-                    return Some(TwoEmitters {
-                        a: s.node.clone(),
-                        b: node.to_string(),
-                        a_t1,
-                        b_t: run_start,
-                        a_t2: s.t,
-                    });
-                }
-                current = Some((s.node.as_str(), s.t));
-            }
-            None => current = Some((s.node.as_str(), s.t)),
+        if !captured.iter().any(|(l, _)| *l == s.link) {
+            return Err(format!(
+                "guest frame at {} on {}, a link of no listed node ({nodes:?})",
+                s.t, s.link
+            ));
         }
-        last.insert(s.node.as_str(), s.t);
+        let reply = s.headers.ipv4.is_some_and(|(_, dst)| dst == client);
+        frames.push(GuestFrame {
+            t: s.t,
+            link: s.link.clone(),
+            kind: if reply {
+                FrameKind::Reply
+            } else {
+                FrameKind::Other
+            },
+        });
     }
-    None
+    Ok(GuestFrames {
+        until,
+        captured,
+        frames,
+    })
+}
+
+/// Time of `node`'s first RARP (QEMU's announce-self) at or after
+/// `since`: the rig's evidence that the node promoted itself
+/// (`promoted <node> rarp <t>`), never the node's own report.
+pub fn first_rarp(seen: &[Seen], mac: [u8; 6], node: &str, since: u64) -> Option<u64> {
+    guest(seen, mac)
+        .find(|s| s.node == node && s.t >= since && s.headers.ethertype == ETHERTYPE_RARP)
+        .map(|s| s.t)
 }
 
 /// Per-node counts of guest frames and their time span, for humans.
@@ -218,7 +238,7 @@ pub fn takeover(seen: &[Seen], mac: [u8; 6], client: Ipv4Addr, node: &str, since
 mod tests {
     use super::*;
     use crate::pcap::tests::udp;
-    use crate::topology::{CLIENT_IP, GUEST_IP, GUEST_MAC, node_of};
+    use crate::topology::{CLIENT_IP, GUEST_IP, GUEST_MAC, PRIMARY, STANDBY, node_of};
 
     const NODE_MAC: [u8; 6] = [2, 0, 0, 0, 0, 9];
 
@@ -270,20 +290,34 @@ mod tests {
     }
 
     #[test]
-    fn first_reply_after_names_the_carrying_node() {
-        let s = seen(&[10], &[25, 30]);
-        assert_eq!(
-            first_reply_after(&s, GUEST_MAC, CLIENT_IP, 11)
-                .unwrap()
-                .node,
-            "standby"
+    fn guest_frames_list_the_nodes_links_and_classify_replies() {
+        let mut s = seen(&[10], &[25]);
+        s.extend(
+            attribute(
+                &[
+                    ("standby-up".into(), vec![raw(20, ETHERTYPE_RARP)]),
+                    ("primary-repl".into(), frames(&[(5, NODE_MAC, CLIENT_IP)])),
+                ],
+                node_of,
+            )
+            .unwrap(),
         );
+        s.sort_by_key(|x| x.t);
+        let links: Vec<String> = ["client-up", "primary-up", "standby-up", "witness-wit"]
+            .map(String::from)
+            .to_vec();
+        let g = guest_frames(&s, GUEST_MAC, CLIENT_IP, 99, &links, &[PRIMARY, STANDBY]).unwrap();
         assert_eq!(
-            first_reply_after(&s, GUEST_MAC, CLIENT_IP, 0).unwrap().node,
-            "primary"
+            g.render(),
+            "remus-guest-frames 1\nclock realtime\nuntil 99\n\
+             captured primary-up primary\ncaptured standby-up standby\n\
+             10 primary-up reply\n20 standby-up other\n25 standby-up reply\n"
         );
-        assert!(first_reply_after(&s, GUEST_MAC, CLIENT_IP, 31).is_none());
-        assert!(first_reply_after(&s, GUEST_MAC, Ipv4Addr::new(9, 9, 9, 9), 0).is_none());
+        // A guest frame on a link of a node the manifest does not list.
+        assert!(guest_frames(&s, GUEST_MAC, CLIENT_IP, 99, &links, &[PRIMARY]).is_err());
+        assert_eq!(first_rarp(&s, GUEST_MAC, STANDBY, 0), Some(20));
+        assert_eq!(first_rarp(&s, GUEST_MAC, STANDBY, 21), None);
+        assert_eq!(first_rarp(&s, GUEST_MAC, PRIMARY, 0), None);
     }
 
     fn raw(t: u64, ethertype: u16) -> Frame {

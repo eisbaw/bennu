@@ -9,6 +9,7 @@ pub mod check;
 pub mod client;
 pub mod client_log;
 pub mod gate;
+pub mod guest_frames;
 pub mod ids;
 pub mod manifest;
 pub mod query;

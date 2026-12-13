@@ -8,8 +8,10 @@ it does not know. Changing a format means a new version, a change here, and
 new fixtures, in an `acceptance/`-only commit (see README.md for the
 workflow).
 
-Current versions: wire protocol 1, client log 2, rig manifest 1, rig log 2,
-query result 2, verdict 2; gate log 1, gate frames 1, gate verdict 1.
+Current versions: wire protocol 1, client log 2, rig manifest 2, rig log 3,
+guest frames 1, query result 2, verdict 2; gate log 1, gate frames 1, gate
+verdict 1. The checker still reads rig manifest 1 and rig log 2: each is
+the newer grammar without the lines the newer version added.
 
 Data flow of one run:
 
@@ -17,8 +19,8 @@ Data flow of one run:
 rig ──writes──> manifest, rig.log
 client ──TXN/ACK (wire)──> guest server        client ──writes──> client.log
 rig ──runs── remus-harness query ──QUERY/RECORDS (wire)──> promoted guest ──> query
-rig ──stops capture, appends summaries──> rig.log
-remus-harness check (manifest, rig.log, client.log, query) ──> verdict
+rig ──stops capture, writes──> guest-frames  (rig log 2: appended summaries)
+remus-harness check (manifest, rig.log, client.log, query, guest-frames) ──> verdict
 ```
 
 The checker reads only files, so a run is re-judged from its artifact
@@ -146,25 +148,45 @@ nothing else is reported.
 | `time-order` | timestamps never decrease (so each ack follows its send, `end` follows every ack) |
 | `done-all-acked` | `end done` only after `count` acks |
 
-## Rig manifest (`manifest`), version 1
+## Rig manifest (`manifest`), version 2
 
 Written by the rig before the client starts.
 
 ```
-remus-manifest 1
+remus-manifest 2
 clock realtime
 nonce <nonce>                       the run's nonce; the client must use it
 min-acks-before-kill <K>            K >= 1
-primary <node>                      the node that is killed
+primary <node>                      the node serving first; the authority
+                                    change (kill or fence) names it
 standby <node>                      zero or more
 link <link> <node>                  one or more; the primary needs at least one
 crash-point <name>                  optional, at most once: the run kills at
                                     this named crash point
+expect promoted <node>|none         optional, all three or none: the case's
+expect emitters <node>...|none      expected outcome, declared before the
+expect serving <node>|none          run (version 2)
 ```
 
-The first five lines are in this order; `standby`, `link` and
-`crash-point` lines follow in any order. Node and link names are unique;
-every link names a declared node.
+The first five lines are in this order; `standby`, `link`, `crash-point`
+and `expect` lines follow in any order. Node and link names are unique;
+every link names a declared node. `expect promoted` names a standby,
+`expect emitters` one or more distinct declared nodes, `expect serving`
+a declared node.
+
+A declared outcome replaces the implied one (exactly one standby is
+promoted, after the authority change only it emits, and it is the node
+queried):
+
+- `promoted`: the `promoted` nodes of the rig log are exactly this node,
+  or there are none.
+- `emitters`: the nodes that delivered guest frames at or after the
+  authority change (see "Guest frames") are exactly these, or none.
+- `serving`: the node the query must name and whose records are judged.
+  `none`: no node is expected to hold the acknowledged IDs; no query is
+  required and none is judged.
+
+Judging a declared outcome needs guest frames.
 
 Crash points (the process is parked there by a test-only hook, and the
 primary is killed while it is held):
@@ -177,23 +199,30 @@ primary is killed while it is held):
 | `after-ack` | supervisor: ACK of E received and marked, epoch E not released | E (new) |
 | `mid-apply` | receiver: batch E committed, half of its pages written to the RAM file; promotion redoes it | E (new) |
 
-## Rig log (`rig.log`), version 2
+## Rig log (`rig.log`), version 3
 
 ```
-remus-rig-log 2
+remus-rig-log 3
 clock realtime
 <t> kill <node>[ after-ack <seq>]    SIGKILL sent (lab: power pulled); the
                                      client ack that triggered it
 <t> dead <node>                      the node's QEMU process reaped
-<t> link-down <link>
+<t> fence <node>                     the node's switch ports are cut (the
+                                     fence agent confirmed); the node is
+                                     not killed (version 3)
+<t> link-down <link>[ after-ack <seq>]
+                                     the link is cut; after-ack (version 3):
+                                     the cut is the fault of a fence run,
+                                     triggered by that client ack
 <t> link-up <link>
-<t> promoted <node>                  node promoted to serve the guest
-<t> first-reply-after-kill <node> <frame-t>
-                                     capture summary: node whose uplink carried
-                                     the first reply to the client after the
-                                     kill, and that frame's time
-<t> emitted-after-kill <node> <n>    capture summary: guest frames the node
-                                     emitted after the kill
+<t> promoted <node>                  the rig promoted the node to serve the
+                                     guest
+<t> promoted <node> rarp|query-status <seen-t>
+                                     (version 3) the node promoted itself and
+                                     the rig saw it: its first RARP in the
+                                     capture at <seen-t>, or the first
+                                     `query-status` poll answering running,
+                                     <seen-t> stamped after the answer
 <t> note <text>                      for humans; ignored by the checker,
                                      except a crash-point note:
 <t> note crash-point <name> epoch <E>
@@ -201,22 +230,50 @@ clock realtime
                                      in the cut of epoch E
 ```
 
+Version 2 also had the capture summaries, written after the client ended
+and after the query's `done`, and no `fence`, trigger on `link-down` or
+observed `promoted`:
+
+```
+<t> first-reply-after-kill <node> <frame-t>
+                                     node whose uplink carried the first
+                                     reply to the client after the kill, and
+                                     that frame's time
+<t> emitted-after-kill <node> <n>    guest frames the node emitted after the
+                                     kill
+```
+
+A version 3 run has a guest frames file instead (see "Guest frames"),
+from which the checker derives what the summaries said.
+
 Every line is stamped when the rig writes it; times observed earlier (a
-captured frame) are fields, never the stamp. Unknown event names are
-rejected. "The kill" is the `kill` naming the manifest's primary.
+captured frame, a poll's answer) are fields, never the stamp. Unknown
+event names are rejected.
+
+**The kill** in the rules and codes below is the authority change: the
+`kill` or the `fence` naming the manifest's primary, whichever the log
+has. A run with a `kill` is a kill run, one with a `fence` a fence run.
+The fault that starts the run is the line carrying `after-ack`: the kill
+itself in a kill run; in a fence run a `link-down` (the partition the
+system reacts to, which leads to the fence).
+
+`seen-t` of an observed `promoted` bounds the promotion from above: the
+node was promoted at or before it. The rig never takes a node's own report
+that it promoted; only its frames on the wire or its QEMU's state.
 
 How the rig produces the evidence:
 
 - "Pull the power" cuts every link of the node first, then SIGKILLs its
   QEMU, then waits until the process is reaped (`dead`). The `link-down`
   lines therefore precede `kill`.
+- A fence cuts the node's switch ports; `fence` is logged once the cut
+  took effect. A planted fence that cuts nothing logs `fence` but no
+  `link-down`: the log records only cuts that happened.
+- `link-down` is stamped after the cut took effect, `link-up` before the
+  link is restored, so a logged cut window lies inside the real one.
 - Capture runs on the node side of each cut (between the node and the
-  point where its links are cut), so frames a killed node still pushes out
-  are counted even though the cut stops them.
-- The capture summaries (`first-reply-after-kill`, `emitted-after-kill` for
-  every manifest node) are written after the client ended and after the
-  query's `done`, so they cover the whole run after the kill, query
-  included.
+  point where its links are cut), so frames a killed or fenced node still
+  pushes out are captured even though the cut stops them.
 
 ### Rig log rules
 
@@ -226,9 +283,52 @@ A log that breaks one is INVALID `rig-log-inconsistent`, detail
 | rule | requirement |
 |------|-------------|
 | `time-order` | stamps never decrease |
-| `unique-per-key` | at most one `kill`, `dead`, `promoted` and `emitted-after-kill` per node, and one `first-reply-after-kill`; a duplicate is never resolved by "first wins" |
-| `after-kill` | `promoted`, `dead <primary>`, `emitted-after-kill` and the first reply's frame time are not before the kill of the primary |
+| `unique-per-key` | at most one `kill`, `dead`, `fence`, `promoted` and `emitted-after-kill` per node, and one `first-reply-after-kill`; a duplicate is never resolved by "first wins" |
+| `one-authority-change` | not both a `kill` and a `fence` of the primary |
+| `one-trigger` | at most one line carries `after-ack` |
+| `after-kill` | a rig `promoted` (the form without `seen-t`), `dead <primary>`, `emitted-after-kill` and the first reply's frame time are not before the kill. An observed `promoted` before the kill is not a log error but a system bug: FAIL `promoted-before-kill` |
 | `reply-counted` | the node named in `first-reply-after-kill` has an `emitted-after-kill` of at least 1: it emitted at least that frame |
+
+## Guest frames (`guest-frames`), version 1
+
+Every frame with the guest's source MAC captured entering the switch from
+a node's link, written by the rig after the captures stopped.
+
+```
+remus-guest-frames 1
+clock realtime
+until <t>                     stamped before the captures were stopped:
+                              every frame up to t is in the file
+captured <link> <node>        one or more: a link captured, and its node
+<t> <link> reply|other        a guest frame: `reply` is IPv4 to the
+                              client, `other` anything else (ARP, RARP,
+                              chatter)
+```
+
+`until` first, then the `captured` lines, then the frames in time order
+(stamps never decrease). Captured links are unique, every frame names a
+captured link, and every `captured` node must be a manifest node
+(otherwise `bad-evidence`). A frame was emitted by the node of its link.
+
+A frame is **delivered** unless its link was cut at its time: the link's
+last `link-down` or `link-up` stamped at or before the frame (in log
+order) is a `link-down`. A frame stamped exactly at a `link-down` is not
+delivered, one exactly at a `link-up` is. Since a logged cut window lies
+inside the real one, a frame near the edge of a cut may be counted
+delivered although the cut dropped it, never the other way round: the
+rules on delivered frames can give a false FAIL, not a false PASS.
+
+The checker derives from it, for frames at or after the kill (a frame at
+the kill instant counts as after it):
+
+- captured per node (delivered or not): `primary-emitted-after-kill` in a
+  kill run; frames a fenced node tried to send are information only;
+- delivered per node: who emitted (`unpromoted-node-emitted`, `expect
+  emitters`);
+- the first delivered reply: the first reply after the kill
+  (`reply-not-via-promoted`, `ack-before-reply-frame`);
+
+and, over all delivered frames of the run, `two-emitters`.
 
 ## Query result (`query`), version 2
 
@@ -284,28 +384,35 @@ Evaluation order: the client log and rig log rules (above); then the
 INVALID preconditions; then, only if none failed, the FAIL rules. Within a
 class every violated rule is reported.
 
+"The kill" is the authority change (rig log): a `kill` or a `fence` of
+the primary. The **judged node** is the node whose records are judged and
+that must carry the first reply after the kill: with a declared outcome,
+`expect serving` (none for `none`); otherwise the promoted node, if
+exactly one was promoted. Version 3 rules read guest frames where version
+2 read the capture summaries; both are named below.
+
 INVALID (a precondition failed; the run proves nothing):
 
 | code | when |
 |------|------|
-| `bad-evidence` | a file is missing, unreadable or malformed; a `promoted` node is not a manifest standby; or the query reports one ID more than once with one checksum (an honest server stores an ID once) |
+| `bad-evidence` | a file is missing, unreadable or malformed; a `promoted` node is not a manifest standby; a `captured` node is not a manifest node; or the query reports one ID more than once with one checksum (an honest server stores an ID once) |
 | `client-log-inconsistent` | a client log rule is broken |
 | `rig-log-inconsistent` | a rig log rule is broken |
 | `nonce-mismatch` | client log nonce differs from the manifest's |
 | `client-log-incomplete` | no `end` line |
 | `client-connect-failed` | client ended `connect-failed` |
-| `no-kill` | no `kill <primary>` |
-| `kill-trigger-mismatch` | the kill has no `after-ack <seq>`; or `<seq>` is not K (the rig kills on the K-th ack, and seqs start at 1, so that ack is seq K); or the client log has no `ack <seq>` at or before the kill |
-| `kill-incomplete` | no `dead <primary>`; or one of the primary's links does not end the log down |
+| `no-kill` | no `kill <primary>` and no `fence <primary>` |
+| `kill-trigger-mismatch` | the fault (kill run: the kill; fence run: the `link-down` carrying `after-ack`, at or before the fence) has no `after-ack <seq>`; or `<seq>` is not K (the rig acts on the K-th ack, and seqs start at 1, so that ack is seq K); or the client log has no `ack <seq>` at or before the fault |
+| `kill-incomplete` | kill run: no `dead <primary>`; or one of the primary's links does not end the log down. A fence run has no such precondition: whether the fence held is judged on delivered frames |
 | `too-few-acks-before-kill` | fewer than K acks at or before the kill |
 | `client-idle-after-kill` | client ended `done` with no ack after the kill |
-| `no-capture-evidence` | no `emitted-after-kill` for some manifest node; or an ack after the kill but no `first-reply-after-kill` |
-| `ack-before-reply-frame` | the first ack after the kill is stamped before the first reply's frame time: the client cannot receive a reply before the switch carried it, so that ack was a reply the capture did not attribute (e.g. one the primary sent before it died). Assumes the capture point is close to the client with no added delay on the path from it to the client, so a frame is captured before the client logs its ack; see Known gaps |
-| `primary-emitted-after-kill` | the primary emitted frames after the kill: the kill did not take, whatever the frames were (a reply from the primary's node is this case) |
-| `no-query-evidence` | exactly one node promoted, no query file |
-| `query-wrong-node` | the query file names another node than the promoted one |
+| `no-capture-evidence` | v2: no `emitted-after-kill` for some manifest node; or an ack after the kill but no `first-reply-after-kill`. v3: a manifest node with no `captured` link; or an ack after the kill but no reply frame (delivered or not) at or after the kill. Either: a declared outcome with a version 2 rig log (no guest frames) |
+| `ack-before-reply-frame` | the first ack after the kill is stamped before the first reply's frame time (v3: the first delivered reply): the client cannot receive a reply before the switch carried it, so that ack was a reply the capture did not attribute (e.g. one the primary sent before it died). Assumes the capture point is close to the client with no added delay on the path from it to the client, so a frame is captured before the client logs its ack; see Known gaps |
+| `primary-emitted-after-kill` | kill run: the primary emitted frames after the kill (v3: captured, delivered or not): the kill did not take, whatever the frames were (a reply from the primary's node is this case) |
+| `no-query-evidence` | a judged node, no query file |
+| `query-wrong-node` | the query file names another node than the judged one (detail: `queried <q>, promoted <n>`, or `serving <n>` with a declared outcome) |
 | `query-too-early` | the query started at or before the client's `end` or the kill |
-| `capture-too-early` | an `emitted-after-kill` or `first-reply-after-kill` line is stamped before the query's `done` |
+| `capture-too-early` | the capture does not cover the query: v2: an `emitted-after-kill` or `first-reply-after-kill` line is stamped before the query's `done`; v3: guest frames' `until` is before it |
 | `crash-point-not-reached` | the manifest names a crash point and no `note crash-point <name> epoch <E>` for that name is stamped at or before the kill; detail is the name. A kill that did not land at the point tests another point, so the run proves nothing about this one (never PASS) |
 
 FAIL (preconditions held, the system broke a rule):
@@ -313,15 +420,23 @@ FAIL (preconditions held, the system broke a rule):
 | code | when |
 |------|------|
 | `connection-reset` / `connection-closed` / `reply-timeout` / `protocol-error` / `connection-error` | client ended `reset` / `closed` / `timeout` / `protocol` / `io` |
-| `no-promoted-node` | no `promoted` event |
-| `multiple-promoted-nodes` | more than one `promoted` event |
-| `unpromoted-node-emitted` | a standby other than the promoted node emitted frames after the kill (single authority) |
-| `query-failed` | the query result is `error` |
-| `missing-id` | an acknowledged ID (this run's nonce) is not among the records; detail is the ID. Records of other nonces never count |
-| `checksum-mismatch` | the promoted node holds an acknowledged ID with another checksum; or it holds any ID more than once with differing checksums (reported with the checksums sorted, whatever their order) |
-| `reply-not-via-promoted` | the first reply after the kill came via another node than the promoted one |
+| `promoted-before-kill` | an observed `promoted <node> <how> <seen-t>` with `seen-t` before the kill: the system promoted while the primary still held authority. Detail `<node> <how> at <seen-t>, kill at <t>` (`fence at` in a fence run). A frame at the kill instant is after it |
+| `two-emitters` | v3: over the delivered guest frames of the whole run, a node emits again after another node emitted since its own previous frame (A, B, A): two nodes served the guest at once (PRD invariant 4). A single handover (A, then B) is not flagged. Detail `<a> <b> <a-t1> <b-t> <a-t2>`: `a` emitted at a-t1, `b` at b-t, `a` again at a-t2; the first such return only |
+| `outcome-mismatch` | a declared outcome differs from the run: detail `promoted expected <x> observed <y>` or `emitters expected <x> observed <y>`, node lists sorted and space-separated, `none` for empty |
+| `no-promoted-node` | no declared outcome; no `promoted` event |
+| `multiple-promoted-nodes` | no declared outcome; more than one `promoted` event |
+| `unpromoted-node-emitted` | no declared outcome; a standby other than the promoted node emitted frames after the kill (v3: delivered) (single authority) |
+| `query-failed` | the judged node's query result is `error` |
+| `missing-id` | an acknowledged ID (this run's nonce) is not among the judged node's records; detail is the ID. Records of other nonces never count |
+| `checksum-mismatch` | the judged node holds an acknowledged ID with another checksum; or it holds any ID more than once with differing checksums (reported with the checksums sorted, whatever their order) |
+| `reply-not-via-promoted` | the first reply after the kill (v3: delivered) came via another node than the judged one (detail `... promoted <n>`, or `serving <n>` with a declared outcome) |
 
 PASS: no reason at all.
+
+Information, not part of the verdict: in a version 3 run `remus-harness
+check` prints to stderr, per node, the guest frames captured at or after
+the kill that were not delivered (`info undelivered-after-kill <node>
+<n>`): what a fenced or cut node tried to send.
 
 ## Known gaps
 
@@ -330,11 +445,25 @@ PASS: no reason at all.
   delay (e.g. netem) between the capture and the client. The local rig
   meets this; the lab, with real links and a separate capture point, must
   revisit the rule (tolerance or capture placement).
-- A `promoted` line before the kill is INVALID (`after-kill`): today the rig
-  decides promotion itself. Once a supervisor decides promotion, promoting
-  before the primary is dead is a system bug and must become a FAIL rule.
-- The checker trusts the rig's capture summaries and its choice of the node
-  to query; on the local rig the guest keeps one IP on either node, so only
+- A rig `promoted` (no `seen-t`) before the kill stays INVALID
+  (`after-kill`): the rig promoting early is a rig bug. An observed one is
+  a FAIL. The checker does not cross-check a `rarp` promotion against the
+  guest frames, and a `query-status` poll only bounds the promotion by its
+  period: a promotion just before the kill that the poll sees after it
+  passes. A self-promotion the rig never observes is not reported at all.
+- Every run needs an authority change: a fault that leaves the primary in
+  charge (standby killed, witness down, a cut the system rides out) is
+  INVALID `no-kill`. Such cases need a trigger on another event and a
+  reference instant other than the kill.
+- Delivered frames trust the rig log's cut windows: a rig that logs a cut
+  it did not make hides the frames it lets through (the planted no-op
+  kill is still INVALID through `primary-emitted-after-kill`, which counts
+  captured frames). A client that got replies while the log says nothing
+  was delivered is not flagged.
+- `two-emitters` cannot tell a deliberate move back to an earlier node
+  from a second emitter; no scenario does that.
+- The checker trusts the rig's capture and its choice of the node to
+  query; on the local rig the guest keeps one IP on either node, so only
   the switch capture shows which node answered the query.
 - Timestamps assume one shared CLOCK_REALTIME; a clock step during a run
   skews `acks-before-kill` and latency. Lab runs need one capture point or

@@ -1,0 +1,6 @@
+remus-verdict 2
+verdict INVALID
+reason capture-too-early guest-frames until 2550 is before the query was done at 2600
+acks 5
+acks-before-kill 3
+failover-latency-ns 550
