@@ -27,5 +27,8 @@ invariants, decisions, and the development and test workflow. Then read
   URL `../qemu-bennu.git`). Push a fork commit to qemu-bennu before this
   repo records it in the gitlink: a clean checkout fetches the recorded
   commit from there and fails without it.
+- The system is called Bennu. The local checkout directory stays
+  `~/topics/remus` on purpose (agent session paths hang off it); "Remus"
+  elsewhere is only the PRD's citation of the Xen paper.
 - Acceptance tests live in `acceptance/` and change only in their own commits.
 - Rust for all project code outside the QEMU patches.
