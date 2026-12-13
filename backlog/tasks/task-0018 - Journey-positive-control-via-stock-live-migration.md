@@ -4,7 +4,7 @@ title: 'Journey: positive control via stock live migration'
 status: To Do
 assignee: []
 created_date: '2026-12-12T22:42:20Z'
-updated_date: '2026-12-13T01:03:47Z'
+updated_date: '2026-12-13T01:52:41Z'
 labels:
   - journey
   - wave-1
@@ -30,6 +30,8 @@ TESTING.md 'Prove the check bites': the rig must be shown capable of a PASS befo
 
 <!-- SECTION:NOTES:BEGIN -->
 forward-carried from TASK-0006: the checker requires every manifest link of the primary to end the rig log down (else INVALID kill-incomplete). The AC3 idea of keeping the primary uplink up (announce test) conflicts: list only the links the scenario takes down in the manifest, or propose a format v2 (acceptance/ commit). PASS also needs 'first-reply-after-kill <promoted>' from the switch capture and 'emitted-after-kill <primary> 0'.
+
+forward-carried from TASK-0005: rig cuts are tc drops on the switch-side port, not link-down, so the bridge keeps the primary's learned MAC: the PoC comment's 'keep the uplink up' worry is moot, and a missing announce does show (the move scenario proves an unannounced guest is unreachable while the switch still points at primary-up). Kill = Rig::kill_node (cuts, then SIGKILL). Captures sit in front of the cut; first-reply-after-kill and emitted-after-kill come from Rig::log_capture_evidence.
 <!-- SECTION:NOTES:END -->
 
 ## Comments

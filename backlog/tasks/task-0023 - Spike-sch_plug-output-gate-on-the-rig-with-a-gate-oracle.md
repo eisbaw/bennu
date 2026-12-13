@@ -4,6 +4,7 @@ title: 'Spike: sch_plug output gate on the rig, with a gate oracle'
 status: To Do
 assignee: []
 created_date: '2026-12-12T23:42:00Z'
+updated_date: '2026-12-13T01:52:41Z'
 labels:
   - spike
   - wave-1
@@ -25,3 +26,9 @@ Smallest test of PRD invariant 1's mechanism, before any checkpoint code. Needs 
 - [ ] #3 Behaviour at the limit and on a second block before release measured; limit and one-epoch rule fixed in the gate driver, which fails loudly on a dropped packet
 - [ ] #4 Findings recorded in hyp with evidence; replication link shown unaffected while the uplink is plugged
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+forward-carried from TASK-0005: Rig (crates/remus-rig/src/rig.rs) gives per-link switch captures (capture/<link>.pcap, -Q in, ns stamps, --immediate-mode) parsed by remus_rig::pcap; the rig's own cuts use clsact on the switch-side port, so put the plug qdisc on the node-side uplink (in the node ns, 'up' is a br0 port there) or as root on the switch side, not clsact. Run 'tc' via Rig::run(ns, argv); every command lands in commands.log.
+<!-- SECTION:NOTES:END -->
