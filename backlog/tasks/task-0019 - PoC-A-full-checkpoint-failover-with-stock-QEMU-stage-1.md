@@ -4,27 +4,27 @@ title: 'PoC-A: full-checkpoint failover with stock QEMU (stage 1)'
 status: To Do
 assignee: []
 created_date: '2026-12-12T22:53:16Z'
-updated_date: '2026-12-12T23:31:11Z'
+updated_date: '2026-12-12T23:42:29Z'
 labels:
   - poc
   - wave-1
 dependencies:
   - TASK-0008
   - TASK-0018
-  - TASK-0016
+  - TASK-0023
 ordinal: 19000
 ---
 
 ## Description
 
 <!-- SECTION:DESCRIPTION:BEGIN -->
-Rough PoC of PRD stage 1 with no QEMU patches. Cut: stop, migrate full machine state to a file/stream, cont; ship to the standby side. Output gate: sch_plug on an IFB fed from the primary tap's ingress, driven by the supervisor: one epoch in flight, match all protocols (not only proto ip); release epoch E once the standby side has stored checkpoint E completely. Promotion: start QEMU with -incoming from the last complete checkpoint, announce-self. Optional faster variant to try and measure: guest RAM on a shared memory-backend-file, migrate device state only (x-ignore-shared), copy the RAM file at the cut (unverified trick; record in hyp). Cut policy is a parameter (periodic first). Prior art only for tricks (docs/prior-art.md). Tentative findings to hyp.
+Smallest end-to-end failover: PRD stage 1 with no QEMU patches, to prove gate + takeover + checker together. Rust supervisor on the rig. Cut: QMP stop -> plug block (TASK-0023 gate) -> migrate the whole machine to file:<tmp> -> wait for completed -> cont -> ship the file to the standby side, which renames it into place when whole and ACKs -> release that epoch. One epoch in flight; periodic cut, skipped while the previous one is unACKed. Promotion after the kill: start QEMU with -incoming from the last whole file on the standby node, then cont. No resident standby and no deltas here: those are PoC-A2 (TASK-0024). Facts from the QEMU source (v11.1.4): after a completed migrate the VM is in postmigrate and a second migrate is refused until cont (migration.c), so the order stop, migrate, cont is fixed; max-bandwidth defaults to unlimited; kvmclock is saved at stop and written back at cont (hw/i386/kvm/clock.c), so guest time loses every pause and pauses must be timed from outside the guest; QEMU announces itself after an incoming migration (process_incoming_migration_bh). Expect and record, not fix: packets held longer than the client's TCP retransmit timeout cause retransmits; after failover the next reply waits for a TCP retransmit (client's or guest's), so failure-to-next-reply comes in retransmit-timer steps. Checker timeouts must allow for that. The former spike dependency TASK-0016 is dropped: this PoC measures its own pause and size. Timebox: 2 days.
 <!-- SECTION:DESCRIPTION:END -->
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 Acceptance checker PASS on the local rig for a kill after K acks, over repeated seeded runs (count recorded)
-- [ ] #2 Planted bug 'release epoch before the standby stored it' yields FAIL naming the lost ID
-- [ ] #3 Pause per cut, checkpoint size and failure-to-next-reply measured and recorded
-- [ ] #4 Known shortcuts and limits listed in task notes; confirmed follow-ups filed as tasks
+- [ ] #1 Acceptance checker PASS on the local rig for a kill after K acks, over repeated seeded runs (count recorded); gate oracle (TASK-0023) clean on those runs
+- [ ] #2 Planted 'release epoch before the standby stored it', with the kill event-triggered between that release and the store, yields FAIL naming the lost ID
+- [ ] #3 Externally timed pause per cut, checkpoint size, packet hold time and failure-to-next-reply (split: promote command, QEMU start + load, first guest packet, next reply) recorded with raw data
+- [ ] #4 Known shortcuts and limits listed in task notes; tentative findings in hyp; confirmed follow-ups filed as tasks
 <!-- AC:END -->

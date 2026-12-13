@@ -4,20 +4,22 @@ title: Review wave-1 findings into the PRD
 status: To Do
 assignee: []
 created_date: '2026-12-12T22:35:29Z'
-updated_date: '2026-12-12T23:31:12Z'
+updated_date: '2026-12-12T23:43:09Z'
 labels:
   - review
   - wave-1
 dependencies:
   - TASK-0008
-  - TASK-0018
   - TASK-0010
   - TASK-0016
   - TASK-0017
+  - TASK-0018
   - TASK-0019
+  - TASK-0020
   - TASK-0021
   - TASK-0022
-  - TASK-0020
+  - TASK-0023
+  - TASK-0024
 ordinal: 13000
 ---
 

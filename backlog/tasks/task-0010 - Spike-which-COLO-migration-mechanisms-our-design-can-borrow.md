@@ -4,7 +4,7 @@ title: 'Spike: which COLO/migration mechanisms our design can borrow'
 status: To Do
 assignee: []
 created_date: '2026-12-12T22:35:28Z'
-updated_date: '2026-12-12T23:21:09Z'
+updated_date: '2026-12-12T23:43:25Z'
 labels:
   - spike
   - wave-1
@@ -28,3 +28,15 @@ Milestone 0. The project follows the PRD design; COLO is not adopted (PRD Non-go
 - [ ] #2 Evidence that the standby's vCPUs never ran before promotion while it received at least N checkpoints
 - [ ] #3 Patch diffstat recorded as evidence; PRD open decision 1 updated with which mechanisms to borrow and why
 <!-- AC:END -->
+
+## Comments
+
+<!-- COMMENTS:BEGIN -->
+created: 2026-12-12T23:43:25Z
+
+---
+
+PoC review, checked against the submodule (v11.1.4), not only v11.2.0-rc4: migration/colo.c has the cut order (device state to buffer, then qemu_savevm_query_pending_final, then RAM), colo_cache staging and vmstate_loading; the secondary calls vm_start() in two places (start of colo_process_incoming_thread, end of colo_incoming_process_checkpoint); tests/qtest/migration/colo-tests.c exists. x-checkpoint-delay defaults to 20 s; colo_checkpoint_delay_set() notifies a checkpoint when the parameter is set while in COLO state, a possible on-demand trigger without a patch (untested). COLO failover does not call qemu_announce_self(). This spike is single-host and needs no rig; PoC-B (TASK-0021) only puts its patch on the rig.
+
+---
+<!-- COMMENTS:END -->

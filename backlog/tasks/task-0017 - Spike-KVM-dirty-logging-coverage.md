@@ -4,7 +4,7 @@ title: 'Spike: KVM dirty logging coverage'
 status: To Do
 assignee: []
 created_date: '2026-12-12T22:35:45Z'
-updated_date: '2026-12-12T22:54:05Z'
+updated_date: '2026-12-12T23:43:33Z'
 labels:
   - spike
   - wave-1
@@ -26,3 +26,15 @@ PRD pitfall 'KVM dirty logging misses some writers'. PoCs are RAM-only, so the r
 - [ ] #2 Falsification criterion and KVM dirty-tracking mode committed in hyp before testing
 - [ ] #3 Each missed page is reported with the responsible writer, or the hypothesis is assessed supported, scoped to the writers exercised (CPU stores, virtio-net receive)
 <!-- AC:END -->
+
+## Comments
+
+<!-- COMMENTS:BEGIN -->
+created: 2026-12-12T23:43:33Z
+
+---
+
+PoC review: PoC-A2's (TASK-0024) page compare between two cuts is an independent ground truth for this spike: every page whose content changed must be in the dirty set QEMU reports (reported-but-equal is normal). PoC-C (TASK-0022) now depends on this spike for the choice of dirty-tracking mode.
+
+---
+<!-- COMMENTS:END -->

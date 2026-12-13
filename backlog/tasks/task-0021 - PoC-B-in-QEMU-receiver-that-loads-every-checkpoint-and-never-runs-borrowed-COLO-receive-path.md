@@ -1,0 +1,31 @@
+---
+id: TASK-0021
+title: >-
+  PoC-B: in-QEMU receiver that loads every checkpoint and never runs (borrowed
+  COLO receive path)
+status: To Do
+assignee: []
+created_date: '2026-12-12T23:31:11Z'
+updated_date: '2026-12-12T23:43:09Z'
+labels:
+  - poc
+  - wave-1
+dependencies:
+  - TASK-0010
+  - TASK-0019
+ordinal: 21000
+---
+
+## Description
+
+<!-- SECTION:DESCRIPTION:BEGIN -->
+Question this PoC answers: does the standby need to load each checkpoint inside QEMU (so ACK means 'this generation loaded here'), or is PoC-A2's receiver outside QEMU (pages into a shared RAM file, device blob loaded once at promotion) enough? Start from TASK-0010's patch and add nothing to QEMU but what promotion needs. Standby: COLO incoming path (pages into colo_cache, device blob buffered, then reset -> flush RAM -> load devices) with both secondary-side vm_start() calls deferred until promotion (start of colo_process_incoming_thread, end of colo_incoming_process_checkpoint; migration/colo.c). Primary keeps COLO's loop for this PoC: it stays stopped through transfer and remote load, so pause = network + apply; that is measured, not fixed, here. Gate: TASK-0023. From the source: the primary's vm_start() comes only after VMSTATE_LOADED, so its QMP RESUME event means 'standby loaded this checkpoint' and is the release trigger (VMSTATE_RECEIVED is too early); COLO has no QMP checkpoint trigger and x-checkpoint-delay defaults to 20 s, but setting x-checkpoint-delay calls colo_checkpoint_notify(), which may serve as an on-demand trigger (untested); the plug block must land while the primary is stopped, so the supervisor does stop -> block -> trigger, never 'block on seeing STOP'; COLO failover does not call qemu_announce_self(), so promotion must send QMP announce-self. If the patch grows past TASK-0010's diffstat bound or the timebox, stop and record why: PoC-C then takes PoC-A2's receiver. Timebox: 2 days.
+<!-- SECTION:DESCRIPTION:END -->
+
+## Acceptance Criteria
+<!-- AC:BEGIN -->
+- [ ] #1 Acceptance checker PASS on the local rig over repeated seeded runs (count recorded); KVM exit count of the standby vCPU (query-stats or equivalent) is zero until promotion while it loaded at least N checkpoints
+- [ ] #2 Planted 'release on VMSTATE_RECEIVED instead of loaded', with the kill event-triggered inside that window, yields FAIL naming the lost ID
+- [ ] #3 Promote-to-first-reply and pause per cut measured and set against PoC-A and PoC-A2; patch diffstat recorded
+- [ ] #4 hyp assessment: in-QEMU load per checkpoint vs load once at promotion, with the evidence for each; shortcuts listed, follow-ups filed
+<!-- AC:END -->

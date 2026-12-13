@@ -1,0 +1,32 @@
+---
+id: TASK-0024
+title: >-
+  PoC-A2: delta checkpoints by page diff on a shared RAM file, resident standby
+  (stock QEMU)
+status: To Do
+assignee: []
+created_date: '2026-12-12T23:42:14Z'
+labels:
+  - poc
+  - wave-1
+dependencies:
+  - TASK-0019
+  - TASK-0007
+ordinal: 24000
+---
+
+## Description
+
+<!-- SECTION:DESCRIPTION:BEGIN -->
+Tests the PRD core principle (remember what changed, read its value at the cut; local squash) and a resident standby with no QEMU patches. Both QEMUs keep guest RAM in a memory-backend-file (share=on) and set x-ignore-shared. Cut on the primary: stop -> plug block -> migrate device state to a file (RAM is skipped) -> supervisor compares the RAM file with its shadow of the last ACKed generation and copies every differing page plus the device blob into one sealed batch (parent id, lengths, checksum) -> cont -> send. Writes between cuts are never recorded; a page written twice appears once with its final value. Standby: QEMU already running with -incoming defer and vCPUs never run; the agent stages the whole batch, checks the parent, then applies pages to the standby RAM file and keeps the device blob, then ACKs; the primary releases the epoch on ACK. Apply is an idempotent redo of a complete batch, so a dead primary cannot leave a mix. Promotion: finish any redo, migrate-incoming the kept device blob (the one shot QEMU allows), cont. The full compare makes the pause O(RAM); that is the cost the fork's dirty tracking removes in PoC-C, and the compare stays as ground truth for it. Checked on stock QEMU 10.2 with a firmware-only guest (hyp): device-only checkpoint is repeatable (stop, migrate, cont), about half a MiB and tens of ms; a second migrate without cont is refused; the standby leaves its RAM file byte-identical through init and load; a second migrate-incoming is refused. Not yet checked: the same with -kernel and virtio-net attached to a tap, on our QEMU version. Timebox: 2 days.
+<!-- SECTION:DESCRIPTION:END -->
+
+## Acceptance Criteria
+<!-- AC:BEGIN -->
+- [ ] #1 Acceptance checker PASS over repeated seeded runs (count recorded) for a kill after K acks; the promoted QEMU process was started before the kill
+- [ ] #2 Planted 'release before the standby applied the batch', with the kill event-triggered inside that window, yields FAIL naming the lost ID
+- [ ] #3 Planted 'drop one changed page from a batch' is reported by the full-state oracle with the guest address (standby RAM file vs primary RAM file at the same cut)
+- [ ] #4 Squash shown: a guest write sequence P=A, Q=X, P=B between two cuts gives a batch holding P and Q once with final values; bytes per checkpoint recorded next to PoC-A's
+- [ ] #5 Primary killed mid-transfer of a batch: the standby promotes the previous generation and the checker still returns PASS
+- [ ] #6 Pause split (device save, compare, copy) and promote-to-first-reply split recorded; unverified items above assessed in hyp
+<!-- AC:END -->
