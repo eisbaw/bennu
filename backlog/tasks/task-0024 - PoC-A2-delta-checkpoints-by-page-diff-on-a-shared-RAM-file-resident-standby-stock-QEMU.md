@@ -6,7 +6,7 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-12T23:42:14Z'
-updated_date: '2026-12-13T06:28:54Z'
+updated_date: '2026-12-13T06:41:10Z'
 labels:
   - poc
   - wave-1
@@ -36,4 +36,6 @@ Tests the PRD core principle (remember what changed, read its value at the cut; 
 
 <!-- SECTION:NOTES:BEGIN -->
 forward-carried from TASK-0018: (1) A stock target announces when an incoming load finishes, even while paused (migration.c process_incoming_migration_bh, code reading), so a resident standby must run with announce-rounds 0 and get QMP 'announce-self' at promotion. The journey bites on a missing announce now (migration-no-announce: FAIL reply-timeout query-failed), because the client ACKs every reply at once (TCP_QUICKACK) and the guest has no retransmit to relearn the switch with. With delayed ACKs the guest's own retransmit relearned the MAC about 205 ms after resume and masked it (hyp H-b87cb530). (2) Baseline to beat, stock migration of the 128 MiB guest: about 22.4 MB per full transfer, QEMU downtime 4-60 ms (mostly 4-12), total 133-227 ms (see the 'migration' artifact). A page-diff delta should be far below 22 MB per cut; zero pages are already skipped by stock migration. (3) Rig::qmp / qmp::field are the QMP seam; QEMU cwd is the vm dir (relative qmp.sock, console.log). Captures are snaplen 256 with an 8 MiB buffer, so a fast replication stream does not drop frames.
+
+CORRECTION from TASK-0018 architect review (orchestrator): the forwarded note 'without announce nothing relearns the switch because the client QUICKACKs every reply' holds for live migration only. A promoted checkpoint always contains the released-but-unACKed last reply (output commit), so the promoted guest retransmits it and that retransmit relearns the switch, likely masking a missing announce (cf. hyp H-b87cb530). A PoC no-announce plant needs its own expected verdict measured from evidence. announce-rounds=0 + explicit announce-self at promotion matters for TASK-0024's resident standby, not TASK-0019 (which loads only at promotion). Also: supervisor should be a separate process with its own QMP monitor (Rig::qmp holds the monitor; Rig is single-threaded); ship checkpoints over the replication link, not the shared FS; switch QMP JSON to serde_json rather than growing qmp::field; client failure-to-next-reply comes in client RTO steps (~+200/+600/+1400 ms).
 <!-- SECTION:NOTES:END -->
