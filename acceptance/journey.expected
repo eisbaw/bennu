@@ -5,10 +5,12 @@
 # Format: <scenario> <verdict> <reason code>...
 # The reason codes are the verdict's reasons in order, without details.
 #
-# Cut policy (PRD decision 8): every PoC journey cuts on output, the
+# Cut policy (PRD decision 8): every PoC journey cuts under output-bg, the
 # supervisor's default (a cut whenever the gate holds output of the
-# filling epoch), unless its comment pins another policy. A journey that
-# needs a cut while the guest is quiet pins periodic.
+# filling epoch, and a background cut 1 s after the last cut while nothing
+# is held), unless its comment pins another policy. A journey that needs
+# a cut while the guest is quiet pins periodic; one that needs no cut
+# while it is quiet pins output.
 #
 # unprotected: no standby. The primary is killed on the K-th ack (links
 # cut, then SIGKILL). Nothing takes over, so the client times out and no
@@ -107,13 +109,21 @@ poc-c-ack-before-publication FAIL reply-timeout missing-id
 # (PRD decision 8; remus-rig supervise --policy, pinned): periodic (50 ms tick),
 # sense (as soon as the previous batch is acked, 10 ms after its release),
 # idle (50 ms after the last cut, at the first window the vCPU thread is
-# idle, forced 50 ms later), output (the default; only when the gate holds
+# idle, forced 50 ms later), output (only when the gate holds
 # output of the filling epoch). Every acknowledged ID survives on the same
 # connection, whatever the policy.
 poc-d-periodic PASS
 poc-d-sense PASS
 poc-d-idle PASS
 poc-d-output PASS
+# poc-d-output-bg-quiet (TASK-0049): under output-bg (output plus a
+# background cut 1 s after the last cut while nothing is held). The client
+# holds after ack K, so the guest is silent; the rig waits for two
+# background batches, then kills the primary. The standby must promote a
+# background batch (checked in the run: the promoted epoch was cut by the
+# background trigger, and is no older than the second one seen). The
+# client is released after promotion; every acknowledged ID survives.
+poc-d-output-bg-quiet PASS
 # poc-d-output-blind-trigger: planted under policy output. The client
 # holds after ack K; the supervisor's output trigger is blinded (it reads
 # no held frames) and the client released. Its next transaction leaves a

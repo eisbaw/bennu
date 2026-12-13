@@ -4,8 +4,8 @@
 # Format: <scenario> <verdict> <reason code>...
 # The reason codes are the verdict's distinct codes in order, without details.
 #
-# The PoC runs cut on output, the supervisor's default, unless
-# journey.expected pins another policy for them.
+# The PoC runs cut under output-bg, the supervisor's default, unless
+# journey.expected pins another policy for them; crash-* pin output.
 #
 # Gate (TASK-0050): runs cut in the fork (poc-c-*, poc-d-*, crash-*) are
 # gated by QEMU's epoch-tagged queue (filter-remus): x-remus-cut closes
@@ -52,6 +52,9 @@ poc-d-periodic PASS
 poc-d-sense PASS
 poc-d-idle PASS
 poc-d-output PASS
+# poc-d-output-bg-quiet: as poc-d-output; the background epochs hold
+# nothing, and the reply after promotion leaves the promoted node.
+poc-d-output-bg-quiet PASS
 poc-d-output-blind-trigger PASS
 # poc-c-fail-after-clear: the failed cut of E is retried before cont, so
 # E is blocked once and released only after the ack of the batch that
@@ -91,3 +94,12 @@ poc-e-release-ahead FAIL early-frame
 # reply's frames leave before any ack (early-frame): background cuts do
 # not hide an early release.
 silence-bg-none-4s-early-release FAIL release-before-ack early-frame
+# silence-bg-none-2s-release-ahead (TASK-0049): planted "a background
+# batch releases output". A measurement run under output-bg, no
+# failover: the queue's release-ahead bug (as poc-e-release-ahead) is
+# armed when the client falls silent, so the next release, that of a
+# background batch (checked in the run), waits until the client's next
+# reply is held in the filling epoch and lets it out too. The log says
+# ack E, release E; only the switch capture shows the reply leaving
+# before its own epoch's ack.
+silence-bg-none-2s-release-ahead FAIL early-frame
