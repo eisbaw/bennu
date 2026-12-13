@@ -14,5 +14,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "remus-rig"
+version = "0.1.0"
+dependencies = [
+ "remus-harness",
+ "remus-wire",
+]
+
+[[package]]
 name = "remus-wire"
 version = "0.1.0"

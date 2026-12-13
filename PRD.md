@@ -212,17 +212,23 @@ returning after promotion.
 ### Two rigs
 
 - **Local rig (default, gates commits).** One Linux machine with KVM. The whole
-  rig runs under one unprivileged holder process (`unshare -Urnm`, tmpfs on
-  `/run/netns`), so killing the holder tears everything down and concurrent
-  runs cannot collide. Primary, standby, witness and client have their own
-  network namespaces. Client traffic goes through a **switch namespace** with a
-  bridge, so the guest keeps one IP and MAC whether it runs on the primary or
-  the standby. Each link (replication, witness, primary uplink, standby uplink)
-  can be cut on its own at the switch; `tc netem` (on both veth ends) adds delay
-  and loss. Per-node packet capture on the switch shows which node emitted what.
-  "Pull the power" is `SIGKILL` of the primary QEMU plus an explicit link-down.
-  Built entirely from the flake; needs no extra hardware. Fails loudly if
-  `/dev/kvm` or user namespaces are unavailable; never skips and passes.
+  rig runs under one unprivileged holder process (`unshare` with user, mount,
+  PID and network namespaces, `--kill-child`); the rig's processes live in
+  its PID namespace, so killing the holder tears everything down and
+  concurrent runs cannot collide. Primary, standby, witness and client have
+  their own network namespaces, anonymous and each held by one process
+  (`/run/netns` does not exist on NixOS, so `ip netns add` is not used).
+  Client traffic goes through a **switch namespace** with a bridge per
+  segment (client, replication, witness), so the guest keeps one IP and MAC
+  whether it runs on the primary or the standby. Each link (replication,
+  witness, primary uplink, standby uplink) can be cut on its own at the
+  switch, as a `tc` drop on the switch-side port; `tc netem` (on both veth
+  ends) adds delay and loss. Per-link packet capture on the switch, in front
+  of the cut, shows which node emitted what, even while its links are cut.
+  "Pull the power" is cutting every link of the primary, then `SIGKILL` of
+  its QEMU. Built entirely from the flake; needs no extra hardware. Fails
+  loudly if `/dev/kvm` or user namespaces are unavailable; never skips and
+  passes. Code: `crates/remus-rig`; `just e2e` runs `remus-rig selftest`.
 - **Physical lab (milestones, nightly).** Two data hosts with remote power
   control, a witness and a client host. The only place where fencing latency,
   real network takeover and real power loss are measured. The local rig cannot

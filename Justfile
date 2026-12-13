@@ -33,9 +33,11 @@ test:
     cargo test --workspace --locked
 
 # Time budget: 10 minutes. Exceeding it is a bug, not a reason to drop checks.
-# The local namespace rig steps are added here by the rig journey task.
+# Needs /dev/kvm and user namespaces; fails (never skips) without them.
 # Commit gate: lint and test, then the local namespace rig
 e2e: lint test
+    cargo build --workspace --locked
+    cargo run -q --locked -p remus-rig -- selftest --out "target/e2e/$(date +%Y%m%dT%H%M%S)-$$"
 
 # QEMU binary every recipe runs; defaults to the incremental dev build.
 # For parity runs: `just qemu-nix` and QEMU_BIN=result-qemu/bin/qemu-system-x86_64.

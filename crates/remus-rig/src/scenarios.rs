@@ -1,0 +1,588 @@
+//! Rig self-test scenarios, run inside the holder (one per holder). Each
+//! returns `Ok` only if every check held, judged by traffic and captures,
+//! never by reading back configuration.
+
+use std::fs;
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use remus_harness::manifest::Manifest;
+use remus_harness::rig_log::RigEvent;
+use remus_harness::text::{self, now_ns};
+
+use crate::capture::{self, Seen};
+use crate::rig::{Result, Rig, write_new};
+use crate::schedule::{self, Action};
+use crate::topology::{
+    self as topo, CLIENT, CLIENT_IP, GUEST_IP, GUEST_MAC, OTHER_GUEST_IP, OTHER_GUEST_MAC, PRIMARY,
+    STANDBY,
+};
+use crate::trigger;
+
+pub const NAMES: [&str; 5] = ["links", "move", "capture", "rehearsal", "hold"];
+
+pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
+    match name {
+        "links" => links(out),
+        "move" => moved_endpoint(out),
+        "capture" => capture_attribution(out),
+        "rehearsal" => rehearsal(out, seed),
+        "hold" => hold(out),
+        _ => Err(format!(
+            "unknown scenario '{name}' (known: {})",
+            NAMES.join(", ")
+        )),
+    }
+}
+
+fn say(msg: &str) {
+    eprintln!("remus-rig: {msg}");
+}
+
+fn ensure(cond: bool, msg: impl FnOnce() -> String) -> Result<()> {
+    if cond { Ok(()) } else { Err(msg()) }
+}
+
+/// Probe timeout. Generous for a veth hop; an unreachable path costs this
+/// much per matrix row.
+const PROBE_MS: u64 = 1000;
+
+fn finish(child: Child) -> Result<bool> {
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("probe wait: {e}"))?;
+    Ok(out.status.success())
+}
+
+/// Probe every path at once; reachability per path.
+fn probe_all(rig: &mut Rig, paths: &[topo::Path]) -> Result<Vec<bool>> {
+    let children = paths
+        .iter()
+        .map(|p| rig.start_probe(p, PROBE_MS))
+        .collect::<Result<Vec<_>>>()?;
+    children.into_iter().map(finish).collect()
+}
+
+/// Probe until reachability equals `want`. A path that answers although it
+/// should not fails at once; one that does not answer yet is retried (ARP
+/// and carrier take a moment after a restore).
+fn expect_matrix(rig: &mut Rig, paths: &[topo::Path], want: &[bool], ctx: &str) -> Result<()> {
+    const ATTEMPTS: usize = 3;
+    for attempt in 1..=ATTEMPTS {
+        let got = probe_all(rig, paths)?;
+        if got == want {
+            return Ok(());
+        }
+        let leaks: Vec<String> = paths
+            .iter()
+            .zip(want.iter().zip(&got))
+            .filter(|(_, (w, g))| !**w && **g)
+            .map(|(p, _)| p.label())
+            .collect();
+        if !leaks.is_empty() || attempt == ATTEMPTS {
+            let rows: Vec<String> = paths
+                .iter()
+                .zip(want.iter().zip(&got))
+                .map(|(p, (w, g))| format!("  {}: want {w}, got {g}", p.label()))
+                .collect();
+            return Err(format!("{ctx}: traffic differs:\n{}", rows.join("\n")));
+        }
+    }
+    unreachable!()
+}
+
+/// Minimum RTT of three pings, ms.
+fn ping_min_ms(rig: &mut Rig, from: &str, to: Ipv4Addr) -> Result<f64> {
+    let out = rig.run(
+        from,
+        &["ping", "-n", "-q", "-c", "3", "-i", "0.05", &to.to_string()],
+    )?;
+    // "rtt min/avg/max/mdev = 0.031/0.040/0.051/0.008 ms"
+    out.lines()
+        .find_map(|l| l.split_once(" = ").filter(|(k, _)| k.starts_with("rtt")))
+        .and_then(|(_, v)| v.split('/').next())
+        .and_then(|m| m.parse().ok())
+        .ok_or_else(|| format!("no rtt in ping output: {out}"))
+}
+
+/// AC: cutting one link leaves the others working, by traffic.
+fn links(out: &Path) -> Result<()> {
+    let mut rig = Rig::build(out)?;
+    rig.place_guest(PRIMARY, GUEST_IP, GUEST_MAC, false)?;
+    rig.place_guest(STANDBY, OTHER_GUEST_IP, OTHER_GUEST_MAC, false)?;
+    rig.announce(PRIMARY)?;
+    rig.announce(STANDBY)?;
+    let paths = topo::paths();
+    let all = vec![true; paths.len()];
+    expect_matrix(&mut rig, &paths, &all, "intact rig")?;
+    say("links: every path answers on the intact rig");
+    for l in topo::links() {
+        rig.cut(&l.name)?;
+        let want = topo::expected(&paths, &l.name);
+        expect_matrix(&mut rig, &paths, &want, &format!("{} cut", l.name))?;
+        rig.restore(&l.name)?;
+        expect_matrix(&mut rig, &paths, &all, &format!("{} restored", l.name))?;
+        let broken = want.iter().filter(|w| !**w).count();
+        say(&format!(
+            "links: cut {}: {broken} path(s) down, {} up; restored",
+            l.name,
+            want.len() - broken
+        ));
+    }
+    // netem on both veth ends: a one-way delay d shows up twice in the RTT.
+    let to = topo::addr(STANDBY, topo::Segment::Repl).expect("standby repl address");
+    const DELAY_US: u64 = 20_000;
+    let base = ping_min_ms(&mut rig, PRIMARY, to)?;
+    rig.netem("primary-repl", DELAY_US)?;
+    let shaped = ping_min_ms(&mut rig, PRIMARY, to)?;
+    rig.netem("primary-repl", 0)?;
+    let after = ping_min_ms(&mut rig, PRIMARY, to)?;
+    let two_way = 2.0 * DELAY_US as f64 / 1000.0;
+    ensure(shaped >= two_way && shaped < two_way + 20.0, || {
+        format!(
+            "netem {DELAY_US}us on primary-repl: rtt {shaped} ms, want >= {two_way} ms (both ends)"
+        )
+    })?;
+    ensure(base < 5.0 && after < 5.0, || {
+        format!("unshaped rtt {base} ms before, {after} ms after netem")
+    })?;
+    say(&format!(
+        "links: netem {DELAY_US}us both ends: rtt {base:.2} -> {shaped:.2} -> {after:.2} ms"
+    ));
+    // Each capture point saw the traffic of its own link.
+    let seen = rig.stop_captures()?;
+    for l in topo::links() {
+        ensure(seen.iter().any(|s| s.link == l.name), || {
+            format!("capture on {} recorded nothing", l.name)
+        })?;
+    }
+    Ok(())
+}
+
+fn client_neighbour_mac(rig: &mut Rig, ip: Ipv4Addr) -> Result<String> {
+    let s = rig.run(CLIENT, &["ip", "neigh", "show", &ip.to_string()])?;
+    // "10.0.0.100 dev up lladdr 52:54:00:00:00:64 REACHABLE"
+    s.split_whitespace()
+        .skip_while(|w| *w != "lladdr")
+        .nth(1)
+        .map(str::to_string)
+        .ok_or_else(|| format!("client has no neighbour entry for {ip}: '{}'", s.trim()))
+}
+
+fn guest_path() -> topo::Path {
+    topo::paths()
+        .into_iter()
+        .find(|p| p.probe == topo::Probe::Guest && p.to == GUEST_IP)
+        .expect("topology has a client -> guest path")
+}
+
+fn probe_once(rig: &mut Rig, timeout_ms: u64) -> Result<bool> {
+    let c = rig.start_probe(&guest_path(), timeout_ms)?;
+    finish(c)
+}
+
+/// AC: an endpoint moved from the primary to the standby namespace stays
+/// reachable at the same IP and MAC. The primary's uplink stays up, so the
+/// switch keeps the guest's MAC on that port until the guest announces
+/// itself: shown by a probe that fails before the announce.
+fn moved_endpoint(out: &Path) -> Result<()> {
+    let mut rig = Rig::build(out)?;
+    rig.place_guest(PRIMARY, GUEST_IP, GUEST_MAC, false)?;
+    rig.announce(PRIMARY)?;
+    ensure(probe_once(&mut rig, PROBE_MS)?, || {
+        "guest on primary not reachable".into()
+    })?;
+    let mac = topo::fmt_mac(GUEST_MAC);
+    let before = client_neighbour_mac(&mut rig, GUEST_IP)?;
+    ensure(before == mac, || {
+        format!("client resolves {GUEST_IP} to {before}, not {mac}")
+    })?;
+    let moved_t = rig.remove_guest(PRIMARY)?;
+    rig.place_guest(STANDBY, GUEST_IP, GUEST_MAC, false)?;
+    ensure(!probe_once(&mut rig, 1500)?, || {
+        "moved guest answered before announcing itself: the switch flooded or relearned \
+         without an announce, so this run cannot show the announce matters"
+            .into()
+    })?;
+    say(
+        "move: without an announce the moved guest is unreachable (switch still points at primary-up)",
+    );
+    rig.announce(STANDBY)?;
+    ensure(probe_once(&mut rig, PROBE_MS)?, || {
+        "moved guest not reachable after its announce".into()
+    })?;
+    let after = client_neighbour_mac(&mut rig, GUEST_IP)?;
+    ensure(after == mac, || {
+        format!("after the move the client resolves {GUEST_IP} to {after}, not {mac}")
+    })?;
+    say(&format!(
+        "move: after the announce {GUEST_IP} ({mac}) answers from the standby"
+    ));
+    let seen = rig.stop_captures()?;
+    let from = |node: &str, after: bool| {
+        seen.iter()
+            .filter(|s| {
+                s.headers.src_mac == GUEST_MAC && s.node == node && (s.t >= moved_t) == after
+            })
+            .count()
+    };
+    ensure(from(PRIMARY, false) > 0 && from(STANDBY, true) > 0, || {
+        format!(
+            "captures: guest frames from primary before the move {}, from standby after {}",
+            from(PRIMARY, false),
+            from(STANDBY, true)
+        )
+    })?;
+    ensure(
+        from(PRIMARY, true) == 0 && from(STANDBY, false) == 0,
+        || {
+            format!(
+                "captures: guest frames from primary after the move {}, from standby before {}",
+                from(PRIMARY, true),
+                from(STANDBY, false)
+            )
+        },
+    )?;
+    say("move: captures put the guest on primary-up before the move, standby-up after");
+    Ok(())
+}
+
+/// The node a chatter datagram names, if the frame is one.
+fn chatter_tag(s: &Seen) -> Option<String> {
+    let p = s.headers.udp_payload.as_ref()?;
+    let text = std::str::from_utf8(p).ok()?;
+    text.split(' ').next().map(str::to_string)
+}
+
+/// Every chatter frame was captured on a link of the node it names.
+fn check_tags(seen: &[Seen]) -> Result<usize> {
+    let mut n = 0;
+    for s in seen.iter().filter(|s| s.headers.src_mac == GUEST_MAC) {
+        if let Some(tag) = chatter_tag(s) {
+            n += 1;
+            ensure(tag == s.node, || {
+                format!(
+                    "frame from guest on {tag} attributed to {} ({})",
+                    s.node, s.link
+                )
+            })?;
+        }
+    }
+    Ok(n)
+}
+
+const CHATTER_RUN: Duration = Duration::from_millis(300);
+
+/// AC: switch capture attributes packets to nodes; a planted two-emitter
+/// run is flagged and an honest handover is not.
+fn capture_attribution(out: &Path) -> Result<()> {
+    let mut rig = Rig::build(out)?;
+    // Honest handover: primary emits, its uplink is cut for a while (the
+    // capture must still see it: it sits in front of the cut), then the
+    // primary is killed and the standby takes over.
+    rig.place_guest(PRIMARY, GUEST_IP, GUEST_MAC, true)?;
+    rig.announce(PRIMARY)?;
+    thread::sleep(CHATTER_RUN);
+    // A probe in each phase: its TCP replies show the switch -> node
+    // direction, the client's ICMP answers to chatter the other one.
+    ensure(probe_once(&mut rig, PROBE_MS)?, || {
+        "guest on primary not reachable".into()
+    })?;
+    let cut_t = rig.cut("primary-up")?;
+    thread::sleep(CUT_GRACE);
+    let through = probe_once(&mut rig, CHATTER_RUN.as_millis() as u64)?;
+    ensure(!through, || "guest answered through a cut uplink".into())?;
+    let restore_t = rig.restore("primary-up")?;
+    let kill_t = rig.kill_node(PRIMARY, None)?;
+    rig.place_guest(STANDBY, GUEST_IP, GUEST_MAC, true)?;
+    rig.announce(STANDBY)?;
+    thread::sleep(CHATTER_RUN);
+    rig.remove_guest(STANDBY)?;
+    for l in topo::links_of(PRIMARY) {
+        rig.restore(&l)?;
+    }
+    // Planted bug: both nodes emit the guest's frames at once.
+    let planted_t = now_ns();
+    rig.place_guest(PRIMARY, GUEST_IP, GUEST_MAC, true)?;
+    rig.place_guest(STANDBY, GUEST_IP, GUEST_MAC, true)?;
+    thread::sleep(CHATTER_RUN);
+    let seen = rig.stop_captures()?;
+
+    let (honest, planted): (Vec<Seen>, Vec<Seen>) = seen.into_iter().partition(|s| s.t < planted_t);
+    let tagged = check_tags(&honest)? + check_tags(&planted)?;
+    say(&format!(
+        "capture: {tagged} chatter frames, each on a link of the node that sent it"
+    ));
+
+    let during_cut = honest
+        .iter()
+        .filter(|s| s.headers.src_mac == GUEST_MAC && s.node == PRIMARY)
+        .filter(|s| (cut_t..restore_t).contains(&s.t))
+        .count();
+    ensure(during_cut > 0, || {
+        "no primary frames captured while primary-up was cut: the capture is behind the cut".into()
+    })?;
+    say(&format!(
+        "capture: {during_cut} primary frames captured while its uplink was cut"
+    ));
+    cut_blocks_both_directions(&honest, cut_t, restore_t)?;
+
+    let after_kill = capture::emitted_after(&honest, GUEST_MAC, PRIMARY, kill_t);
+    let standby = capture::emitted_after(&honest, GUEST_MAC, STANDBY, 0);
+    ensure(after_kill == 0 && standby > 0, || {
+        format!("honest handover: primary emitted {after_kill} after the kill, standby {standby}")
+    })?;
+    if let Some(e) = capture::two_emitters(&honest, GUEST_MAC) {
+        return Err(format!("honest handover flagged as two emitters: {e:?}"));
+    }
+    say("capture: honest handover: primary silent after its kill, not flagged");
+
+    let e = capture::two_emitters(&planted, GUEST_MAC)
+        .ok_or("planted two-emitter run was not flagged")?;
+    let mut pair = [e.a.as_str(), e.b.as_str()];
+    pair.sort();
+    ensure(pair == [PRIMARY, STANDBY], || {
+        format!("flagged the wrong nodes: {e:?}")
+    })?;
+    say(&format!(
+        "capture: planted run flagged: {} emitted at {}, {} at {}, {} again at {}",
+        e.a, e.a_t1, e.b, e.b_t, e.a, e.a_t2
+    ));
+    Ok(())
+}
+
+/// The `remus-harness` binary built next to this one.
+fn harness(rig: &Rig) -> Result<PathBuf> {
+    let p = rig.exe().with_file_name("remus-harness");
+    if p.is_file() {
+        Ok(p)
+    } else {
+        Err(format!(
+            "{} not found: build the workspace (cargo build --workspace) first",
+            p.display()
+        ))
+    }
+}
+
+fn fresh_nonce(harness: &Path) -> Result<u64> {
+    let out = Command::new(harness)
+        .arg("nonce")
+        .output()
+        .map_err(|e| format!("remus-harness nonce: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("remus-harness nonce: {}", out.status));
+    }
+    text::parse_nonce(String::from_utf8_lossy(&out.stdout).trim())
+}
+
+/// Client reply timeout in the rehearsal: bounds the run after the kill.
+const REPLY_TIMEOUT_MS: u64 = 1500;
+
+/// An unprotected run with a plain endpoint as the guest: schedule from
+/// the seed, manifest, client, faults and kill triggered by the client's
+/// acks, captures, rig log, then the acceptance checker. Shows the rig's
+/// evidence is judged as TESTING.md expects for an unprotected run (FAIL,
+/// no promoted node), not INVALID.
+fn rehearsal(out: &Path, seed: u64) -> Result<()> {
+    // Witness links may flap: losing one does not stop the client.
+    let wit = topo::segment_links(topo::Segment::Wit);
+    let sched = schedule::schedule(seed, &wit);
+    write_new(&out.join("schedule"), &sched.render())?;
+    let mut rig = Rig::build(out)?;
+    let harness = harness(&rig)?;
+    rig.place_guest(PRIMARY, GUEST_IP, GUEST_MAC, false)?;
+    rig.announce(PRIMARY)?;
+    let manifest = Manifest {
+        nonce: fresh_nonce(&harness)?,
+        min_acks_before_kill: sched.kill_after_ack,
+        primary: PRIMARY.into(),
+        standbys: vec![],
+        links: topo::links_of(PRIMARY)
+            .into_iter()
+            .map(|l| (l, PRIMARY.to_string()))
+            .collect(),
+    };
+    write_new(&out.join("manifest"), &manifest.render())?;
+    rig.event(|t| RigEvent::Note {
+        t,
+        text: format!("seed {seed} (plain endpoint stands in for the guest)"),
+    })?;
+    if sched.repl_netem.delay_us > 0 {
+        rig.netem("primary-repl", sched.repl_netem.delay_us)?;
+    }
+    let client_log = out.join("client.log");
+    let exe = harness.to_string_lossy().into_owned();
+    let server = format!("{GUEST_IP}:{}", topo::GUEST_PORT_TCP);
+    let (nonce, count, bytes) = (
+        text::fmt_nonce(manifest.nonce),
+        sched.transactions.to_string(),
+        sched.payload_bytes.to_string(),
+    );
+    let log = client_log.to_string_lossy().into_owned();
+    let timeout = REPLY_TIMEOUT_MS.to_string();
+    let mut client = rig.spawn_logged(
+        CLIENT,
+        &[
+            &exe,
+            "client",
+            "--server",
+            &server,
+            "--nonce",
+            &nonce,
+            "--count",
+            &count,
+            "--log",
+            &log,
+            "--interval-ms",
+            "10",
+            "--payload-bytes",
+            &bytes,
+            "--reply-timeout-ms",
+            &timeout,
+        ],
+        &out.join("client.stderr"),
+    )?;
+    // Event triggers: faults and then the kill, on the client's acks.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut pending = sched.faults.iter().peekable();
+    let kill_t = loop {
+        // The client creates its log once connected; until then, no acks.
+        let text = match fs::read_to_string(&client_log) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(format!("{}: {e}", client_log.display())),
+        };
+        let p = trigger::scan(&text);
+        let acks = p.acks.len() as u64;
+        while let Some(f) = pending.next_if(|f| f.after_ack <= acks) {
+            match &f.action {
+                Action::Cut(l) => rig.cut(l).map(drop)?,
+                Action::Restore(l) => rig.restore(l).map(drop)?,
+            }
+        }
+        if acks >= sched.kill_after_ack {
+            let seq = p.acks[sched.kill_after_ack as usize - 1];
+            break rig.kill_node(PRIMARY, Some(seq))?;
+        }
+        if let Some(end) = p.end {
+            let _ = client.kill();
+            return Err(format!(
+                "client ended '{end}' after {acks} acks, before the kill at {}",
+                sched.kill_after_ack
+            ));
+        }
+        if Instant::now() > deadline {
+            let _ = client.kill();
+            return Err(format!("no kill trigger within 30 s ({acks} acks)"));
+        }
+        thread::sleep(Duration::from_millis(2));
+    };
+    let status = client.wait().map_err(|e| format!("client wait: {e}"))?;
+    say(&format!(
+        "rehearsal: seed {seed}: killed after ack {} of {}; client {status}",
+        sched.kill_after_ack, sched.transactions
+    ));
+    let seen = rig.stop_captures()?;
+    let nodes: Vec<&str> = std::iter::once(&manifest.primary)
+        .chain(&manifest.standbys)
+        .map(String::as_str)
+        .collect();
+    rig.log_capture_evidence(&seen, &nodes, kill_t)?;
+    let p = |f: &str| out.join(f).to_string_lossy().into_owned();
+    let verdict = Command::new(&harness)
+        .args([
+            "check",
+            "--client-log",
+            &p("client.log"),
+            "--manifest",
+            &p("manifest"),
+        ])
+        .args(["--rig-log", &p("rig.log")])
+        .output()
+        .map_err(|e| format!("remus-harness check: {e}"))?;
+    let v = String::from_utf8_lossy(&verdict.stdout).into_owned();
+    write_new(&out.join("verdict"), &v)?;
+    let reasons: Vec<&str> = v
+        .lines()
+        .filter_map(|l| l.strip_prefix("reason "))
+        .map(|r| r.split(' ').next().unwrap_or(r))
+        .collect();
+    ensure(
+        verdict.status.code() == Some(1)
+            && v.contains("verdict FAIL\n")
+            && reasons == ["reply-timeout", "no-promoted-node"],
+        || {
+            format!(
+                "unprotected rehearsal: want FAIL reply-timeout + no-promoted-node, got exit {:?}:\n{v}{}",
+                verdict.status.code(),
+                String::from_utf8_lossy(&verdict.stderr)
+            )
+        },
+    )?;
+    say("rehearsal: checker says FAIL (reply-timeout, no-promoted-node), not INVALID");
+    Ok(())
+}
+
+/// Build a full rig, say so in `ready`, then wait to be killed: the target
+/// of the teardown check. Gives up after [`HOLD_LIMIT`], so a selftest that
+/// dies before killing it leaves nothing running for long.
+fn hold(out: &Path) -> Result<()> {
+    let mut rig = Rig::build(out)?;
+    rig.place_guest(PRIMARY, GUEST_IP, GUEST_MAC, true)?;
+    rig.place_guest(STANDBY, OTHER_GUEST_IP, OTHER_GUEST_MAC, false)?;
+    write_new(&out.join("ready"), "ready\n")?;
+    thread::sleep(HOLD_LIMIT);
+    Err(format!("hold: not killed within {HOLD_LIMIT:?}"))
+}
+
+const HOLD_LIMIT: Duration = Duration::from_secs(120);
+
+/// A reply to a datagram sent just before a cut may land just after it;
+/// the one-way checks start this long after the cut.
+const CUT_GRACE: Duration = Duration::from_millis(20);
+
+const ICMP: u8 = 1;
+const TCP: u8 = 6;
+
+/// While `primary-up` was cut, nothing crossed it either way, judged by
+/// traffic on the far side of the cut: the client answered no chatter
+/// (its ICMP port-unreachables, captured on client-up, show node -> switch
+/// leaks) and the guest answered no probe (its TCP replies, captured in
+/// front of the cut, show switch -> node leaks). Before the cut both
+/// signals must be present, or their absence during it proves nothing.
+fn cut_blocks_both_directions(seen: &[Seen], cut_t: u64, restore_t: u64) -> Result<()> {
+    let count = |from: &str, proto: u8, src: Ipv4Addr, dst: Ipv4Addr, w: (u64, u64)| {
+        seen.iter()
+            .filter(|s| s.node == from && (w.0..w.1).contains(&s.t))
+            .filter(|s| s.headers.ip_proto == Some(proto) && s.headers.ipv4 == Some((src, dst)))
+            .count()
+    };
+    let grace = CUT_GRACE.as_nanos() as u64;
+    let (before, during) = ((0, cut_t), (cut_t + grace, restore_t));
+    let icmp = |w| count(CLIENT, ICMP, CLIENT_IP, GUEST_IP, w);
+    let tcp = |w| count(PRIMARY, TCP, GUEST_IP, CLIENT_IP, w);
+    ensure(icmp(before) > 0 && tcp(before) > 0, || {
+        format!(
+            "no baseline before the cut: client ICMP {}, guest TCP {}",
+            icmp(before),
+            tcp(before)
+        )
+    })?;
+    ensure(icmp(during) == 0, || {
+        format!(
+            "node -> switch leak: client answered {} chatter datagrams through the cut",
+            icmp(during)
+        )
+    })?;
+    ensure(tcp(during) == 0, || {
+        format!(
+            "switch -> node leak: guest answered the probe with {} TCP frames through the cut",
+            tcp(during)
+        )
+    })?;
+    say("capture: the cut blocked both directions (no client ICMP, no guest TCP while cut)");
+    Ok(())
+}

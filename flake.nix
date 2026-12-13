@@ -41,6 +41,16 @@
         rustfmt
         clippy
       ];
+      # The local namespace rig (crates/remus-rig) runs these; pinned here so
+      # it never picks up whatever the host has on PATH.
+      rigTools = with pkgs; [
+        iproute2
+        util-linux
+        tcpdump
+        procps
+        iputils
+        coreutils
+      ];
 
       # Without an initialised submodule ./qemu is an empty directory.
       qemu =
@@ -102,7 +112,8 @@
           backlog.packages.${system}.default
         ]
         ++ lintTools
-        ++ rustTools;
+        ++ rustTools
+        ++ rigTools;
       };
 
       # Lint and unit tests only: e2e needs /dev/kvm and namespaces.

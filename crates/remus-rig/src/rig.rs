@@ -1,0 +1,766 @@
+//! The rig's IO layer: namespaces, links, cuts, netem, guests, captures,
+//! kill, rig log. Runs inside the holder (see `holder.rs`), as PID 1 of a
+//! private PID namespace, so every process started here dies with the
+//! holder and every namespace is freed with its last process. That is the
+//! whole teardown: nothing here cleans up on exit.
+//!
+//! Namespaces are anonymous, each held by one `sleep` process
+//! (`unshare --net sleep infinity`) and entered with `nsenter -t PID -n`.
+//! Named namespaces (`ip netns add`) were rejected: they need a writable
+//! `/run/netns`, which does not exist on NixOS and cannot be mounted over
+//! without hiding the rest of `/run`; bind mounts would also outlive a
+//! killed holder unless the mount namespace dies with it.
+//!
+//! A cut is a `tc` drop (clsact, matchall, both directions) on the
+//! switch-side port, not `ip link set down`: the port stays up, so the
+//! per-link capture on that port still records what the node sends, in
+//! front of the cut. A cut node keeps its carrier; the bridge keeps its
+//! learned MACs (a link-down would flush them and hide a missing announce).
+
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use remus_harness::rig_log::{self, RigEvent};
+use remus_harness::text::now_ns;
+
+use crate::capture::{self, Seen};
+use crate::pcap;
+use crate::topology::{self as topo, GUEST_IF, GUEST_PORT, NODE_BRIDGE, PREFIX_LEN, Segment};
+
+pub type Result<T> = std::result::Result<T, String>;
+
+/// How long to wait for a namespace, a carrier or a capture to come up.
+const SETTLE: Duration = Duration::from_secs(5);
+const POLL: Duration = Duration::from_millis(5);
+/// Pause before stopping the captures (see `stop_captures`).
+const CAPTURE_SETTLE: Duration = Duration::from_millis(100);
+
+struct Guest {
+    holder: String,
+    server: Child,
+}
+
+struct Capture {
+    link: String,
+    child: Child,
+    path: PathBuf,
+    stderr: JoinHandle<String>,
+}
+
+pub struct Rig {
+    out: PathBuf,
+    exe: PathBuf,
+    holders: BTreeMap<String, Child>,
+    guests: BTreeMap<String, Guest>,
+    captures: Vec<Capture>,
+    commands: File,
+    /// `rig.log` and the stamp of its last event.
+    rig_log: (File, u64),
+}
+
+impl Rig {
+    /// Build every namespace, bridge and link of `topology.rs` and start one
+    /// capture per link. `out` exists and is empty; the rig writes
+    /// `commands.log`, `rig.log` and `capture/` into it.
+    pub fn build(out: &Path) -> Result<Rig> {
+        let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+        let commands = File::create(out.join("commands.log"))
+            .map_err(|e| format!("{}/commands.log: {e}", out.display()))?;
+        let rig_log = (open_rig_log(&out.join("rig.log"))?, 0);
+        let mut rig = Rig {
+            out: out.to_path_buf(),
+            exe,
+            holders: BTreeMap::new(),
+            guests: BTreeMap::new(),
+            captures: Vec::new(),
+            commands,
+            rig_log,
+        };
+        for ns in topo::NAMESPACES {
+            rig.add_namespace(ns)?;
+        }
+        for seg in Segment::ALL {
+            let br = seg.bridge();
+            rig.run(topo::SWITCH, &["ip", "link", "add", &br, "type", "bridge"])?;
+            let cidr = format!("{}/{PREFIX_LEN}", topo::switch_addr(seg));
+            rig.run(topo::SWITCH, &["ip", "addr", "add", &cidr, "dev", &br])?;
+            rig.run(topo::SWITCH, &["ip", "link", "set", "dev", &br, "up"])?;
+        }
+        for node in topo::GUEST_NODES {
+            rig.run(node, &["ip", "link", "add", NODE_BRIDGE, "type", "bridge"])?;
+            rig.run(node, &["ip", "link", "set", "dev", NODE_BRIDGE, "up"])?;
+        }
+        for l in topo::links() {
+            rig.add_link(&l)?;
+        }
+        fs::create_dir(out.join("capture")).map_err(|e| format!("capture dir: {e}"))?;
+        for l in topo::links() {
+            rig.start_capture(&l.name)?;
+        }
+        Ok(rig)
+    }
+
+    pub fn out(&self) -> &Path {
+        &self.out
+    }
+
+    fn pid(&self, ns: &str) -> Result<u32> {
+        self.holders
+            .get(ns)
+            .map(Child::id)
+            .ok_or_else(|| format!("no namespace '{ns}'"))
+    }
+
+    fn log_command(&mut self, ns: &str, argv: &[&str]) {
+        // The command log is for humans replaying a run; failing to write it
+        // must not hide the command's own result, but it must not be silent.
+        if let Err(e) = writeln!(self.commands, "{ns}: {}", argv.join(" ")) {
+            eprintln!("remus-rig: warning: commands.log: {e}");
+        }
+    }
+
+    fn command(&mut self, ns: &str, argv: &[&str]) -> Result<Command> {
+        let pid = self.pid(ns)?.to_string();
+        self.log_command(ns, argv);
+        let mut c = Command::new("nsenter");
+        c.args(["-t", &pid, "-n", "--"]).args(argv);
+        Ok(c)
+    }
+
+    /// Run `argv` in namespace `ns`; any failure is an error naming both.
+    pub fn run(&mut self, ns: &str, argv: &[&str]) -> Result<String> {
+        let out = self
+            .command(ns, argv)?
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("{ns}: {}: {e}", argv.join(" ")))?;
+        if !out.status.success() {
+            return Err(format!(
+                "{ns}: '{}' failed ({}): {}",
+                argv.join(" "),
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// Start `argv` in `ns` without waiting. stdout/stderr are piped.
+    pub fn spawn(&mut self, ns: &str, argv: &[&str]) -> Result<Child> {
+        self.command(ns, argv)?
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("{ns}: {}: {e}", argv.join(" ")))
+    }
+
+    /// Like [`Rig::spawn`], but stderr goes to `log`: for long-lived
+    /// processes whose stderr nobody drains.
+    pub fn spawn_logged(&mut self, ns: &str, argv: &[&str], log: &Path) -> Result<Child> {
+        let f = File::create(log).map_err(|e| format!("{}: {e}", log.display()))?;
+        self.command(ns, argv)?
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(f)
+            .spawn()
+            .map_err(|e| format!("{ns}: {}: {e}", argv.join(" ")))
+    }
+
+    fn add_namespace(&mut self, ns: &str) -> Result<()> {
+        if self.holders.contains_key(ns) {
+            return Err(format!("namespace '{ns}' exists"));
+        }
+        let child = Command::new("unshare")
+            .args(["--net", "--", "sleep", "infinity"])
+            .stdin(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("namespace '{ns}': unshare: {e}"))?;
+        let pid = child.id();
+        self.holders.insert(ns.to_string(), child);
+        // Until unshare(2) ran, PID is still in our namespace, and a link
+        // moved "into" it would land here.
+        let ours = fs::read_link("/proc/self/ns/net").map_err(|e| format!("own netns: {e}"))?;
+        wait_until(&format!("namespace '{ns}' (pid {pid}) to unshare"), || {
+            Ok(fs::read_link(format!("/proc/{pid}/ns/net")).is_ok_and(|theirs| theirs != ours))
+        })?;
+        // IPv6 off: no router solicitations, DAD or MLD frames muddying
+        // the captures, and no frames from a guest unless it sends them.
+        self.run(
+            ns,
+            &[
+                "sysctl",
+                "-qw",
+                "net.ipv6.conf.all.disable_ipv6=1",
+                "net.ipv6.conf.default.disable_ipv6=1",
+                // Answer every datagram to a closed port: the client's ICMP
+                // replies to guest chatter are the evidence that a node's
+                // frames got through (or not), so they must not be thinned.
+                "net.ipv4.icmp_ratelimit=0",
+            ],
+        )?;
+        self.run(ns, &["ip", "link", "set", "dev", "lo", "up"])?;
+        Ok(())
+    }
+
+    fn remove_namespace(&mut self, ns: &str) -> Result<()> {
+        let mut child = self
+            .holders
+            .remove(ns)
+            .ok_or_else(|| format!("no namespace '{ns}'"))?;
+        kill_and_reap(&mut child, &format!("namespace '{ns}' holder"))
+    }
+
+    fn add_link(&mut self, l: &topo::Link) -> Result<()> {
+        let node_pid = self.pid(l.node)?.to_string();
+        let seg = l.segment.name();
+        self.run(
+            topo::SWITCH,
+            &[
+                "ip", "link", "add", &l.name, "type", "veth", "peer", "name", seg, "netns",
+                &node_pid,
+            ],
+        )?;
+        let br = l.segment.bridge();
+        self.run(
+            topo::SWITCH,
+            &["ip", "link", "set", "dev", &l.name, "master", &br],
+        )?;
+        self.run(topo::SWITCH, &["ip", "link", "set", "dev", &l.name, "up"])?;
+        match l.addr {
+            Some(a) => {
+                let cidr = format!("{a}/{PREFIX_LEN}");
+                self.run(l.node, &["ip", "addr", "add", &cidr, "dev", seg])?;
+            }
+            None => {
+                self.run(
+                    l.node,
+                    &["ip", "link", "set", "dev", seg, "master", NODE_BRIDGE],
+                )?;
+            }
+        }
+        self.run(l.node, &["ip", "link", "set", "dev", seg, "up"])?;
+        Ok(())
+    }
+
+    /// Wait until `ifname` in `ns` has carrier (both veth ends up).
+    fn wait_carrier(&mut self, ns: &str, ifname: &str) -> Result<()> {
+        let deadline = Instant::now() + SETTLE;
+        loop {
+            let s = self.run(ns, &["ip", "-o", "link", "show", "dev", ifname])?;
+            if s.contains("LOWER_UP") {
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                return Err(format!(
+                    "{ns}: {ifname} has no carrier after {SETTLE:?}: {s}"
+                ));
+            }
+            thread::sleep(POLL);
+        }
+    }
+
+    // ---- captures -------------------------------------------------------
+
+    fn start_capture(&mut self, link: &str) -> Result<()> {
+        let path = self.out.join("capture").join(format!("{link}.pcap"));
+        let p = path.to_string_lossy().into_owned();
+        // -Q in on the switch-side port: frames the node sent toward the
+        // switch, captured before the cut's tc ingress drop.
+        // --immediate-mode: without it, TPACKET_V3 hands frames over in
+        // blocks (1 s timeout) and frames of an unfinished block are lost
+        // when tcpdump stops.
+        let mut child = self.spawn(
+            topo::SWITCH,
+            &[
+                "tcpdump",
+                "-i",
+                link,
+                "-Q",
+                "in",
+                "-n",
+                "-U",
+                "--immediate-mode",
+                "--time-stamp-precision",
+                "nano",
+                "-w",
+                &p,
+            ],
+        )?;
+        let stderr = child.stderr.take().expect("piped");
+        let mut lines = BufReader::new(stderr).lines();
+        // tcpdump says "listening on" once the socket is bound; frames before
+        // that are not captured, so nothing may start earlier.
+        let mut head = String::new();
+        loop {
+            match lines.next() {
+                Some(Ok(l)) => {
+                    let ready = l.contains("listening on");
+                    head.push_str(&l);
+                    head.push('\n');
+                    if ready {
+                        break;
+                    }
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("capture on {link}: tcpdump exited: {head}"));
+                }
+            }
+        }
+        let stderr = thread::spawn(move || {
+            let mut rest = head;
+            for l in lines.map_while(|l| l.ok()) {
+                rest.push_str(&l);
+                rest.push('\n');
+            }
+            rest
+        });
+        self.captures.push(Capture {
+            link: link.to_string(),
+            child,
+            path,
+            stderr,
+        });
+        Ok(())
+    }
+
+    /// Stop every capture, check none dropped frames, and attribute them.
+    /// Also writes `capture/summary`. Call once, at the end of a run.
+    pub fn stop_captures(&mut self) -> Result<Vec<Seen>> {
+        // On SIGTERM tcpdump stops reading; frames still in the kernel ring
+        // are lost without showing up in its drop counter. Give the ring a
+        // moment to empty first.
+        thread::sleep(CAPTURE_SETTLE);
+        let mut per_link = Vec::new();
+        for mut c in std::mem::take(&mut self.captures) {
+            // SIGTERM, not SIGKILL: tcpdump then writes out what it read and
+            // reports its drop counters.
+            let pid = c.child.id().to_string();
+            let st = Command::new("kill")
+                .args(["-TERM", &pid])
+                .status()
+                .map_err(|e| format!("kill -TERM {pid}: {e}"))?;
+            if !st.success() {
+                return Err(format!("capture on {}: kill -TERM {pid}: {st}", c.link));
+            }
+            let st = c.child.wait().map_err(|e| format!("tcpdump wait: {e}"))?;
+            let stderr = c.stderr.join().unwrap_or_default();
+            if !st.success() {
+                return Err(format!("capture on {}: tcpdump {st}: {stderr}", c.link));
+            }
+            check_no_drops(&c.link, &stderr)?;
+            let bytes = fs::read(&c.path).map_err(|e| format!("{}: {e}", c.path.display()))?;
+            let frames = pcap::parse(&bytes).map_err(|e| format!("{}: {e}", c.path.display()))?;
+            per_link.push((c.link, frames));
+        }
+        let seen = capture::attribute(&per_link, topo::node_of)?;
+        write_new(
+            &self.out.join("capture/summary"),
+            &capture::render_summary(&seen, topo::GUEST_MAC),
+        )?;
+        Ok(seen)
+    }
+
+    // ---- links ----------------------------------------------------------
+
+    pub fn cut(&mut self, link: &str) -> Result<u64> {
+        topo::link(link).ok_or_else(|| format!("cut: unknown link '{link}'"))?;
+        self.run(topo::SWITCH, &["tc", "qdisc", "add", "dev", link, "clsact"])?;
+        for dir in ["ingress", "egress"] {
+            self.run(
+                topo::SWITCH,
+                &[
+                    "tc", "filter", "add", "dev", link, dir, "matchall", "action", "drop",
+                ],
+            )?;
+        }
+        self.event(|t| RigEvent::LinkDown {
+            t,
+            link: link.to_string(),
+        })
+    }
+
+    pub fn restore(&mut self, link: &str) -> Result<u64> {
+        topo::link(link).ok_or_else(|| format!("restore: unknown link '{link}'"))?;
+        self.run(topo::SWITCH, &["tc", "qdisc", "del", "dev", link, "clsact"])?;
+        self.event(|t| RigEvent::LinkUp {
+            t,
+            link: link.to_string(),
+        })
+    }
+
+    /// Delay both directions of `link` (netem shapes egress only, so it is
+    /// set on both veth ends). `delay_us == 0` removes the shaping.
+    pub fn netem(&mut self, link: &str, delay_us: u64) -> Result<()> {
+        let l = topo::link(link).ok_or_else(|| format!("netem: unknown link '{link}'"))?;
+        let ends = [
+            (topo::SWITCH, link.to_string()),
+            (l.node, l.segment.name().to_string()),
+        ];
+        for (ns, dev) in ends {
+            if delay_us == 0 {
+                self.run(ns, &["tc", "qdisc", "del", "dev", &dev, "root"])?;
+            } else {
+                let d = format!("{delay_us}us");
+                self.run(
+                    ns,
+                    &[
+                        "tc", "qdisc", "replace", "dev", &dev, "root", "netem", "delay", &d,
+                    ],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    // ---- guests ---------------------------------------------------------
+
+    /// Attach a guest stand-in to `node`'s bridge: its own namespace with
+    /// `ip`/`mac`, running the transaction server (`remus-rig serve`). With
+    /// `chatter`, the guest also sends a UDP datagram naming `node` to the
+    /// client every few ms. The guest sends no announce of its own; see
+    /// [`Rig::announce`].
+    pub fn place_guest(
+        &mut self,
+        node: &str,
+        ip: Ipv4Addr,
+        mac: [u8; 6],
+        chatter: bool,
+    ) -> Result<()> {
+        if self.guests.contains_key(node) {
+            return Err(format!("{node} already runs a guest"));
+        }
+        let holder = format!("guest-{node}");
+        self.add_namespace(&holder)?;
+        let gpid = self.pid(&holder)?.to_string();
+        self.run(
+            node,
+            &[
+                "ip", "link", "add", GUEST_PORT, "type", "veth", "peer", "name", GUEST_IF, "netns",
+                &gpid,
+            ],
+        )?;
+        self.run(
+            node,
+            &[
+                "ip",
+                "link",
+                "set",
+                "dev",
+                GUEST_PORT,
+                "master",
+                NODE_BRIDGE,
+            ],
+        )?;
+        self.run(node, &["ip", "link", "set", "dev", GUEST_PORT, "up"])?;
+        let m = topo::fmt_mac(mac);
+        let cidr = format!("{ip}/{PREFIX_LEN}");
+        self.run(
+            &holder,
+            &["ip", "link", "set", "dev", GUEST_IF, "address", &m],
+        )?;
+        self.run(&holder, &["ip", "addr", "add", &cidr, "dev", GUEST_IF])?;
+        self.run(&holder, &["ip", "link", "set", "dev", GUEST_IF, "up"])?;
+        self.wait_carrier(&holder, GUEST_IF)?;
+        let listen = format!("{ip}:{}", topo::GUEST_PORT_TCP);
+        let exe = self.exe.to_string_lossy().into_owned();
+        let mut argv = vec![exe.as_str(), "serve", "--listen", &listen];
+        let chatter_to = format!("{}:{}", topo::CLIENT_IP, topo::CHATTER_PORT);
+        if chatter {
+            argv.extend(["--chatter", &chatter_to, "--tag", node]);
+        }
+        let log = self.out.join(format!("{holder}.stderr"));
+        let mut server = self.spawn_logged(&holder, &argv, &log)?;
+        let mut first = String::new();
+        BufReader::new(server.stdout.take().expect("piped"))
+            .read_line(&mut first)
+            .map_err(|e| format!("guest on {node}: {e}"))?;
+        if !first.starts_with("listening") {
+            let _ = server.kill();
+            let _ = server.wait();
+            let err = fs::read_to_string(&log).unwrap_or_default();
+            return Err(format!("guest on {node} did not start: {first}{err}"));
+        }
+        self.guests
+            .insert(node.to_string(), Guest { holder, server });
+        Ok(())
+    }
+
+    /// Gratuitous ARP from the guest on `node`, so the switch relearns which
+    /// port the guest's MAC is behind (QEMU's announce-self, later).
+    pub fn announce(&mut self, node: &str) -> Result<()> {
+        let g = self
+            .guests
+            .get(node)
+            .ok_or_else(|| format!("announce: no guest on {node}"))?;
+        let holder = g.holder.clone();
+        let ip = guest_ip(&self.run(
+            &holder,
+            &["ip", "-o", "-4", "addr", "show", "dev", GUEST_IF],
+        )?)?;
+        self.run(
+            &holder,
+            &["arping", "-q", "-U", "-c", "1", "-I", GUEST_IF, &ip],
+        )?;
+        Ok(())
+    }
+
+    /// Detach the guest on `node` from the node bridge: its NIC (the
+    /// node-side veth, standing in for QEMU's tap) disappears. Done before
+    /// the SIGKILL, because the stand-in's TCP/IP stack is the guest
+    /// namespace's kernel, which outlives the process and would keep
+    /// sending FINs and retransmits that a killed QEMU never sends.
+    fn detach_guest(&mut self, node: &str) -> Result<()> {
+        if !self.guests.contains_key(node) {
+            return Err(format!("no guest on {node}"));
+        }
+        self.run(node, &["ip", "link", "del", "dev", GUEST_PORT])?;
+        Ok(())
+    }
+
+    /// SIGKILL the detached guest's process, reap it, drop its namespace.
+    /// Returns when the process was reaped.
+    fn reap_guest(&mut self, node: &str) -> Result<u64> {
+        let mut g = self
+            .guests
+            .remove(node)
+            .ok_or_else(|| format!("no guest on {node}"))?;
+        kill_and_reap(&mut g.server, &format!("guest server on {node}"))?;
+        let dead_t = now_ns();
+        self.remove_namespace(&g.holder)?;
+        Ok(dead_t)
+    }
+
+    /// Stop the guest on `node` (detach, SIGKILL). Returns when its process
+    /// was reaped.
+    pub fn remove_guest(&mut self, node: &str) -> Result<u64> {
+        self.detach_guest(node)?;
+        self.reap_guest(node)
+    }
+
+    /// "Pull the power": cut every link of `node`, detach its guest's NIC,
+    /// then SIGKILL the guest (the stand-in for its QEMU) and wait until it
+    /// is gone. Cuts and detach come first so nothing the guest queued
+    /// reaches the switch after the kill. `after_ack` is the client ack that
+    /// triggered the kill, if one did. Returns the kill's stamp.
+    pub fn kill_node(&mut self, node: &str, after_ack: Option<u64>) -> Result<u64> {
+        for l in topo::links_of(node) {
+            self.cut(&l)?;
+        }
+        // When the guest is real QEMU, drop this detach: the tap dies with
+        // QEMU, and emitted-after-kill must stay able to fire.
+        self.detach_guest(node)?;
+        // Format v1 has no field for the trigger; a note keeps it.
+        if let Some(seq) = after_ack {
+            self.event(|t| RigEvent::Note {
+                t,
+                text: format!("kill {node} after-ack {seq}"),
+            })?;
+        }
+        let kill_t = self.event(|t| RigEvent::Kill {
+            t,
+            node: node.to_string(),
+        })?;
+        self.reap_guest(node)?;
+        self.event(|t| RigEvent::PidGone {
+            t,
+            node: node.to_string(),
+        })?;
+        Ok(kill_t)
+    }
+
+    // ---- probes ---------------------------------------------------------
+
+    /// Start one traffic check of `path`; its exit status says if it got
+    /// through within `timeout_ms`.
+    pub fn start_probe(&mut self, path: &topo::Path, timeout_ms: u64) -> Result<Child> {
+        let to = path.to.to_string();
+        match path.probe {
+            topo::Probe::Ping => {
+                let w = format!("{:.3}", timeout_ms as f64 / 1000.0);
+                self.spawn(path.from, &["ping", "-n", "-q", "-c", "1", "-W", &w, &to])
+            }
+            topo::Probe::Guest => {
+                let server = format!("{to}:{}", topo::GUEST_PORT_TCP);
+                let t = timeout_ms.to_string();
+                let exe = self.exe.to_string_lossy().into_owned();
+                self.spawn(
+                    path.from,
+                    &[&exe, "probe", "--server", &server, "--timeout-ms", &t],
+                )
+            }
+        }
+    }
+
+    pub fn exe(&self) -> &Path {
+        &self.exe
+    }
+
+    // ---- rig log --------------------------------------------------------
+
+    /// Stamp an event with the current time and append it to `rig.log`.
+    /// Returns the stamp.
+    pub fn event(&mut self, make: impl FnOnce(u64) -> RigEvent) -> Result<u64> {
+        let t = now_ns();
+        self.append(make(t))?;
+        Ok(t)
+    }
+
+    /// Append an event with its own time stamp. Stamps must not decrease: a
+    /// stepped clock would skew every comparison the checker makes.
+    pub fn append(&mut self, e: RigEvent) -> Result<()> {
+        let (f, last) = &mut self.rig_log;
+        if e.t() < *last {
+            return Err(format!(
+                "rig.log: event at {} before the previous one at {last}: {}",
+                e.t(),
+                e.line().trim_end()
+            ));
+        }
+        *last = e.t();
+        f.write_all(e.line().as_bytes())
+            .and_then(|()| f.flush())
+            .map_err(|e| format!("rig.log: {e}"))
+    }
+
+    /// The switch-capture evidence the checker needs, from the stopped
+    /// captures: the node that carried the first reply after the kill (if
+    /// any), then `emitted-after-kill` for every node in `nodes`.
+    pub fn log_capture_evidence(
+        &mut self,
+        seen: &[Seen],
+        nodes: &[&str],
+        kill_t: u64,
+    ) -> Result<()> {
+        if let Some(s) = capture::first_reply_after(seen, topo::GUEST_MAC, topo::CLIENT_IP, kill_t)
+        {
+            // Format v1 stamps this with the frame's time, which can precede
+            // events already logged (pid-gone); `append` then fails loudly
+            // rather than write a decreasing stamp.
+            self.append(RigEvent::FirstReplyAfterKill {
+                t: s.t,
+                node: s.node.clone(),
+            })?;
+        }
+        for node in nodes {
+            let count = capture::emitted_after(seen, topo::GUEST_MAC, node, kill_t);
+            self.event(|t| RigEvent::EmittedAfterKill {
+                t,
+                node: node.to_string(),
+                count,
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// Create `rig.log` with its header.
+fn open_rig_log(path: &Path) -> Result<File> {
+    let mut f = OpenOptions::new()
+        .append(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    f.write_all(rig_log::header().as_bytes())
+        .and_then(|()| f.flush())
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(f)
+}
+
+fn guest_ip(addr_show: &str) -> Result<String> {
+    // "2: eth0    inet 10.0.0.100/24 scope global eth0 ..."
+    addr_show
+        .split_whitespace()
+        .skip_while(|w| *w != "inet")
+        .nth(1)
+        .and_then(|cidr| cidr.split('/').next())
+        .map(str::to_string)
+        .ok_or_else(|| format!("no IPv4 address in: {addr_show}"))
+}
+
+fn check_no_drops(link: &str, tcpdump_stderr: &str) -> Result<()> {
+    // "0 packets dropped by kernel"
+    let dropped = tcpdump_stderr
+        .lines()
+        .find_map(|l| l.strip_suffix(" packets dropped by kernel"))
+        .and_then(|n| n.trim().parse::<u64>().ok())
+        .ok_or_else(|| format!("capture on {link}: no drop counter in: {tcpdump_stderr}"))?;
+    if dropped > 0 {
+        return Err(format!(
+            "capture on {link}: kernel dropped {dropped} frames; the summary would undercount"
+        ));
+    }
+    Ok(())
+}
+
+/// SIGKILL a child this rig started, and reap it.
+fn kill_and_reap(child: &mut Child, what: &str) -> Result<()> {
+    child.kill().map_err(|e| format!("kill {what}: {e}"))?;
+    child.wait().map_err(|e| format!("wait {what}: {e}"))?;
+    Ok(())
+}
+
+/// Poll `cond` until true or [`SETTLE`] passes.
+fn wait_until(what: &str, mut cond: impl FnMut() -> Result<bool>) -> Result<()> {
+    let deadline = Instant::now() + SETTLE;
+    while !cond()? {
+        if Instant::now() > deadline {
+            return Err(format!("timed out after {SETTLE:?} waiting for {what}"));
+        }
+        thread::sleep(POLL);
+    }
+    Ok(())
+}
+
+/// Create a run's output directory, which must not exist yet (evidence is
+/// never overwritten); missing parents are created.
+pub fn create_out_dir(path: &Path) -> Result<()> {
+    let fail = |e: std::io::Error| format!("{}: {e}", path.display());
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(fail)?;
+    }
+    fs::create_dir(path).map_err(fail)
+}
+
+/// Write a file that must not exist yet (evidence is never overwritten).
+pub fn write_new(path: &Path, text: &str) -> Result<()> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .and_then(|mut f| f.write_all(text.as_bytes()))
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_tcpdump_drop_counter() {
+        let ok = "listening on x\n12 packets captured\n26 packets received by filter\n0 packets dropped by kernel\n";
+        assert!(check_no_drops("l", ok).is_ok());
+        let bad = ok.replace("0 packets dropped", "3 packets dropped");
+        assert!(check_no_drops("l", &bad).unwrap_err().contains("dropped 3"));
+        assert!(
+            check_no_drops("l", "listening on x\n")
+                .unwrap_err()
+                .contains("no drop counter")
+        );
+    }
+
+    #[test]
+    fn reads_guest_ip() {
+        let s = "5: eth0    inet 10.0.0.100/24 scope global eth0\\       valid_lft forever";
+        assert_eq!(guest_ip(s).unwrap(), "10.0.0.100");
+        assert!(guest_ip("").is_err());
+    }
+}

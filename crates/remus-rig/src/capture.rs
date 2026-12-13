@@ -1,0 +1,262 @@
+//! Capture summary: which node emitted which guest frames, from the
+//! per-link switch captures. Pure.
+//!
+//! Attribution is by capture point, not by frame content: a frame captured
+//! on link `<node>-<segment>` entering the switch was emitted by `<node>`.
+//! A "guest frame" is one whose source MAC is the guest's; the guest keeps
+//! its MAC on either node, so only the capture point tells them apart.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::net::Ipv4Addr;
+
+use crate::pcap::{self, Frame};
+
+/// A frame attributed to the node whose link carried it into the switch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Seen {
+    pub t: u64,
+    pub node: String,
+    pub link: String,
+    pub headers: pcap::Headers,
+}
+
+/// Merge per-link captures into one time-ordered list. `node_of` maps a
+/// link to its node; an unknown link is an error (a capture the summary
+/// cannot attribute must not be silently dropped).
+pub fn attribute(
+    captures: &[(String, Vec<Frame>)],
+    node_of: impl Fn(&str) -> Option<&'static str>,
+) -> Result<Vec<Seen>, String> {
+    let mut seen = Vec::new();
+    for (link, frames) in captures {
+        let node = node_of(link).ok_or_else(|| format!("capture of unknown link '{link}'"))?;
+        for f in frames {
+            // Runt frames (< Ethernet header) carry no attribution.
+            if let Some(headers) = pcap::headers(&f.data) {
+                seen.push(Seen {
+                    t: f.t,
+                    node: node.to_string(),
+                    link: link.clone(),
+                    headers,
+                });
+            }
+        }
+    }
+    // Stable: frames with equal stamps keep their per-link order.
+    seen.sort_by_key(|s| s.t);
+    Ok(seen)
+}
+
+fn guest<'a>(seen: &'a [Seen], mac: [u8; 6]) -> impl Iterator<Item = &'a Seen> + 'a {
+    seen.iter().filter(move |s| s.headers.src_mac == mac)
+}
+
+/// Guest frames `node` emitted at or after `t`.
+pub fn emitted_after(seen: &[Seen], mac: [u8; 6], node: &str, t: u64) -> u64 {
+    guest(seen, mac)
+        .filter(|s| s.node == node && s.t >= t)
+        .count() as u64
+}
+
+/// The first guest frame to `client` at or after `t`: the node whose
+/// uplink carried the first reply.
+pub fn first_reply_after(seen: &[Seen], mac: [u8; 6], client: Ipv4Addr, t: u64) -> Option<&Seen> {
+    guest(seen, mac).find(|s| s.t >= t && s.headers.ipv4.is_some_and(|(_, dst)| dst == client))
+}
+
+/// Evidence that two nodes emitted the guest's frames at the same time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TwoEmitters {
+    /// `a` emitted at `a_t1`, then `b` at `b_t`, then `a` again at `a_t2`.
+    pub a: String,
+    pub b: String,
+    pub a_t1: u64,
+    pub b_t: u64,
+    pub a_t2: u64,
+}
+
+/// PRD invariant 4: at most one node emits guest traffic at any time.
+///
+/// Flagged when a node emits guest frames again after another node has
+/// started emitting them: the emitting node changes more than once in
+/// a direction that returns (A, B, A). A single handover (A then B, as in
+/// a failover or a migration) is not flagged. Known limit: a deliberate
+/// migration back to A is indistinguishable and would be flagged; no
+/// scenario does that yet.
+pub fn two_emitters(seen: &[Seen], mac: [u8; 6]) -> Option<TwoEmitters> {
+    // Last frame time of each node that has emitted, and the current one.
+    let mut last: BTreeMap<&str, u64> = BTreeMap::new();
+    let mut current: Option<(&str, u64)> = None; // (node, first t of its run)
+    for s in guest(seen, mac) {
+        match current {
+            Some((node, _)) if node == s.node => {}
+            Some((node, run_start)) => {
+                if let Some(&a_t1) = last.get(s.node.as_str()) {
+                    return Some(TwoEmitters {
+                        a: s.node.clone(),
+                        b: node.to_string(),
+                        a_t1,
+                        b_t: run_start,
+                        a_t2: s.t,
+                    });
+                }
+                current = Some((s.node.as_str(), s.t));
+            }
+            None => current = Some((s.node.as_str(), s.t)),
+        }
+        last.insert(s.node.as_str(), s.t);
+    }
+    None
+}
+
+/// Per-node counts of guest frames and their time span, for humans.
+pub fn render_summary(seen: &[Seen], mac: [u8; 6]) -> String {
+    let mut per: BTreeMap<(&str, &str), (u64, u64, u64)> = BTreeMap::new();
+    for s in seen {
+        let e = per
+            .entry((s.node.as_str(), s.link.as_str()))
+            .or_insert((0, 0, u64::MAX));
+        e.0 += 1;
+        if s.headers.src_mac == mac {
+            e.1 += 1;
+            e.2 = e.2.min(s.t);
+        }
+    }
+    let mut out = String::from("# node link frames guest-frames first-guest-t\n");
+    for ((node, link), (n, g, first)) in per {
+        let first = if g == 0 {
+            "-".to_string()
+        } else {
+            first.to_string()
+        };
+        let _ = writeln!(out, "{node} {link} {n} {g} {first}");
+    }
+    match two_emitters(seen, mac) {
+        None => out.push_str("two-emitters none\n"),
+        Some(e) => {
+            let _ = writeln!(
+                out,
+                "two-emitters {} {} {} {} {}",
+                e.a, e.b, e.a_t1, e.b_t, e.a_t2
+            );
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pcap::tests::udp;
+    use crate::topology::{CLIENT_IP, GUEST_IP, GUEST_MAC, node_of};
+
+    const NODE_MAC: [u8; 6] = [2, 0, 0, 0, 0, 9];
+
+    fn frames(spec: &[(u64, [u8; 6], Ipv4Addr)]) -> Vec<Frame> {
+        spec.iter()
+            .map(|&(t, mac, dst)| Frame {
+                t,
+                data: udp(mac, GUEST_IP, dst, b"x"),
+            })
+            .collect()
+    }
+
+    fn seen(p: &[u64], s: &[u64]) -> Vec<Seen> {
+        let f = |ts: &[u64]| {
+            frames(
+                &ts.iter()
+                    .map(|&t| (t, GUEST_MAC, CLIENT_IP))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        attribute(
+            &[("primary-up".into(), f(p)), ("standby-up".into(), f(s))],
+            node_of,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn attributes_by_capture_point() {
+        let s = seen(&[10, 30], &[20]);
+        let nodes: Vec<_> = s.iter().map(|x| (x.t, x.node.as_str())).collect();
+        assert_eq!(nodes, [(10, "primary"), (20, "standby"), (30, "primary")]);
+        assert!(attribute(&[("nowhere".into(), vec![])], node_of).is_err());
+    }
+
+    #[test]
+    fn counts_only_guest_frames_after_t() {
+        let mut s = seen(&[10, 20, 30], &[]);
+        s.extend(
+            attribute(
+                &[("primary-repl".into(), frames(&[(40, NODE_MAC, CLIENT_IP)]))],
+                node_of,
+            )
+            .unwrap(),
+        );
+        assert_eq!(emitted_after(&s, GUEST_MAC, "primary", 20), 2);
+        assert_eq!(emitted_after(&s, GUEST_MAC, "primary", 31), 0);
+        assert_eq!(emitted_after(&s, GUEST_MAC, "standby", 0), 0);
+    }
+
+    #[test]
+    fn first_reply_after_names_the_carrying_node() {
+        let s = seen(&[10], &[25, 30]);
+        assert_eq!(
+            first_reply_after(&s, GUEST_MAC, CLIENT_IP, 11)
+                .unwrap()
+                .node,
+            "standby"
+        );
+        assert_eq!(
+            first_reply_after(&s, GUEST_MAC, CLIENT_IP, 0).unwrap().node,
+            "primary"
+        );
+        assert!(first_reply_after(&s, GUEST_MAC, CLIENT_IP, 31).is_none());
+        assert!(first_reply_after(&s, GUEST_MAC, Ipv4Addr::new(9, 9, 9, 9), 0).is_none());
+    }
+
+    #[test]
+    fn single_handover_is_not_two_emitters() {
+        assert_eq!(two_emitters(&seen(&[1, 2, 3], &[4, 5]), GUEST_MAC), None);
+        assert_eq!(two_emitters(&seen(&[], &[4, 5]), GUEST_MAC), None);
+        assert_eq!(two_emitters(&[], GUEST_MAC), None);
+    }
+
+    #[test]
+    fn interleaved_emitters_are_flagged() {
+        let e = two_emitters(&seen(&[1, 2, 7], &[4, 5]), GUEST_MAC).unwrap();
+        assert_eq!(
+            e,
+            TwoEmitters {
+                a: "primary".into(),
+                b: "standby".into(),
+                a_t1: 2,
+                b_t: 4,
+                a_t2: 7
+            }
+        );
+        // Frames of other MACs never count.
+        let mut s = seen(&[1], &[4]);
+        s.extend(
+            attribute(
+                &[("primary-up".into(), frames(&[(9, NODE_MAC, CLIENT_IP)]))],
+                node_of,
+            )
+            .unwrap(),
+        );
+        assert_eq!(two_emitters(&s, GUEST_MAC), None);
+    }
+
+    #[test]
+    fn summary_names_nodes_and_flag() {
+        let out = render_summary(&seen(&[1, 7], &[4]), GUEST_MAC);
+        assert!(out.contains("primary primary-up 2 2 1\n"), "{out}");
+        assert!(out.contains("standby standby-up 1 1 4\n"), "{out}");
+        assert!(
+            out.contains("two-emitters primary standby 1 4 7\n"),
+            "{out}"
+        );
+    }
+}

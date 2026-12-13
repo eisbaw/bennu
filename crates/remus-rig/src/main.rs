@@ -1,0 +1,199 @@
+//! `remus-rig`: command-line front end of the local namespace rig.
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use remus_rig::{holder, scenarios, schedule, selftest, topology};
+use remus_wire::{Frame, Store};
+
+const USAGE: &str = "\
+usage:
+  remus-rig selftest --out DIR [--seed N]
+      every rig check (needs /dev/kvm and user namespaces); exit 0 if all pass
+  remus-rig scenario NAME --out DIR [--seed N]
+      one scenario in its own holder; NAME: links, move, capture, rehearsal, hold
+  remus-rig preflight
+      check /dev/kvm, user namespaces and tools; exit 1 naming what is missing
+  remus-rig schedule --seed N
+      print the schedule a seed gives
+internal (run by the rig inside its namespaces):
+  remus-rig serve --listen ADDR [--chatter ADDR --tag NODE]
+  remus-rig probe --server ADDR [--timeout-ms 1000]
+Output directories must not exist yet: evidence is never overwritten.";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some((cmd, rest)) = args.split_first() else {
+        return usage("missing subcommand");
+    };
+    let r = match cmd.as_str() {
+        "selftest" => cmd_selftest(rest),
+        "scenario" => cmd_scenario(rest),
+        "preflight" if rest.is_empty() => holder::preflight(),
+        "schedule" => cmd_schedule(rest),
+        "serve" => cmd_serve(rest),
+        "probe" => cmd_probe(rest),
+        "__inner" => cmd_inner(rest),
+        "__exhaust-userns" => Err(holder::exhaust_userns_then_exec(rest)),
+        "-h" | "--help" | "help" => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        other => return usage(&format!("unknown subcommand '{other}'")),
+    };
+    match r {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("remus-rig {cmd}: error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn usage(msg: &str) -> ExitCode {
+    eprintln!("remus-rig: {msg}\n{USAGE}");
+    ExitCode::from(64)
+}
+
+/// `--key value` pairs, each key in `allowed`, at most once.
+fn options(args: &[String], allowed: &[&str]) -> Result<HashMap<String, String>, String> {
+    let mut out = HashMap::new();
+    let mut it = args.iter();
+    while let Some(k) = it.next() {
+        let key = k
+            .strip_prefix("--")
+            .filter(|k| allowed.contains(k))
+            .ok_or_else(|| format!("unexpected argument '{k}'"))?;
+        let v = it.next().ok_or_else(|| format!("--{key} needs a value"))?;
+        if out.insert(key.to_string(), v.clone()).is_some() {
+            return Err(format!("--{key} given twice"));
+        }
+    }
+    Ok(out)
+}
+
+fn required(o: &HashMap<String, String>, key: &str) -> Result<String, String> {
+    o.get(key)
+        .cloned()
+        .ok_or_else(|| format!("--{key} is required"))
+}
+
+fn seed(o: &HashMap<String, String>) -> Result<u64, String> {
+    o.get("seed")
+        .map_or(Ok(1), |s| s.parse().map_err(|e| format!("--seed {s}: {e}")))
+}
+
+fn absolute(p: &str) -> Result<PathBuf, String> {
+    std::path::absolute(p).map_err(|e| format!("{p}: {e}"))
+}
+
+fn cmd_selftest(args: &[String]) -> Result<(), String> {
+    let o = options(args, &["out", "seed"])?;
+    selftest::selftest(&absolute(&required(&o, "out")?)?, seed(&o)?)
+}
+
+/// Preflight, create the output directory, then become the holder.
+fn cmd_scenario(args: &[String]) -> Result<(), String> {
+    let (name, rest) = args.split_first().ok_or("scenario: missing NAME")?;
+    if !scenarios::NAMES.contains(&name.as_str()) {
+        return Err(format!(
+            "unknown scenario '{name}' (known: {})",
+            scenarios::NAMES.join(", ")
+        ));
+    }
+    let o = options(rest, &["out", "seed"])?;
+    let out = absolute(&required(&o, "out")?)?;
+    let seed = seed(&o)?;
+    holder::preflight()?;
+    remus_rig::rig::create_out_dir(&out)?;
+    Err(holder::exec_holder(&[
+        name.clone(),
+        out.to_string_lossy().into_owned(),
+        seed.to_string(),
+    ]))
+}
+
+/// PID 1 inside the holder.
+fn cmd_inner(args: &[String]) -> Result<(), String> {
+    let [name, out, seed] = args else {
+        return Err("__inner NAME OUT SEED".into());
+    };
+    let seed = seed.parse().map_err(|e| format!("seed: {e}"))?;
+    scenarios::run(name, Path::new(out), seed)?;
+    eprintln!("remus-rig: scenario {name}: ok");
+    Ok(())
+}
+
+fn cmd_schedule(args: &[String]) -> Result<(), String> {
+    let o = options(args, &["seed"])?;
+    let s: u64 = required(&o, "seed")?
+        .parse()
+        .map_err(|e| format!("--seed: {e}"))?;
+    let wit = topology::segment_links(topology::Segment::Wit);
+    print!("{}", schedule::schedule(s, &wit).render());
+    Ok(())
+}
+
+fn addr(s: &str) -> Result<SocketAddr, String> {
+    s.parse().map_err(|e| format!("address '{s}': {e}"))
+}
+
+/// The guest stand-in: the transaction server, optionally sending a UDP
+/// datagram "<tag> <n>" to `--chatter` every 10 ms.
+fn cmd_serve(args: &[String]) -> Result<(), String> {
+    let o = options(args, &["listen", "chatter", "tag"])?;
+    let listen = addr(&required(&o, "listen")?)?;
+    let listener = TcpListener::bind(listen).map_err(|e| format!("bind {listen}: {e}"))?;
+    if let Some(to) = o.get("chatter") {
+        let to = addr(to)?;
+        let tag = required(&o, "tag")?;
+        let sock = UdpSocket::bind((listen.ip(), 0)).map_err(|e| format!("udp bind: {e}"))?;
+        thread::spawn(move || {
+            let mut reported = false;
+            let mut n = 0u64;
+            loop {
+                n += 1;
+                if let Err(e) = sock.send_to(format!("{tag} {n}").as_bytes(), to) {
+                    // Expected while a link is cut; report once, keep going.
+                    if !reported {
+                        eprintln!("remus-rig serve: chatter to {to}: {e}");
+                        reported = true;
+                    }
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+    }
+    println!("listening {listen}");
+    std::io::stdout().flush().map_err(|e| e.to_string())?;
+    let e = remus_wire::serve(listener, Arc::new(Mutex::new(Store::new())));
+    Err(format!("accept: {e}"))
+}
+
+/// Reachability of the guest: connect and run the ID query.
+fn cmd_probe(args: &[String]) -> Result<(), String> {
+    let o = options(args, &["server", "timeout-ms"])?;
+    let server = addr(&required(&o, "server")?)?;
+    let ms: u64 = o.get("timeout-ms").map_or(Ok(1000), |s| {
+        s.parse().map_err(|e| format!("--timeout-ms: {e}"))
+    })?;
+    let t = Duration::from_millis(ms);
+    let mut s =
+        TcpStream::connect_timeout(&server, t).map_err(|e| format!("connect {server}: {e}"))?;
+    s.set_read_timeout(Some(t)).map_err(|e| e.to_string())?;
+    s.set_write_timeout(Some(t)).map_err(|e| e.to_string())?;
+    remus_wire::write_frame(&mut s, &Frame::Query).map_err(|e| format!("{server}: {e}"))?;
+    match remus_wire::read_frame(&mut s).map_err(|e| format!("{server}: {e}"))? {
+        Some(Frame::Records(r)) => {
+            println!("ok {server}: {} records", r.len());
+            Ok(())
+        }
+        other => Err(format!("{server}: expected RECORDS, got {other:?}")),
+    }
+}

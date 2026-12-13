@@ -1,0 +1,336 @@
+//! `remus-rig selftest`: every rig check, run from outside the holder,
+//! since some of them kill holders and inspect what is left on the host.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::rig::Result;
+
+fn exe() -> Result<PathBuf> {
+    std::env::current_exe().map_err(|e| format!("current_exe: {e}"))
+}
+
+/// Start `remus-rig scenario <name>` (its own holder), output to
+/// `<out>/<label>.log`, artifacts in `<out>/<label>/`.
+fn start_scenario(out: &Path, name: &str, label: &str, seed: u64) -> Result<(Child, PathBuf)> {
+    let dir = out.join(label);
+    let log = out.join(format!("{label}.log"));
+    let f = File::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
+    let f2 = f
+        .try_clone()
+        .map_err(|e| format!("{}: {e}", log.display()))?;
+    let child = Command::new(exe()?)
+        .args(["scenario", name, "--out"])
+        .arg(&dir)
+        .args(["--seed", &seed.to_string()])
+        .stdin(Stdio::null())
+        .stdout(f)
+        .stderr(f2)
+        .spawn()
+        .map_err(|e| format!("spawn scenario {name}: {e}"))?;
+    Ok((child, dir))
+}
+
+fn finish_scenario(mut child: Child, out: &Path, label: &str) -> Result<()> {
+    let st = child.wait().map_err(|e| format!("{label}: wait: {e}"))?;
+    let log = fs::read_to_string(out.join(format!("{label}.log"))).unwrap_or_default();
+    if st.success() {
+        eprint!("{log}");
+        Ok(())
+    } else {
+        Err(format!("{label} {st}:\n{log}"))
+    }
+}
+
+fn scenario(out: &Path, name: &str, seed: u64) -> Result<()> {
+    let (c, _) = start_scenario(out, name, name, seed)?;
+    finish_scenario(c, out, name)
+}
+
+/// AC: two rig runs at once both work (same names and addresses inside).
+fn concurrent(out: &Path) -> Result<()> {
+    let (a, _) = start_scenario(out, "links", "links-a", 0)?;
+    let (b, _) = start_scenario(out, "links", "links-b", 0)?;
+    let ra = finish_scenario(a, out, "links-a");
+    let rb = finish_scenario(b, out, "links-b");
+    ra.and(rb)
+}
+
+/// AC: the rig fails loudly without KVM. /dev/kvm is replaced by /dev/null
+/// in a private mount namespace; preflight must refuse it.
+fn no_kvm() -> Result<()> {
+    let out = Command::new("unshare")
+        .args(["--user", "--map-root-user", "--mount", "--", "sh", "-c"])
+        .arg(r#"mount --bind /dev/null /dev/kvm && exec "$0" preflight"#)
+        .arg(exe()?)
+        .output()
+        .map_err(|e| format!("unshare: {e}"))?;
+    expect_refusal(&out, "is not the KVM device")
+}
+
+/// AC: the rig fails loudly without user namespaces: preflight run where
+/// the kernel refuses another one (nesting depth exhausted).
+fn no_userns() -> Result<()> {
+    let exe = exe()?;
+    let out = Command::new(&exe)
+        .arg("__exhaust-userns")
+        .arg(&exe)
+        .arg("preflight")
+        .output()
+        .map_err(|e| format!("__exhaust-userns: {e}"))?;
+    expect_refusal(&out, "user namespaces unavailable")
+}
+
+fn expect_refusal(out: &std::process::Output, want: &str) -> Result<()> {
+    let err = String::from_utf8_lossy(&out.stderr);
+    if out.status.success() || !err.contains(want) {
+        return Err(format!(
+            "want a failure naming '{want}', got {}: {err}",
+            out.status
+        ));
+    }
+    eprintln!("remus-rig: refused as expected: {}", err.trim());
+    Ok(())
+}
+
+/// One process as /proc shows it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Proc {
+    pid: u32,
+    ppid: u32,
+    /// Start time in clock ticks: tells a reused PID from the original.
+    start: u64,
+    comm: String,
+}
+
+/// A process from /proc/<pid>/stat.
+fn stat(pid: u32) -> Option<Proc> {
+    let s = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // comm may contain spaces and parentheses: split at the last ')'.
+    let (head, rest) = s.rsplit_once(')')?;
+    let comm = head.split_once('(')?.1.to_string();
+    let f: Vec<&str> = rest.split_whitespace().collect();
+    // rest starts at field 3 (state); ppid is field 4, starttime field 22.
+    let ppid = f.get(1)?.parse().ok()?;
+    let start = f.get(19)?.parse().ok()?;
+    Some(Proc {
+        pid,
+        ppid,
+        start,
+        comm,
+    })
+}
+
+fn all_pids() -> Vec<u32> {
+    fs::read_dir("/proc")
+        .map(|d| {
+            d.filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `root` and all its descendants.
+fn tree(root: u32) -> Vec<Proc> {
+    let mut children: BTreeMap<u32, Vec<Proc>> = BTreeMap::new();
+    let mut by_pid = BTreeMap::new();
+    for pid in all_pids() {
+        if let Some(p) = stat(pid) {
+            children.entry(p.ppid).or_default().push(p.clone());
+            by_pid.insert(pid, p);
+        }
+    }
+    let mut out: Vec<Proc> = by_pid.get(&root).cloned().into_iter().collect();
+    let mut i = 0;
+    while i < out.len() {
+        out.extend(children.get(&out[i].pid).cloned().unwrap_or_default());
+        i += 1;
+    }
+    out
+}
+
+fn netns(pid: u32) -> Option<String> {
+    fs::read_link(format!("/proc/{pid}/ns/net"))
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Whatever of `procs` and `namespaces` still exists on the host.
+fn leftovers(procs: &[Proc], namespaces: &BTreeSet<String>) -> Vec<String> {
+    let mut left = Vec::new();
+    for p in procs {
+        if stat(p.pid).is_some_and(|q| q.start == p.start) {
+            left.push(format!("process {} ({})", p.pid, p.comm));
+        }
+    }
+    // A namespace lives while a process is in it or an nsfs mount names it.
+    for pid in all_pids() {
+        if let Some(ns) = netns(pid).filter(|ns| namespaces.contains(ns)) {
+            left.push(format!("{ns} held by pid {pid}"));
+        }
+    }
+    let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    for ns in namespaces {
+        if mounts.contains(ns.as_str()) {
+            left.push(format!("{ns} bind-mounted"));
+        }
+    }
+    left
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Victim {
+    /// The process the caller started (`unshare`, the holder).
+    Holder,
+    /// PID 1 inside the holder (the scenario driver).
+    Driver,
+}
+
+/// AC: killing the holder mid-run leaves no namespaces, links or
+/// processes. Links live in the rig's network namespaces, so "no
+/// namespace left" covers them.
+fn teardown(out: &Path, victim: Victim) -> Result<()> {
+    let label = format!("hold-{victim:?}").to_lowercase();
+    let (mut child, dir) = start_scenario(out, "hold", &label, 0)?;
+    let r = kill_and_check(&mut child, &dir, out, &label, victim);
+    if r.is_err() {
+        // Never leave the holder running; a no-op if it is already reaped.
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    r
+}
+
+fn kill_and_check(
+    child: &mut Child,
+    dir: &Path,
+    out: &Path,
+    label: &str,
+    victim: Victim,
+) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !dir.join("ready").exists() {
+        if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
+            let log = fs::read_to_string(out.join(format!("{label}.log"))).unwrap_or_default();
+            return Err(format!("hold scenario exited {st} before ready:\n{log}"));
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            return Err("hold scenario not ready within 60 s".into());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let procs = tree(child.id());
+    let ours = netns(std::process::id()).unwrap_or_default();
+    let namespaces: BTreeSet<String> = procs
+        .iter()
+        .filter_map(|p| netns(p.pid))
+        .filter(|ns| *ns != ours)
+        .collect();
+    // Holder's own + switch, client, primary, standby, witness + 2 guests.
+    // Fewer means the listing is broken, and an empty listing would pass.
+    const MIN_NAMESPACES: usize = 8;
+    if namespaces.len() < MIN_NAMESPACES {
+        let _ = child.kill();
+        return Err(format!(
+            "listing found {} rig namespaces in {} processes, expected >= {MIN_NAMESPACES}",
+            namespaces.len(),
+            procs.len()
+        ));
+    }
+    match victim {
+        Victim::Holder => child.kill().map_err(|e| format!("kill holder: {e}"))?,
+        Victim::Driver => {
+            let driver = procs
+                .iter()
+                .find(|p| p.ppid == child.id())
+                .ok_or("no scenario driver under the holder")?;
+            let st = Command::new("kill")
+                .args(["-KILL", &driver.pid.to_string()])
+                .status()
+                .map_err(|e| format!("kill: {e}"))?;
+            if !st.success() {
+                return Err(format!("kill -KILL {}: {st}", driver.pid));
+            }
+        }
+    }
+    child.wait().map_err(|e| format!("wait holder: {e}"))?;
+    // The kernel frees namespaces asynchronously; allow it a moment.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let left = leftovers(&procs, &namespaces);
+        if left.is_empty() {
+            eprintln!(
+                "remus-rig: teardown ({victim:?} killed): {} processes and {} network namespaces gone",
+                procs.len(),
+                namespaces.len()
+            );
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err(format!(
+                "left behind after killing the {victim:?}:\n  {}",
+                left.join("\n  ")
+            ));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+type Step<'a> = (&'static str, Box<dyn Fn() -> Result<()> + 'a>);
+
+/// Run every check; report each, fail if any failed.
+pub fn selftest(out: &Path, seed: u64) -> Result<()> {
+    crate::rig::create_out_dir(out)?;
+    let steps: Vec<Step> = vec![
+        ("preflight", Box::new(crate::holder::preflight)),
+        ("fails loudly without KVM", Box::new(no_kvm)),
+        ("fails loudly without user namespaces", Box::new(no_userns)),
+        ("two concurrent runs", Box::new(|| concurrent(out))),
+        ("moved endpoint", Box::new(|| scenario(out, "move", seed))),
+        (
+            "capture attribution",
+            Box::new(|| scenario(out, "capture", seed)),
+        ),
+        (
+            "unprotected rehearsal",
+            Box::new(|| scenario(out, "rehearsal", seed)),
+        ),
+        (
+            "teardown: holder killed",
+            Box::new(|| teardown(out, Victim::Holder)),
+        ),
+        (
+            "teardown: driver killed",
+            Box::new(|| teardown(out, Victim::Driver)),
+        ),
+    ];
+    let mut failed = Vec::new();
+    for (name, step) in &steps {
+        let t0 = Instant::now();
+        match step() {
+            Ok(()) => eprintln!(
+                "remus-rig: ok   {name} ({:.1} s)",
+                t0.elapsed().as_secs_f64()
+            ),
+            Err(e) => {
+                eprintln!("remus-rig: FAIL {name}: {e}");
+                failed.push(*name);
+            }
+        }
+    }
+    if failed.is_empty() {
+        eprintln!(
+            "remus-rig: selftest passed ({} checks); artifacts in {}",
+            steps.len(),
+            out.display()
+        );
+        Ok(())
+    } else {
+        Err(format!("selftest failed: {}", failed.join("; ")))
+    }
+}
