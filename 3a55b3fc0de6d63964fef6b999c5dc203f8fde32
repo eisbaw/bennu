@@ -1,0 +1,2 @@
+gate: implementer-reported (TASK-0003), not re-run by orchestrator
+reported: nix develop -c just e2e exit=0 before each commit (lint clean, 0 unit tests); nix flake check all passed; nix build .#qemu in sandbox OK; one-line change visible in both builds
