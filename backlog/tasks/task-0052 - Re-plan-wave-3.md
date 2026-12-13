@@ -1,0 +1,28 @@
+---
+id: TASK-0052
+title: 'Re-plan: wave 3'
+status: To Do
+assignee: []
+created_date: '2026-12-13T12:35:00Z'
+labels:
+  - replan
+  - wave-2
+dependencies:
+  - TASK-0051
+  - TASK-0049
+  - TASK-0047
+ordinal: 52000
+---
+
+## Description
+
+<!-- SECTION:DESCRIPTION:BEGIN -->
+Re-plan task, not feature code. Re-invoke phase2-backlog-snowball with PRD.md, TESTING.md and the lessons, hyp assessments and notes from wave 2. Plan wave 3 to the depth the new knowledge supports, likely the lab (TASK-0011, TASK-0012, fencing) once hardware exists. Write no implementation in this task.
+<!-- SECTION:DESCRIPTION:END -->
+
+## Acceptance Criteria
+<!-- AC:BEGIN -->
+- [ ] #1 Wave 3 tasks exist in the backlog
+- [ ] #2 Wave 3 ends with its own re-plan task unless the project is firm enough for a full breakdown
+- [ ] #3 TESTING.md Lessons by wave updated with wave 2
+<!-- AC:END -->

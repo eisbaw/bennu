@@ -134,3 +134,34 @@ thresholds recorded before measuring.
 ## Lessons by wave
 
 (Appended by each wave's re-plan task.)
+
+### Wave 1
+
+- **Plants must name their victim, and be triggered exactly.** An
+  early-release plant only bites if the kill fires on the exact ack K inside
+  the window (client hold plus an armed supervisor). With any other trigger
+  the checker returns INVALID `kill-trigger-mismatch`, which is correct but
+  proves nothing.
+- **Liveness bugs pass the survival checker.** A held reply that is never
+  released is lost liveness, not lost output, so the checker says PASS. A
+  blinded cut trigger is caught only by the supervisor's stall watchdog.
+  Plants for liveness bugs must assert on the watchdog report, not on the
+  verdict.
+- **Check an oracle on a cut the guest resumes from.** Comparing only the
+  final cut, after which the guest never runs again, hid a compare placed
+  after `cont`, because later batches repaired the tear. The reference copy
+  is now taken at a cut that resumes.
+- **QEMU and the guest relearn things on their own, which masks bugs.** A
+  missing `announce-self` is hidden whenever the guest sends anything: the
+  guest's own ARP, or a retransmit of the reply the checkpoint released. A
+  missing-announce plant needs a quiet guest and a query inside its ARP-probe
+  window.
+- **Mutation testing earned its keep.** The QA mutations found three
+  untested branches in the delta path (page order, a one-sided device field,
+  redo picking a generation). Run a few mutants on every new oracle.
+- **Capture fidelity is a rig precondition.** Checkpoint streams dropped
+  capture frames until the replication segment used MTU 9000 and a 32 MiB
+  capture ring.
+- **PoC scale:** about 3 runs per cell, ranges not distributions; no soaks
+  (owner steer). The e2e gate gets one PASS journey plus one biting plant
+  per PoC.

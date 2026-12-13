@@ -4,12 +4,11 @@ title: Define the physical lab and fencing candidates
 status: To Do
 assignee: []
 created_date: '2026-12-12T22:35:29Z'
-updated_date: '2026-12-13T08:14:43Z'
+updated_date: '2026-12-13T12:35:04Z'
 labels:
   - research
   - needs-human
-  - deferred
-  - parked
+  - wave-2
 dependencies: []
 ordinal: 11000
 ---
@@ -31,4 +30,6 @@ Milestone 0b needs hardware that is not yet defined. List what the lab needs (tw
 
 <!-- SECTION:NOTES:BEGIN -->
 Deferred by owner (2026-12-12): lab hardware waits until two local QEMUs fail over correctly on the namespace rig (TASK-0019). PRD Decision 10.
+
+Orchestrator 2026-12-13: unparked for wave 2. The owner's condition was 'two local QEMUs work', and they do (PoC-A through D). This runs in parallel with the wave-2 local work; it needs owner input on hardware.
 <!-- SECTION:NOTES:END -->
