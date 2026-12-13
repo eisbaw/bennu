@@ -4,7 +4,7 @@ title: 'Journey: positive control via stock live migration'
 status: To Do
 assignee: []
 created_date: '2026-12-12T22:42:20Z'
-updated_date: '2026-12-13T04:50:50Z'
+updated_date: '2026-12-13T05:31:49Z'
 labels:
   - journey
   - wave-1
@@ -36,6 +36,8 @@ forward-carried from TASK-0005: rig cuts are tc drops on the switch-side port, n
 forward-carried from TASK-0006 (formats v2): rig.log v2 and query v2 (acceptance/FORMATS.md). The checker now needs: 'kill <primary> after-ack <seq>' with that ack in the client log at or before the kill; 'dead <primary>'; links cut before the kill; the query run after the client's end (its start stamp must be later than the end and the kill); 'emitted-after-kill' for EVERY manifest node, written after the query's done; a non-promoted standby emitting is FAIL unpromoted-node-emitted. Rig log lines are stamped when written; a captured frame's time goes in the first-reply-after-kill field. An ack at exactly the kill instant counts as before the kill.
 
 forward-carried from TASK-0004: needed before migration: (1) guest VMs have no QMP yet; add -qmp unix:<vm-dir>/qmp.sock,server=on,wait=off in qemu::guest_args (opt_path refuses commas; mind the 108-byte sun_path limit with deep target/ paths). (2) Rig::boot_vm only does a fresh boot and waits for the guest's console ready line, which an -incoming target never prints; split it into start (Boot | Incoming(uri)) and wait-ready. (3) Primary and standby argv must be identical except console path, QMP path and -incoming; add a pure test. The guest IP and MAC come from the kernel command line and QEMU's -device mac=, and boot parameters only take effect on a fresh boot (a migration target runs the source's RAM). (4) The persistent tap 'guest' outlives QEMU: a second VM on the same node needs the tap reused or deleted in reap_guest, and a per-instance vm dir.
+
+forward-carried from TASK-0008: (1) Template: scenarios::unprotected (schedule, params, manifest, client, ack-trigger loop, kill, stop_captures, log_capture_evidence, then 'remus-harness check --run <out>' and journey_mismatch against a line in acceptance/journey.expected; a 'migration PASS' line parses: PASS with no codes). Add the new scenario name to scenarios::NAMES and to selftest::replay_journeys' list. (2) Order for a PASS run: client ends, then 'remus-harness query --node <promoted> --out <out>/query', then stop_captures + log_capture_evidence (capture lines must be stamped after the query's done). judge_run includes 'query' iff the file exists. Log 'promoted <standby>'. (3) Seam in rig.rs: boot_vm = start_vm + wait_listening (add_tap separate). An -incoming target is a second start mode in start_vm (qemu::guest_args gets -incoming and -qmp unix:<vm-dir>/qmp.sock; mind sun_path 108 bytes) and must not call wait_listening (a target never prints the ready line). vm_dir(node) and qemu::TAP are per node: a second VM on one node needs its own dir and the tap reused, and two VMs at once on a node would clash on the tap name. (4) artifacts::gaps does not require 'query'; add it for PASS runs. (5) Schedule now leaves 100..130 transactions after the kill ack (about 1 s at 10 ms) so a slow kill still lands while the client sends (QA saw 0.57 s trigger latency under load; TASK-0037). In a PASS run all of them go to the standby, so the run takes about 1 s more. (6) params records remus-commit and the qemu file the binary's sha256.
 <!-- SECTION:NOTES:END -->
 
 ## Comments
