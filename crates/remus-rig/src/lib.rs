@@ -10,6 +10,8 @@
 
 pub mod artifacts;
 pub mod capture;
+pub mod gate;
+pub mod gate_scenarios;
 pub mod holder;
 pub mod pcap;
 pub mod qemu;

@@ -361,6 +361,18 @@ pub fn selftest(out: &Path, seed: u64) -> Result<()> {
             Box::new(|| scenario(out, "migration-no-announce", seed)),
         ),
         (
+            "output gate: sch_plug holds, limit, second block",
+            Box::new(|| scenario(out, "gate-kernel", seed)),
+        ),
+        (
+            "output gate on a KVM guest (gate oracle)",
+            Box::new(|| scenario(out, "gate", seed)),
+        ),
+        (
+            "output gate, planted release before ack",
+            Box::new(|| scenario(out, "gate-early-release", seed)),
+        ),
+        (
             "journeys re-judged from their directories alone",
             Box::new(|| replay_journeys(out)),
         ),

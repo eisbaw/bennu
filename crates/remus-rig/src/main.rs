@@ -19,7 +19,8 @@ usage:
   remus-rig scenario NAME --out DIR [--seed N]
       one scenario in its own holder; NAME: links, move, capture, hold, and
       with a VM ($REMUS_GUEST under $QEMU_BIN): guest, unprotected,
-      unprotected-noop-kill, migration, migration-no-announce
+      unprotected-noop-kill, migration, migration-no-announce, gate,
+      gate-early-release; and gate-kernel (output gate, sch_plug)
   remus-rig qemu-smoke
       start the pinned machine under KVM with $QEMU_BIN, check KVM is on and
       there are no block devices, quit; exit 1 naming what failed
@@ -30,6 +31,7 @@ usage:
 internal (run by the rig inside its namespaces):
   remus-rig serve --listen ADDR [--chatter ADDR --tag NODE]
   remus-rig probe --server ADDR [--timeout-ms 1000]
+  remus-rig emit --from IP --to ADDR --tag T --count N [--bytes 64]
 Output directories must not exist yet: evidence is never overwritten.";
 
 fn main() -> ExitCode {
@@ -45,6 +47,7 @@ fn main() -> ExitCode {
         "schedule" => cmd_schedule(rest),
         "serve" => cmd_serve(rest),
         "probe" => cmd_probe(rest),
+        "emit" => cmd_emit(rest),
         "__inner" => cmd_inner(rest),
         "__exhaust-userns" => Err(holder::exhaust_userns_then_exec(rest)),
         "-h" | "--help" | "help" => {
@@ -209,5 +212,33 @@ fn cmd_qemu_smoke() -> Result<(), String> {
     print!("{}", remus_rig::vm::qemu_identity(&bin)?);
     let cmdline = remus_rig::vm::smoke(&bin)?;
     print!("ok: KVM enabled, no block devices: {cmdline}");
+    Ok(())
+}
+
+/// Counted emitter for the gate scenarios: `count` UDP datagrams
+/// "<tag> <i>" back to back, each payload padded with '.' to `bytes`.
+fn cmd_emit(args: &[String]) -> Result<(), String> {
+    let o = options(args, &["from", "to", "tag", "count", "bytes"])?;
+    let from: std::net::IpAddr = required(&o, "from")?
+        .parse()
+        .map_err(|e| format!("--from: {e}"))?;
+    let to = addr(&required(&o, "to")?)?;
+    let tag = required(&o, "tag")?;
+    let num = |k: &str, d: u64| -> Result<u64, String> {
+        o.get(k)
+            .map_or(Ok(d), |s| s.parse().map_err(|e| format!("--{k}: {e}")))
+    };
+    let (count, bytes) = (num("count", 0)?, num("bytes", 64)?);
+    let sock = UdpSocket::bind((from, 0)).map_err(|e| format!("bind {from}: {e}"))?;
+    for i in 1..=count {
+        let mut p = format!("{tag} {i}").into_bytes();
+        let want = usize::try_from(bytes).map_err(|e| e.to_string())?;
+        if p.len() > want {
+            return Err(format!("--bytes {bytes} too small for '{tag} {i}'"));
+        }
+        p.resize(want, b'.');
+        sock.send_to(&p, to)
+            .map_err(|e| format!("send {tag} {i} to {to}: {e}"))?;
+    }
     Ok(())
 }
