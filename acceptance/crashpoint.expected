@@ -34,6 +34,13 @@
 #   not-reached  the point was not held within its timeout; the primary is
 #                killed anyway and the checker must say INVALID
 #                crash-point-not-reached (journey.expected).
+#   wrong-generation  planted: the receiver activates a generation other
+#                than the one named (the RAM and device oracles are not
+#                run; a wrong generation's verdict is not deterministic,
+#                so it has none).
+# after-commit: the receiver wrote the redo record of E and has not sent
+# its ACK; it applies the pages only after the ACK (PRD decision 2).
+# mid-apply: the receiver sent the ACK of E and wrote half of its pages.
 # after-ack: the supervisor got the standby's ack of E and logged it, and
 # has not asked the gate to release E (behind the queue: no
 # x-bennu-release of E yet).
@@ -50,3 +57,9 @@ crash-mid-apply-no-redo mid-apply new torn
 # before the kill, so under the output policy no cut comes and the point
 # is never reached (released after promotion, so the run completes).
 crash-unreached after-commit none not-reached
+# crash-ack-before-commit: planted. The receiver sends the ACK of E before
+# writing its redo record, and is parked there. The supervisor releases E
+# on that ACK, so the client may see the replies of E; nothing of E
+# survives the kill, so the standby activates E-1 while the contract says
+# E. The run ends at the generation check.
+crash-ack-before-commit ack-before-commit new wrong-generation

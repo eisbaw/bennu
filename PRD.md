@@ -146,7 +146,7 @@ not by copying.
 | Transfer interrupted | Keep the batch and retry. On reconnect the standby reports its committed ID. |
 
 Standby: receive the batch whole, verify lengths, checksum and parent, commit
-it as a redo record, apply its pages to the standby RAM file, then ACK
+it as a redo record, ACK, then apply its pages to the standby RAM file
 (decision 2). Apply is an idempotent redo, so a crash mid-apply is finished at
 promotion, never left mixed.
 
@@ -460,8 +460,12 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
    QEMU's migration bitmap, which also holds QEMU's own DMA writes; the dirty
    ring stays off (TASK-0017, PoC-C).
 2. **ACK means "survives primary loss"**: the batch is staged whole,
-   checked against its parent, committed and applied to the standby RAM
-   file. The device state in it is kept, not loaded, until promotion. Loading
+   checked against its parent, and committed as a redo record in the
+   standby's memory (tmpfs). It is applied to the standby RAM file after
+   the ACK, before the next batch is read; a promotion that finds the
+   apply unfinished redoes the record, as it always did (TASK-0080; until
+   then the ACK also waited for the apply). The device state in it is
+   kept, not loaded, until promotion. Loading
    each checkpoint inside QEMU is not required (PoC-B not needed).
    Simultaneous power loss of both hosts can lose acknowledged state, as in
    Cully et al. Persisting before ACK is out of scope for v1.
@@ -552,6 +556,13 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
     dirty sync and COLO's cut order, not COLO's code. The standby loads the
     device stream with stock `migrate-incoming`. Not reused: COLO's receiver
     (decision 12 instead) and `filter-buffer` (rejected table).
+    Since TASK-0080 the pages go out in one vectored write from guest RAM,
+    `resume` fuses stop, cut and cont into the one command (used where
+    nothing needs the guest held after the cut, i.e. without the
+    cross-check), and the vmdesc is left out unless a device compare
+    needs it. The batch checksum is CRC-32C (SSE4.2), computed once per
+    side, and the device state ships as an XOR delta against the parent's
+    with a CRC of the whole state.
 
 14. **The output gate is QEMU's epoch-tagged queue** for every fork-cut
     run (PoC-E, TASK-0050; closes former open decision 1). PoC-A/A2 cut
@@ -650,6 +661,17 @@ been exercised by project code. A heartbeat on the replication link needs
 no hardware, and the witness, fence and partition cases build on it. A
 switch-port cut in the switch namespace stands in for the fence, so the
 lab later measures the fence's latency, not the protocol.
+
+**Pipeline speed cycle (TASK-0080)**, measured with `measure-output-{txn,writer}`,
+three runs each (ranges over runs of the p50s; the after runs on a busier host,
+load 15-17 against 4-6): txn pause 9.5-14.3 -> 4.3-9.5 ms, txn hold
+17.8-26.0 -> 6.6-14.6 ms, txn ship+ack 2.7-4.1 -> 0.7-1.4 ms, txn batch 412 ->
+286 KB (device state 79 KB raw, about 270 bytes as a delta); writer hold
+95-132 -> 35-37 ms, writer ship+ack of a 4.5 MB batch 33-47 -> 9-12 ms.
+Both registered targets were missed: ship+ack under 10 ms held in some runs
+only (TASK-0085: the standby's commit), txn pause p50 at most 5 ms in one
+run of six. The pause floor is now QEMU's own: the device save (virtio-net's
+1024-queue arrays, about 1.1 ms quiet) and the vCPU register sync (TASK-0082).
 
 ## Milestones
 

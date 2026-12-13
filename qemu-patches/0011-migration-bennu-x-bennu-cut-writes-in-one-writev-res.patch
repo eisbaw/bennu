@@ -1,0 +1,306 @@
+From 91897d1e6f7c94de2a35fc3f7378723b7ae82948 Mon Sep 17 00:00:00 2001
+From: Mark Ruvald Pedersen <wabsie@gmail.com>
+Date: Sun, 13 Dec 2026 22:12:26 +0100
+Subject: [PATCH 11/12] migration/bennu: x-bennu-cut writes in one writev;
+ resume fuses stop/cut/cont; vmdesc optional
+
+The index and the dirty pages go out in one vectored write straight from
+guest RAM (a run of adjacent pages is one iovec), instead of one write()
+per page and per index entry. RAM-writer cuts (about 1100 pages): copy
+p50 3.8-5.7 ms, was 8.2-10.4 ms.
+
+@resume: the VM must be running; the command stops it, cuts, closes the
+epoch and resumes it, so the pause has no monitor round trips in it.
+It returns @stopped-t and @cont-t (host realtime ns). A failed cut leaves
+the VM stopped, for a retry in the same window.
+
+@vmdesc (default true): false leaves the JSON description out of the
+device state. A load does not need it; it reports the absence and goes
+on. Interleaved A/B on the txn workload, same host load: device save
+p50 2.1-3.6 ms without, 4.0-4.9 ms with; device state 79 KB without,
+125 KB with.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ migration/bennu.c   | 134 +++++++++++++++++++++++++++++++++++---------
+ qapi/migration.json |  19 ++++++-
+ 2 files changed, 123 insertions(+), 30 deletions(-)
+
+diff --git a/migration/bennu.c b/migration/bennu.c
+index 906460cc846..1e05a26f962 100644
+--- a/migration/bennu.c
++++ b/migration/bennu.c
+@@ -28,6 +28,7 @@
+ 
+ #include "qemu/osdep.h"
+ #include "qemu/cutils.h"
++#include "qemu/iov.h"
+ #include "qemu/rcu.h"
+ #include "qapi/error.h"
+ #include "qapi/qapi-commands-migration.h"
+@@ -91,8 +92,10 @@ static RAMBlock *bennu_shared_block(Error **errp)
+ /*
+  * Device state as a migration stream without RAM sections, or NULL with
+  * @errp set.  Copied out before the close, which frees the buffer.
++ * Without @vmdesc the JSON description is left out: a load does not need
++ * it (it reports its absence and goes on), only stream parsers do.
+  */
+-static GByteArray *bennu_save_devices(Error **errp)
++static GByteArray *bennu_save_devices(bool vmdesc, Error **errp)
+ {
+     MigrationState *ms = migrate_get_current();
+     QIOChannelBuffer *bioc = qio_channel_buffer_new(1 << 20);
+@@ -100,11 +103,13 @@ static GByteArray *bennu_save_devices(Error **errp)
+     GByteArray *out = NULL;
+ 
+     /* The savevm helpers write the vmdesc through the migration state. */
+-    ms->vmdesc = json_writer_new(false);
++    ms->vmdesc = vmdesc ? json_writer_new(false) : NULL;
+     global_state_store_running();
+     qemu_savevm_state_header(f);
+-    json_writer_int64(ms->vmdesc, "page_size", qemu_target_page_size());
+-    json_writer_start_array(ms->vmdesc, "devices");
++    if (ms->vmdesc) {
++        json_writer_int64(ms->vmdesc, "page_size", qemu_target_page_size());
++        json_writer_start_array(ms->vmdesc, "devices");
++    }
+     if (qemu_savevm_state_non_iterable_early(f, ms->vmdesc, errp) == 0 &&
+         qemu_savevm_state_non_iterable(f, errp)) {
+         qemu_savevm_state_end_precopy(ms, f);
+@@ -150,6 +155,26 @@ static bool bennu_write(int fd, const void *buf, size_t len,
+     return true;
+ }
+ 
++/* All of @iov (@cnt entries, consumed) to @fd, IOV_MAX at a time. */
++static bool bennu_writev(int fd, struct iovec *iov, unsigned int cnt,
++                         Error **errp)
++{
++    while (cnt) {
++        ssize_t n = writev(fd, iov, MIN(cnt, IOV_MAX));
++
++        if (n < 0 && errno == EINTR) {
++            continue;
++        }
++        if (n <= 0) {
++            error_setg_errno(errp, n < 0 ? errno : EIO,
++                             "x-bennu-cut: write pages");
++            return false;
++        }
++        iov_discard_front(&iov, &cnt, n);
++    }
++    return true;
++}
++
+ /*
+  * The non-shared blocks were shipped (x-bennu-cut with @blocks) and their
+  * dirty bits cleared; from then on any dirty bit in them is an error.
+@@ -217,16 +242,20 @@ static bool bennu_check_blocks(Error **errp)
+     return true;
+ }
+ 
+-BennuCut *qmp_x_bennu_cut(const char *filename,
+-                          bool has_skip_zero, bool skip_zero,
+-                          bool has_plant_clear_page, uint64_t plant_clear_page,
+-                          bool has_plant_fail_after_clear,
+-                          bool plant_fail_after_clear,
+-                          bool has_blocks, bool blocks,
+-                          Error **errp)
++/*
++ * The cut proper, on a stopped VM: device state, final dirty sync, then
++ * the dirty pages and the device state written to @filename.  On failure
++ * after the bitmap was cleared, the cleared bits are marked dirty again.
++ */
++static BennuCut *bennu_cut(const char *filename, bool skip_zero,
++                           bool has_plant_clear_page,
++                           uint64_t plant_clear_page,
++                           bool plant_fail_after_clear, bool blocks,
++                           bool vmdesc, Error **errp)
+ {
+     size_t psize = qemu_target_page_size();
+     g_autoptr(GArray) idx = g_array_new(false, false, sizeof(uint64_t));
++    g_autoptr(GArray) iov = g_array_new(false, false, sizeof(struct iovec));
+     g_autofree DirtyBitmapSnapshot *snap = NULL;
+     g_autoptr(GByteArray) dev = NULL;
+     BennuCut *ret = NULL;
+@@ -236,10 +265,6 @@ BennuCut *qmp_x_bennu_cut(const char *filename,
+     uint8_t *host;
+     int fd = -1;
+ 
+-    if (runstate_is_running()) {
+-        error_setg(errp, "x-bennu-cut: the VM must be stopped");
+-        return NULL;
+-    }
+     if (migration_is_running()) {
+         error_setg(errp, "x-bennu-cut: a migration is running");
+         return NULL;
+@@ -270,7 +295,7 @@ BennuCut *qmp_x_bennu_cut(const char *filename,
+     }
+ 
+     t0 = get_clock_realtime();
+-    dev = bennu_save_devices(errp);
++    dev = bennu_save_devices(vmdesc, errp);
+     if (!dev) {
+         goto out;
+     }
+@@ -299,6 +324,8 @@ BennuCut *qmp_x_bennu_cut(const char *filename,
+     ret = g_new0(BennuCut, 1);
+     host = qemu_ram_get_host_addr(rb);
+     for (i = 0; i < npages; i++) {
++        uint64_t le;
++
+         if (!physical_memory_snapshot_get_dirty(snap, rb->offset + i * psize,
+                                                 psize)) {
+             continue;
+@@ -313,28 +340,43 @@ BennuCut *qmp_x_bennu_cut(const char *filename,
+         if (skip_zero && buffer_is_zero(host + i * psize, psize)) {
+             continue;
+         }
+-        g_array_append_val(idx, i);
++        le = cpu_to_le64(i);
++        g_array_append_val(idx, le);
+     }
+     if (has_plant_clear_page && !ret->has_plant_cleared) {
+         ret->has_plant_cleared = true;
+         ret->plant_cleared = false;
+     }
+ 
++    /*
++     * One vectored write for the index and the pages, straight from guest
++     * RAM: a run of adjacent pages is one entry.
++     */
++    g_array_append_val(iov, ((struct iovec) {
++        .iov_base = idx->data,
++        .iov_len = idx->len * sizeof(uint64_t),
++    }));
++    for (i = 0; i < idx->len; i++) {
++        uint64_t p = le64_to_cpu(g_array_index(idx, uint64_t, i));
++        struct iovec *last = &g_array_index(iov, struct iovec, iov->len - 1);
++
++        if (i > 0 && (uint8_t *)last->iov_base + last->iov_len ==
++                     host + p * psize) {
++            last->iov_len += psize;
++            continue;
++        }
++        g_array_append_val(iov, ((struct iovec) {
++            .iov_base = host + p * psize,
++            .iov_len = psize,
++        }));
++    }
++
+     fd = qemu_create(filename, O_WRONLY | O_TRUNC, 0600, errp);
+     if (fd < 0) {
+         goto fail;
+     }
+-    for (i = 0; i < idx->len; i++) {
+-        uint64_t le = cpu_to_le64(g_array_index(idx, uint64_t, i));
+-        if (!bennu_write(fd, &le, sizeof(le), "index", errp)) {
+-            goto fail;
+-        }
+-    }
+-    for (i = 0; i < idx->len; i++) {
+-        uint64_t p = g_array_index(idx, uint64_t, i);
+-        if (!bennu_write(fd, host + p * psize, psize, "page", errp)) {
+-            goto fail;
+-        }
++    if (!bennu_writev(fd, (struct iovec *)iov->data, iov->len, errp)) {
++        goto fail;
+     }
+     if (blocks && !bennu_write_blocks(fd, &blocks_bytes, errp)) {
+         goto fail;
+@@ -366,6 +408,42 @@ out:
+     return ret;
+ }
+ 
++BennuCut *qmp_x_bennu_cut(const char *filename,
++                          bool has_skip_zero, bool skip_zero,
++                          bool has_plant_clear_page, uint64_t plant_clear_page,
++                          bool has_plant_fail_after_clear,
++                          bool plant_fail_after_clear,
++                          bool has_blocks, bool blocks,
++                          bool has_resume, bool resume,
++                          bool has_vmdesc, bool vmdesc,
++                          Error **errp)
++{
++    BennuCut *ret;
++    uint64_t stopped_t = 0;
++
++    if (resume != runstate_is_running()) {
++        error_setg(errp, "x-bennu-cut: the VM must be %s",
++                   resume ? "running (resume)" : "stopped");
++        return NULL;
++    }
++    if (resume) {
++        vm_stop(RUN_STATE_PAUSED);
++        stopped_t = get_clock_realtime();
++    }
++    ret = bennu_cut(filename, skip_zero, has_plant_clear_page,
++                    plant_clear_page, plant_fail_after_clear, blocks,
++                    !has_vmdesc || vmdesc, errp);
++    /* A failed cut leaves the VM stopped, for a retry in the same window. */
++    if (ret && resume) {
++        ret->has_stopped_t = true;
++        ret->stopped_t = stopped_t;
++        ret->has_cont_t = true;
++        ret->cont_t = get_clock_realtime();
++        vm_start();
++    }
++    return ret;
++}
++
+ void qmp_x_bennu_load_blocks(const char *filename, Error **errp)
+ {
+     g_autofree char *buf = NULL;
+diff --git a/qapi/migration.json b/qapi/migration.json
+index bbda7020a13..7c6de515543 100644
+--- a/qapi/migration.json
++++ b/qapi/migration.json
+@@ -1587,6 +1587,12 @@
+ #     closed (packets the guest sends from now on are tagged with the
+ #     next one)
+ #
++# @stopped-t: with @resume: when the VM had stopped, host realtime
++#     nanoseconds
++#
++# @cont-t: with @resume: when the VM was resumed, host realtime
++#     nanoseconds
++#
+ # Since: 11.1
+ ##
+ { 'struct': 'BennuCut',
+@@ -1594,7 +1600,8 @@
+             'ram-block': 'str',
+             'dirty': 'uint64', 'save-us': 'uint64', 'sync-us': 'uint64',
+             'copy-us': 'uint64', '*plant-cleared': 'bool',
+-            '*queue-epoch': 'uint64' } }
++            '*queue-epoch': 'uint64', '*stopped-t': 'uint64',
++            '*cont-t': 'uint64' } }
+ 
+ ##
+ # @x-bennu-cut:
+@@ -1623,6 +1630,13 @@
+ #     and clear its dirty bits; required on the first cut.  Without it
+ #     a dirty bit in such a block fails the cut.
+ #
++# @resume: the VM must be running: stop it, cut, and resume it, in one
++#     command (no monitor round trips inside the pause).  A failed cut
++#     leaves the VM stopped, so it can be retried in the same window.
++#
++# @vmdesc: write the JSON description at the end of the device state
++#     (default true); only stream parsers need it, a load does not
++#
+ # Features:
+ #
+ # @unstable: This command is experimental.
+@@ -1632,7 +1646,8 @@
+ { 'command': 'x-bennu-cut',
+   'data': { 'filename': 'str', '*skip-zero': 'bool',
+             '*plant-clear-page': 'uint64',
+-            '*plant-fail-after-clear': 'bool', '*blocks': 'bool' },
++            '*plant-fail-after-clear': 'bool', '*blocks': 'bool',
++            '*resume': 'bool', '*vmdesc': 'bool' },
+   'returns': 'BennuCut',
+   'features': [ 'unstable' ] }
+ 
+-- 
+2.54.0
+

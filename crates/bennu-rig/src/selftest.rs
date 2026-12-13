@@ -500,6 +500,14 @@ pub fn selftest(out: &Path, seed: u64) -> Result<()> {
             Box::new(|| scenario(out, "crash-mid-apply-no-redo", seed)),
         ),
         (
+            "planted ACK before the redo record, killed there: the standby activates E-1",
+            Box::new(|| scenario(out, "crash-ack-before-commit", seed)),
+        ),
+        (
+            "planted device-state delta against the wrong base: the standby refuses it",
+            Box::new(|| scenario(out, "poc-c-dev-delta-base", seed)),
+        ),
+        (
             "journeys re-judged from their directories alone",
             Box::new(|| replay_journeys(out)),
         ),

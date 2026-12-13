@@ -1,7 +1,7 @@
 From 5537d5bd52963bd86febe485da317b6304daa783 Mon Sep 17 00:00:00 2001
 From: Mark Ruvald Pedersen <wabsie@gmail.com>
 Date: Sun, 13 Dec 2026 15:24:32 +0100
-Subject: [PATCH 08/10] kvmclock: keep a loaded clock until the VM runs
+Subject: [PATCH 08/12] kvmclock: keep a loaded clock until the VM runs
 
 A destination that loaded kvmclock by an incoming migration and is saved
 again before it ever ran (runstate paused after -S) re-read the clock in

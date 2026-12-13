@@ -16,6 +16,7 @@ pub mod checkpoint;
 pub mod crashpoint;
 pub mod delta;
 pub mod detect;
+pub mod devdelta;
 pub mod gate;
 pub mod gate_io;
 pub mod gate_scenarios;

@@ -16,11 +16,13 @@
 //! PoC-A2 (`bennu-rig receive --ram FILE`, [`run_delta`]): delta batches
 //! (`delta.rs`) for a resident standby QEMU whose guest RAM is the shared
 //! file FILE. Per batch of epoch E: receive it whole into memory, check
-//! length, CRC and that its parent is the generation held; commit it as
-//! `batch-E` (staging file, fsync, rename: the redo record); write its
-//! pages into the RAM file; drop older batches; send `applied E`. The ACK
-//! means "the whole batch is staged in the standby's memory and applied to
-//! its RAM file". A kill anywhere leaves the newest committed batch on
+//! length, CRC and that its parent is the generation held; rebuild its
+//! device state if it came as a delta and check that state's CRC; commit
+//! it as `batch-E` (staging file, fsync, rename: the redo record, with the
+//! whole device state); send `committed E`; then write its pages into the
+//! RAM file and drop older batches, before reading the next batch. The ACK
+//! means "the whole batch is committed in the standby's memory" (PRD
+//! decision 2). A kill anywhere leaves the newest committed batch on
 //! disk, and the RAM file holds either its parent with part of it applied
 //! or all of it: [`redo_latest`] re-applies it (idempotent), which gives
 //! exactly generation E. The device state stays in the batch file until
@@ -36,6 +38,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bennu_harness::text::now_ns;
+use bennu_wire::crc32c::Crc32c;
 
 use crate::checkpoint;
 use crate::crashpoint::{self, CrashPoint};
@@ -264,6 +267,8 @@ fn serve(
     let mut reply = stream.try_clone().map_err(|e| format!("{peer}: {e}"))?;
     let mut input = BufReader::new(stream);
     let mut held = 0u64;
+    // The device state of generation `held`: the base of the next delta.
+    let mut held_dev: Vec<u8> = Vec::new();
     loop {
         let mut line = String::new();
         let n = input
@@ -301,18 +306,58 @@ fn serve(
             .read_exact(&mut payload)
             .map_err(|e| format!("batch {}: receive: {e}", h.epoch))?;
         let received_t = now_ns();
-        let batch = delta::decode(&h, &payload)?;
+        let (batch, prefix) = delta::decode_keeping_prefix(&h, &payload)?;
+        let dev = rebuild_dev(&h, batch.blob, &held_dev)?;
         // Before commit: a committed batch that cannot apply would leave no
         // promotable generation.
         fits(&batch, ram_file)?;
         // A detector that fired holds this until the process exits.
         let _applying = apply.lock().map_err(|e| format!("apply lock: {e}"))?;
+        if hold == Some(CrashPoint::AckBeforeCommit) {
+            // Planted: the ACK leaves before the redo record exists.
+            let acked_t = now_ns();
+            reply
+                .write_all(delta::ack(h.epoch).as_bytes())
+                .map_err(|e| format!("{peer}: ack {}: {e}", h.epoch))?;
+            hold_at(
+                log,
+                &format!(
+                    "{} acked-t {acked_t}",
+                    crashpoint::held_line(CrashPoint::AckBeforeCommit, h.epoch, h.parent)
+                ),
+            );
+        }
         if !batch.blocks.is_empty() {
             // Shipped once (the seed); kept for promotion, never dropped.
             write_whole(dir, BLOCKS, &[batch.blocks])?;
         }
-        commit(dir, &h, &payload)?;
+        commit(dir, &h, &payload, prefix, &dev)?;
         let committed_t = now_ns();
+        held = h.epoch;
+        held_gen.store(held, Ordering::SeqCst);
+        if hold == Some(CrashPoint::AfterCommit) {
+            hold_at(
+                log,
+                &crashpoint::held_line(CrashPoint::AfterCommit, h.epoch, h.parent),
+            );
+        }
+        // The ACK: the batch survives the primary's loss from here on
+        // (PRD decision 2); the apply below is a redo promotion repeats.
+        let acked_t = now_ns();
+        reply
+            .write_all(delta::ack(h.epoch).as_bytes())
+            .map_err(|e| format!("{peer}: ack {}: {e}", h.epoch))?;
+        log_line!(
+            log,
+            "{acked_t} committed {} pages {} blob {} dev {} recv-t {recv_t} received-t \
+             {received_t} committed-t {committed_t}",
+            h.epoch,
+            h.pages,
+            h.blob,
+            h.dev.word()
+        )
+        .and_then(|()| log.flush())
+        .map_err(|e| format!("receiver log: {e}"))?;
         if hold == Some(CrashPoint::MidApply) {
             let n = batch.pages.len();
             apply_writes(&batch, ram_file, n / 2)?;
@@ -327,29 +372,35 @@ fn serve(
         }
         apply_file(&batch, ram_file)?;
         drop_older(dir, h.epoch)?;
-        held = h.epoch;
-        held_gen.store(held, Ordering::SeqCst);
-        if hold == Some(CrashPoint::AfterCommit) {
-            hold_at(
-                log,
-                &crashpoint::held_line(CrashPoint::AfterCommit, h.epoch, h.parent),
-            );
-        }
-        let applied_t = now_ns();
-        reply
-            .write_all(delta::ack(h.epoch).as_bytes())
-            .map_err(|e| format!("{peer}: ack {}: {e}", h.epoch))?;
-        log_line!(
-            log,
-            "{applied_t} applied {} pages {} blob {} recv-t {recv_t} received-t {received_t} \
-             committed-t {committed_t}",
-            h.epoch,
-            h.pages,
-            h.blob
-        )
-        .and_then(|()| log.flush())
-        .map_err(|e| format!("receiver log: {e}"))?;
+        held_dev = dev;
+        log_line!(log, "{} applied {}", now_ns(), h.epoch)
+            .and_then(|()| log.flush())
+            .map_err(|e| format!("receiver log: {e}"))?;
     }
+}
+
+/// The whole device state of batch `h` from its section `blob`: as is, or
+/// rebuilt from a delta against `base` (the parent's), checked against the
+/// header's CRC. Pure.
+fn rebuild_dev(h: &delta::Header, blob: &[u8], base: &[u8]) -> Result<Vec<u8>> {
+    let dev = match h.dev {
+        delta::Dev::Raw => blob.to_vec(),
+        delta::Dev::Xor => {
+            crate::devdelta::decode(blob, base).map_err(|e| format!("batch {}: {e}", h.epoch))?
+        }
+    };
+    let crc = bennu_wire::crc32c::crc32c(&dev);
+    if crc != h.dev_crc {
+        return Err(format!(
+            "batch {}: device state ({}, against parent {}): crc32c {crc:08x}, the header says \
+             {:08x}",
+            h.epoch,
+            h.dev.word(),
+            h.parent,
+            h.dev_crc
+        ));
+    }
+    Ok(dev)
 }
 
 /// Failure detection on the standby (`bennu-rig receive --heartbeat`).
@@ -482,18 +533,25 @@ fn append(log: &Path, line: &str) -> Result<u64> {
 }
 
 /// The acks a receiver log records, as (epoch, stamp) in log order: the
-/// `stored`, `applied` and planted `planted-ack-before-publication` lines,
-/// each stamped just before its ack was sent. The gate oracle's `acks`.
-/// Pure.
+/// `stored`, `committed` and planted `planted-ack-before-publication`
+/// lines, each stamped just before its ack was sent, and the planted
+/// `held ack-before-commit` point by its `acked-t`. The gate oracle's
+/// `acks`. Pure.
 pub fn acks_of_log(text: &str) -> Vec<(u64, u64)> {
     text.lines()
         .filter_map(|l| {
             let mut w = l.split(' ');
             let t = w.next()?.parse().ok()?;
             match w.next()? {
-                "stored" | "applied" | "planted-ack-before-publication" => {
+                "stored" | "committed" | "planted-ack-before-publication" => {
                     Some((w.next()?.parse().ok()?, t))
                 }
+                "held" => match w.collect::<Vec<_>>()[..] {
+                    ["ack-before-commit", "epoch", e, "parent", _, "acked-t", a] => {
+                        Some((e.parse().ok()?, a.parse().ok()?))
+                    }
+                    _ => None,
+                },
                 _ => None,
             }
         })
@@ -537,12 +595,33 @@ fn watch_stdin(armed: Arc<AtomicBool>, log: PathBuf, word: &'static str) {
 pub const BLOCKS: &str = "blocks";
 
 /// Write the batch (header line and payload) as `batch-<epoch>`, whole.
-fn commit(dir: &Path, h: &delta::Header, payload: &[u8]) -> Result<PathBuf> {
+fn commit(
+    dir: &Path,
+    h: &delta::Header,
+    payload: &[u8],
+    prefix: Crc32c,
+    dev: &[u8],
+) -> Result<PathBuf> {
+    // Self-contained: the whole device state, so promotion needs no
+    // older record. `prefix` is the CRC state over the pages and blocks.
+    let pages = &payload[..payload.len() - dev_section_len(h)?];
+    let mut crc = prefix;
+    crc.update(dev);
+    let record = delta::Header {
+        blob: dev.len() as u64,
+        crc: crc.finish(),
+        dev: delta::Dev::Raw,
+        ..h.clone()
+    };
     write_whole(
         dir,
         &delta::batch_name(h.epoch),
-        &[h.line().as_bytes(), payload],
+        &[record.line().as_bytes(), pages, dev],
     )
+}
+
+fn dev_section_len(h: &delta::Header) -> Result<usize> {
+    usize::try_from(h.blob).map_err(|e| e.to_string())
 }
 
 /// Write `parts` as `dir/name`, whole: staging file, fsync, rename, fsync
@@ -669,11 +748,13 @@ mod tests {
     #[test]
     fn acks_are_read_from_every_ack_line() {
         let log = "bennu-receiver-log 1\nclock realtime\nmode delta\nlisten 1.2.3.4:5\nram /r\n\
-                   10 applied 1 pages 3 blob 9 recv-t 8 received-t 9 committed-t 9\n\
+                   10 committed 1 pages 3 blob 9 dev raw recv-t 8 received-t 9 committed-t 9\n\
+                   11 applied 1\n\
                    20 planted-ack-before-publication 2\n\
                    25 held after-commit epoch 3 parent 2\n\
-                   30 stored 4 bytes 7 recv-t 29\n31 closed 1.2.3.4:6\n";
-        assert_eq!(acks_of_log(log), [(1, 10), (2, 20), (4, 30)]);
+                   30 stored 4 bytes 7 recv-t 29\n31 closed 1.2.3.4:6\n\
+                   40 held ack-before-commit epoch 5 parent 4 acked-t 39\n";
+        assert_eq!(acks_of_log(log), [(1, 10), (2, 20), (4, 30), (5, 39)]);
     }
 
     fn scratch(name: &str) -> PathBuf {
@@ -707,6 +788,44 @@ mod tests {
         assert!(!d.join("ckpt-2").exists());
     }
 
+    fn commit_raw(d: &Path, h: &delta::Header, payload: &[u8]) -> Result<PathBuf> {
+        let (b, prefix) = delta::decode_keeping_prefix(h, payload)?;
+        commit(d, h, payload, prefix, b.blob)
+    }
+
+    /// A batch whose device state came as a delta is rebuilt against the
+    /// parent's state, checked by its CRC, and committed whole: redo needs
+    /// no older record. Against another base the CRC refuses it.
+    #[test]
+    fn a_delta_device_state_is_rebuilt_checked_and_committed_whole() {
+        use crate::delta::PAGE;
+        let d = scratch("dev-delta");
+        let ram = d.join("guest.ram");
+        let (parent_dev, dev) = (b"devstate-one-xxxx".to_vec(), b"devstate-two-xxxx".to_vec());
+        let enc = crate::devdelta::encode(&dev, &parent_dev).unwrap();
+        let mut live = vec![0u8; 2 * PAGE];
+        live[PAGE..].fill(7);
+        let (h, payload) = delta::encode(2, 1, &[1], &live, &enc);
+        let h = delta::Header {
+            dev: delta::Dev::Xor,
+            dev_crc: bennu_wire::crc32c::crc32c(&dev),
+            ..h
+        };
+        let (b, prefix) = delta::decode_keeping_prefix(&h, &payload).unwrap();
+        let whole = rebuild_dev(&h, b.blob, &parent_dev).unwrap();
+        assert_eq!(whole, dev);
+        commit(&d, &h, &payload, prefix, &whole).unwrap();
+        fs::write(&ram, vec![0u8; 2 * PAGE]).unwrap();
+        let (e, kept) = redo_latest(&d, &ram).unwrap();
+        assert_eq!((e, fs::read(&kept).unwrap()), (2, dev.clone()));
+        assert_eq!(fs::read(&ram).unwrap(), live);
+        let e = rebuild_dev(&h, b.blob, b"devstate-0ne-xxxx").unwrap_err();
+        assert!(
+            e.contains("batch 2: device state (xor, against parent 1): crc32c"),
+            "{e}"
+        );
+    }
+
     /// Invariant 3 for delta batches: a kill after commit, mid-apply, leaves
     /// the RAM file mixed; redo of the newest committed batch gives exactly
     /// its generation, and doing it twice changes nothing.
@@ -721,7 +840,7 @@ mod tests {
         live[5 * PAGE..6 * PAGE].fill(2);
         let pages = delta::sync_changed(&live, &mut shadow, 2);
         let (h, payload) = delta::encode(1, 0, &pages, &shadow, b"dev1");
-        commit(&d, &h, &payload).unwrap();
+        commit_raw(&d, &h, &payload).unwrap();
         // Killed after the first page was written.
         let mut half = vec![0u8; 8 * PAGE];
         half[PAGE..2 * PAGE].fill(1);
@@ -754,13 +873,13 @@ mod tests {
         live[PAGE..2 * PAGE].fill(1);
         let p1 = delta::sync_changed(&live, &mut shadow, 1);
         let (h1, b1) = delta::encode(1, 0, &p1, &shadow, b"dev1");
-        commit(&d, &h1, &b1).unwrap();
+        commit_raw(&d, &h1, &b1).unwrap();
         let gen1 = live.clone();
         live[PAGE..2 * PAGE].fill(2);
         live[3 * PAGE..].fill(3);
         let p2 = delta::sync_changed(&live, &mut shadow, 1);
         let (h2, b2) = delta::encode(2, 1, &p2, &shadow, b"dev2");
-        commit(&d, &h2, &b2).unwrap();
+        commit_raw(&d, &h2, &b2).unwrap();
         fs::write(&ram, &gen1).unwrap();
         let (e, dev) = redo_latest(&d, &ram).unwrap();
         assert_eq!((e, fs::read(&dev).unwrap()), (2, b"dev2".to_vec()));
@@ -781,7 +900,7 @@ mod tests {
         live[3 * PAGE..].fill(3);
         let pages = delta::sync_changed(&live, &mut shadow, 1);
         let (h, payload) = delta::encode(1, 0, &pages, &shadow, b"dev1");
-        commit(&d, &h, &payload).unwrap();
+        commit_raw(&d, &h, &payload).unwrap();
         let mut half = vec![0u8; 4 * PAGE];
         half[..PAGE].fill(1);
         fs::write(&ram, &half).unwrap();
