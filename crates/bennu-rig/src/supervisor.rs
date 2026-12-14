@@ -1241,7 +1241,9 @@ fn wait_for_output_event(
 ) -> Result<Wait> {
     let mut seen = false;
     let mut held_since: Option<Instant> = None;
-    let mut next_watch = Instant::now();
+    // The first watch is one period out: an OUTPUT_HELD already queued is
+    // read and cut on without a queue query ahead of it.
+    let mut next_watch = Instant::now() + WATCH;
     loop {
         let now = Instant::now();
         if now >= next_watch {
