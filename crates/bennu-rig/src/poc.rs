@@ -325,6 +325,8 @@ pub struct Ship {
     /// PoC-I: the receiver hard-links each committed record into an
     /// archive log (`archive.rs`); the run then measures the log.
     pub archive: bool,
+    /// TASK-0061: stall the standby with the egress queue bounded.
+    pub taildrop: Option<TailDrop>,
 }
 
 /// Clean rounds before a pre-shipped page is due: the 2-bit counter's
@@ -416,7 +418,16 @@ fn run_with(
         // at the kill and the client resumes only after promotion.
         Mode::KillMidShip | Mode::BlindTrigger | Mode::BackgroundQuiet => HoldAt::KillAck,
     };
+    // TASK-0061: the client waits at the stall until the queue is full.
+    let hold = match ship.taildrop {
+        Some(_) => HoldAt::At(TAILDROP_STALL_ACK),
+        None => hold,
+    };
     let sched = journey_setup_with(out, seed, scenario, reply_timeout_ms, hold, |s| {
+        if ship.taildrop.is_some() {
+            // Its own fault: the stall; the kill is the only other one.
+            s.faults.clear();
+        }
         if let Some(k) = ship.kill_after_ack {
             s.transactions = k + (s.transactions - s.kill_after_ack);
             s.kill_after_ack = k;
@@ -454,6 +465,9 @@ fn run_with(
     let boot = rig.boot_vm(PRIMARY, GUEST_IP, GUEST_MAC, ship.knobs, primary_shared)?;
     let gate_kind = variant.gate();
     let (install_t, emitter) = install_gate(&mut rig, gate_kind, false)?;
+    if let Some(td) = ship.taildrop {
+        set_queue_bound(&mut rig, td.filter_bound())?;
+    }
     rig.gate_hand_over()?;
     let manifest = journey_manifest(out, &harness, &sched, &[STANDBY], None)?;
     if ship.pipelined.is_some() {
@@ -629,6 +643,15 @@ fn run_with(
     if planted || fail_fused {
         rest.faults.clear();
     }
+    // TASK-0061: the standby stalls while the guest's UDP stream fills the
+    // queue; the run goes on to the kill once the acks resume.
+    let taildrop = match ship.taildrop {
+        Some(td) => match stall_standby(&mut rig, &mut client, out, &rest, recv.id(), &release, td) {
+            Ok(seen) => Some(seen),
+            Err(e) => return Err(sup.explain(e)),
+        },
+        None => None,
+    };
     let trigger = match wait_kill_ack(&mut rig, &mut client, out, &rest) {
         Ok(a) => a,
         Err(e) => return Err(sup.explain(e)),
@@ -636,6 +659,12 @@ fn run_with(
     if let Some(st) = client.try_wait().map_err(|e| format!("client: {e}"))? {
         return Err(format!("client ended ({st}) before the kill"));
     }
+    // TASK-0061: what the filter dropped over the run, read while QEMU
+    // lives; every missing frame at the switch must be one of them.
+    let dropped_at_kill = match ship.taildrop {
+        Some(_) => Some(queue_state(&mut rig)?.dropped_packets),
+        None => None,
+    };
     // PoC-G: what the supervisor shipped and released before the kill.
     let pipelined_lines = ship.pipelined.map(|_| sup.drain_lines());
     // The fused cut armed before K failed and was retried before reply K
@@ -899,6 +928,9 @@ fn run_with(
     })?;
     expect_gate(case, &gate_text, gate_exit)?;
     judge_journey(out, &harness, &want, true)?;
+    if let (Some(td), Some(seen)) = (ship.taildrop, &taildrop) {
+        judge_taildrop(out, scenario, td, seen, dropped_at_kill.unwrap_or(0))?;
+    }
     // The primary's device state at the promoted cut: kept by the
     // supervisor (resident standby), or the whole checkpoint PoC-A loaded
     // (stored as shipped).
@@ -1197,6 +1229,287 @@ const EVAL_KILL_ACK: u64 = 150;
 /// Dirty-ring entries per vCPU under the `ring` modifier: QEMU's own
 /// documented example size (a full ring exits the vCPU to be reaped).
 pub const DIRTY_RING: u32 = 4096;
+
+/// TASK-0061 journeys (`poc-taildrop[-unbounded]`): the egress queue
+/// bounded by tail drop. A PoC-C failover (the rig promotes; no
+/// heartbeat detector, which would read the stalled standby's backlog as
+/// a gap) with the kv store and a UDP stream in the guest
+/// ([`TAILDROP_UDP`], as a tunnel would send). After ack
+/// [`TAILDROP_STALL_ACK`] the standby's receiver is stopped for
+/// [`TAILDROP_STALL`]: no ack, no release, the queue fills. The queue is
+/// sampled every [`TAILDROP_SAMPLE`]; held bytes must stay at or below
+/// [`TAILDROP_BOUND`] and the filter must have dropped. Then the guest's
+/// TCP must recover (the client's next ack after the resume, timed) and
+/// the run goes on to the kill on [`TAILDROP_KILL_ACK`]; the checker and
+/// the gate oracle must say PASS (a dropped frame never leaves).
+/// `-unbounded` plants a filter bound far above [`TAILDROP_BOUND`]: the
+/// check must name the held bytes above it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TailDrop {
+    pub plant_unbounded: bool,
+}
+
+impl TailDrop {
+    /// `max-held-bytes` given to the filter.
+    fn filter_bound(self) -> u64 {
+        if self.plant_unbounded {
+            1 << 40
+        } else {
+            TAILDROP_BOUND
+        }
+    }
+}
+
+/// The bound under test: the stream fills it within a fraction of the
+/// stall (the 4 MiB default would take seconds). The filter takes it as
+/// `max-held-bytes`.
+const TAILDROP_BOUND: u64 = 32 << 10;
+/// Small datagrams (about 100-byte frames, 1000 a second): a byte bound
+/// leaves slack below the bound of up to one frame, and the guest's TCP
+/// segments must not fit in it, or none would ever be dropped.
+const TAILDROP_UDP: crate::qemu::Udp = crate::qemu::Udp {
+    count: 50,
+    bytes: 60,
+    period_ms: 50,
+};
+const TAILDROP_STALL_ACK: u64 = 15;
+const TAILDROP_KILL_ACK: u64 = 40;
+const TAILDROP_STALL: Duration = Duration::from_secs(2);
+const TAILDROP_SAMPLE: Duration = Duration::from_millis(20);
+const _: () = assert!(TAILDROP_STALL_ACK < TAILDROP_KILL_ACK);
+
+pub fn taildrop(out: &Path, seed: u64, scenario: &str) -> Result<()> {
+    let plant_unbounded = match scenario {
+        "poc-taildrop" => false,
+        "poc-taildrop-unbounded" => true,
+        _ => return Err(format!("{scenario}: want poc-taildrop[-unbounded]")),
+    };
+    run_with(
+        out,
+        seed,
+        scenario,
+        scenario,
+        Mode::Clean,
+        Variant::C { cross_check: false },
+        Ship {
+            knobs: crate::qemu::Knobs {
+                kv: Some(KV),
+                udp: Some(TAILDROP_UDP),
+                ..crate::qemu::Knobs::default()
+            },
+            kill_after_ack: Some(TAILDROP_KILL_ACK),
+            taildrop: Some(TailDrop { plant_unbounded }),
+            ..Ship::default()
+        },
+    )
+}
+
+/// What the stall saw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TailDropSeen {
+    pub stopped_t: u64,
+    /// The client let go (the queue full).
+    pub released_t: u64,
+    pub resumed_t: u64,
+    pub samples: u64,
+    pub max_held_bytes: u64,
+    /// The filter's own bound and its drop counter after the stall.
+    pub filter_bound: u64,
+    pub dropped_during: u64,
+}
+
+fn set_queue_bound(rig: &mut Rig, bytes: u64) -> Result<()> {
+    rig.qmp(
+        PRIMARY,
+        &format!(
+            r#"{{"execute": "qom-set", "arguments": {{"path": "/objects/bennu-gate", "property": "max-held-bytes", "value": {bytes}}}}}"#
+        ),
+    )
+    .map(drop)
+}
+
+fn queue_state(rig: &mut Rig) -> Result<crate::gate_io::QueueState> {
+    crate::gate_io::QueueState::parse(&rig.qmp(PRIMARY, r#"{"execute": "x-bennu-queue"}"#)?)
+}
+
+/// The client holds after ack [`TAILDROP_STALL_ACK`]. Stop the receiver
+/// (`recv_pid`) for [`TAILDROP_STALL`], sampling the queue; once the
+/// filter drops (the queue is full) release the client, so its next
+/// request's ACK and reply meet a full queue and the guest's TCP must
+/// retransmit.
+fn stall_standby(
+    rig: &mut Rig,
+    client: &mut Child,
+    out: &Path,
+    sched: &crate::schedule::Schedule,
+    recv_pid: u32,
+    release: &Path,
+    td: TailDrop,
+) -> Result<TailDropSeen> {
+    let mut pre = sched.clone();
+    pre.kill_after_ack = TAILDROP_STALL_ACK;
+    wait_kill_ack(rig, client, out, &pre)?;
+    let before = queue_state(rig)?;
+    let (mut samples, mut max_held) = (0u64, 0u64);
+    let mut released_t: Option<u64> = None;
+    let (stopped_t, resumed_t) = rig.stall(
+        &format!("{STANDBY}-receiver"),
+        recv_pid,
+        TAILDROP_STALL,
+        TAILDROP_SAMPLE,
+        &mut |rig| {
+            let q = queue_state(rig)?;
+            samples += 1;
+            max_held = max_held.max(q.held_bytes);
+            // Planted unbounded, nothing drops: release half way.
+            let full = q.dropped_packets > before.dropped_packets
+                || (td.plant_unbounded && samples * TAILDROP_SAMPLE.as_millis() as u64 >= 1000);
+            if full && released_t.is_none() {
+                write_new(release, "released\n")?;
+                released_t = Some(now_ns());
+            }
+            Ok(())
+        },
+    )?;
+    let released_t = released_t.ok_or_else(|| {
+        format!(
+            "taildrop void: the queue never filled during the {} ms stall",
+            TAILDROP_STALL.as_millis()
+        )
+    })?;
+    let after = queue_state(rig)?;
+    ensure(after.max_held_bytes == td.filter_bound(), || {
+        format!(
+            "filter bound {} after the stall, set {}",
+            after.max_held_bytes,
+            td.filter_bound()
+        )
+    })?;
+    Ok(TailDropSeen {
+        stopped_t,
+        released_t,
+        resumed_t,
+        samples,
+        max_held_bytes: max_held,
+        filter_bound: after.max_held_bytes,
+        dropped_during: after.dropped_packets - before.dropped_packets,
+    })
+}
+
+/// The guest's TCP segments in a gate `frames` file emitted in
+/// `[since, until)` that never reached the switch: the queue dropped them
+/// (a run ends with frames still held: hence the window). Pure.
+fn dropped_tcp(frames: &str, since: u64, until: u64) -> u64 {
+    let mut at_switch = std::collections::HashSet::new();
+    let mut emitted = Vec::new();
+    for l in frames.lines() {
+        let mut w = l.split_whitespace();
+        let (Some(t), Some(kind), Some(hash)) = (w.next(), w.next(), w.next()) else {
+            continue;
+        };
+        match kind {
+            "switch" => {
+                at_switch.insert(hash);
+            }
+            "emit"
+                if l.contains(" tcp ")
+                    && t.parse::<u64>().is_ok_and(|t| t >= since && t < until) =>
+            {
+                emitted.push(hash)
+            }
+            _ => {}
+        }
+    }
+    emitted.iter().filter(|h| !at_switch.contains(*h)).count() as u64
+}
+
+/// Frames the gate oracle saw emitted that never reached the switch in a
+/// released epoch: `emitted - at-switch - held` of its verdict. Pure.
+fn missing_frames(gate_verdict: &str) -> Result<u64> {
+    let n = |k: &str| -> Result<u64> {
+        gate_verdict
+            .lines()
+            .find_map(|l| l.strip_prefix(k)?.strip_prefix(' '))
+            .ok_or_else(|| format!("gate-verdict: no '{k}'"))?
+            .parse()
+            .map_err(|e| format!("gate-verdict: {k}: {e}"))
+    };
+    let (emitted, at_switch, held) = (n("emitted")?, n("at-switch")?, n("held")?);
+    emitted
+        .checked_sub(at_switch + held)
+        .ok_or_else(|| format!("gate-verdict: {at_switch} at the switch + {held} held > {emitted} emitted"))
+}
+
+/// The bound held (or, planted, was named as broken), the filter dropped,
+/// the missing frames equal the counted drops, and the guest's TCP recovered;
+/// writes `taildrop`.
+fn judge_taildrop(
+    out: &Path,
+    scenario: &str,
+    td: TailDrop,
+    seen: &TailDropSeen,
+    dropped_total: u64,
+) -> Result<()> {
+    let acks = trigger::scan(&read(out, "client.log")?).acks;
+    let next = acks.iter().find(|a| a.t > seen.resumed_t).map(|a| a.t);
+    let recovery_ms = next.map(|t| (t - seen.resumed_t) as f64 / 1e6);
+    let missing = missing_frames(&read(out, "gate-verdict")?)?;
+    let tcp_dropped = dropped_tcp(&read(out, "frames")?, seen.stopped_t, seen.resumed_t);
+    let text = format!(
+        "bennu-taildrop 1\nbound {TAILDROP_BOUND}\nfilter-bound {}\nstall-ms {}\nsamples {}\n\
+         max-held-bytes {}\ndropped-during-stall {}\ndropped-total {dropped_total}\n\
+         missing-at-switch {missing}\ntcp-segments-dropped {tcp_dropped}\nrecovery-ms {}\n\
+         request-to-reply-ms {}\n",
+        seen.filter_bound,
+        (seen.resumed_t - seen.stopped_t) / 1_000_000,
+        seen.samples,
+        seen.max_held_bytes,
+        seen.dropped_during,
+        recovery_ms.map_or("none".to_string(), |m| format!("{m:.1}")),
+        next.map_or("none".to_string(), |t| format!("{:.1}", (t - seen.released_t) as f64 / 1e6)),
+    );
+    write_new(&out.join("taildrop"), &text)?;
+    // Counts, not frames: a frame lost without being counted (or released
+    // and lost) breaks the equality. Drops in an epoch still unreleased at
+    // the kill would count as held, not missing, and break it the other way;
+    // the queue is far from full by then.
+    ensure(missing == dropped_total, || {
+        format!("{missing} frame(s) missing at the switch, the filter dropped {dropped_total}\n{text}")
+    })?;
+    let over = seen.max_held_bytes > TAILDROP_BOUND;
+    if td.plant_unbounded {
+        ensure(over, || {
+            format!("plant void: unbounded, but held bytes never passed the bound\n{text}")
+        })?;
+        say(&format!(
+            "{scenario}: held-bytes {} above the bound {TAILDROP_BOUND}, as planted",
+            seen.max_held_bytes
+        ));
+        return Ok(());
+    }
+    ensure(!over, || {
+        format!(
+            "held-bytes {} above the bound {TAILDROP_BOUND}\n{text}",
+            seen.max_held_bytes
+        )
+    })?;
+    // Not vacuous: the stream filled the queue to the bound.
+    ensure(seen.dropped_during > 0 && seen.samples > 0, || {
+        format!("taildrop void: nothing dropped during the stall\n{text}")
+    })?;
+    // The guest's TCP must have lost a segment, or its recovery is untested.
+    ensure(tcp_dropped > 0, || {
+        format!("taildrop void: no TCP segment of the guest was dropped\n{text}")
+    })?;
+    let ms = recovery_ms.ok_or_else(|| format!("no client ack after the resume\n{text}"))?;
+    say(&format!(
+        "{scenario}: held at most {} of {TAILDROP_BOUND} bytes over {} samples, dropped {} \
+         packets ({tcp_dropped} TCP segments of the guest); the client's next ack {ms:.1} ms \
+         after the resume",
+        seen.max_held_bytes, seen.samples, seen.dropped_during
+    ));
+    Ok(())
+}
 
 /// `poc-c-production` ([`Mode::Production`], TASK-0083).
 pub fn production(out: &Path, seed: u64, scenario: &str) -> Result<()> {
@@ -1501,6 +1814,7 @@ pub fn parse_eval(scenario: &str) -> Result<Ship> {
         tau_ms,
         background_ms,
         archive,
+        taildrop: None,
     })
 }
 
@@ -4578,6 +4892,24 @@ mod tests {
         assert!(parse_measure("measure-output-busy").is_err());
         assert!(parse_measure("measure-output").is_err());
         assert!(parse_measure("poc-c").is_err());
+    }
+
+    #[test]
+    fn taildrop_accounting_reads_the_gate_files() {
+        let v = "bennu-gate-verdict 1\nverdict FAIL\ncommitted 3\nemitted 10\nat-switch 6\nheld 1\n";
+        assert_eq!(missing_frames(v), Ok(3));
+        assert!(missing_frames("emitted 1\nat-switch 2\nheld 0\n").is_err());
+        assert!(missing_frames("emitted 1\n").is_err());
+        let frames = "bennu-gate-frames 1\nclock realtime\n\
+                      5 emit aa ipv4 tcp 10.0.0.100 > 10.0.0.1\n\
+                      10 emit bb ipv4 tcp 10.0.0.100 > 10.0.0.1\n\
+                      11 emit cc ipv4 udp 10.0.0.100 > 10.0.0.255\n\
+                      12 emit dd ipv4 tcp 10.0.0.100 > 10.0.0.1\n\
+                      20 switch dd ipv4 tcp 10.0.0.100 > 10.0.0.1\n";
+        // aa is before the stall, cc is UDP: only bb counts.
+        assert_eq!(dropped_tcp(frames, 10, 100), 1);
+        assert_eq!(dropped_tcp(frames, 0, 10), 1);
+        assert_eq!(dropped_tcp(frames, 0, 100), 2);
     }
 
     #[test]

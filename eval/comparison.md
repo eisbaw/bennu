@@ -910,3 +910,47 @@ Reading notes.
   oracle and tracking runs now wait for `applied E`.
 - Host shared, load as above (1-min load 42 before). Three runs per cell;
   ranges, not distributions.
+
+## Egress queue bounded by tail drop (TASK-0061)
+
+Run with `just taildrop` (one seed); the numbers below are seeds 1..3 of
+`poc-taildrop` and one `poc-taildrop-unbounded` (host load 1-min 42-52).
+`filter-bennu` drops a frame that would take its held bytes above
+`max-held-bytes` (default 4 MiB; the journeys set 32 KiB). The guest
+runs kv plus a UDP stream (50 x 60-byte datagrams every 50 ms, to its
+subnet broadcast); after ack 15 the client holds, the standby's
+receiver is stopped for 2 s, the client is let go once the filter
+drops, and the run goes on to the kill on ack 40.
+
+| run | max held B (bound 32768) | drops | missing at switch | guest TCP segments dropped | resume -> client's next ack ms | request -> reply ms | checker | gate oracle |
+|---|---|---|---|---|---|---|---|---|
+| seed 1 | 32760 | 2288 | 2288 | 7 | 2047.1 | 3777.9 | PASS | missing-frame only |
+| seed 2 | 32760 | 2287 | 2287 | 7 | 110.4 | 1834.8 | PASS | missing-frame only |
+| seed 3 | 32760 | 2287 | 2287 | 7 | 131.9 | 1859.5 | PASS | missing-frame only |
+| unbounded (planted) | 246252 | 0 | 0 | 0 | 112.9 | 821.0 | PASS | PASS |
+
+Reading notes.
+
+- **Bounded, and the losses equal the counted drops.** Held bytes peak
+  just under the bound. The frames the gate oracle sees emitted (QEMU's
+  filter-dump, ahead of the queue) and never at the switch number exactly
+  the filter's own drop count (a count, not frame identity; the run
+  requires equality). The oracle still judges every frame that does
+  leave: no early frame. About 590 of each run's drops are not the
+  stall's: epochs 1-2, while the first checkpoint (the whole RAM)
+  ships, already overflow the 32 KiB bound. A production guest with
+  steady egress will see the same at protection start (4 MiB default).
+- **TCP recovers on its own timer.** The client's request reaches the
+  guest, whose ACK and reply meet a full queue and are dropped (7
+  segments with retransmits). After the resume the next retransmission
+  goes through (several were lost during the stall): 110-132 ms in two runs, 2.0 s in the third, where the
+  guest's backed-off RTO fell after the resume. Lossless `sent_cb`
+  backpressure would have released the reply at the resume; tail drop
+  costs up to one backed-off RTO, as the owner accepted.
+- **A byte bound lets small frames squeeze in.** In two earlier runs
+  with 1000-byte datagrams and a 256 KiB bound, the slack under the bound fit the guest's small TCP
+  segments and none was dropped; the journeys use 60-byte datagrams so
+  the TCP path is exercised. With WireGuard every frame is a UDP
+  datagram of similar size, so this matters less there.
+- The unbounded plant holds 246 KB, which the run's held-bytes check
+  names; nothing is dropped and both oracles pass.

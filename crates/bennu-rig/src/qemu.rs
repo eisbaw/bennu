@@ -52,6 +52,8 @@ pub struct Vm {
     pub kv: Option<Kv>,
     /// The guest's marker page (`bennu_marker=1`, `bennu_wire::marker`).
     pub marker: bool,
+    /// Guest UDP egress stream (`bennu_udp`), see [`Udp`].
+    pub udp: Option<Udp>,
 }
 
 /// Guest knobs set on the kernel line; [`Knobs::default`] is the plain
@@ -62,6 +64,7 @@ pub struct Knobs {
     pub writer: Option<Writer>,
     pub kv: Option<Kv>,
     pub marker: bool,
+    pub udp: Option<Udp>,
     pub machine: Machine,
 }
 
@@ -121,6 +124,16 @@ pub struct Writer {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Kv {
     pub ops: u32,
+    pub period_ms: u32,
+}
+
+/// A guest thread that sends `count` UDP datagrams of `bytes` payload to
+/// its subnet broadcast every `period_ms`: steady egress, as a tunnel
+/// (WireGuard) would make, for the output queue's bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Udp {
+    pub count: u32,
+    pub bytes: u32,
     pub period_ms: u32,
 }
 
@@ -208,6 +221,9 @@ pub fn kernel_cmdline(vm: &Vm) -> String {
     }
     if let Some(k) = vm.kv {
         s.push_str(&format!(" bennu_kv={}:{}", k.ops, k.period_ms));
+    }
+    if let Some(u) = vm.udp {
+        s.push_str(&format!(" bennu_udp={}:{}:{}", u.count, u.bytes, u.period_ms));
     }
     if vm.marker {
         s.push_str(" bennu_marker=1");
@@ -356,6 +372,7 @@ mod tests {
             writer: None,
             kv: None,
             marker: false,
+            udp: None,
         }
     }
 

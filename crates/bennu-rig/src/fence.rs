@@ -402,7 +402,13 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
             return Err(sup.explain(e));
         }
         rest.faults.retain(|f| f.after_ack > pre.kill_after_ack);
-        let t = rig.stall(&format!("{PRIMARY}-supervisor"), sup.pid(), STALL)?;
+        let (t, _) = rig.stall(
+            &format!("{PRIMARY}-supervisor"),
+            sup.pid(),
+            STALL,
+            STALL,
+            &mut |_| Ok(()),
+        )?;
         say(&format!(
             "{scenario}: supervisor stalled {} ms after ack {}",
             STALL.as_millis(),

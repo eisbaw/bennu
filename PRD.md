@@ -164,10 +164,15 @@ Disk: private disk only, fixed-size blocks. A small overwrite may send a whole
 block; accepted for v1 in exchange for no extent-splitting logic.
 
 Network: egress queue in QEMU before TAP, ordered, tagged by epoch, bounded.
-When replication stalls, apply backpressure rather than grow without bound.
-Built in PoC-E as `filter-bennu` (decision 14), not yet bounded
-(TASK-0061); the stock-QEMU PoCs (A, A2) still gate with `sch_plug` on the
-node uplink.
+When replication stalls, drop rather than grow without bound (owner
+decision, TASK-0061): `filter-bennu` (PoC-E, decision 14) tail-drops a
+frame that would take its held bytes above `max-held-bytes` (default
+4 MiB) and counts it in `x-bennu-queue`. A dropped frame never leaves, so
+output commit holds; the guest's transport retransmits (guests are
+expected to run WireGuard, so every frame is UDP to the host and the
+inner TCP recovers). Not `sent_cb` backpressure: no net.c change, no
+lossless pause of the guest's NIC. The stock-QEMU PoCs (A, A2) still gate
+with `sch_plug` on the node uplink.
 
 ### Deferred and rejected alternatives
 
@@ -365,7 +370,11 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
   speed. Measure this first.
 - **Split-brain on replication-only partition.** A witness vote alone is not
   enough if an isolated old primary can still send packets.
-- **Unbounded output buffering** under overload. Needs backpressure on the guest.
+- **Unbounded output buffering** under overload. Bounded by tail drop in
+  `filter-bennu` (TASK-0061); recovery then costs the guest the TCP
+  retransmissions lost during the stall, recovery at the first one that
+  falls after it (measured 110 ms to 2.0 s after a 2 s stall: RTO
+  backoff). Drops also happen while the first checkpoint ships.
 - **ACK durability is primary-loss only.** Simultaneous power loss of both hosts
   can lose acknowledged state. Users of the system must be told this.
 - **Standby side effects.** Timers, I/O callbacks or a connected NIC on the paused
@@ -600,8 +609,8 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
     than a netlink plug release, so transaction hold is a few ms longer,
     not shorter (hyp H-bc63db94, falsified at confidence 0.7). Chosen for
     design (one choke point, many epochs, no host qdisc, a path to
-    `sent_cb` backpressure), not speed; the cost is to be remeasured on a
-    quiet host. Not yet bounded (TASK-0061, wave 3).
+    a bound in one place), not speed; the cost is to be remeasured on a
+    quiet host. Bounded by tail drop (TASK-0061).
 
 ## Open decisions
 

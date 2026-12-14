@@ -52,6 +52,10 @@ struct Config {
     /// more on the first accepted connection, nothing else
     /// (`bennu_wire::marker`), for the rig's dirty-tracking checks.
     marker: bool,
+    /// `bennu_udp=N:BYTES:MS`: every MS milliseconds, N UDP datagrams of
+    /// BYTES payload to the subnet broadcast, port [`UDP_PORT`]: a steady
+    /// egress stream like a tunnel's (no ARP, nobody answers). Absent: none.
+    udp: Option<Udp>,
 }
 
 fn parse_config(get: impl Fn(&str) -> Option<String>) -> Result<Config, String> {
@@ -91,6 +95,12 @@ fn parse_config(get: impl Fn(&str) -> Option<String>) -> Result<Config, String> 
             Some(kv::parse(&s).ok_or_else(|| format!("bennu_kv={s}: want OPS:MS, both > 0"))?)
         }
     };
+    let udp = match get("bennu_udp") {
+        None => None,
+        Some(s) => Some(parse_udp(&s).ok_or_else(|| {
+            format!("bennu_udp={s}: want N:BYTES:MS, all > 0, BYTES <= {UDP_MAX}")
+        })?),
+    };
     let marker = match get("bennu_marker").as_deref() {
         None => false,
         Some("1") => true,
@@ -104,6 +114,7 @@ fn parse_config(get: impl Fn(&str) -> Option<String>) -> Result<Config, String> 
         writer,
         kv,
         marker,
+        udp,
     })
 }
 
@@ -163,6 +174,58 @@ fn write_pages(w: Writer, report: bool) {
             next = (next + 1) % w.span;
         }
         std::thread::sleep(std::time::Duration::from_millis(w.ms));
+    }
+}
+
+/// Port of the UDP stream (`discard`): nothing listens.
+const UDP_PORT: u16 = 9;
+/// Largest payload: one 1500-byte frame with its IPv4 and UDP headers.
+const UDP_MAX: usize = 1472;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Udp {
+    count: usize,
+    bytes: usize,
+    ms: u64,
+}
+
+fn parse_udp(s: &str) -> Option<Udp> {
+    let mut f = s.split(':');
+    let count: usize = f.next()?.parse().ok()?;
+    let bytes: usize = f.next()?.parse().ok()?;
+    let ms: u64 = f.next()?.parse().ok()?;
+    (f.next().is_none() && count > 0 && bytes > 0 && bytes <= UDP_MAX && ms > 0).then_some(Udp {
+        count,
+        bytes,
+        ms,
+    })
+}
+
+/// The subnet broadcast address of `ip`/`prefix`. Pure.
+fn broadcast(ip: Ipv4Addr, prefix: u8) -> Ipv4Addr {
+    let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
+    Ipv4Addr::from(u32::from(ip) | !mask)
+}
+
+/// Every `u.ms` milliseconds send `u.count` datagrams of `u.bytes` to
+/// `to`; forever. A send error (a full socket buffer) is ignored: the
+/// stream is load, not data (no work report: the rig reads one workload).
+fn send_udp(u: Udp, to: SocketAddr) {
+    let sock = match std::net::UdpSocket::bind(("0.0.0.0", 0))
+        .and_then(|s| s.set_broadcast(true).map(|()| s))
+    {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("bennu-guest: udp: {e}");
+            return;
+        }
+    };
+    let payload = vec![0x5au8; u.bytes];
+    loop {
+        for _ in 0..u.count {
+            let _ = sock.send_to(&payload, to);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(u.ms));
     }
 }
 
@@ -276,6 +339,14 @@ fn run() -> Result<(), String> {
         eprintln!("bennu-guest: kv: {} puts every {} ms", k.ops, k.ms);
         std::thread::spawn(move || kv::run(k));
     }
+    if let Some(u) = c.udp {
+        let to = SocketAddr::from((broadcast(c.ip, c.prefix), UDP_PORT));
+        eprintln!(
+            "bennu-guest: udp: {} x {} bytes every {} ms to {to}",
+            u.count, u.bytes, u.ms
+        );
+        std::thread::spawn(move || send_udp(u, to));
+    }
     let mut marker = c.marker.then(|| {
         let m = MarkerPage::new();
         eprintln!("bennu-guest: marker page written");
@@ -332,7 +403,8 @@ mod tests {
                 forget_seq: None,
                 writer: None,
                 kv: None,
-                marker: false
+                marker: false,
+                udp: None
             }
         );
         let c = cfg(&[
@@ -380,6 +452,26 @@ mod tests {
             ("bennu_marker", "yes"),
         ];
         assert!(cfg(&bad).unwrap_err().contains("bennu_marker"));
+    }
+
+    #[test]
+    fn udp_stream_parameters() {
+        assert_eq!(
+            parse_udp("50:1000:50"),
+            Some(Udp {
+                count: 50,
+                bytes: 1000,
+                ms: 50
+            })
+        );
+        for bad in ["50:1000", "0:1:1", "1:1473:1", "1:1:0", "1:1:1:1"] {
+            assert_eq!(parse_udp(bad), None, "{bad}");
+        }
+        assert_eq!(
+            broadcast(Ipv4Addr::new(10, 0, 0, 100), 24),
+            Ipv4Addr::new(10, 0, 0, 255)
+        );
+        assert_eq!(broadcast(Ipv4Addr::new(10, 0, 0, 100), 0), Ipv4Addr::BROADCAST);
     }
 
     #[test]
