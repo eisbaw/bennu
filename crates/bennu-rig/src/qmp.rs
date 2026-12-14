@@ -32,6 +32,9 @@ pub const SUPERVISOR_SOCKET: &str = "supervisor.sock";
 /// in-QEMU gate (`filter-bennu`) and reads its events on a connection of
 /// their own.
 pub const GATE_SOCKET: &str = "gate.sock";
+/// File name of the liveness monitor: the supervisor's heartbeat asks
+/// QEMU on it whether its main loop still answers (`detect.rs`).
+pub const LIVENESS_SOCKET: &str = "liveness.sock";
 /// Bounds one command's reply. Migration commands return at once (the
 /// migration runs in the background), so this only catches a hung QEMU.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);

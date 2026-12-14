@@ -17,7 +17,7 @@ use bennu_harness::verdict::{Code, Kind, Verdict};
 use crate::artifacts;
 use crate::capture::{self, Seen};
 use crate::crashpoint::CrashPoint;
-use crate::fence::Case as Fence;
+use crate::fence::{Case as Fence, Frozen};
 use crate::poc::{CrashMode, Mode, OraclePlant, Tracking, Variant as Pc};
 use crate::qmp;
 use crate::rig::{Result, Rig, write_new};
@@ -28,7 +28,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 73] = [
+pub const NAMES: [&str; 75] = [
     "gate-kernel",
     "gate",
     "gate-early-release",
@@ -95,6 +95,8 @@ pub const NAMES: [&str; 73] = [
     "fence-standby-killed",
     "fence-standby-killed-unprotected",
     "fence-witness-unreachable",
+    "fence-freeze-qemu",
+    "fence-freeze-supervisor",
     "fence-isolate",
     "fence-isolate-rto5",
     "pocj-isolate",
@@ -268,6 +270,10 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
         }
         "fence-witness-unreachable" => {
             crate::fence::run(out, seed, name, Fence::WitnessUnreachable)
+        }
+        "fence-freeze-qemu" => crate::fence::run(out, seed, name, Fence::Freeze(Frozen::Qemu)),
+        "fence-freeze-supervisor" => {
+            crate::fence::run(out, seed, name, Fence::Freeze(Frozen::Supervisor))
         }
         n if n.starts_with("pocj-") || n.starts_with("fence-isolate") => {
             let opts = crate::fence::parse_pocj(n)?;

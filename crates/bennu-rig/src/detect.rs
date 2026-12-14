@@ -1,45 +1,123 @@
 //! Failure detection on the replication link (PRD open
 //! decision 3), pure core. The supervisor sends a heartbeat datagram every
 //! period on its own UDP socket (`supervisor.rs`); the receiver's detector
-//! (`receiver.rs`) promotes the standby once none arrived for the timeout
-//! while it holds a generation. Heartbeats travel apart from the batches,
-//! so a long batch never delays one.
+//! (`receiver.rs`) promotes the standby once the primary stops making
+//! progress while it holds a generation. Heartbeats travel apart from the
+//! batches, so a long batch never delays one.
+//!
+//! A heartbeat proves the supervisor's heartbeat thread runs. It also
+//! carries how long QEMU has left a liveness query unanswered
+//! (`qemu-age-us`, on the sender's clock): QEMU's main loop answers
+//! whether or not the guest is busy, so an idle guest is not taken for a
+//! hung one. The primary counts as dead when either stops:
+//! - heartbeats stop for the timeout and the primary's kernel does not
+//!   answer the probe, or stays silent for [`SILENT_BOUND`] although it
+//!   answers (a hung supervisor);
+//! - a heartbeat reports QEMU unanswered for [`QEMU_STALL`] (a hung QEMU
+//!   under a live supervisor).
 //!
 //! The receiver logs `<t> detected ...` and `<t> self-promoted ...`
 //! ([`render_self_promoted`]): the standby's own report, kept for the
 //! timing split only. The rig never takes it as evidence that the standby
 //! promoted; that comes from the standby's RARP in the capture.
 
+use std::time::Duration;
+
 use crate::promote::Promotion;
 use crate::rig::Result;
 
-/// One heartbeat datagram. Pure.
-pub fn render(seq: u64, sent_t: u64) -> String {
-    format!("hb {seq} {sent_t}\n")
+/// One heartbeat datagram: sequence number, the sender's stamp, and how
+/// long QEMU has left the outstanding liveness query unanswered (0: none
+/// outstanding). Pure.
+pub fn render(seq: u64, sent_t: u64, qemu_age_us: u64) -> String {
+    format!("hb {seq} {sent_t} {qemu_age_us}\n")
 }
 
-/// `(seq, sent_t)` of a heartbeat datagram. Pure.
-pub fn parse(datagram: &[u8]) -> Result<(u64, u64)> {
+/// A heartbeat as sent: `(seq, sent_t, qemu_age_us)`.
+pub type Beat = (u64, u64, u64);
+
+/// The [`Beat`] of a heartbeat datagram. Pure.
+pub fn parse(datagram: &[u8]) -> Result<Beat> {
     let text = std::str::from_utf8(datagram).map_err(|e| format!("heartbeat: {e}"))?;
-    let mut w = text.trim_end().split(' ');
-    match (w.next(), w.next(), w.next(), w.next()) {
-        (Some("hb"), Some(seq), Some(t), None) => Ok((
-            seq.parse()
-                .map_err(|e| format!("heartbeat seq '{seq}': {e}"))?,
-            t.parse()
-                .map_err(|e| format!("heartbeat stamp '{t}': {e}"))?,
-        )),
+    let num = |what: &str, v: &str| {
+        v.parse::<u64>()
+            .map_err(|e| format!("heartbeat {what} '{v}': {e}"))
+    };
+    let w: Vec<&str> = text.trim_end().split(' ').collect();
+    match w[..] {
+        ["hb", seq, t, age] => Ok((num("seq", seq)?, num("stamp", t)?, num("qemu-age", age)?)),
         _ => Err(format!("not a heartbeat: '{}'", text.trim_end())),
     }
 }
 
-/// The last heartbeat heard: its sequence number, the sender's stamp, and
-/// when it arrived.
+/// The last heartbeat heard: its sequence number, the sender's stamp, when
+/// it arrived, and the QEMU age it reported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Heard {
     pub seq: u64,
     pub sent_t: u64,
     pub recv_t: u64,
+    pub qemu_age_us: u64,
+}
+
+impl Heard {
+    pub fn new((seq, sent_t, qemu_age_us): Beat, recv_t: u64) -> Heard {
+        Heard {
+            seq,
+            sent_t,
+            recv_t,
+            qemu_age_us,
+        }
+    }
+}
+
+/// A heartbeat reporting QEMU's liveness query unanswered this long means
+/// a hung QEMU: detected at once, without the probe (the sender's own
+/// kernel is alive, so the probe could only refuse). It must exceed the
+/// longest a busy QEMU leaves the query waiting (a cut holds its main
+/// loop, and on a loaded host it waits for a CPU): at load ~100-120 one
+/// query waited 157 ms or more while QEMU was alive, so 150 ms failed
+/// over a live primary; this is about twice that (`eval/comparison.md`).
+pub const QEMU_STALL: Duration = Duration::from_millis(300);
+
+/// How long a primary whose kernel answers the probe may stay silent
+/// before the standby claims anyway. A hung supervisor and a heartbeat
+/// thread that waits for a CPU look the same from here (no heartbeat, a
+/// kernel that answers), so only time tells them apart: this sits above
+/// the longest sender stall measured under host load (130 ms,
+/// TASK-0114). It bounds failover for a hung supervisor.
+pub const SILENT_BOUND: Duration = Duration::from_millis(200);
+
+/// Whether heartbeat `h` reports a hung QEMU ([`QEMU_STALL`]). Pure.
+pub fn qemu_stalled(h: &Heard) -> bool {
+    u128::from(h.qemu_age_us) >= QEMU_STALL.as_micros()
+}
+
+/// Whether an answered probe at `now` may still refuse the claim: the
+/// primary was heard (`h`) less than [`SILENT_BOUND`] ago. Pure.
+pub fn may_refuse(h: &Heard, now: u64) -> bool {
+    u128::from(now.saturating_sub(h.recv_t)) < SILENT_BOUND.as_nanos()
+}
+
+/// Why the detector declared the primary dead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cause {
+    /// Heartbeats stopped and the probe went unanswered (or no probe).
+    Silent,
+    /// Heartbeats stopped for [`SILENT_BOUND`] while the kernel answered.
+    SilentBound,
+    /// A heartbeat reported QEMU unanswered for [`QEMU_STALL`].
+    QemuStalled,
+}
+
+impl Cause {
+    pub fn word(self) -> &'static str {
+        match self {
+            Cause::Silent => "silent",
+            Cause::SilentBound => "silent-bound",
+            Cause::QemuStalled => "qemu-stalled",
+        }
+    }
 }
 
 /// What the detector does next, at `now`.
@@ -68,13 +146,7 @@ pub fn next(last: Option<Heard>, now: u64, timeout_ns: u64) -> Next {
 /// How long the detector waits for the primary's kernel to answer its
 /// liveness probe (`probe.rs`) once the timeout passed. It adds to every
 /// true failover.
-pub const PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_millis(10);
-/// Claims refused in a row on an answered probe before the detector
-/// claims anyway: a live kernel under a hung supervisor or QEMU must not
-/// hold off a failover for ever (a stopgap until TASK-0072's progress
-/// check). Each refusal re-arms the full timeout, so with a 50 ms timeout
-/// a sender silent for up to about 200 ms is ridden out.
-pub const PROBE_MAX_REFUSALS: u32 = 3;
+pub const PROBE_DEADLINE: Duration = Duration::from_millis(10);
 
 /// The `receiver.log` line of a probe after heartbeat `h` timed out:
 /// answered after `rtt_us` (the claim refused, `refusals` in a row now),
@@ -95,10 +167,15 @@ pub fn render_probe(h: &Heard, seq: u16, rtt_us: Option<u128>, refusals: u32) ->
 }
 
 /// The detection line of `receiver.log`, after the stamp.
-pub fn render_detected(h: &Heard, timeout_ms: u64) -> String {
+pub fn render_detected(h: &Heard, timeout_ms: u64, cause: Cause) -> String {
     format!(
-        "detected last-heartbeat {} sent-t {} recv-t {} timeout-ms {timeout_ms}",
-        h.seq, h.sent_t, h.recv_t
+        "detected last-heartbeat {} sent-t {} recv-t {} timeout-ms {timeout_ms} qemu-age-us {} \
+         cause {}",
+        h.seq,
+        h.sent_t,
+        h.recv_t,
+        h.qemu_age_us,
+        cause.word()
     )
 }
 
@@ -142,6 +219,7 @@ pub fn parse_report(log: &str) -> Result<Option<(u64, Heard, Promotion)>> {
         seq: field(det, "last-heartbeat")?,
         sent_t: field(det, "sent-t")?,
         recv_t: field(det, "recv-t")?,
+        qemu_age_us: field(det, "qemu-age-us")?,
     };
     let l = log
         .lines()
@@ -195,13 +273,15 @@ pub const GAPS_WINDOW_NS: u64 = 1_000_000_000;
 /// sent (the sender's stamps) and as received: a send gap is the
 /// sender's thread or host, a receive gap without one the path or the
 /// receiver. Logged once per window, so a false detection can be told
-/// apart from a slow link.
+/// apart from a slow link. Also the largest QEMU age reported
+/// ([`QEMU_STALL`] is judged against it).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Gaps {
     start: u64,
     n: u64,
     max_sent: u64,
     max_recv: u64,
+    max_qemu_age_us: u64,
 }
 
 impl Gaps {
@@ -214,12 +294,15 @@ impl Gaps {
         self.n += 1;
         self.max_sent = self.max_sent.max(h.sent_t.saturating_sub(prev.sent_t));
         self.max_recv = self.max_recv.max(h.recv_t.saturating_sub(prev.recv_t));
+        self.max_qemu_age_us = self.max_qemu_age_us.max(h.qemu_age_us);
         (h.recv_t.saturating_sub(self.start) >= GAPS_WINDOW_NS).then(|| {
             let line = format!(
-                "heartbeat-gaps n {} max-sent-us {} max-recv-us {} until-seq {}",
+                "heartbeat-gaps n {} max-sent-us {} max-recv-us {} max-qemu-age-us {} \
+                 until-seq {}",
                 self.n,
                 self.max_sent / 1000,
                 self.max_recv / 1000,
+                self.max_qemu_age_us,
                 h.seq
             );
             *self = Gaps::default();
@@ -232,21 +315,22 @@ impl Gaps {
 mod tests {
     use super::*;
 
+    fn heard(seq: u64, sent_t: u64, recv_t: u64, qemu_age_us: u64) -> Heard {
+        Heard::new((seq, sent_t, qemu_age_us), recv_t)
+    }
+
     #[test]
     fn heartbeats_round_trip_and_junk_is_refused() {
-        assert_eq!(parse(render(7, 123).as_bytes()).unwrap(), (7, 123));
-        assert!(parse(b"hb 7").is_err());
-        assert!(parse(b"hb 7 1 extra").is_err());
-        assert!(parse(b"applied 7 1").is_err());
+        assert_eq!(parse(render(7, 123, 45).as_bytes()).unwrap(), (7, 123, 45));
+        assert!(parse(b"hb 7 1").is_err());
+        assert!(parse(b"hb 7 1 2 extra").is_err());
+        assert!(parse(b"hb 7 1 -2").is_err());
+        assert!(parse(b"applied 7 1 2").is_err());
     }
 
     #[test]
     fn expires_only_after_a_heartbeat_and_the_whole_timeout() {
-        let h = Heard {
-            seq: 1,
-            sent_t: 90,
-            recv_t: 100,
-        };
+        let h = heard(1, 90, 100, 0);
         assert_eq!(next(None, 1_000_000, 50), Next::WaitFirst);
         assert_eq!(next(Some(h), 100, 50), Next::Wait(50));
         assert_eq!(next(Some(h), 149, 50), Next::Wait(1));
@@ -254,6 +338,25 @@ mod tests {
         assert_eq!(next(Some(h), 10_000, 50), Next::Expired);
         // A clock read before the heartbeat's arrival stamp still waits.
         assert_eq!(next(Some(h), 90, 50), Next::Wait(60));
+    }
+
+    #[test]
+    fn a_qemu_age_at_the_stall_bound_is_a_hung_qemu() {
+        let bound = u64::try_from(QEMU_STALL.as_micros()).unwrap();
+        assert!(!qemu_stalled(&heard(1, 0, 0, 0)));
+        assert!(!qemu_stalled(&heard(1, 0, 0, bound - 1)));
+        assert!(qemu_stalled(&heard(1, 0, 0, bound)));
+    }
+
+    #[test]
+    fn an_answered_probe_refuses_only_within_the_silent_bound() {
+        let bound = u64::try_from(SILENT_BOUND.as_nanos()).unwrap();
+        let h = heard(1, 0, 1_000, 0);
+        assert!(may_refuse(&h, 1_000));
+        assert!(may_refuse(&h, 1_000 + bound - 1));
+        assert!(!may_refuse(&h, 1_000 + bound));
+        // A clock read before the arrival stamp is no silence at all.
+        assert!(may_refuse(&h, 0));
     }
 
     #[test]
@@ -276,17 +379,14 @@ mod tests {
             promoted: 31,
             announced: 33,
         };
-        let h = Heard {
-            seq: 4,
-            sent_t: 1,
-            recv_t: 2,
-        };
+        let h = heard(4, 1, 2, 160_000);
         let log = format!(
             "bennu-receiver-log 1\n10 {}\n5 applied 9 pages 1 blob 2 recv-t 1 received-t 2 \
              committed-t 3\n33 {}\n",
-            render_detected(&h, 50),
+            render_detected(&h, 50, Cause::QemuStalled),
             render_self_promoted(&p)
         );
+        assert!(log.contains(" cause qemu-stalled\n"));
         let (t, got_h, got) = parse_report(&log).unwrap().unwrap();
         assert_eq!((t, got_h), (10, h));
         assert_eq!(
@@ -300,24 +400,32 @@ mod tests {
     }
 
     #[test]
-    fn gaps_report_the_largest_send_and_receive_gap_per_window() {
-        let hb = |seq, sent_t, recv_t| Heard {
-            seq,
-            sent_t,
-            recv_t,
-        };
+    fn gaps_report_the_largest_send_and_receive_gap_and_qemu_age_per_window() {
         let mut g = Gaps::default();
         let ms = 1_000_000;
-        assert_eq!(g.add(&hb(1, 0, ms), &hb(2, 10 * ms, 11 * ms)), None);
-        // The sender kept time, the path held one for 60 ms.
         assert_eq!(
-            g.add(&hb(2, 10 * ms, 11 * ms), &hb(3, 20 * ms, 71 * ms)),
+            g.add(&heard(1, 0, ms, 0), &heard(2, 10 * ms, 11 * ms, 40)),
             None
         );
-        let line = g.add(&hb(3, 20 * ms, 71 * ms), &hb(4, 30 * ms, 1001 * ms));
+        // The sender kept time, the path held one for 60 ms; QEMU left
+        // one liveness query waiting 7 ms.
+        assert_eq!(
+            g.add(
+                &heard(2, 10 * ms, 11 * ms, 40),
+                &heard(3, 20 * ms, 71 * ms, 7_000)
+            ),
+            None
+        );
+        let line = g.add(
+            &heard(3, 20 * ms, 71 * ms, 7_000),
+            &heard(4, 30 * ms, 1001 * ms, 0),
+        );
         assert_eq!(
             line.as_deref(),
-            Some("heartbeat-gaps n 3 max-sent-us 10000 max-recv-us 930000 until-seq 4")
+            Some(
+                "heartbeat-gaps n 3 max-sent-us 10000 max-recv-us 930000 max-qemu-age-us 7000 \
+                 until-seq 4"
+            )
         );
         assert_eq!(g, Gaps::default());
     }

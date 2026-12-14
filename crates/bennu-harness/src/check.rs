@@ -408,7 +408,8 @@ fn preconditions(
 }
 
 /// `kill-trigger-mismatch`: the fault (the kill, or in a fence run the
-/// triggered cut at or before the fence) was triggered by ack K.
+/// triggered link-down or freeze at or before the fence) was triggered
+/// by ack K.
 fn trigger_mismatch(ev: &Evidence, auth: Authority, acks: &[Ack]) -> Option<Reason> {
     let primary = ev.manifest.primary.as_str();
     let k = ev.manifest.min_acks_before_kill;
@@ -418,11 +419,12 @@ fn trigger_mismatch(ev: &Evidence, auth: Authority, acks: &[Ack]) -> Option<Reas
             Some((t, Some(seq))) => (t, seq, "kill", "kills", "kill"),
             _ => return mismatch(format!("'kill {primary}' has no after-ack trigger")),
         },
-        AuthorityKind::Fence => match ev.rig.triggered_cut().filter(|c| c.0 <= auth.t) {
-            Some((t, seq)) => (t, seq, "link-down", "cuts", "cut"),
+        AuthorityKind::Fence => match ev.rig.triggered_fault().filter(|c| c.0 <= auth.t) {
+            Some((t, seq)) => (t, seq, "fault", "acts", "fault"),
             None => {
                 return mismatch(format!(
-                    "'fence {primary}' has no link-down with an after-ack trigger at or before it"
+                    "'fence {primary}' has no link-down or freeze with an after-ack trigger at or \
+                     before it"
                 ));
             }
         },

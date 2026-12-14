@@ -7,9 +7,9 @@
 //!
 //! What an answer proves is only that the path and a kernel behind the
 //! primary's address are up, not that QEMU or the supervisor are: a hung
-//! QEMU or supervisor on a live kernel is TASK-0072's progress check. The
-//! detector therefore refuses at most [`crate::detect::PROBE_MAX_REFUSALS`]
-//! claims in a row and then claims anyway. On the single-host rig both
+//! QEMU is caught by the QEMU age the heartbeats carry, and a hung
+//! supervisor by [`crate::detect::SILENT_BOUND`]: the detector refuses
+//! claims only while the primary was heard within it. On the single-host rig both
 //! nodes share one kernel, so there an answer says only that the link is
 //! not cut.
 

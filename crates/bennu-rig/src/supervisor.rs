@@ -166,8 +166,8 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -448,8 +448,8 @@ impl Preship {
         let n = qmp::field_u64(&reply, "pages")?;
         let mut bytes = 0;
         if n > 0 {
-            let raw = std::fs::read(&self.file)
-                .map_err(|e| format!("{}: {e}", self.file.display()))?;
+            let raw =
+                std::fs::read(&self.file).map_err(|e| format!("{}: {e}", self.file.display()))?;
             if raw.len() as u64 != n * 8 {
                 return Err(format!(
                     "x-bennu-preship: {n} pages, the index file has {} bytes",
@@ -696,7 +696,7 @@ pub fn run(cfg: &Config) -> Result<()> {
     };
     let mut link = connect_receiver(cfg.standby)?;
     let _heartbeat = match cfg.heartbeat {
-        Some((to, period)) => Some(start_heartbeat(to, period)?),
+        Some((to, period)) => Some(start_heartbeat(to, period, &cfg.vm_dir)?),
         None => None,
     };
     let mut acks = BufReader::new(link.try_clone().map_err(|e| e.to_string())?);
@@ -2083,17 +2083,19 @@ impl Drop for HeartbeatGuard {
 
 /// Heartbeat to the standby's detector (`detect.rs`): one UDP datagram
 /// every `period`, from its own thread and socket, so it never queues
-/// behind a batch on the replication stream. It ends with the process,
-/// not with the guest: a QEMU that hangs while the supervisor lives keeps
-/// the heartbeats going (a known blind spot of this detector).
+/// behind a batch on the replication stream. It ends with the process.
+/// Each heartbeat carries how long QEMU has left a liveness query
+/// unanswered ([`start_liveness`]), so a QEMU that hangs while the
+/// supervisor lives is seen by the standby (`detect::QEMU_STALL`).
 ///
 /// `BENNU_PIN_HEARTBEAT=<cpu>` pins this thread alone to that CPU (a rig
 /// experiment: a sender on a core of its own). A send more than three
 /// periods after the previous one is logged with what the thread did in
 /// between ([`describe_gap`]); the returned guard logs the silence since
 /// the last send when [`run`] returns.
-fn start_heartbeat(to: SocketAddr, period: Duration) -> Result<HeartbeatGuard> {
+fn start_heartbeat(to: SocketAddr, period: Duration, vm_dir: &Path) -> Result<HeartbeatGuard> {
     let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("heartbeat socket: {e}"))?;
+    let pending = start_liveness(vm_dir, period)?;
     let pin = match std::env::var("BENNU_PIN_HEARTBEAT") {
         Ok(v) if !v.is_empty() => Some(
             v.parse::<usize>()
@@ -2122,14 +2124,24 @@ fn start_heartbeat(to: SocketAddr, period: Duration) -> Result<HeartbeatGuard> {
         loop {
             seq += 1;
             let t = now_ns();
-            if let Err(e) = sock.send_to(crate::detect::render(seq, t).as_bytes(), to) {
+            let since = pending.load(Ordering::SeqCst);
+            let qemu_age_us = if since == 0 {
+                0
+            } else {
+                t.saturating_sub(since) / 1000
+            };
+            let beat = crate::detect::render(seq, t, qemu_age_us);
+            if let Err(e) = sock.send_to(beat.as_bytes(), to) {
                 eprintln!("bennu-rig supervise: heartbeat {seq} to {to}: {e}");
             }
             // Stamped before the send: a send that blocks delays this
             // heartbeat without showing in its gap, only in the next one.
             let send = Duration::from_nanos(now_ns().saturating_sub(t));
             if send > period {
-                eprintln!("bennu-rig supervise: heartbeat {seq} send-us {}", send.as_micros());
+                eprintln!(
+                    "bennu-rig supervise: heartbeat {seq} send-us {}",
+                    send.as_micros()
+                );
             }
             let stat = thread_stat(&task);
             let gap = Duration::from_nanos(t.saturating_sub(prev));
@@ -2148,6 +2160,37 @@ fn start_heartbeat(to: SocketAddr, period: Duration) -> Result<HeartbeatGuard> {
         }
     });
     Ok(HeartbeatGuard(last))
+}
+
+/// Ask QEMU `query-status` on its liveness monitor every `period`, from a
+/// thread of its own. Returns when the outstanding query was sent (ns),
+/// 0 while none is: its age is how long QEMU's main loop has left it
+/// unanswered. A thread that waits for a CPU between queries has none
+/// outstanding, so that stall never reads as a hung QEMU; a stall between
+/// the query and reading its reply does count. On an error
+/// (QEMU gone, or no reply within the QMP timeout) the thread logs it and
+/// ends with the query left outstanding: QEMU stays unanswered.
+fn start_liveness(vm_dir: &Path, period: Duration) -> Result<Arc<AtomicU64>> {
+    let mut q = Qmp::connect(
+        vm_dir,
+        qmp::LIVENESS_SOCKET,
+        Path::new("/dev/null"),
+        "QEMU liveness",
+    )?;
+    let pending = Arc::new(AtomicU64::new(0));
+    let sent = Arc::clone(&pending);
+    thread::spawn(move || {
+        loop {
+            sent.store(now_ns(), Ordering::SeqCst);
+            if let Err(e) = q.execute(r#"{"execute": "query-status"}"#) {
+                eprintln!("bennu-rig supervise: liveness query: {e}");
+                return;
+            }
+            sent.store(0, Ordering::SeqCst);
+            thread::sleep(period);
+        }
+    });
+    Ok(pending)
 }
 
 unsafe extern "C" {
@@ -2285,8 +2328,14 @@ mod tests {
         assert_eq!(parse_stat_majflt("7 (x) S 1"), None);
         // This kernel has both files, else every gap line says "unknown".
         assert!(thread_stat(Path::new("/proc/thread-self")).is_some());
-        let a = ThreadStat { wait_ns: 1_000_000, majflt: 3 };
-        let b = ThreadStat { wait_ns: 46_000_000, majflt: 5 };
+        let a = ThreadStat {
+            wait_ns: 1_000_000,
+            majflt: 3,
+        };
+        let b = ThreadStat {
+            wait_ns: 46_000_000,
+            majflt: 5,
+        };
         assert_eq!(
             describe_gap(Some(a), Some(b)),
             "run-queue-wait-us 45000 major-faults 2"

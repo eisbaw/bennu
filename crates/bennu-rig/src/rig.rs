@@ -1157,6 +1157,19 @@ impl Rig {
         Ok(kill_t)
     }
 
+    /// The fault of a freeze run: SIGSTOP `pid` (`process`, named
+    /// `<node>-<name>`, a process this rig started), wait until every
+    /// thread of it is stopped, then stamp `freeze` with the client ack
+    /// that triggered it. The node's links stay up. Returns the stamp.
+    pub fn freeze_on_ack(&mut self, process: &str, pid: u32, after_ack: u64) -> Result<u64> {
+        freeze(pid)?;
+        self.event(|t| RigEvent::Freeze {
+            t,
+            process: process.to_string(),
+            after_ack: Some(after_ack),
+        })
+    }
+
     // ---- probes ---------------------------------------------------------
 
     /// Start one traffic check of `path`; its exit status says if it got
