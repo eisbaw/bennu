@@ -1,0 +1,3 @@
+gate: LIGHT (implementer run) | 2026-12-14 | first run exit=1 (poc-c-dev-delta-base not-refused-3, known flake 2/23, hyp H-0a374009); rerun same commit exit=0, 394 s
+skipped: lint (advisory); orchestrator did not re-run
+eval: grant->cont 10.8->8.9 / 13.0->5.4 ms; end-to-end within noise
