@@ -60,7 +60,7 @@ internal (run by the rig inside its namespaces):
       [--gate queue|netlink|tc] [--epochs N --reference FILE]
       [--plant early-release|drop-page|stall-mid-ship|clear-dirty-bit|blind-trigger
                |fail-after-clear|dev-field|release-ahead|dev-delta-base|fail-fused]
-      [--victim GPA] [--keep-dev DIR] [--fuse yes|no]
+      [--victim GPA] [--keep-dev DIR] [--fuse yes|no] [--frames no|yes]
       [--keep-ram DIR] [--crash-point mid-cut|mid-transfer|after-ack]
       [--heartbeat ADDR --heartbeat-ms N]
       checkpoint supervisor, in the primary's namespace; --ram: PoC-A2
@@ -68,12 +68,13 @@ internal (run by the rig inside its namespaces):
       x-bennu-cut; cut-checked: plus the page compare as a cross-check),
       else PoC-A full checkpoints
   bennu-rig receive --listen ADDR --dir DIR --log FILE [--ram FILE]
-      [--plant ack-before-publication|early-detector] [--crash-point after-commit|mid-apply]
+      [--plant ack-before-publication|early-detector|early-reemit] [--crash-point after-commit|mid-apply]
       [--heartbeat ADDR --heartbeat-timeout-ms N --vm-dir DIR
-       [--witness ADDR --term T --node NAME]]
+       [--witness ADDR --term T --node NAME [--journal yes]]]
       checkpoint receiver, in the standby's namespace; --ram: PoC-A2, apply
       delta batches to that shared RAM file; --witness: promote only once
-      the witness granted term T+1
+      the witness granted term T+1; --journal: PoC-J, after the grant and
+      promotion re-emit the promoted epoch's frames and inject the journaled ones
   bennu-rig witness --listen ADDR --state FILE --log FILE --fence-agent ADDR
       --init-holder NODE [--fence-timeout-ms N] [--plant grant-before-fence]
       the witness, in the witness namespace (witness.rs)
@@ -344,6 +345,7 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
             "heartbeat",
             "heartbeat-ms",
             "fuse",
+            "frames",
         ],
     )?;
     let ms = |k: &str| -> Result<Option<Duration>, String> {
@@ -421,6 +423,11 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
             Some("no") => false,
             Some(v) => return Err(format!("--fuse {v}: want yes or no")),
         },
+        frames: match o.get("frames").map(String::as_str) {
+            None | Some("no") => false,
+            Some("yes") => true,
+            Some(v) => return Err(format!("--frames {v}: want yes or no")),
+        },
     });
     match run {
         // Every monitor the supervisor holds is the primary's QEMU: one
@@ -450,6 +457,7 @@ fn cmd_receive(args: &[String]) -> Result<(), String> {
             "witness",
             "term",
             "node",
+            "journal",
         ],
     )?;
     let witness = match (o.get("witness"), o.get("term"), o.get("node")) {
@@ -466,16 +474,27 @@ fn cmd_receive(args: &[String]) -> Result<(), String> {
         absolute(&required(&o, "dir")?)?,
         absolute(&required(&o, "log")?)?,
     );
-    let (plant, early) = match o.get("plant").map(String::as_str) {
-        None => (false, false),
-        Some("ack-before-publication") => (true, false),
-        Some("early-detector") => (false, true),
+    let (plant, early, early_reemit) = match o.get("plant").map(String::as_str) {
+        None => (false, false, false),
+        Some("ack-before-publication") => (true, false, false),
+        Some("early-detector") => (false, true, false),
+        Some("early-reemit") => (false, false, true),
         Some(p) => {
             return Err(format!(
-                "--plant {p}: known: ack-before-publication, early-detector"
+                "--plant {p}: known: ack-before-publication, early-detector, early-reemit"
             ));
         }
     };
+    let journal = match o.get("journal").map(String::as_str) {
+        None | Some("no") => false,
+        Some("yes") => true,
+        Some(v) => return Err(format!("--journal {v}: want yes or no")),
+    };
+    if (journal || early_reemit) && !o.contains_key("witness") {
+        // Re-emission and injection wait for the grant; without a witness
+        // nothing orders them after the fence.
+        return Err("--journal and --plant early-reemit need --witness".into());
+    }
     let hook = crash_point(&o)?;
     if plant && hook.is_some() {
         return Err("--plant and --crash-point are both armed through stdin: give one".into());
@@ -500,6 +519,8 @@ fn cmd_receive(args: &[String]) -> Result<(), String> {
                 vm_dir: absolute(vm)?,
                 plant_early: early,
                 witness,
+                journal,
+                plant_early_reemit: early_reemit,
             })
         }
         _ => return Err("--heartbeat, --heartbeat-timeout-ms and --vm-dir go together".into()),

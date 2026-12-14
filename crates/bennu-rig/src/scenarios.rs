@@ -28,7 +28,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 59] = [
+pub const NAMES: [&str; 64] = [
     "gate-kernel",
     "gate",
     "gate-early-release",
@@ -88,6 +88,11 @@ pub const NAMES: [&str; 59] = [
     "fence-standby-killed",
     "fence-standby-killed-unprotected",
     "fence-witness-unreachable",
+    "fence-isolate",
+    "fence-isolate-rto5",
+    "pocj-isolate",
+    "pocj-isolate-rto5",
+    "pocj-early-reemit",
 ];
 
 /// PoC-C with the page compare as a cross-check on every cut.
@@ -235,6 +240,10 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
         }
         "fence-witness-unreachable" => {
             crate::fence::run(out, seed, name, Fence::WitnessUnreachable)
+        }
+        n if n.starts_with("pocj-") || n.starts_with("fence-isolate") => {
+            let opts = crate::fence::parse_pocj(n)?;
+            crate::fence::run_with(out, seed, n, Fence::Isolate, opts)
         }
         n if n.starts_with("eval-") => crate::poc::eval(out, seed, n),
         n if n.starts_with("profile-") => crate::profile::run(out, n),

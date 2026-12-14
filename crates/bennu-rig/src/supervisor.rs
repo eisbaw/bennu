@@ -363,6 +363,9 @@ pub struct Config {
     /// nothing needs the guest held after the cut (`--fuse no`: never, for
     /// comparison).
     pub fuse: bool,
+    /// Cut mode (PoC-J, `--frames yes`): each batch carries the guest frames
+    /// the gate holds for its epoch, which a promoted standby re-emits.
+    pub frames: bool,
 }
 
 /// Delta mode: the guest's RAM file and the shadow of the generation the
@@ -397,6 +400,8 @@ struct Fork {
     older_dev: Option<Vec<u8>>,
     /// `--fuse`.
     fuse: bool,
+    /// `--frames`.
+    frames: bool,
 }
 
 /// What a PoC-C cut plants.
@@ -519,6 +524,7 @@ pub fn run(cfg: &Config) -> Result<()> {
                 held_dev: None,
                 older_dev: None,
                 fuse: cfg.fuse,
+                frames: cfg.frames,
             })
         }
         _ => None,
@@ -1104,6 +1110,9 @@ fn cut_fork(
             p * delta::PAGE as u64
         ));
     }
+    if f.frames {
+        args.push_str(r#", "frames": true"#);
+    }
     let cut_cmd =
         |extra: &str| format!(r#"{{"execute": "x-bennu-cut", "arguments": {{{args}{extra}}}}}"#);
     let live = f.live.as_slice();
@@ -1243,6 +1252,7 @@ fn cut_fork(
             parent: f.parent,
             pages: n("pages")?,
             blocks: n("blocks")?,
+            frames: n("frames")?,
             blob: (payload.len() - blob_at) as u64,
             crc: 0,
             dev: dev_kind,

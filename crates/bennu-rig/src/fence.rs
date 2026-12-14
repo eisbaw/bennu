@@ -48,8 +48,8 @@ use crate::capture::Seen;
 use crate::checkpoint::EpochRecord;
 use crate::poc::{
     DETECT_PROMOTE_TIMEOUT, DETECT_TIMEOUT_MS, POLL, RAM, SUPERVISOR_TIMEOUT, SupArgs,
-    detected_promotion, epoch_records, heartbeat_addr, install_gate, judge_gate, observe_promotion,
-    read, rig_did_not_promote, start_receiver, start_resident, start_supervisor,
+    arm_receiver, detected_promotion, epoch_records, heartbeat_addr, install_gate, judge_gate,
+    observe_promotion, read, rig_did_not_promote, start_receiver, start_resident, start_supervisor,
     wait_receiver_line,
 };
 use crate::rig::{Result, Rig, write_new};
@@ -76,7 +76,67 @@ pub enum Case {
         unprotected: bool,
     },
     WitnessUnreachable,
+    /// Pull the power as the network sees it: every link of the primary
+    /// is cut in one batch on ack K (its QEMU keeps running, cut off).
+    /// Detect, fence (the agent cuts the links again), grant, promote.
+    Isolate,
 }
+
+/// PoC-J (`journal.rs`) in a fence journey.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Journal {
+    #[default]
+    Off,
+    /// The client's frames are mirrored to the standby and journaled; the
+    /// batches carry their held frames; after the grant and promotion the
+    /// standby re-emits and injects.
+    On,
+    /// Planted, as `On`: armed after ack K-2, the standby re-emits the
+    /// next committed batch's frames at once, before its ack: a second
+    /// emitter while the primary serves.
+    EarlyReemit,
+}
+
+/// What a fence journey varies besides its [`Case`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Opts {
+    pub journal: Journal,
+    /// The scenario whose `journey.expected` line judges the run (`None`:
+    /// the scenario's own).
+    pub case: Option<&'static str>,
+    pub knobs: crate::qemu::Knobs,
+    /// The client ack the fault fires on (`None`: the seed's).
+    pub kill_after_ack: Option<u64>,
+    /// Eval runs: `(candidate, workload)`; also writes `poc` and `measure`
+    /// for `bennu-rig eval-report`.
+    pub eval: Option<(&'static str, &'static str)>,
+    /// The control: the client's `rto_min`, ms (`None`: the kernel's).
+    pub client_rto_min_ms: Option<u32>,
+}
+
+/// `pocj-*` scenarios: PoC-J on the isolated primary. Pure.
+pub fn parse_pocj(scenario: &str) -> Result<Opts> {
+    let journal = match scenario {
+        "pocj-isolate" | "pocj-isolate-rto5" => Journal::On,
+        "pocj-early-reemit" => Journal::EarlyReemit,
+        "fence-isolate" | "fence-isolate-rto5" => Journal::Off,
+        _ => return Err(format!("{scenario}: not a PoC-J scenario")),
+    };
+    Ok(Opts {
+        journal,
+        case: Some(if journal == Journal::EarlyReemit {
+            "pocj-early-reemit"
+        } else {
+            "pocj-isolate"
+        }),
+        client_rto_min_ms: scenario.ends_with("-rto5").then_some(RTO_MIN_CONTROL_MS),
+        ..Opts::default()
+    })
+}
+
+/// The client's `rto_min` in the control runs: the failover time without
+/// the client's retransmit floor, a measurement only.
+pub const RTO_MIN_CONTROL_MS: u32 = 5;
 
 /// The delayed-ack plant's delay toward the primary: far above the
 /// detection timeout and above fault -> promoted (RARP) plus the client's
@@ -96,7 +156,12 @@ const OUTAGE_GRACE: Duration = Duration::from_millis(50);
 const FIRST_TERM: u64 = 1;
 
 pub fn run(out: &Path, seed: u64, scenario: &str, case: Case) -> Result<()> {
-    let want = journey_case(JOURNEY_EXPECTED, scenario)?;
+    run_with(out, seed, scenario, case, Opts::default())
+}
+
+pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -> Result<()> {
+    let want = journey_case(JOURNEY_EXPECTED, opts.case.unwrap_or(scenario))?;
+    let journal = opts.journal != Journal::Off;
     let outage = matches!(case, Case::StandbyKilled { .. } | Case::WitnessUnreachable);
     let reply_timeout_ms = if outage {
         OUTAGE_REPLY_TIMEOUT_MS
@@ -116,13 +181,20 @@ pub fn run(out: &Path, seed: u64, scenario: &str, case: Case) -> Result<()> {
             // primary's late release.
             s.transactions = s.kill_after_ack + 1;
         }
+        if let Some(k) = opts.kill_after_ack {
+            s.transactions = k + (s.transactions - s.kill_after_ack);
+            s.kill_after_ack = k;
+        }
     })?;
     let mut rig = Rig::build(out)?;
+    if let Some(ms) = opts.client_rto_min_ms {
+        rig.client_rto_min(ms)?;
+    }
     let harness = harness(&rig)?;
     let primary_ram = rig.mount_tmpfs("primary-ram")?;
     let standby_ram = rig.mount_tmpfs("standby-ram")?;
     let (primary_file, standby_file) = (primary_ram.join(RAM), standby_ram.join(RAM));
-    let knobs = crate::qemu::Knobs::default();
+    let knobs = opts.knobs;
     let boot = rig.boot_vm(PRIMARY, GUEST_IP, GUEST_MAC, knobs, Some(&primary_file))?;
     let gate_kind = crate::supervisor::GateKind::Queue;
     let (install_t, emitter) = install_gate(&mut rig, gate_kind, false)?;
@@ -146,7 +218,7 @@ pub fn run(out: &Path, seed: u64, scenario: &str, case: Case) -> Result<()> {
         .to_string_lossy()
         .into_owned();
     let (wit_s, term) = (witness_at.to_string(), FIRST_TERM.to_string());
-    let receiver_args = [
+    let mut receiver_args = vec![
         "--heartbeat",
         &hb_at,
         "--heartbeat-timeout-ms",
@@ -160,6 +232,14 @@ pub fn run(out: &Path, seed: u64, scenario: &str, case: Case) -> Result<()> {
         "--node",
         STANDBY,
     ];
+    if journal {
+        // The receiver opens the journal link when it starts.
+        rig.start_journal_mirror()?;
+        receiver_args.extend(["--journal", "yes"]);
+    }
+    if opts.journal == Journal::EarlyReemit {
+        receiver_args.extend(["--plant", "early-reemit"]);
+    }
     let mut recv = start_receiver(
         &mut rig,
         out,
@@ -183,6 +263,7 @@ pub fn run(out: &Path, seed: u64, scenario: &str, case: Case) -> Result<()> {
         crash_point: None,
         heartbeat: true,
         fuse: true,
+        frames: journal,
     };
     let mut sup = start_supervisor(&mut rig, out, &primary_ram, &sup_args)?;
     let first = sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
@@ -205,7 +286,23 @@ pub fn run(out: &Path, seed: u64, scenario: &str, case: Case) -> Result<()> {
         reply_timeout_ms,
         hold.ack(&sched).map(|a| (a, release.as_path())),
     )?;
-    let trigger = match wait_kill_ack(&mut rig, &mut client, out, &sched) {
+    let mut rest = sched.clone();
+    if opts.journal == Journal::EarlyReemit {
+        // Armed with acks still to come, so the primary releases again
+        // after the standby's planted frames (A, B, A on the wire).
+        let mut pre = sched.clone();
+        pre.kill_after_ack = sched.kill_after_ack.saturating_sub(2).max(1);
+        if let Err(e) = wait_kill_ack(&mut rig, &mut client, out, &pre) {
+            return Err(sup.explain(e));
+        }
+        arm_receiver(&mut recv, out, "early-reemit")?;
+        rest.faults.retain(|f| f.after_ack > pre.kill_after_ack);
+        say(&format!(
+            "{scenario}: early re-emission armed after ack {}",
+            pre.kill_after_ack
+        ));
+    }
+    let trigger = match wait_kill_ack(&mut rig, &mut client, out, &rest) {
         Ok(a) => a,
         Err(e) => return Err(sup.explain(e)),
     };
@@ -213,6 +310,7 @@ pub fn run(out: &Path, seed: u64, scenario: &str, case: Case) -> Result<()> {
     let mut delayed_epoch = None;
     let fault_t = match case {
         Case::Partition | Case::GrantBeforeFence => rig.cut_on_ack("primary-repl", trigger.seq)?,
+        Case::Isolate => rig.cut_all_on_ack(&topo::links_of(PRIMARY), trigger.seq)?,
         Case::WitnessUnreachable => {
             rig.cut("standby-wit")?;
             rig.cut_on_ack("primary-repl", trigger.seq)?
@@ -345,7 +443,18 @@ pub fn run(out: &Path, seed: u64, scenario: &str, case: Case) -> Result<()> {
         }
         _ => {}
     }
+    // The standby's first guest frame after the fault: its RARP, or a
+    // frame PoC-J re-emitted or the guest sent before the RARP.
+    let first_standby = standby_frames_after(&seen, fault_t).first().copied();
+    if case == Case::Isolate {
+        let first_ever = standby_frames_after(&seen, 0).first().copied();
+        isolate_checks(out, opts.journal, fault_t, fence_t, rarp, first_ever)?;
+    }
     if let Some((p, heard)) = &promotion {
+        // From the standby's first frame on: an ack just after the fault
+        // can be a reply the primary released before the cut took effect.
+        let since = first_standby.unwrap_or(rarp.expect("promoted"));
+        let next = next_ack(out, since)?;
         let text = render_timing(
             &read(out, "receiver.log")?,
             fault_t,
@@ -353,12 +462,23 @@ pub fn run(out: &Path, seed: u64, scenario: &str, case: Case) -> Result<()> {
             fence_t,
             p.promoted,
             rarp.expect("promoted"),
-            // After the RARP: an ack just after the fault can be a reply the
-            // primary released before the cut took effect.
-            next_ack(out, rarp.expect("promoted"))?,
+            next,
         )?;
         write_new(&out.join("fence-timing"), &text)?;
         say(&format!("{scenario}: timing\n{text}"));
+        if case == Case::Isolate {
+            // What `bennu-rig eval-report` reads: the fault as the kill.
+            write_new(
+                &out.join("poc"),
+                &format!(
+                    "kill-t {fault_t}\n{}",
+                    next.map_or(String::new(), |t| format!("client-next-ack-t {t}\n"))
+                ),
+            )?;
+        }
+        if let Some((candidate, workload)) = opts.eval {
+            write_measure(out, trigger.t, candidate, workload)?;
+        }
     }
     if case == Case::Partition {
         witness_restart(&mut rig, out, &mut wit, witness_at, agent)?;
@@ -536,6 +656,109 @@ fn fence_stamp(rig_log: &str) -> Option<u64> {
     })
 }
 
+/// Stamps of the guest frames the standby's links carried at or after
+/// `t`, in order. Pure.
+fn standby_frames_after(seen: &[Seen], t: u64) -> Vec<u64> {
+    let mut v: Vec<u64> = seen
+        .iter()
+        .filter(|s| s.node == STANDBY && s.t >= t && s.headers.src_mac == GUEST_MAC)
+        .map(|s| s.t)
+        .collect();
+    v.sort_unstable();
+    v
+}
+
+/// The isolated primary's journeys: the rig promoted nothing; the fence
+/// precedes the standby's RARP. PoC-J: judged from outside, the standby's
+/// first guest frame of the whole run follows the fence; by its own log,
+/// it re-emitted and then injected after the grant. The planted early
+/// re-emission fired before the fault and the verdict names the second
+/// emitter.
+fn isolate_checks(
+    out: &Path,
+    journal: Journal,
+    fault_t: u64,
+    fence_t: Option<u64>,
+    rarp: Option<u64>,
+    first_standby: Option<u64>,
+) -> Result<()> {
+    rig_did_not_promote(out)?;
+    let f = fence_t.ok_or("no 'fence primary' in rig.log")?;
+    let r = rarp.ok_or("no RARP of the standby")?;
+    ensure(f < r, || {
+        format!("fence at {f}, RARP at {r}: not fenced first")
+    })?;
+    let log = read(out, "receiver.log")?;
+    let stamp = |word: &str| {
+        log.lines().find_map(|l| {
+            let mut w = l.split(' ');
+            let t: u64 = w.next()?.parse().ok()?;
+            (w.next() == Some(word)).then_some(t)
+        })
+    };
+    match journal {
+        Journal::Off => Ok(()),
+        Journal::On => {
+            let s = first_standby.ok_or("the standby emitted nothing")?;
+            let (g, re, inj) = (stamp("granted"), stamp("re-emitted"), stamp("injected"));
+            ensure(
+                f < s && fault_t < s && g.is_some() && g < re && re.is_some() && re <= inj,
+                || {
+                    format!(
+                        "PoC-J out of order: fault {fault_t}, fence {f}, standby's first frame \
+                         {s}; receiver: granted {g:?}, re-emitted {re:?}, injected {inj:?}"
+                    )
+                },
+            )?;
+            say(&format!(
+                "PoC-J: fence at {f}, the standby's first frame {} ms after it; re-emitted {} ms \
+                 and injected {} ms after the grant",
+                (s - f) / 1_000_000,
+                re.zip(g).map_or(0, |(a, b)| a - b) / 1_000_000,
+                inj.zip(g).map_or(0, |(a, b)| a - b) / 1_000_000
+            ));
+            Ok(())
+        }
+        Journal::EarlyReemit => {
+            let p = stamp("planted-early-reemit").ok_or("plant void: no planted-early-reemit")?;
+            let verdict = read(out, "verdict")?;
+            ensure(
+                p < fault_t
+                    && verdict
+                        .lines()
+                        .any(|l| l.starts_with("reason two-emitters primary standby ")),
+                || {
+                    format!(
+                        "planted re-emission at {p} (fault {fault_t}) not reported as a second \
+                         emitter:\n{verdict}"
+                    )
+                },
+            )?;
+            say(&format!(
+                "PoC-J plant: re-emitted before the fault ({} ms), the verdict names two emitters",
+                (fault_t - p) / 1_000_000
+            ));
+            Ok(())
+        }
+    }
+}
+
+/// `measure` for `bennu-rig eval-report`: the client's acks up to the
+/// fault's trigger ack (`window_end`).
+fn write_measure(out: &Path, window_end: u64, candidate: &str, workload: &str) -> Result<()> {
+    let acks = crate::trigger::scan(&read(out, "client.log")?).acks;
+    let start = acks.first().map_or(window_end, |a| a.t);
+    let n = acks.iter().filter(|a| a.t <= window_end).count();
+    write_new(
+        &out.join("measure"),
+        &format!(
+            "bennu-measure 1\npolicy {}\nworkload {workload}\ngate queue\nwindow-start-t {start}\n\
+             window-end-t {window_end}\nacks {n}\ncandidate {candidate}\n",
+            crate::policy::DEFAULT
+        ),
+    )
+}
+
 /// Guest frames the primary's links carried (captured in front of the
 /// cut, delivered or not) at or after `t`. Pure.
 fn primary_frames_after(seen: &[Seen], t: u64) -> usize {
@@ -595,6 +818,8 @@ fn render_timing(
     };
     let detected = stamp_of("detected").ok_or("receiver.log: no detected line")?;
     let granted = stamp_of("granted").ok_or("receiver.log: no granted line")?;
+    // PoC-J only; "none" otherwise.
+    let (reemitted, injected) = (stamp_of("re-emitted"), stamp_of("injected"));
     let ms = |t: Option<u64>| {
         t.map_or("none".to_string(), |t| {
             format!("{:.1}", (t as i128 - fault_t as i128) as f64 / 1e6)
@@ -603,13 +828,15 @@ fn render_timing(
     Ok(format!(
         "fault-to-last-heartbeat-ms {}\nfault-to-detected-ms {}\nfault-to-fenced-ms {}\n\
          fault-to-granted-ms {}\nfault-to-cont-ms {}\nfault-to-promoted-rarp-ms {}\n\
-         fault-to-next-reply-ms {}\n",
+         fault-to-reemitted-ms {}\nfault-to-injected-ms {}\nfault-to-next-reply-ms {}\n",
         ms(Some(last_heartbeat)),
         ms(Some(detected)),
         ms(fence_t),
         ms(Some(granted)),
         ms(Some(cont_t)),
         ms(Some(rarp_t)),
+        ms(reemitted),
+        ms(injected),
         ms(next_ack),
     ))
 }

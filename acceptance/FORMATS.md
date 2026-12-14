@@ -40,12 +40,16 @@ means the latter. An epoch E passes through these states, in this order:
 | acked | standby sends, primary reads (`gate.log` `ack E`; gate acks `ack E`) | the standby's ack of E is on the wire: stamped just before it is sent (`committed E` is that stamp), marked by the supervisor once read. The primary may release E's held output only after it |
 | applied | standby (`receiver.log` `applied E`) | E's pages written into the standby's RAM file and older records dropped; since TASK-0080 this follows the ack. A promotion that finds E committed but not applied redoes it |
 | released | primary (`gate.log` `release E`) | E's held guest frames let out of the gate |
+| re-emitted | promoted standby, PoC-J (`receiver.log` `re-emitted E frames <n>`) | E's held guest frames, carried in batch E (`x-bennu-cut` `frames`), sent again by the standby that promoted E, after the witness's grant and the promotion. The old primary may have released them already (the client drops the duplicates) or died before it did. Only after the fence: a standby that re-emits while the primary holds authority is a second emitter (`two-emitters`) |
 
 So an ack means committed, never applied: the primary can release E while
 the standby is still applying it, and promotion covers that by the redo.
-TASK-0081 adds "re-emitted" (a promoted standby sending frames of an
-epoch the old primary may already have released): a new word, not a new
-meaning of these.
+Re-emitted is a word for the promoted standby only, not a state E passes
+through on the way to released. Its ingress counterpart is not a state
+of E either: after the same grant and promotion, the standby injects
+into the guest the client frames it journaled since the ack of E's
+parent (`receiver.log` `injected <n> since <t>`); a segment the guest
+already has is a duplicate its TCP drops.
 
 ## Transaction ID
 

@@ -311,6 +311,11 @@ pub struct Ship {
     /// Eval runs: `(candidate, workload)`; the run also writes `measure`
     /// over the client's acks up to the kill ack, for `eval-report`.
     pub eval: Option<(&'static str, &'static str)>,
+    /// The control runs: the client's `rto_min`, ms.
+    pub client_rto_min_ms: Option<u32>,
+    /// Run as a fence journey on the isolated primary (`fence.rs`), with
+    /// PoC-J's journal or without.
+    pub isolate: Option<crate::fence::Journal>,
 }
 
 /// The standby QEMU's word that the stream it loaded had no vmdesc.
@@ -379,6 +384,9 @@ fn run_with(
         }
     })?;
     let mut rig = Rig::build(out)?;
+    if let Some(ms) = ship.client_rto_min_ms {
+        rig.client_rto_min(ms)?;
+    }
     let harness = harness(&rig)?;
     let primary_ram = rig.mount_tmpfs("primary-ram")?;
     let standby_ram = rig.mount_tmpfs("standby-ram")?;
@@ -459,6 +467,7 @@ fn run_with(
         crash_point: None,
         heartbeat: mode.detects(),
         fuse: !ship.unfused,
+        frames: false,
     };
     let mut sup = start_supervisor(&mut rig, out, &primary_ram, &sup_args)?;
     let first = sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
@@ -1115,6 +1124,17 @@ pub fn production(out: &Path, seed: u64, scenario: &str) -> Result<()> {
 /// Workloads: `txn` (the client only), `writer` ([`WRITER`]), `kv` ([`KV`]).
 pub fn eval(out: &Path, seed: u64, scenario: &str) -> Result<()> {
     let ship = parse_eval(scenario)?;
+    if let Some(journal) = ship.isolate {
+        let opts = crate::fence::Opts {
+            journal,
+            case: Some("pocj-isolate"),
+            knobs: ship.knobs,
+            kill_after_ack: ship.kill_after_ack,
+            eval: ship.eval,
+            client_rto_min_ms: ship.client_rto_min_ms,
+        };
+        return crate::fence::run_with(out, seed, scenario, crate::fence::Case::Isolate, opts);
+    }
     run_with(
         out,
         seed,
@@ -1128,13 +1148,41 @@ pub fn eval(out: &Path, seed: u64, scenario: &str) -> Result<()> {
 
 /// The [`Ship`] of an `eval-<candidate>-<workload>` name. Pure.
 pub fn parse_eval(scenario: &str) -> Result<Ship> {
-    let want = || format!("{scenario}: want eval-<fused|unfused|periodic>-<txn|writer|kv>");
+    let want = || {
+        format!("{scenario}: want eval-<fused|unfused|periodic|pocj|fenced>-<txn|writer|kv>[-rto5]")
+    };
     let rest = scenario.strip_prefix("eval-").ok_or_else(want)?;
+    let (rest, rto) = match rest.strip_suffix("-rto5") {
+        Some(r) => (r, Some(crate::fence::RTO_MIN_CONTROL_MS)),
+        None => (rest, None),
+    };
     let (candidate, workload) = rest.split_once('-').ok_or_else(want)?;
-    let (candidate, unfused, policy): (&'static str, bool, Option<&'static str>) = match candidate {
-        "fused" => ("fused", false, None),
-        "unfused" => ("unfused", true, None),
-        "periodic" => ("periodic", false, Some("periodic")),
+    // (label, label under the rto_min control, unfused, policy, isolate)
+    type Candidate = (
+        &'static str,
+        &'static str,
+        bool,
+        Option<&'static str>,
+        Option<crate::fence::Journal>,
+    );
+    let (label, label_rto, unfused, policy, isolate): Candidate = match candidate {
+        "fused" => ("fused", "fused-rto5", false, None, None),
+        "unfused" => ("unfused", "unfused-rto5", true, None, None),
+        "periodic" => ("periodic", "periodic-rto5", false, Some("periodic"), None),
+        "pocj" => (
+            "pocj",
+            "pocj-rto5",
+            false,
+            None,
+            Some(crate::fence::Journal::On),
+        ),
+        "fenced" => (
+            "fenced",
+            "fenced-rto5",
+            false,
+            None,
+            Some(crate::fence::Journal::Off),
+        ),
         _ => return Err(want()),
     };
     let (workload, knobs): (&'static str, crate::qemu::Knobs) = match workload {
@@ -1160,7 +1208,9 @@ pub fn parse_eval(scenario: &str) -> Result<Ship> {
         unfused,
         policy,
         kill_after_ack: Some(EVAL_KILL_ACK),
-        eval: Some((candidate, workload)),
+        eval: Some((if rto.is_some() { label_rto } else { label }, workload)),
+        client_rto_min_ms: rto,
+        isolate,
     })
 }
 
@@ -1435,6 +1485,7 @@ fn measure_run(out: &Path, seed: u64, scenario: &str, spec: &Spec) -> Result<()>
             crash_point: None,
             heartbeat: false,
             fuse: true,
+            frames: false,
         },
     )?;
     sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
@@ -1719,6 +1770,7 @@ pub fn oracle(out: &Path, scenario: &str, variant: Variant, plant_kind: OraclePl
             crash_point: None,
             heartbeat: false,
             fuse: true,
+            frames: false,
         },
     )?;
     let dropped = if planted {
@@ -1886,6 +1938,7 @@ pub fn dev_delta_base(out: &Path, scenario: &str, variant: Variant) -> Result<()
             crash_point: None,
             heartbeat: false,
             fuse: true,
+            frames: false,
         },
     )?;
     let planted = sup.wait_line("planted-dev-delta-base", SUPERVISOR_TIMEOUT)?;
@@ -2019,6 +2072,7 @@ pub fn tracking(out: &Path, scenario: &str, case: Tracking) -> Result<()> {
             crash_point: None,
             heartbeat: false,
             fuse: true,
+            frames: false,
         },
     )?;
     sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
@@ -2470,7 +2524,7 @@ pub(crate) fn start_receiver(
 
 /// Arm the receiver's plant or crash-point hook with `word`; returns once
 /// it logged `<t> armed`, with that stamp.
-fn arm_receiver(recv: &mut Child, out: &Path, word: &str) -> Result<u64> {
+pub(crate) fn arm_receiver(recv: &mut Child, out: &Path, word: &str) -> Result<u64> {
     recv.stdin
         .as_mut()
         .ok_or("receiver started without a plant or hook")?
@@ -2576,6 +2630,8 @@ pub(crate) struct SupArgs<'a> {
     pub(crate) heartbeat: bool,
     /// `false`: `--fuse no`, every cut unfused (stop, cut, cont).
     pub(crate) fuse: bool,
+    /// `--frames` (PoC-J): each batch carries its epoch's held frames.
+    pub(crate) frames: bool,
 }
 
 pub(crate) fn start_supervisor(
@@ -2662,6 +2718,9 @@ pub(crate) fn start_supervisor(
     }
     if !a.fuse {
         argv.extend(["--fuse", "no"]);
+    }
+    if a.frames {
+        argv.extend(["--frames", "yes"]);
     }
     let stderr = out.join("supervisor.stderr");
     let mut child = rig.spawn_piped(PRIMARY, &argv, &stderr)?;
@@ -3262,6 +3321,7 @@ pub fn crash_point(
         crash_point: (side == Side::Supervisor).then_some(point.name()),
         heartbeat: false,
         fuse: true,
+        frames: false,
     };
     let mut sup = start_supervisor(&mut rig, out, &primary_ram, &sup_args)?;
     let first = sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
@@ -3825,7 +3885,19 @@ mod tests {
         let s = parse_eval("eval-fused-txn").unwrap();
         assert_eq!(s.knobs, crate::qemu::Knobs::default());
         assert_eq!(s.kill_after_ack, Some(EVAL_KILL_ACK));
-        for bad in ["eval-fused", "eval-often-txn", "eval-fused-busy", "poc-c"] {
+        let s = parse_eval("eval-pocj-kv-rto5").unwrap();
+        assert_eq!(s.eval, Some(("pocj-rto5", "kv")));
+        assert_eq!(s.client_rto_min_ms, Some(5));
+        assert_eq!(s.isolate, Some(crate::fence::Journal::On));
+        let s = parse_eval("eval-fused-txn-rto5").unwrap();
+        assert_eq!((s.eval, s.isolate), (Some(("fused-rto5", "txn")), None));
+        for bad in [
+            "eval-fused",
+            "eval-often-txn",
+            "eval-fused-busy",
+            "poc-c",
+            "eval-pocj-txn-rto6",
+        ] {
             assert!(parse_eval(bad).is_err(), "{bad}");
         }
     }

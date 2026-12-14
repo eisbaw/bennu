@@ -10,11 +10,14 @@
 //! Batch on the replication link, one at a time:
 //!
 //! ```text
-//! -> batch <epoch> <parent> <pages> <blocks-bytes> <blob-bytes> <crc32c> <dev> <dev-crc32c>\n
+//! -> batch <epoch> <parent> <pages> <blocks-bytes> <blob-bytes> <crc32c> <dev> <dev-crc32c> <frames-bytes>\n
 //!    <pages> x u64 LE page index (ascending)
 //!    <pages> x 4096 bytes of page data, same order
 //!    <blocks-bytes> bytes of non-shared RAM blocks (PoC-C seed only: per
 //!                   block u32 LE name length, name, u64 LE length, contents)
+//!    <frames-bytes> bytes of the guest frames the gate held for this epoch
+//!                   (PoC-J, `--frames`; else 0): per frame u32 LE length,
+//!                   frame ([`frames`])
 //!    <blob-bytes> bytes of QEMU device state (migration stream, RAM
 //!                 skipped): whole (<dev> raw), or a delta against the
 //!                 parent's device state (<dev> xor, `devdelta.rs`)
@@ -144,12 +147,15 @@ pub struct Header {
     pub dev: Dev,
     /// CRC-32C of the whole device state.
     pub dev_crc: u32,
+    /// Bytes of the held-frames section, between the blocks and the
+    /// device state (PoC-J; 0 otherwise).
+    pub frames: u64,
 }
 
 impl Header {
     pub fn line(&self) -> String {
         format!(
-            "batch {} {} {} {} {} {:08x} {} {:08x}\n",
+            "batch {} {} {} {} {} {:08x} {} {:08x} {}\n",
             self.epoch,
             self.parent,
             self.pages,
@@ -157,7 +163,8 @@ impl Header {
             self.blob,
             self.crc,
             self.dev.word(),
-            self.dev_crc
+            self.dev_crc,
+            self.frames
         )
     }
 
@@ -165,12 +172,12 @@ impl Header {
         let bad = || {
             format!(
                 "batch header: want 'batch <epoch> <parent> <pages> <blocks-bytes> <blob-bytes> \
-                 <crc32c> <raw|xor> <dev-crc32c>', got '{}'",
+                 <crc32c> <raw|xor> <dev-crc32c> <frames-bytes>', got '{}'",
                 line.trim_end()
             )
         };
         let w: Vec<&str> = line.trim_end_matches('\n').split(' ').collect();
-        let ["batch", e, p, n, k, b, c, d, dc] = w[..] else {
+        let ["batch", e, p, n, k, b, c, d, dc, f] = w[..] else {
             return Err(bad());
         };
         let num = |s: &str| s.parse::<u64>().map_err(|_| bad());
@@ -188,6 +195,7 @@ impl Header {
                 _ => return Err(bad()),
             },
             dev_crc: hex(dc)?,
+            frames: num(f)?,
         })
     }
 
@@ -196,8 +204,10 @@ impl Header {
         let n = usize::try_from(self.pages).map_err(|e| e.to_string())?;
         let b = usize::try_from(self.blob).map_err(|e| e.to_string())?;
         let k = usize::try_from(self.blocks).map_err(|e| e.to_string())?;
+        let f = usize::try_from(self.frames).map_err(|e| e.to_string())?;
         n.checked_mul(8 + PAGE)
             .and_then(|x| x.checked_add(k))
+            .and_then(|x| x.checked_add(f))
             .and_then(|x| x.checked_add(b))
             .ok_or_else(|| format!("batch {}: payload length overflows", self.epoch))
     }
@@ -237,6 +247,7 @@ pub fn encode(
         crc: crc32c(&payload),
         dev: Dev::Raw,
         dev_crc: crc32c(blob),
+        frames: 0,
     };
     (h, payload)
 }
@@ -299,6 +310,8 @@ pub struct Batch<'a> {
     pub data: &'a [u8],
     /// The non-shared RAM blocks section (empty but in a PoC-C seed).
     pub blocks: &'a [u8],
+    /// The held-frames section ([`frames`]; empty but in PoC-J).
+    pub frames: &'a [u8],
     /// The device-state section as carried (see [`Header::dev`]).
     pub blob: &'a [u8],
 }
@@ -344,7 +357,8 @@ pub fn layout<'a>(header: &Header, payload: &'a [u8]) -> Result<Batch<'a>, Strin
     let n = header.pages as usize;
     let (idx, rest) = payload.split_at(n * 8);
     let (data, rest) = rest.split_at(n * PAGE);
-    let (blocks, blob) = rest.split_at(header.blocks as usize);
+    let (blocks, rest) = rest.split_at(header.blocks as usize);
+    let (frames, blob) = rest.split_at(header.frames as usize);
     let pages: Vec<u64> = idx
         .as_chunks::<8>()
         .0
@@ -362,8 +376,32 @@ pub fn layout<'a>(header: &Header, payload: &'a [u8]) -> Result<Batch<'a>, Strin
         pages,
         data,
         blocks,
+        frames,
         blob,
     })
+}
+
+/// The frames of a held-frames section: per frame a u32 LE length and the
+/// frame, in the order the guest sent them. Pure.
+pub fn frames(section: &[u8]) -> Result<Vec<&[u8]>, String> {
+    let mut out = Vec::new();
+    let mut rest = section;
+    while !rest.is_empty() {
+        let (len, tail) = rest
+            .split_first_chunk::<4>()
+            .ok_or_else(|| format!("held frames: {} stray byte(s) at the end", rest.len()))?;
+        let len = u32::from_le_bytes(*len) as usize;
+        if tail.len() < len {
+            return Err(format!(
+                "held frames: a frame of {len} bytes, {} left",
+                tail.len()
+            ));
+        }
+        let (frame, tail) = tail.split_at(len);
+        out.push(frame);
+        rest = tail;
+    }
+    Ok(out)
 }
 
 impl Batch<'_> {
@@ -523,14 +561,16 @@ mod tests {
             crc: 0xdead_beef,
             dev: Dev::Xor,
             dev_crc: 0x0102_0304,
+            frames: 11,
         };
         assert_eq!(Header::parse(&h.line()), Ok(h.clone()));
-        assert_eq!(h.payload_len(), Ok(2 * (8 + PAGE) + 7 + 9));
+        assert_eq!(h.payload_len(), Ok(2 * (8 + PAGE) + 7 + 11 + 9));
+        assert!(Header::parse("batch 5 4 2 0 9 deadbeef raw 01020304\n").is_err());
         assert!(Header::parse("batch 5 4 2 9\n").is_err());
         assert!(Header::parse("batch 5 4 2 0 9 deadbeef\n").is_err());
         assert!(Header::parse("batch 5 4 2 0 9 deadbeef zip 01020304\n").is_err());
         assert!(Header::parse("ckpt 5 22\n").is_err());
-        assert!(Header::parse("batch 5 4 2 0 9 zz raw 0\n").is_err());
+        assert!(Header::parse("batch 5 4 2 0 9 zz raw 0 0\n").is_err());
     }
 
     #[test]
@@ -614,6 +654,20 @@ mod tests {
         .unwrap();
         let b = decode(&h, &seed).unwrap();
         assert_eq!((b.blocks, b.blob), (&b"ROMS"[..], &b"devs"[..]));
+        // PoC-J: held frames between the blocks and the device state.
+        let mut held = seed[..2 * (8 + PAGE) + 4].to_vec();
+        held.extend_from_slice(&[2, 0, 0, 0, 0xaa, 0xbb, 0, 0, 0, 0]);
+        held.extend_from_slice(b"devs");
+        let h = seal(Header { frames: 10, ..h }, &held).unwrap();
+        let b = decode(&h, &held).unwrap();
+        assert_eq!((b.blocks, b.blob), (&b"ROMS"[..], &b"devs"[..]));
+        assert_eq!(frames(b.frames).unwrap(), [&[0xaa, 0xbb][..], &[][..]]);
+        assert!(
+            frames(&[3, 0, 0, 0, 1])
+                .unwrap_err()
+                .contains("3 bytes, 1 left")
+        );
+        assert!(frames(&[1, 0]).unwrap_err().contains("stray"));
     }
 
     #[test]
