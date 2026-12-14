@@ -1,0 +1,1 @@
+gate: LIGHT (implementer run) | 2026-12-14 | exit=0, 602 s wall on the merge commit, 62 checks; lint advisory; not re-run by orchestrator
