@@ -134,10 +134,13 @@ guest, 1 vCPU, loaded dev host, few runs each:
   these numbers.
 
 Nothing measured asks for stage 3: the pause is bounded by the device save,
-not by copying. Scale (TASK-0115, kv): the pause grows about 2 ms per GiB
+not by copying. Scale (TASK-0115, kv): the pause grew about 2 ms per GiB
 of guest RAM (20-25 ms p50 at 8 GiB), almost all of it the cut's O(RAM)
-scan of the dirty snapshot (TASK-0122), not the dirty sync or the copy;
-2-4 vCPUs overlap the 1-vCPU ranges (upper end up to about 45% higher).
+scan of the dirty snapshot, not the dirty sync or the copy. Since the
+cut walks the snapshot a word at a time (TASK-0122) scan+copy is
+0.9-1.0 ms at 8 GiB (was 16-18) and the 8 GiB pause 8.9-11.7 ms p50
+against 7.0-9.2 at 128 MiB; what still grows with RAM is the dirty sync
+(about 1 ms at 8 GiB). 2-4 vCPUs overlap the 1-vCPU ranges.
 
 ### Stage 2 protocol (one protected standby)
 
