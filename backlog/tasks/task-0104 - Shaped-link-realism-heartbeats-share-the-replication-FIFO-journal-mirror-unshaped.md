@@ -6,7 +6,7 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-14T02:21:26Z'
-updated_date: '2026-12-14T04:29:02Z'
+updated_date: '2026-12-14T05:59:16Z'
 labels:
   - hardening
   - wave-4
@@ -25,4 +25,6 @@ From TASK-0101. Heartbeats ride the replication link, so on a rate-limited FIFO 
 
 <!-- SECTION:NOTES:BEGIN -->
 forward-carried from TASK-0075: pre-ship rounds below the cliff (tau 5-10 ms) on -1g pushed kill-to-promoted past the 250 ms bound (289, 340 ms) and at load ~95 caused false promotions; heartbeats share the FIFO with pre-ship messages too.
+
+forward-carried from TASK-0109: heartbeats now ride their own prio band on every shaped link (Rig::shape, rig::shape_batch: UDP to topology::HEARTBEAT_PORT, netem delay only, dequeued before the rate-limited band). Probed: 2 ms instead of 1589 ms behind 195 KB at 1 Mbit. Not done: the journal mirror part (it stays unshaped), and Rig::delay_from_node (PoC-G) still delays heartbeats with the batches (constant, so no jitter). Margin under load: eval/comparison.md TASK-0109 section.
 <!-- SECTION:NOTES:END -->
