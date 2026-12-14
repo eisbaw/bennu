@@ -1,0 +1,13 @@
+bennu-gate-log 1
+clock realtime
+node primary
+limit 4194304
+1000 install
+1400 hold
+1500 hold
+2000 stop 1
+2100 block 1
+2200 cont 1
+2500 ack 1
+2600 release 1
+4000 open

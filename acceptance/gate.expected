@@ -67,6 +67,11 @@ poc-c-reboot PASS
 poc-c-dev-field PASS
 # poc-c-drop-vq: as poc-c-dev-field.
 poc-c-drop-vq PASS
+# poc-c-late-hold (TASK-0135): planted, the queue is switched on before the
+# second cut, not the first: epoch 2's frames reach the switch before its
+# ack. The run without the plant (poc-c) is PASS. Not in just e2e (its
+# budget); run with `bennu-rig scenario poc-c-late-hold`.
+poc-c-late-hold FAIL early-frame
 poc-detect PASS
 # poc-c-production: as poc-detect (promoted through the witness); the
 # failed fused cut of E is retried before cont, so E is closed once and
