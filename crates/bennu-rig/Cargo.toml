@@ -7,4 +7,5 @@ description = "Local namespace rig: nodes, switch, link cuts, captures, kill, se
 
 [dependencies]
 bennu-wire = { path = "../bennu-wire" }
+bennu-pagecodec = { path = "../bennu-pagecodec" }
 bennu-harness = { path = "../bennu-harness" }

@@ -316,6 +316,8 @@ pub struct Ship {
     /// Run as a fence journey on the isolated primary (`fence.rs`), with
     /// PoC-J's journal or without.
     pub isolate: Option<crate::fence::Journal>,
+    /// PoC-H: `--pages` (`None`: raw).
+    pub pages: Option<&'static str>,
 }
 
 /// The standby QEMU's word that the stream it loaded had no vmdesc.
@@ -468,6 +470,7 @@ fn run_with(
         heartbeat: mode.detects(),
         fuse: !ship.unfused,
         frames: false,
+        pages: ship.pages,
     };
     let mut sup = start_supervisor(&mut rig, out, &primary_ram, &sup_args)?;
     let first = sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
@@ -1114,6 +1117,30 @@ pub fn production(out: &Path, seed: u64, scenario: &str) -> Result<()> {
     )
 }
 
+/// `poch-production` (PoC-H, TASK-0077): the shipping path with `xlz4`
+/// pages, under the kv writer (whose pages change in part), judged as
+/// `poc-c-production` without its plant: the standby decodes every batch
+/// against its RAM file, and the promoted node must hold every
+/// acknowledged ID.
+pub fn poch_production(out: &Path, seed: u64, scenario: &str) -> Result<()> {
+    run_with(
+        out,
+        seed,
+        scenario,
+        "poc-c-production",
+        Mode::Production { fail_fused: false },
+        Variant::C { cross_check: false },
+        Ship {
+            knobs: crate::qemu::Knobs {
+                kv: Some(KV),
+                ..crate::qemu::Knobs::default()
+            },
+            pages: Some("xlz4"),
+            ..Ship::default()
+        },
+    )
+}
+
 /// `eval-<candidate>-<workload>` (TASK-0088): a production-path failover
 /// ([`Mode::Production`] without the plant, judged as `poc-c-production`)
 /// under a candidate setting and a guest workload, killed on
@@ -1149,7 +1176,9 @@ pub fn eval(out: &Path, seed: u64, scenario: &str) -> Result<()> {
 /// The [`Ship`] of an `eval-<candidate>-<workload>` name. Pure.
 pub fn parse_eval(scenario: &str) -> Result<Ship> {
     let want = || {
-        format!("{scenario}: want eval-<fused|unfused|periodic|pocj|fenced>-<txn|writer|kv>[-rto5]")
+        format!(
+            "{scenario}: want eval-<fused|unfused|periodic|pocj|fenced|zlz4|xlz4>-<txn|writer|kv>[-rto5]"
+        )
     };
     let rest = scenario.strip_prefix("eval-").ok_or_else(want)?;
     let (rest, rto) = match rest.strip_suffix("-rto5") {
@@ -1157,6 +1186,12 @@ pub fn parse_eval(scenario: &str) -> Result<Ship> {
         None => (rest, None),
     };
     let (candidate, workload) = rest.split_once('-').ok_or_else(want)?;
+    // PoC-H: the shipping path (fused) with its pages encoded.
+    let (candidate, pages) = match candidate {
+        "zlz4" => ("fused", Some("zlz4")),
+        "xlz4" => ("fused", Some("xlz4")),
+        c => (c, None),
+    };
     // (label, label under the rto_min control, unfused, policy, isolate)
     type Candidate = (
         &'static str,
@@ -1208,9 +1243,18 @@ pub fn parse_eval(scenario: &str) -> Result<Ship> {
         unfused,
         policy,
         kill_after_ack: Some(EVAL_KILL_ACK),
-        eval: Some((if rto.is_some() { label_rto } else { label }, workload)),
+        eval: Some((
+            match (pages, rto) {
+                (Some(_), Some(_)) => return Err(want()),
+                (Some(p), None) => p,
+                (None, Some(_)) => label_rto,
+                (None, None) => label,
+            },
+            workload,
+        )),
         client_rto_min_ms: rto,
         isolate,
+        pages,
     })
 }
 
@@ -1486,6 +1530,7 @@ fn measure_run(out: &Path, seed: u64, scenario: &str, spec: &Spec) -> Result<()>
             heartbeat: false,
             fuse: true,
             frames: false,
+            pages: None,
         },
     )?;
     sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
@@ -1723,16 +1768,26 @@ pub enum OraclePlant {
     Page,
     /// PoC-C: one byte of the shipped BIOS not loaded on the standby.
     RomByte,
+    /// PoC-H, `xlz4` pages: one page encoded against an older version
+    /// than the standby holds (`--plant xor-base`).
+    XorBase,
 }
 
-pub fn oracle(out: &Path, scenario: &str, variant: Variant, plant_kind: OraclePlant) -> Result<()> {
+pub fn oracle(
+    out: &Path,
+    scenario: &str,
+    variant: Variant,
+    plant_kind: OraclePlant,
+    pages: Option<&str>,
+) -> Result<()> {
     let planted = plant_kind == OraclePlant::Page;
+    let xor_base = plant_kind == OraclePlant::XorBase;
     let fork = matches!(variant, Variant::C { .. } | Variant::D { .. });
     // The planted bug and the stdout line naming its page.
-    let (plant, plant_word) = if fork {
-        ("clear-dirty-bit", "planted-clear")
-    } else {
-        ("drop-page", "dropped-page")
+    let (plant, plant_word) = match (fork, xor_base) {
+        (_, true) => ("xor-base", "planted-xor-base"),
+        (true, false) => ("clear-dirty-bit", "planted-clear"),
+        (false, false) => ("drop-page", "dropped-page"),
     };
     let want = oracle_case(ORACLE_EXPECTED, scenario)?;
     let mut rig = Rig::build(out)?;
@@ -1758,7 +1813,7 @@ pub fn oracle(out: &Path, scenario: &str, variant: Variant, plant_kind: OraclePl
         &SupArgs {
             ram: Some(&primary_file),
             capture: variant.capture(),
-            plant: planted.then_some(plant),
+            plant: (planted || xor_base).then_some(plant),
             // A fixed epoch count, and no client: the guest emits nothing.
             policy: Some("periodic"),
             gate: Some(variant.gate().word()),
@@ -1771,9 +1826,10 @@ pub fn oracle(out: &Path, scenario: &str, variant: Variant, plant_kind: OraclePl
             heartbeat: false,
             fuse: true,
             frames: false,
+            pages,
         },
     )?;
-    let dropped = if planted {
+    let dropped = if planted || xor_base {
         let l = sup.wait_line(plant_word, SUPERVISOR_TIMEOUT)?;
         Some(l.rsplit(' ').next().unwrap_or_default().to_string())
     } else {
@@ -1939,6 +1995,7 @@ pub fn dev_delta_base(out: &Path, scenario: &str, variant: Variant) -> Result<()
             heartbeat: false,
             fuse: true,
             frames: false,
+            pages: None,
         },
     )?;
     let planted = sup.wait_line("planted-dev-delta-base", SUPERVISOR_TIMEOUT)?;
@@ -2073,6 +2130,7 @@ pub fn tracking(out: &Path, scenario: &str, case: Tracking) -> Result<()> {
             heartbeat: false,
             fuse: true,
             frames: false,
+            pages: None,
         },
     )?;
     sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
@@ -2632,6 +2690,8 @@ pub(crate) struct SupArgs<'a> {
     pub(crate) fuse: bool,
     /// `--frames` (PoC-J): each batch carries its epoch's held frames.
     pub(crate) frames: bool,
+    /// `--pages` (PoC-H; `None`: raw).
+    pub(crate) pages: Option<&'a str>,
 }
 
 pub(crate) fn start_supervisor(
@@ -2721,6 +2781,9 @@ pub(crate) fn start_supervisor(
     }
     if a.frames {
         argv.extend(["--frames", "yes"]);
+    }
+    if let Some(p) = a.pages {
+        argv.extend(["--pages", p]);
     }
     let stderr = out.join("supervisor.stderr");
     let mut child = rig.spawn_piped(PRIMARY, &argv, &stderr)?;
@@ -3322,6 +3385,7 @@ pub fn crash_point(
         heartbeat: false,
         fuse: true,
         frames: false,
+        pages: None,
     };
     let mut sup = start_supervisor(&mut rig, out, &primary_ram, &sup_args)?;
     let first = sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
@@ -3891,6 +3955,13 @@ mod tests {
         assert_eq!(s.isolate, Some(crate::fence::Journal::On));
         let s = parse_eval("eval-fused-txn-rto5").unwrap();
         assert_eq!((s.eval, s.isolate), (Some(("fused-rto5", "txn")), None));
+        let s = parse_eval("eval-xlz4-kv").unwrap();
+        assert_eq!(
+            (s.eval, s.pages, s.unfused),
+            (Some(("xlz4", "kv")), Some("xlz4"), false)
+        );
+        assert_eq!(parse_eval("eval-fused-kv").unwrap().pages, None);
+        assert!(parse_eval("eval-zlz4-kv-rto5").is_err());
         for bad in [
             "eval-fused",
             "eval-often-txn",

@@ -522,6 +522,18 @@ pub fn selftest(out: &Path, seed: u64) -> Result<()> {
             Box::new(|| scenario(out, "poc-c-dev-delta-base", seed)),
         ),
         (
+            "PoC-H: xlz4 pages (XOR against the last shipped version, lz4): standby equals primary at the cut",
+            Box::new(|| scenario(out, "poch-oracle", seed)),
+        ),
+        (
+            "PoC-H, planted XOR against the wrong base version: the full-state oracle names the page",
+            Box::new(|| scenario(out, "poch-xor-base", seed)),
+        ),
+        (
+            "PoC-H: the shipping path with xlz4 pages under the kv writer (checker and gate oracle)",
+            Box::new(|| scenario(out, "poch-production", seed)),
+        ),
+        (
             "witness and fence: replication partition, fenced, granted, promoted; witness restart",
             Box::new(|| scenario(out, "fence-partition", seed)),
         ),

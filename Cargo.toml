@@ -11,3 +11,10 @@ publish = false
 # `just e2e` (a dev build) would measure as ship and hold time.
 [profile.dev.package.bennu-wire]
 opt-level = 3
+
+# PoC-H encodes and decodes every dirty page in the supervisor and the
+# receiver; unoptimised, the per-byte loops would be what eval measures.
+[profile.dev.package.bennu-pagecodec]
+opt-level = 3
+[profile.dev.package.lz4_flex]
+opt-level = 3

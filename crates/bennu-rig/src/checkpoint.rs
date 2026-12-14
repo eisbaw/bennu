@@ -143,6 +143,15 @@ pub struct EpochRecord {
     pub dev_bytes: Option<u64>,
     /// The gate's release call (release plus the drop check), microseconds.
     pub release_us: Option<u64>,
+    /// PoC-H, encoded pages: the encode's wall time (after cont),
+    /// microseconds; the pages that equal their base (zlz4: zero pages);
+    /// with a shadow, the bytes that differ from it over the batch's pages.
+    pub enc_us: Option<u64>,
+    pub enc_same: Option<u64>,
+    pub chg_bytes: Option<u64>,
+    /// The supervisor's CPU time (its main thread) from the trigger to the
+    /// release, microseconds.
+    pub cpu_us: Option<u64>,
 }
 
 impl EpochRecord {
@@ -156,7 +165,7 @@ impl EpochRecord {
              cont-t {} resumed-t {} bytes {} qemu-total-ms {} qemu-downtime-ms {} shipped-t {} \
              acked-t {} released-t {} compare-t {} compared-t {} pages {} encoded-t {} dirty {} save-us {} \
              sync-us {} copy-us {} changed {} missed {} trigger {} trigger-t {} held {} release-us {} \
-             dev-bytes {}",
+             dev-bytes {} enc-us {} enc-same {} chg-bytes {} cpu-us {}",
             self.epoch,
             self.skipped,
             self.stop_t,
@@ -186,7 +195,11 @@ impl EpochRecord {
             opt(self.trigger_t),
             opt(self.held),
             opt(self.release_us),
-            opt(self.dev_bytes)
+            opt(self.dev_bytes),
+            opt(self.enc_us),
+            opt(self.enc_same),
+            opt(self.chg_bytes),
+            opt(self.cpu_us)
         );
         s
     }
@@ -253,6 +266,10 @@ impl EpochRecord {
             held: new("held")?,
             release_us: new("release-us")?,
             dev_bytes: new("dev-bytes")?,
+            enc_us: new("enc-us")?,
+            enc_same: new("enc-same")?,
+            chg_bytes: new("chg-bytes")?,
+            cpu_us: new("cpu-us")?,
         })
     }
 
@@ -340,6 +357,10 @@ mod tests {
             held: Some(2),
             release_us: Some(80),
             dev_bytes: Some(77_000),
+            enc_us: Some(900),
+            enc_same: Some(1),
+            chg_bytes: Some(300),
+            cpu_us: Some(2500),
         };
         assert_eq!(EpochRecord::parse(r.line().trim_end()), Ok(r.clone()));
         assert_eq!((r.pause_ns(), r.pause_min_ns()), (90, 71));

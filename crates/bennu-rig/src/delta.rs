@@ -10,9 +10,12 @@
 //! Batch on the replication link, one at a time:
 //!
 //! ```text
-//! -> batch <epoch> <parent> <pages> <blocks-bytes> <blob-bytes> <crc32c> <dev> <dev-crc32c> <frames-bytes>\n
+//! -> batch <epoch> <parent> <pages> <blocks-bytes> <blob-bytes> <crc32c> <dev> <dev-crc32c> <frames-bytes>[ <enc> <enc-bytes>]\n
 //!    <pages> x u64 LE page index (ascending)
-//!    <pages> x 4096 bytes of page data, same order
+//!    <pages> x 4096 bytes of page data, same order; or, with <enc>
+//!                   (PoC-H: zlz4 or xlz4; never written for raw),
+//!                   <enc-bytes> bytes of encoded page data
+//!                   (`bennu_pagecodec`)
 //!    <blocks-bytes> bytes of non-shared RAM blocks (PoC-C seed only: per
 //!                   block u32 LE name length, name, u64 LE length, contents)
 //!    <frames-bytes> bytes of the guest frames the gate held for this epoch
@@ -30,11 +33,14 @@
 //! covers the whole device state (rebuilt from a delta). The receiver
 //! refuses a batch whose parent is not the generation it holds. A
 //! committed record (the standby's `batch-<E>` file) is self-contained:
-//! the same layout with the whole device state (`raw`).
+//! the same layout with the whole device state (`raw`) and raw pages: an
+//! encoded batch is decoded against the standby's RAM file before the
+//! commit ([`decode_pages`]), so redo stays an idempotent page copy.
 
 use std::fmt::Write as _;
 use std::thread;
 
+pub use bennu_pagecodec::{Encoding, Stats as EncStats};
 use bennu_wire::crc32c::{Crc32c, crc32c};
 
 /// Guest page size; the unit of comparison and of transfer.
@@ -150,12 +156,21 @@ pub struct Header {
     /// Bytes of the held-frames section, between the blocks and the
     /// device state (PoC-J; 0 otherwise).
     pub frames: u64,
+    /// PoC-H: how the page data is carried, and its bytes when encoded
+    /// (0 for raw, whose length follows from `pages`).
+    pub enc: Encoding,
+    pub enc_bytes: u64,
 }
 
 impl Header {
     pub fn line(&self) -> String {
+        // Raw keeps today's header, byte for byte.
+        let enc = match self.enc {
+            Encoding::Raw => String::new(),
+            e => format!(" {e} {}", self.enc_bytes),
+        };
         format!(
-            "batch {} {} {} {} {} {:08x} {} {:08x} {}\n",
+            "batch {} {} {} {} {} {:08x} {} {:08x} {}{enc}\n",
             self.epoch,
             self.parent,
             self.pages,
@@ -172,16 +187,28 @@ impl Header {
         let bad = || {
             format!(
                 "batch header: want 'batch <epoch> <parent> <pages> <blocks-bytes> <blob-bytes> \
-                 <crc32c> <raw|xor> <dev-crc32c> <frames-bytes>', got '{}'",
+                 <crc32c> <raw|xor> <dev-crc32c> <frames-bytes> [<zlz4|xlz4> <enc-bytes>]', \
+                 got '{}'",
                 line.trim_end()
             )
         };
         let w: Vec<&str> = line.trim_end_matches('\n').split(' ').collect();
-        let ["batch", e, p, n, k, b, c, d, dc, f] = w[..] else {
+        let (["batch", e, p, n, k, b, c, d, dc, f], tail) = (w.split_first_chunk::<10>())
+            .map(|(h, t)| (*h, t))
+            .ok_or_else(bad)?
+        else {
             return Err(bad());
         };
         let num = |s: &str| s.parse::<u64>().map_err(|_| bad());
         let hex = |s: &str| u32::from_str_radix(s, 16).map_err(|_| bad());
+        let (enc, enc_bytes) = match tail {
+            [] => (Encoding::Raw, 0),
+            [x, l] => match Encoding::parse(x) {
+                Ok(Encoding::Raw) | Err(_) => return Err(bad()),
+                Ok(x) => (x, num(l)?),
+            },
+            _ => return Err(bad()),
+        };
         Ok(Header {
             epoch: num(e)?,
             parent: num(p)?,
@@ -196,7 +223,19 @@ impl Header {
             },
             dev_crc: hex(dc)?,
             frames: num(f)?,
+            enc,
+            enc_bytes,
         })
+    }
+
+    /// Bytes of the page-data section as carried.
+    pub fn data_len(&self) -> Result<usize, String> {
+        let n = match self.enc {
+            Encoding::Raw => self.pages.checked_mul(PAGE as u64),
+            _ => Some(self.enc_bytes),
+        };
+        n.and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| format!("batch {}: page data length overflows", self.epoch))
     }
 
     /// Bytes after the header line.
@@ -205,7 +244,8 @@ impl Header {
         let b = usize::try_from(self.blob).map_err(|e| e.to_string())?;
         let k = usize::try_from(self.blocks).map_err(|e| e.to_string())?;
         let f = usize::try_from(self.frames).map_err(|e| e.to_string())?;
-        n.checked_mul(8 + PAGE)
+        n.checked_mul(8)
+            .and_then(|x| x.checked_add(self.data_len().ok()?))
             .and_then(|x| x.checked_add(k))
             .and_then(|x| x.checked_add(f))
             .and_then(|x| x.checked_add(b))
@@ -248,6 +288,8 @@ pub fn encode(
         dev: Dev::Raw,
         dev_crc: crc32c(blob),
         frames: 0,
+        enc: Encoding::Raw,
+        enc_bytes: 0,
     };
     (h, payload)
 }
@@ -356,7 +398,7 @@ pub fn layout<'a>(header: &Header, payload: &'a [u8]) -> Result<Batch<'a>, Strin
     }
     let n = header.pages as usize;
     let (idx, rest) = payload.split_at(n * 8);
-    let (data, rest) = rest.split_at(n * PAGE);
+    let (data, rest) = rest.split_at(header.data_len()?);
     let (blocks, rest) = rest.split_at(header.blocks as usize);
     let (frames, blob) = rest.split_at(header.frames as usize);
     let pages: Vec<u64> = idx
@@ -405,8 +447,15 @@ pub fn frames(section: &[u8]) -> Result<Vec<&[u8]>, String> {
 }
 
 impl Batch<'_> {
-    /// `(byte offset in the RAM file, page data)` of every page.
+    /// `(byte offset in the RAM file, page data)` of every page; raw pages
+    /// only.
     pub fn writes(&self) -> impl Iterator<Item = (u64, &[u8])> {
+        assert_eq!(
+            self.header.enc,
+            Encoding::Raw,
+            "batch {}: writes of encoded page data (decode_pages first)",
+            self.header.epoch
+        );
         self.pages
             .iter()
             .zip(self.data.as_chunks::<PAGE>().0)
@@ -430,6 +479,73 @@ impl Batch<'_> {
         }
         Ok(())
     }
+}
+
+/// PoC-H, sender: the batch of a raw `header` and `payload` with its page
+/// data encoded as `enc` (`raw`: the same bytes). `base(p)` is the version
+/// of page index `p` the receiver holds (asked for under `xlz4`, and for
+/// the changed-bytes count when `count_changed`). Returns the sealed
+/// header, the payload and what the encoder did. Pure.
+pub fn encode_pages<'b>(
+    header: &Header,
+    payload: &[u8],
+    enc: Encoding,
+    mut base: impl FnMut(u64) -> &'b [u8],
+    count_changed: bool,
+) -> Result<(Header, Vec<u8>, EncStats), String> {
+    if header.enc != Encoding::Raw {
+        return Err(format!("batch {}: encoding pages twice", header.epoch));
+    }
+    let b = layout(header, payload)?;
+    let idx = header.pages as usize * 8;
+    let mut out = Vec::with_capacity(payload.len());
+    out.extend_from_slice(&payload[..idx]);
+    let pages = &b.pages;
+    let st = bennu_pagecodec::encode(enc, b.data, |i| base(pages[i]), count_changed, &mut out);
+    let enc_bytes = (out.len() - idx) as u64;
+    out.extend_from_slice(&payload[idx + b.data.len()..]);
+    let h = seal(
+        Header {
+            enc,
+            enc_bytes: if enc == Encoding::Raw { 0 } else { enc_bytes },
+            ..header.clone()
+        },
+        &out,
+    )?;
+    Ok((h, out, st))
+}
+
+/// PoC-H, receiver: the raw batch of an encoded one whose CRC was checked
+/// ([`decode`]). `base(p, buf)` fills `buf` with page index `p` as the
+/// receiver holds it (its parent generation); asked under `xlz4` only.
+pub fn decode_pages(
+    header: &Header,
+    payload: &[u8],
+    mut base: impl FnMut(u64, &mut [u8; PAGE]) -> Result<(), String>,
+) -> Result<(Header, Vec<u8>), String> {
+    let b = layout(header, payload)?;
+    let idx = header.pages as usize * 8;
+    let mut out = Vec::with_capacity(idx + b.pages.len() * PAGE + payload.len() - idx);
+    out.extend_from_slice(&payload[..idx]);
+    let pages = &b.pages;
+    bennu_pagecodec::decode(
+        header.enc,
+        b.data,
+        pages.len(),
+        |i, buf| base(pages[i], buf),
+        &mut out,
+    )
+    .map_err(|e| format!("batch {}: {e}", header.epoch))?;
+    out.extend_from_slice(&payload[idx + b.data.len()..]);
+    let h = seal(
+        Header {
+            enc: Encoding::Raw,
+            enc_bytes: 0,
+            ..header.clone()
+        },
+        &out,
+    )?;
+    Ok((h, out))
 }
 
 /// The receiver's acknowledgement: the batch of `epoch` is committed.
@@ -562,9 +678,26 @@ mod tests {
             dev: Dev::Xor,
             dev_crc: 0x0102_0304,
             frames: 11,
+            enc: Encoding::Raw,
+            enc_bytes: 0,
         };
         assert_eq!(Header::parse(&h.line()), Ok(h.clone()));
         assert_eq!(h.payload_len(), Ok(2 * (8 + PAGE) + 7 + 11 + 9));
+        // Raw writes today's ten fields (the regression anchor, PoC-H); an
+        // encoding adds two.
+        assert_eq!(h.line(), "batch 5 4 2 7 9 deadbeef xor 01020304 11\n");
+        let e = Header {
+            enc: Encoding::Xlz4,
+            enc_bytes: 100,
+            ..h.clone()
+        };
+        assert_eq!(Header::parse(&e.line()), Ok(e.clone()));
+        assert_eq!(e.payload_len(), Ok(2 * 8 + 100 + 7 + 11 + 9));
+        let line = h.line();
+        let t = line.trim_end();
+        assert!(Header::parse(&format!("{t} raw 0\n")).is_err());
+        assert!(Header::parse(&format!("{t} zstd 5\n")).is_err());
+        assert!(Header::parse(&format!("{t} xlz4\n")).is_err());
         assert!(Header::parse("batch 5 4 2 0 9 deadbeef raw 01020304\n").is_err());
         assert!(Header::parse("batch 5 4 2 9\n").is_err());
         assert!(Header::parse("batch 5 4 2 0 9 deadbeef\n").is_err());
@@ -668,6 +801,56 @@ mod tests {
                 .contains("3 bytes, 1 left")
         );
         assert!(frames(&[1, 0]).unwrap_err().contains("stray"));
+    }
+
+    /// PoC-H: every encoding rebuilds the raw batch on the receiver, byte
+    /// for byte; raw is today's batch unchanged; the base is the
+    /// receiver's RAM (the parent generation).
+    #[test]
+    fn encoded_pages_decode_to_the_raw_batch() {
+        let mut parent = ram(8);
+        write(&mut parent, 2, 7);
+        write(&mut parent, 5, 3);
+        let mut live = parent.clone();
+        live[2 * PAGE + 10] = 1;
+        write(&mut live, 4, 0);
+        live[5 * PAGE..6 * PAGE].fill(0);
+        let mut shadow = parent.clone();
+        let changed = sync_changed(&live, &mut shadow, 2);
+        assert_eq!(changed, [2, 5]);
+        let (raw_h, raw) = encode(3, 2, &changed, &live, b"dev");
+        let base = |p: u64| &parent[p as usize * PAGE..(p as usize + 1) * PAGE];
+        for enc in [Encoding::Raw, Encoding::Zlz4, Encoding::Xlz4] {
+            let (h, payload, st) = encode_pages(&raw_h, &raw, enc, base, true).unwrap();
+            assert_eq!(st.changed_bytes, 1 + PAGE as u64, "{enc}");
+            if enc == Encoding::Raw {
+                assert_eq!((&h, &payload), (&raw_h, &raw));
+                continue;
+            }
+            assert!(payload.len() < raw.len() / 10, "{enc}: {}", payload.len());
+            decode(&h, &payload).unwrap();
+            let (rh, rp) = decode_pages(&h, &payload, |p, buf| {
+                buf.copy_from_slice(base(p));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!((rh, rp), (raw_h.clone(), raw.clone()), "{enc}");
+        }
+    }
+
+    #[test]
+    fn encoded_writes_are_refused() {
+        let live = ram(2);
+        let (h, raw) = encode(1, 0, &[1], &live, b"");
+        let (h, p, _) = encode_pages(&h, &raw, Encoding::Zlz4, |_| &[], false).unwrap();
+        let b = layout(&h, &p).unwrap();
+        let r = std::panic::catch_unwind(|| b.writes().count());
+        assert!(r.is_err());
+        assert!(
+            encode_pages(&h, &p, Encoding::Zlz4, |_| &[], false)
+                .unwrap_err()
+                .contains("twice")
+        );
     }
 
     #[test]

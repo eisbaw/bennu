@@ -28,7 +28,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 64] = [
+pub const NAMES: [&str; 67] = [
     "gate-kernel",
     "gate",
     "gate-early-release",
@@ -64,6 +64,9 @@ pub const NAMES: [&str; 64] = [
     "poc-c-production",
     "poc-c-drop-rom-byte",
     "poc-c-dev-delta-base",
+    "poch-oracle",
+    "poch-xor-base",
+    "poch-production",
     "poc-d-periodic",
     "poc-d-sense",
     "poc-d-idle",
@@ -115,8 +118,8 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
         "poc-a2" => crate::poc::run(out, seed, name, Mode::Clean, Pc::A2),
         "poc-a2-early-release" => crate::poc::run(out, seed, name, Mode::EarlyRelease, Pc::A2),
         "poc-a2-kill-mid-ship" => crate::poc::run(out, seed, name, Mode::KillMidShip, Pc::A2),
-        "poc-a2-oracle" => crate::poc::oracle(out, name, Pc::A2, OraclePlant::None),
-        "poc-a2-drop-page" => crate::poc::oracle(out, name, Pc::A2, OraclePlant::Page),
+        "poc-a2-oracle" => crate::poc::oracle(out, name, Pc::A2, OraclePlant::None, None),
+        "poc-a2-drop-page" => crate::poc::oracle(out, name, Pc::A2, OraclePlant::Page, None),
         "poc-c" => crate::poc::run(out, seed, name, Mode::Clean, C_CHECKED),
         "poc-c-early-release" => crate::poc::run(out, seed, name, Mode::EarlyRelease, C_CHECKED),
         "poc-c-ack-before-publication" => {
@@ -125,8 +128,10 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
         "poc-c-unchecked" => {
             crate::poc::run(out, seed, name, Mode::Clean, Pc::C { cross_check: false })
         }
-        "poc-c-oracle" => crate::poc::oracle(out, name, C_CHECKED, OraclePlant::None),
-        "poc-c-clear-dirty-bit" => crate::poc::oracle(out, name, C_CHECKED, OraclePlant::Page),
+        "poc-c-oracle" => crate::poc::oracle(out, name, C_CHECKED, OraclePlant::None, None),
+        "poc-c-clear-dirty-bit" => {
+            crate::poc::oracle(out, name, C_CHECKED, OraclePlant::Page, None)
+        }
         "poc-c-fail-after-clear" => crate::poc::tracking(out, name, Tracking::FailAfterClear),
         "poc-c-migrate-refused" => crate::poc::tracking(out, name, Tracking::MigrateRefused),
         "poc-c-reboot" => crate::poc::run(out, seed, name, Mode::Reboot, C_CHECKED),
@@ -135,8 +140,15 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
         "poc-detect-early-detector" => {
             crate::poc::run(out, seed, name, Mode::EarlyDetector, C_CHECKED)
         }
-        "poc-c-drop-rom-byte" => crate::poc::oracle(out, name, C_CHECKED, OraclePlant::RomByte),
+        "poc-c-drop-rom-byte" => {
+            crate::poc::oracle(out, name, C_CHECKED, OraclePlant::RomByte, None)
+        }
         "poc-c-dev-delta-base" => crate::poc::dev_delta_base(out, name, C_CHECKED),
+        "poch-oracle" => crate::poc::oracle(out, name, C_CHECKED, OraclePlant::None, Some("xlz4")),
+        "poch-xor-base" => {
+            crate::poc::oracle(out, name, C_CHECKED, OraclePlant::XorBase, Some("xlz4"))
+        }
+        "poch-production" => crate::poc::poch_production(out, seed, name),
         "poc-d-periodic" => crate::poc::run(
             out,
             seed,
