@@ -6,6 +6,7 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-14T01:22:30Z'
+updated_date: '2026-12-14T04:29:02Z'
 labels:
   - hardening
   - wave-4
@@ -24,3 +25,9 @@ Under --pages xlz4 the batch CRC covers the encoded bytes, so a delta against a 
 <!-- AC:BEGIN -->
 - [ ] #1 A planted wrong base is refused by the standby naming the batch, before its ack
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+forward-carried from TASK-0075: pre-ship (--preship) is refused with xlz4/zlz4; composing needs pre-shipped pages XORed against the staged version, not the RAM file (TASK-0107).
+<!-- SECTION:NOTES:END -->

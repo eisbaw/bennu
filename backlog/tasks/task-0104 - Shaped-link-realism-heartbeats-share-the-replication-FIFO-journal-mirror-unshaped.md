@@ -6,6 +6,7 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-14T02:21:26Z'
+updated_date: '2026-12-14T04:29:02Z'
 labels:
   - hardening
   - wave-4
@@ -19,3 +20,9 @@ ordinal: 103000
 <!-- SECTION:DESCRIPTION:BEGIN -->
 From TASK-0101. Heartbeats ride the replication link, so on a rate-limited FIFO they queue behind a batch (writer: 4.5 MB is 36 ms at 1 Gbit against a 50 ms detection timeout); three writer runs did not false-promote. A real deployment needs a priority queue or its own path for heartbeats; measure the false-promotion margin. The PoC-J journal mirror runs on its own unshaped link on the rig, so client frames do not pay the shaped link's cost.
 <!-- SECTION:DESCRIPTION:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+forward-carried from TASK-0075: pre-ship rounds below the cliff (tau 5-10 ms) on -1g pushed kill-to-promoted past the 250 ms bound (289, 340 ms) and at load ~95 caused false promotions; heartbeats share the FIFO with pre-ship messages too.
+<!-- SECTION:NOTES:END -->
