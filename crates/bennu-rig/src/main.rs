@@ -70,12 +70,12 @@ internal (run by the rig inside its namespaces):
       x-bennu-cut; cut-checked: plus the page compare as a cross-check),
       else PoC-A full checkpoints
   bennu-rig receive --listen ADDR --dir DIR --log FILE [--ram FILE]
-      [--plant ack-before-publication|early-detector|early-reemit|preship-apply-early]
+      [--plant ack-before-publication|promote-before-grant|early-reemit|preship-apply-early]
       [--crash-point after-commit|mid-apply|mid-preship]
       [--heartbeat ADDR --heartbeat-timeout-ms N --vm-dir DIR
-       [--witness ADDR --term T --node NAME [--journal yes [--inflight K]]]]
+       --witness ADDR --term T --node NAME [--journal yes [--inflight K]]]
       checkpoint receiver, in the standby's namespace; --ram: PoC-A2, apply
-      delta batches to that shared RAM file; --witness: promote only once
+      delta batches to that shared RAM file; --heartbeat: promote only once
       the witness granted term T+1; --journal: PoC-J, after the grant and
       promotion re-emit the promoted epoch's frames and inject the journaled ones
   bennu-rig witness --listen ADDR --state FILE --log FILE --fence-agent ADDR
@@ -500,15 +500,15 @@ fn cmd_receive(args: &[String]) -> Result<(), String> {
         absolute(&required(&o, "dir")?)?,
         absolute(&required(&o, "log")?)?,
     );
-    let (plant, early, early_reemit) = match o.get("plant").map(String::as_str) {
+    let (plant, promote_first, early_reemit) = match o.get("plant").map(String::as_str) {
         None | Some("preship-apply-early") => (false, false, false),
         Some("ack-before-publication") => (true, false, false),
-        Some("early-detector") => (false, true, false),
+        Some("promote-before-grant") => (false, true, false),
         Some("early-reemit") => (false, false, true),
         Some(p) => {
             return Err(format!(
-                "--plant {p}: known: ack-before-publication, early-detector, early-reemit, \
-                 preship-apply-early"
+                "--plant {p}: known: ack-before-publication, promote-before-grant, \
+                 early-reemit, preship-apply-early"
             ));
         }
     };
@@ -526,11 +526,6 @@ fn cmd_receive(args: &[String]) -> Result<(), String> {
             "--inflight K (K >= 1) sets the journal's replay bound: give --journal yes".into(),
         );
     }
-    if (journal || early_reemit) && !o.contains_key("witness") {
-        // Re-emission and injection wait for the grant; without a witness
-        // nothing orders them after the fence.
-        return Err("--journal and --plant early-reemit need --witness".into());
-    }
     let hook = crash_point(&o)?;
     if plant && hook.is_some() {
         return Err("--plant and --crash-point are both armed through stdin: give one".into());
@@ -540,11 +535,18 @@ fn cmd_receive(args: &[String]) -> Result<(), String> {
         o.get("heartbeat-timeout-ms"),
         o.get("vm-dir"),
     ) {
-        (None, None, None) if early => {
-            return Err("--plant early-detector needs --heartbeat".into());
+        (None, None, None) if promote_first || journal || early_reemit => {
+            return Err(
+                "--plant promote-before-grant, --journal and --plant early-reemit need \
+                 --heartbeat"
+                    .into(),
+            );
         }
         (None, None, None) => None,
         (Some(a), Some(ms), Some(vm)) => {
+            // No promotion on a detection alone (TASK-0092): a false one
+            // would be a second server.
+            let witness = witness.ok_or("--heartbeat needs --witness, --term and --node")?;
             let a = addr(a)?;
             Some(bennu_rig::receiver::Detect {
                 sock: std::net::UdpSocket::bind(a).map_err(|e| format!("bind {a}: {e}"))?,
@@ -553,7 +555,7 @@ fn cmd_receive(args: &[String]) -> Result<(), String> {
                         .map_err(|e| format!("--heartbeat-timeout-ms {ms}: {e}"))?,
                 ),
                 vm_dir: absolute(vm)?,
-                plant_early: early,
+                plant_promote_first: promote_first,
                 witness,
                 journal,
                 plant_early_reemit: early_reemit,

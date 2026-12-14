@@ -37,6 +37,9 @@ pub const NODE_BRIDGE: &str = "br0";
 /// Guest-side interface name in a guest namespace, and the node-side port.
 pub const GUEST_IF: &str = "eth0";
 pub const GUEST_PORT: &str = "guest";
+/// UDP port of the standby's detector on its replication address: the
+/// heartbeats, which a shaped link carries in their own band.
+pub const HEARTBEAT_PORT: u16 = 4446;
 
 /// The guest's identity, the same on whichever node runs it.
 pub const GUEST_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x00, 0x00, 0x64];

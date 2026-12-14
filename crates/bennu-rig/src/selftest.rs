@@ -99,7 +99,7 @@ fn expect_refusal(out: &std::process::Output, want: &str) -> Result<()> {
 
 /// Every journey scenario of the selftest: each is re-judged by
 /// [`replay_journeys`].
-const JOURNEYS: [&str; 32] = [
+const JOURNEYS: [&str; 31] = [
     "unprotected",
     "unprotected-noop-kill",
     "migration",
@@ -118,8 +118,7 @@ const JOURNEYS: [&str; 32] = [
     "poc-e-release-ahead",
     "crash-after-commit",
     "crash-mid-preship",
-    "poc-detect",
-    "poc-detect-early-detector",
+    "fence-promote-without-grant",
     "poc-c-production",
     "fence-partition",
     "fence-grant-before-fence",
@@ -469,15 +468,7 @@ pub fn selftest(out: &Path, seed: u64) -> Result<()> {
             Box::new(|| scenario(out, "poc-c-dev-field", seed)),
         ),
         (
-            "failure detection: the standby's detector promotes on lost heartbeats (checker, liveness bound)",
-            Box::new(|| scenario(out, "poc-detect", seed)),
-        ),
-        (
-            "failure detection, planted early detector: promoted before the kill",
-            Box::new(|| scenario(out, "poc-detect-early-detector", seed)),
-        ),
-        (
-            "production path: fused cuts, no vmdesc, detector promotion; a failed fused cut retried",
+            "production path: fused cuts, no vmdesc, detector promotion through the witness; a failed fused cut retried",
             Box::new(|| scenario(out, "poc-c-production", seed)),
         ),
         (
@@ -547,6 +538,10 @@ pub fn selftest(out: &Path, seed: u64) -> Result<()> {
         (
             "planted witness granting before the fence: promoted-before-kill",
             Box::new(|| scenario(out, "fence-grant-before-fence", seed)),
+        ),
+        (
+            "planted standby promoting before its claim: promoted-before-kill",
+            Box::new(|| scenario(out, "fence-promote-without-grant", seed)),
         ),
         (
             "delayed ack in flight at the partition: the fence drops the late release",

@@ -105,9 +105,6 @@ pub(crate) const RECEIVER_PORT: u16 = 4445;
 pub const HEARTBEAT_MS: u64 = 10;
 pub const DETECT_TIMEOUT_MS: u64 = 50;
 pub const PROMOTED_BOUND_MS: u64 = 250;
-const _: () = assert!(crate::detect::PLANTED_TIMEOUT_MS < HEARTBEAT_MS);
-/// UDP port of the detector on the standby's replication address.
-const HEARTBEAT_PORT: u16 = 4446;
 /// Bounds the supervisor's start up to its first stored checkpoint, and
 /// the wait for the planted epoch.
 pub(crate) const SUPERVISOR_TIMEOUT: Duration = Duration::from_secs(30);
@@ -266,16 +263,13 @@ pub enum Mode {
     /// the last one seen; the client is released after promotion.
     BackgroundQuiet,
     /// PoC-C, failure detection: the supervisor sends heartbeats, the
-    /// receiver's detector promotes the standby on their loss. The rig only
+    /// receiver's detector promotes the standby on their loss, through the
+    /// witness's grant (its fence of the killed primary is the note
+    /// `fence-after-kill`). The rig only
     /// pulls the power ([`Rig::kill_node_frozen`]) and derives `promoted`
     /// from the standby's first RARP in the capture; last heartbeat -> promoted must
     /// stay within [`PROMOTED_BOUND_MS`].
     Detect,
-    /// Planted, as [`Mode::Detect`]: once the client has ack K-2 the rig
-    /// arms the receiver's early detector (timeout below the heartbeat
-    /// period); the client holds after ack K, quiet; once the receiver
-    /// logged its promotion the kill fires, then the client is released.
-    EarlyDetector,
     /// The path that ships (TASK-0083): PoC-C without the cross-check and
     /// without `--keep-dev`, so every cut is fused and asks for no vmdesc,
     /// promoted by the standby's detector as in [`Mode::Detect`]; no
@@ -292,10 +286,7 @@ pub enum Mode {
 impl Mode {
     /// The standby promotes itself on a heartbeat timeout.
     fn detects(self) -> bool {
-        matches!(
-            self,
-            Mode::Detect | Mode::EarlyDetector | Mode::Production { .. }
-        )
+        matches!(self, Mode::Detect | Mode::Production { .. })
     }
 }
 
@@ -414,7 +405,6 @@ fn run_with(
         | Mode::DevField
         | Mode::Detect
         | Mode::Production { fail_fused: false } => HoldAt::None,
-        Mode::EarlyDetector => HoldAt::KillAck,
         Mode::EarlyRelease
         | Mode::AckBeforePublication
         | Mode::ReleaseAhead
@@ -485,10 +475,19 @@ fn run_with(
         "--vm-dir",
         &standby_vm,
     ];
-    let receiver_args: Vec<&str> = match mode {
-        Mode::AckBeforePublication => vec!["--plant", "ack-before-publication"],
-        Mode::Detect | Mode::Production { .. } => detect_args.to_vec(),
-        Mode::EarlyDetector => [&detect_args[..], &["--plant", "early-detector"]].concat(),
+    // A detector promotes only through the witness's grant (TASK-0092).
+    let witness_args = if mode.detects() {
+        Some(crate::fence::start_witness_for_detector(&mut rig, out)?)
+    } else {
+        None
+    };
+    let receiver_args: Vec<&str> = match (mode, &witness_args) {
+        (Mode::AckBeforePublication, _) => vec!["--plant", "ack-before-publication"],
+        (_, Some((_, w))) => detect_args
+            .iter()
+            .copied()
+            .chain(w.iter().map(String::as_str))
+            .collect(),
         _ => vec![],
     };
     let mut recv = start_receiver(&mut rig, out, &standby_ram, standby_shared, &receiver_args)?;
@@ -503,8 +502,7 @@ fn run_with(
             | Mode::AckBeforePublication
             | Mode::Reboot
             | Mode::BackgroundQuiet
-            | Mode::Detect
-            | Mode::EarlyDetector => None,
+            | Mode::Detect => None,
             Mode::Production { fail_fused: false } => ship
                 .pipelined
                 .is_some_and(|p| p.release_next)
@@ -598,33 +596,13 @@ fn run_with(
             write_new(&release, "released\n")?;
         }
         Some(armed)
-    } else if mode == Mode::EarlyDetector {
-        // Armed once the client has ack K-2; the client runs on and holds
-        // after ack K, so the guest is quiet at the kill and no reply
-        // straddles it.
-        let mut pre = sched.clone();
-        pre.kill_after_ack -= 2;
-        if let Err(e) = wait_kill_ack(&mut rig, &mut client, out, &pre) {
-            return Err(sup.explain(e));
-        }
-        let armed = arm_receiver(&mut recv, out, "early-detector")?;
-        say(&format!(
-            "{scenario}: early detector armed after ack {}",
-            pre.kill_after_ack
-        ));
-        Some(armed)
     } else {
         None
     };
-    // The faults fired already in the planted run (all before ack K-1);
-    // the early detector's wait fired those up to ack K-2.
+    // The faults fired already in the planted run (all before ack K-1).
     let mut rest = sched.clone();
     if planted || fail_fused {
         rest.faults.clear();
-    }
-    if mode == Mode::EarlyDetector {
-        rest.faults
-            .retain(|f| f.after_ack > sched.kill_after_ack - 2);
     }
     let trigger = match wait_kill_ack(&mut rig, &mut client, out, &rest) {
         Ok(a) => a,
@@ -635,14 +613,6 @@ fn run_with(
     }
     // PoC-G: what the supervisor shipped and released before the kill.
     let pipelined_lines = ship.pipelined.map(|_| sup.drain_lines());
-    if mode == Mode::EarlyDetector {
-        // The receiver's own word that it promoted only sequences the
-        // plant (the kill follows it); the verdict reads the RARP.
-        let l = wait_receiver_line(out, "self-promoted", DETECT_PROMOTE_TIMEOUT)?;
-        say(&format!(
-            "{scenario}: receiver: {l}; killing the primary now"
-        ));
-    }
     // The fused cut armed before K failed and was retried before reply K
     // could leave: its epoch.
     let failed_fused = if fail_fused {
@@ -743,9 +713,6 @@ fn run_with(
         say(&format!("{scenario}: supervisor ended: {st}"));
         // The rig promotes nothing: the standby's detector does, then exits.
         let (p, heard) = detected_promotion(out, &mut recv, &standby_ram)?;
-        if mode == Mode::EarlyDetector {
-            write_new(&release, "released\n")?;
-        }
         (p, Some(heard))
     } else {
         let p = match variant {
@@ -934,6 +901,12 @@ fn run_with(
     }
     if mode.detects() {
         rig_did_not_promote(out)?;
+        let text = granted_before_promoted(
+            &read(out, "receiver.log")?,
+            &read(out, "rig.log")?,
+            p.promoted,
+        )?;
+        say(&format!("{scenario}: {text}"));
     }
     if matches!(mode, Mode::Detect | Mode::Production { .. }) {
         // Liveness (hyp H-34384181): the checker alone would pass a slow
@@ -958,15 +931,6 @@ fn run_with(
              kill -> promoted {} ms",
             p.promoted.saturating_sub(kill_t) / 1_000_000
         ));
-    }
-    if mode == Mode::EarlyDetector {
-        let verdict = read(out, "verdict")?;
-        ensure(
-            verdict
-                .lines()
-                .any(|l| l.starts_with("reason promoted-before-kill standby rarp at ")),
-            || format!("verdict does not name the standby's early RARP:\n{verdict}"),
-        )?;
     }
     if planted || ship.pipelined.is_some_and(|p| p.release_next) {
         // The plant must be caught for the right reason: the ID whose
@@ -2949,7 +2913,7 @@ fn check_target_cmdline(out: &Path) -> Result<()> {
 }
 
 pub(crate) fn heartbeat_addr() -> String {
-    format!("{}:{HEARTBEAT_PORT}", repl_addr())
+    format!("{}:{}", repl_addr(), topo::HEARTBEAT_PORT)
 }
 
 fn repl_addr() -> std::net::Ipv4Addr {
@@ -3329,6 +3293,48 @@ pub(crate) fn detected_promotion(
         .ok_or("receiver exited 0 without a detection in receiver.log")?;
     p.resave = store.join(promote::RESAVE);
     Ok((p, heard))
+}
+
+/// A detection run's promotion went through the witness (TASK-0092): by
+/// the receiver's log, no batch committed after the detection (it stops
+/// acks for good, H-174fae63) and the grant precedes the self-promotion;
+/// by the rig's, the fence of the primary (its `fence` or the
+/// `fence-after-kill` note) precedes the RARP at `rarp`. Returns a
+/// summary. Pure.
+pub(crate) fn granted_before_promoted(receiver_log: &str, rig_log: &str, rarp: u64) -> Result<String> {
+    let stamp_of = |word: &str| {
+        receiver_log.lines().find_map(|l| {
+            let mut w = l.split(' ');
+            let t = w.next()?.parse::<u64>().ok()?;
+            (w.next() == Some(word)).then_some(t)
+        })
+    };
+    let detected = stamp_of("detected").ok_or("receiver.log: no detected line")?;
+    let late: Vec<&str> = receiver_log
+        .lines()
+        .filter(|l| {
+            let mut w = l.split(' ');
+            let t = w.next().and_then(|t| t.parse::<u64>().ok());
+            t.is_some_and(|t| t > detected) && w.next() == Some("committed")
+        })
+        .collect();
+    ensure(late.is_empty(), || {
+        format!("committed after the detection at {detected}: {late:?}")
+    })?;
+    let granted = stamp_of("granted").ok_or("receiver.log: no grant")?;
+    let promoted = stamp_of("self-promoted").ok_or("receiver.log: no self-promoted line")?;
+    ensure(granted < promoted, || {
+        format!("self-promoted at {promoted}, before the grant at {granted}")
+    })?;
+    let fence = crate::rig::fence_stamp(rig_log, PRIMARY)
+        .ok_or("rig.log: no fence of the primary (fence or fence-after-kill)")?;
+    ensure(fence < rarp, || {
+        format!("fence at {fence}, RARP at {rarp}: not fenced first")
+    })?;
+    Ok(format!(
+        "detected {detected}, fence {fence}, granted {granted}, RARP {rarp}: promoted through \
+         the grant; nothing committed after the detection"
+    ))
 }
 
 /// The rig's own evidence of a self-promotion: the standby's first RARP
@@ -4465,5 +4471,23 @@ mod tests {
         assert_eq!(stamp("armed 17").unwrap(), 17);
         assert_eq!(stamp("x 4 99").unwrap(), 99);
         assert!(stamp("armed").is_err());
+    }
+
+    #[test]
+    fn a_detection_promotes_through_the_grant_and_commits_nothing_after() {
+        let rig = "bennu-rig-log 3\n10 kill primary after-ack 5\n30 note fence-after-kill primary\n";
+        let good = "5 committed 3 pages 1\n20 detected last-heartbeat 9\n31 granted 2 by w\n\
+                    40 self-promoted 3 bytes 1\n";
+        assert!(granted_before_promoted(good, rig, 45).is_ok());
+        let e = granted_before_promoted(good, rig, 29).unwrap_err();
+        assert!(e.contains("fence at 30, RARP at 29"), "{e}");
+        let acked_late = good.replace("40 self", "35 committed 4 pages 1\n40 self");
+        let e = granted_before_promoted(&acked_late, rig, 45).unwrap_err();
+        assert!(e.contains("committed after the detection at 20"), "{e}");
+        let ungranted = "20 detected last-heartbeat 9\n40 self-promoted 3\n50 granted 2 by w\n";
+        let e = granted_before_promoted(ungranted, rig, 45).unwrap_err();
+        assert!(e.contains("before the grant at 50"), "{e}");
+        let no_fence = "bennu-rig-log 3\n10 kill primary after-ack 5\n";
+        assert!(granted_before_promoted(good, no_fence, 45).is_err());
     }
 }

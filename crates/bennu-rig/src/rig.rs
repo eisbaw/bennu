@@ -682,23 +682,22 @@ impl Rig {
     /// queue limit leaves room for a whole batch: netem's default of 1000
     /// packets would drop (not delay) a burst. A frame queued on the
     /// switch-side end is past that port's cut filter; one queued on the
-    /// node-side end meets the cut when it leaves.
+    /// node-side end meets the cut when it leaves. Heartbeats
+    /// ([`topo::HEARTBEAT_PORT`]) get their own band ([`shape_batch`]):
+    /// delayed as the link, never queued behind a batch (TASK-0104).
     pub fn shape(&mut self, link: &str, n: crate::schedule::Netem) -> Result<()> {
         let l = topo::link(link).ok_or_else(|| format!("shape: unknown link '{link}'"))?;
-        let mut args = vec!["delay".to_string(), format!("{}us", n.delay_us)];
-        if let Some(r) = n.rate_mbit {
-            args.extend(["rate".to_string(), format!("{r}mbit")]);
-        }
-        args.extend(["limit".to_string(), NETEM_LIMIT_PKTS.to_string()]);
         for (ns, dev) in [
             (topo::SWITCH, link.to_string()),
             (l.node, l.segment.name().to_string()),
         ] {
-            let mut argv = vec!["tc", "qdisc", "replace", "dev", &dev, "root", "netem"];
-            argv.extend(args.iter().map(String::as_str));
-            self.run(ns, &argv)?;
+            self.run_stdin(ns, &["tc", "-batch", "-"], &shape_batch(&dev, n))?;
         }
-        let text = format!("shape {link}: netem {} on both ends", args.join(" "));
+        let text = format!(
+            "shape {link}: on both ends, netem {}; heartbeats in their own band, netem {}",
+            netem_args(n.delay_us, n.rate_mbit),
+            netem_args(n.delay_us, None)
+        );
         self.event(|t| RigEvent::Note { t, text }).map(drop)
     }
 
@@ -1383,7 +1382,10 @@ impl Rig {
 
 /// Log the cut the fence agent reported (`cut <node> <link>...|none`):
 /// `link-down` per link, then `fence <node>`; then tell the agent
-/// `logged <node>`, which lets it confirm to the witness.
+/// `logged <node>`, which lets it confirm to the witness. A fence of a
+/// node the rig already killed changes no authority (the kill did):
+/// logged as the note [`FENCE_AFTER_KILL`], so the kill stays the run's
+/// one authority change (FORMATS.md `one-authority-change`).
 fn log_fence(rig_log: &RigLogFile, line: &str, agent: &mut impl Write) -> Result<()> {
     let (node, links) = crate::witness::parse_cut(line)?;
     for link in links {
@@ -1393,9 +1395,18 @@ fn log_fence(rig_log: &RigLogFile, line: &str, agent: &mut impl Write) -> Result
             after_ack: None,
         })?;
     }
-    rig_log.event(|t| RigEvent::Fence {
-        t,
-        node: node.clone(),
+    rig_log.event_knowing_kills(|t, killed| {
+        if killed.contains(&node) {
+            RigEvent::Note {
+                t,
+                text: format!("{FENCE_AFTER_KILL} {node}"),
+            }
+        } else {
+            RigEvent::Fence {
+                t,
+                node: node.clone(),
+            }
+        }
     })?;
     agent
         .write_all(format!("logged {node}\n").as_bytes())
@@ -1403,23 +1414,50 @@ fn log_fence(rig_log: &RigLogFile, line: &str, agent: &mut impl Write) -> Result
         .map_err(|e| format!("stdin: {e}"))
 }
 
-/// `rig.log` and the stamp of its last event. Shared with the fence
-/// agent's thread: every stamp is taken under the lock, so stamps never
-/// decrease whichever thread writes (a stepped clock would skew every
-/// comparison the checker makes, and is refused).
+/// The note of a fence of a node the rig had killed: `note
+/// fence-after-kill <node>`.
+pub const FENCE_AFTER_KILL: &str = "fence-after-kill";
+
+/// The stamp of the fence of `node` in a rig log: its `fence` line, or
+/// its [`FENCE_AFTER_KILL`] note in a kill run. Pure.
+pub fn fence_stamp(rig_log: &str, node: &str) -> Option<u64> {
+    rig_log.lines().find_map(|l| {
+        let (t, rest) = l.split_once(' ')?;
+        let rest = rest.strip_prefix("note ").unwrap_or(rest);
+        let (word, n) = rest.split_once(' ')?;
+        ((word == "fence" || word == FENCE_AFTER_KILL) && n == node)
+            .then(|| t.parse().ok())
+            .flatten()
+    })
+}
+
+/// `rig.log`, the stamp of its last event and the nodes it logged a
+/// `kill` of. Shared with the fence agent's thread: every stamp is taken
+/// under the lock, so stamps never decrease whichever thread writes (a
+/// stepped clock would skew every comparison the checker makes, and is
+/// refused).
 #[derive(Clone)]
-struct RigLogFile(Arc<Mutex<(File, u64)>>);
+struct RigLogFile(Arc<Mutex<(File, u64, Vec<String>)>>);
 
 impl RigLogFile {
     fn create(path: &Path) -> Result<Self> {
-        Ok(RigLogFile(Arc::new(Mutex::new((open_rig_log(path)?, 0)))))
+        Ok(RigLogFile(Arc::new(Mutex::new((
+            open_rig_log(path)?,
+            0,
+            Vec::new(),
+        )))))
     }
 
     fn event(&self, make: impl FnOnce(u64) -> RigEvent) -> Result<u64> {
+        self.event_knowing_kills(|t, _| make(t))
+    }
+
+    /// As [`RigLogFile::event`]; `make` also gets the nodes killed so far.
+    fn event_knowing_kills(&self, make: impl FnOnce(u64, &[String]) -> RigEvent) -> Result<u64> {
         let mut g = self.0.lock().map_err(|e| format!("rig.log lock: {e}"))?;
-        let (f, last) = &mut *g;
+        let (f, last, killed) = &mut *g;
         let t = now_ns();
-        let e = make(t);
+        let e = make(t, killed);
         if t < *last {
             return Err(format!(
                 "rig.log: event at {t} before the previous one at {last}: {}",
@@ -1430,8 +1468,36 @@ impl RigLogFile {
         f.write_all(e.line().as_bytes())
             .and_then(|()| f.flush())
             .map_err(|e| format!("rig.log: {e}"))?;
+        if let RigEvent::Kill { node, .. } = e {
+            killed.push(node);
+        }
         Ok(t)
     }
+}
+
+/// `delay <d>us [rate <r>mbit] limit <n>`: netem's arguments. Pure.
+fn netem_args(delay_us: u64, rate_mbit: Option<u32>) -> String {
+    let rate = rate_mbit.map_or(String::new(), |r| format!(" rate {r}mbit"));
+    format!("delay {delay_us}us{rate} limit {NETEM_LIMIT_PKTS}")
+}
+
+/// The `tc -batch` input that shapes `dev` as `n` says, heartbeats
+/// apart: a two-band prio root whose band 2 (everything) is netem with
+/// the delay and rate, and whose band 1 (UDP to the detector's port) is
+/// netem with the delay alone, dequeued first. A real deployment would
+/// give heartbeats a priority queue or a path of their own. Pure.
+pub(crate) fn shape_batch(dev: &str, n: crate::schedule::Netem) -> String {
+    format!(
+        "qdisc replace dev {dev} root handle 1: prio bands 2 priomap {}\n\
+         qdisc add dev {dev} parent 1:1 handle 10: netem {}\n\
+         qdisc add dev {dev} parent 1:2 handle 20: netem {}\n\
+         filter add dev {dev} parent 1: protocol ip prio 1 u32 match ip protocol 17 0xff \
+         match ip dport {} 0xffff flowid 1:1\n",
+        ["1"; 16].join(" "),
+        netem_args(n.delay_us, None),
+        netem_args(n.delay_us, n.rate_mbit),
+        topo::HEARTBEAT_PORT
+    )
 }
 
 /// The `tc -batch` input that cuts `links`: per link a clsact qdisc and a

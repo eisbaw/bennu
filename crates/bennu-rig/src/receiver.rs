@@ -555,12 +555,12 @@ pub struct Detect {
     /// spare QMP socket ([`crate::qmp::SUPERVISOR_SOCKET`]), the rig keeps
     /// the main one.
     pub vm_dir: PathBuf,
-    /// Planted: once stdin says `early-detector`, the timeout drops to
-    /// [`detect::PLANTED_TIMEOUT_MS`], below the heartbeat period.
-    pub plant_early: bool,
+    /// Planted: promote first and claim after, so the standby serves
+    /// before the witness fenced the primary (`promote-before-grant`).
+    pub plant_promote_first: bool,
     /// Promote only once this witness granted the next term
-    /// (`witness.rs`); `None`: promote on the detection alone.
-    pub witness: Option<Witness>,
+    /// (`witness.rs`): never on the detection alone (TASK-0092).
+    pub witness: Witness,
     /// PoC-J (`journal.rs`): journal the client's frames from the journal
     /// link; after the grant and the promotion, re-emit the promoted
     /// epoch's held frames and inject the journaled ones.
@@ -633,13 +633,9 @@ fn start_detector(
         &d.vm_dir.join("qmp-detector.log"),
         "standby QEMU (detector)",
     )?;
-    let early = Arc::new(AtomicBool::new(false));
-    if d.plant_early {
-        watch_stdin(Arc::clone(&early), log.to_path_buf(), "early-detector");
-    }
     let (dir, ram, log) = (dir.to_path_buf(), ram.to_path_buf(), log.to_path_buf());
     Ok(std::thread::spawn(move || {
-        let r = run_detector(&d, qmp, &dir, &ram, &log, (&apply, &held, &early), ring);
+        let r = run_detector(&d, qmp, &dir, &ram, &log, (&apply, &held), ring);
         if let Err(e) = r {
             eprintln!("bennu-rig receive: detector: {e}");
             std::process::exit(1);
@@ -658,17 +654,13 @@ fn run_detector(
     dir: &Path,
     ram: &Path,
     log: &Path,
-    (apply, held, early): (&Mutex<bool>, &AtomicU64, &AtomicBool),
+    (apply, held): (&Mutex<bool>, &AtomicU64),
     ring: Option<Arc<Mutex<journal::Ring>>>,
 ) -> Result<()> {
     let mut last: Option<detect::Heard> = None;
     let mut buf = [0u8; 128];
-    let (timeout_ms, heard) = loop {
-        let timeout_ms = if early.load(Ordering::SeqCst) {
-            detect::PLANTED_TIMEOUT_MS
-        } else {
-            u64::try_from(d.timeout.as_millis()).map_err(|e| e.to_string())?
-        };
+    let timeout_ms = u64::try_from(d.timeout.as_millis()).map_err(|e| e.to_string())?;
+    let heard = loop {
         let wait = match detect::next(last, now_ns(), timeout_ms * 1_000_000) {
             detect::Next::WaitFirst => None,
             detect::Next::Wait(ns) => Some(Duration::from_nanos(ns)),
@@ -681,7 +673,15 @@ fn run_detector(
                         h.recv_t
                     ));
                 }
-                break (timeout_ms, h);
+                // Heartbeats that arrived while this thread waited for a
+                // CPU are still in the socket: the primary was heard, the
+                // detector was late. Expire only on an empty socket.
+                if let Some(late) = drain_heartbeats(&d.sock, &mut buf)? {
+                    append(log, &detect::render_late(&h, &late))?;
+                    last = Some(late);
+                    continue;
+                }
+                break h;
             }
         };
         d.sock
@@ -707,10 +707,10 @@ fn run_detector(
     };
     stop_acks(apply)?;
     let detected_t = append(log, &detect::render_detected(&heard, timeout_ms))?;
-    // Acks stopped before the claim: nothing this standby
-    // acks from here on can let the old primary release.
-    if let Some(w) = &d.witness {
-        claim_until_granted(w, log)?;
+    // Acks stopped before the claim: nothing this standby acks from here
+    // on can let the old primary release.
+    if !d.plant_promote_first {
+        claim_until_granted(&d.witness, log)?;
     }
     let p = promote::resident(
         &mut qmp,
@@ -725,7 +725,39 @@ fn run_detector(
     if let Some(ring) = ring {
         after_promotion(dir, log, p.epoch, &ring, d.inflight)?;
     }
-    append(log, &detect::render_self_promoted(&p)).map(drop)
+    append(log, &detect::render_self_promoted(&p))?;
+    if d.plant_promote_first {
+        // Planted: the claim, and so the fence, only after the promotion.
+        claim_until_granted(&d.witness, log)?;
+    }
+    Ok(())
+}
+
+/// The newest heartbeat waiting in `sock`, read without blocking, with
+/// the time it was read as its `recv_t`; `None` if none waits.
+fn drain_heartbeats(sock: &UdpSocket, buf: &mut [u8]) -> Result<Option<detect::Heard>> {
+    sock.set_nonblocking(true)
+        .map_err(|e| format!("heartbeat socket: {e}"))?;
+    let mut newest = None;
+    let r = loop {
+        match sock.recv(buf) {
+            Ok(n) => match detect::parse(&buf[..n]) {
+                Ok((seq, sent_t)) => {
+                    newest = Some(detect::Heard {
+                        seq,
+                        sent_t,
+                        recv_t: now_ns(),
+                    })
+                }
+                Err(e) => break Err(e),
+            },
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break Ok(newest),
+            Err(e) => break Err(format!("heartbeat socket: {e}")),
+        }
+    };
+    sock.set_nonblocking(false)
+        .map_err(|e| format!("heartbeat socket: {e}"))?;
+    r
 }
 
 /// Stop acks for good: waits for a commit or apply in progress (the

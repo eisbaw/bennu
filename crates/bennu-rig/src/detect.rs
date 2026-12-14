@@ -13,11 +13,6 @@
 use crate::promote::Promotion;
 use crate::rig::Result;
 
-/// The planted early detector's timeout once armed: below any heartbeat
-/// period the rig uses, so it fires between two heartbeats of a live
-/// primary.
-pub const PLANTED_TIMEOUT_MS: u64 = 2;
-
 /// One heartbeat datagram. Pure.
 pub fn render(seq: u64, sent_t: u64) -> String {
     format!("hb {seq} {sent_t}\n")
@@ -75,6 +70,16 @@ pub fn render_detected(h: &Heard, timeout_ms: u64) -> String {
     format!(
         "detected last-heartbeat {} sent-t {} recv-t {} timeout-ms {timeout_ms}",
         h.seq, h.sent_t, h.recv_t
+    )
+}
+
+/// The line of `receiver.log` for a timeout averted because heartbeats
+/// waited unread in the socket: the last one heard before, and the
+/// newest one read late. Pure.
+pub fn render_late(before: &Heard, late: &Heard) -> String {
+    format!(
+        "late-heartbeat {} sent-t {} read-t {} after-heartbeat {} recv-t {}",
+        late.seq, late.sent_t, late.recv_t, before.seq, before.recv_t
     )
 }
 

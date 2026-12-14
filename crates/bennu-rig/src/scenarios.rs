@@ -60,7 +60,7 @@ pub const NAMES: [&str; 71] = [
     "poc-c-reboot",
     "poc-c-dev-field",
     "poc-detect",
-    "poc-detect-early-detector",
+    "fence-promote-without-grant",
     "poc-c-production",
     "poc-c-drop-rom-byte",
     "poc-c-dev-delta-base",
@@ -141,9 +141,6 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
         "poc-c-reboot" => crate::poc::run(out, seed, name, Mode::Reboot, C_CHECKED),
         "poc-c-dev-field" => crate::poc::run(out, seed, name, Mode::DevField, C_CHECKED),
         "poc-detect" => crate::poc::run(out, seed, name, Mode::Detect, C_CHECKED),
-        "poc-detect-early-detector" => {
-            crate::poc::run(out, seed, name, Mode::EarlyDetector, C_CHECKED)
-        }
         "poc-c-drop-rom-byte" => {
             crate::poc::oracle(out, name, C_CHECKED, OraclePlant::RomByte, None)
         }
@@ -250,6 +247,9 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
         "poc-c-production" => crate::poc::production(out, seed, name),
         "fence-partition" => crate::fence::run(out, seed, name, Fence::Partition),
         "fence-grant-before-fence" => crate::fence::run(out, seed, name, Fence::GrantBeforeFence),
+        "fence-promote-without-grant" => {
+            crate::fence::run(out, seed, name, Fence::PromoteBeforeGrant)
+        }
         "fence-delayed-ack" => {
             crate::fence::run(out, seed, name, Fence::DelayedAck { fence: true })
         }

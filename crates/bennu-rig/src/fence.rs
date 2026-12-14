@@ -14,6 +14,8 @@
 //! - `fence-grant-before-fence`: planted witness, grants first and fences
 //!   [`crate::witness::PLANT_FENCE_DELAY`] later: the standby's RARP
 //!   precedes the fence, FAIL `promoted-before-kill`.
+//! - `fence-promote-without-grant`: planted standby, promotes first and
+//!   claims after: its RARP precedes the fence, FAIL `promoted-before-kill`.
 //! - `fence-delayed-ack`: the in-flight ack the fence exists for. The
 //!   client holds after ack K; everything the replication link carries
 //!   toward the primary is delayed [`ACK_DELAY`] (far above the detection
@@ -66,6 +68,9 @@ use crate::witness::{self, WITNESS_PORT};
 pub enum Case {
     Partition,
     GrantBeforeFence,
+    /// Planted standby, as `Partition`: its detector promotes first and
+    /// claims after (`--plant promote-before-grant`).
+    PromoteBeforeGrant,
     DelayedAck {
         fence: bool,
     },
@@ -255,6 +260,9 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     if opts.journal == Journal::EarlyReemit {
         receiver_args.extend(["--plant", "early-reemit"]);
     }
+    if case == Case::PromoteBeforeGrant {
+        receiver_args.extend(["--plant", "promote-before-grant"]);
+    }
     let mut recv = start_receiver(
         &mut rig,
         out,
@@ -329,7 +337,9 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     // The fault, on ack K.
     let mut delayed_epoch = None;
     let fault_t = match case {
-        Case::Partition | Case::GrantBeforeFence => rig.cut_on_ack("primary-repl", trigger.seq)?,
+        Case::Partition | Case::GrantBeforeFence | Case::PromoteBeforeGrant => {
+            rig.cut_on_ack("primary-repl", trigger.seq)?
+        }
         Case::Isolate => rig.cut_all_on_ack(&topo::links_of(PRIMARY), trigger.seq)?,
         Case::WitnessUnreachable => {
             rig.cut("standby-wit")?;
@@ -403,7 +413,7 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     ensure(resident_t < fault_t, || {
         "the resident standby started after the fault".into()
     })?;
-    let fence_t = fence_stamp(&read(out, "rig.log")?);
+    let fence_t = crate::rig::fence_stamp(&read(out, "rig.log")?, PRIMARY);
     match case {
         Case::Partition | Case::DelayedAck { fence: true } => {
             rig_did_not_promote(out)?;
@@ -412,6 +422,21 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
             ensure(f < r, || {
                 format!("fence at {f}, RARP at {r}: not fenced first")
             })?;
+        }
+        Case::PromoteBeforeGrant => {
+            // The plant bit for the right reason: the standby's RARP, before
+            // the fence its own later claim led to.
+            let verdict = read(out, "verdict")?;
+            ensure(
+                verdict
+                    .lines()
+                    .any(|l| l.starts_with("reason promoted-before-kill standby rarp at ")),
+                || format!("verdict does not name the standby's early RARP:\n{verdict}"),
+            )?;
+            say(&format!(
+                "{scenario}: promoted before its claim; the verdict names the RARP before the \
+                 fence"
+            ));
         }
         _ => {}
     }
@@ -601,6 +626,34 @@ fn start_witness(
     Ok((c, first.trim_end().to_string()))
 }
 
+/// The witness and fence agent every detector needs (TASK-0092: the
+/// standby promotes only on a grant): starts both, the primary holding
+/// term [`FIRST_TERM`]. Returns the witness and the receiver's arguments
+/// that name it.
+pub(crate) fn start_witness_for_detector(
+    rig: &mut Rig,
+    out: &Path,
+) -> Result<(Child, Vec<String>)> {
+    let agent = rig.start_fence_agent(false)?;
+    let at = SocketAddr::from((
+        topo::addr(WITNESS, topo::Segment::Wit).expect("the witness has an address"),
+        WITNESS_PORT,
+    ));
+    rig.mount_tmpfs("witness-state")?;
+    let (child, _) = start_witness(rig, out, at, agent, None, "")?;
+    let args = [
+        "--witness",
+        &at.to_string(),
+        "--term",
+        &FIRST_TERM.to_string(),
+        "--node",
+        STANDBY,
+    ]
+    .map(String::from)
+    .to_vec();
+    Ok((child, args))
+}
+
 /// The delayed-ack plant, from the client's hold after ack K: delay what
 /// the replication link carries toward the primary, release the client
 /// for its last transaction, wait until the standby committed the batch
@@ -671,15 +724,6 @@ fn released(r: &EpochRecord) -> Result<(u64, u64)> {
         .acked_t
         .ok_or_else(|| format!("epoch {} released without an ack", r.epoch))?;
     Ok((r.released_t, acked))
-}
-
-/// The `fence <primary>` stamp of a rig log. Pure.
-fn fence_stamp(rig_log: &str) -> Option<u64> {
-    rig_log.lines().find_map(|l| {
-        let mut w = l.split(' ');
-        let t = w.next()?.parse().ok()?;
-        (w.next() == Some("fence") && w.next() == Some(PRIMARY)).then_some(t)
-    })
 }
 
 /// Stamps of the guest frames the standby's links carried at or after
@@ -955,8 +999,11 @@ mod tests {
                    2\n";
         assert_eq!(committed(log), vec![3, 4]);
         let rig = "bennu-rig-log 3\nclock realtime\n10 link-down primary-up\n11 fence primary\n";
-        assert_eq!(fence_stamp(rig), Some(11));
-        assert_eq!(fence_stamp("bennu-rig-log 3\n12 fence standby\n"), None);
+        use crate::rig::fence_stamp;
+        assert_eq!(fence_stamp(rig, PRIMARY), Some(11));
+        assert_eq!(fence_stamp("bennu-rig-log 3\n12 fence standby\n", PRIMARY), None);
+        let killed = "bennu-rig-log 3\n9 kill primary after-ack 4\n12 note fence-after-kill primary\n";
+        assert_eq!(fence_stamp(killed, PRIMARY), Some(12));
     }
 
     #[test]
