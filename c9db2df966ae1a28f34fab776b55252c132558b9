@@ -1,0 +1,3 @@
+gate: LIGHT (implementer run) | 2026-12-15 | first exit=1 (fence-witness-unreachable outcome-mismatch: ack crossed 0.8 ms before the cut, a rig race also in TASK-0067; fixed c30b82e by holding the client until the fault lands); retry exit=0, 456 s, 66 checks; just weather-short exit 0
+open: TASK-0128 AC2/AC3 (burst loss 0/8 ride-out -> TASK-0148; release-on-send plant uncaught on sub-ms link -> TASK-0149)
+skipped: lint; not re-run by orchestrator
