@@ -501,7 +501,7 @@ pub fn policy_report(dirs: &[&Path]) -> Result<String> {
         let trig: Vec<String> = r.triggers.iter().map(|(t, n)| format!("{t} {n}")).collect();
         let _ = writeln!(
             lines,
-            "{}: {} {} {}: {:.2} s, {} ckpts ({}), {:.3} MB/s, {:.1} txn/s, hold p50 {:?} max {:?} ms ({} unreleased), pause p50 {}",
+            "{}: {} {} {}: {:.2} s, {} ckpts ({}), {:.3} MB/s, {:.1} txn/s, hold p50 {:?} p99 {:?} max {:?} ms ({} unreleased), pause p50 {}",
             d.display(),
             r.policy,
             r.workload,
@@ -512,6 +512,7 @@ pub fn policy_report(dirs: &[&Path]) -> Result<String> {
             r.bytes_per_s() / 1e6,
             r.txn_per_s(),
             r.hold_p50_ms.map(|v| (v * 100.0).round() / 100.0),
+            r.hold_p99_ms.map(|v| (v * 100.0).round() / 100.0),
             r.hold_max_ms.map(|v| (v * 100.0).round() / 100.0),
             r.unreleased,
             if r.ckpts > 0 {

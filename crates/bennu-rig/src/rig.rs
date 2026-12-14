@@ -1403,6 +1403,8 @@ impl Rig {
     /// [`Gate::install_queue`]): `sch_plug` on its uplink only observes;
     /// `filter-dump` records every guest frame into [`Rig::emit_dump`]
     /// before the queue holds it, stamped with the host's real time.
+    /// The queue is added switched off: it passes frames until the
+    /// supervisor switches it on before its first cut ([`Gate::hold`]).
     /// `passthrough` plants a queue that holds nothing. Returns the
     /// install stamp.
     pub fn gate_install_queue(&mut self, node: &str, limit: u64, passthrough: bool) -> Result<u64> {
@@ -1427,7 +1429,7 @@ impl Rig {
                 r#"{{"execute": "object-add", "arguments": {{"qom-type": "filter-dump", "id": "bennu-emit", "netdev": "net0", "queue": "rx", "file": "{EMIT_DUMP}", "maxlen": {CAPTURE_SNAPLEN}, "x-host-clock": true}}}}"#
             ))?;
             add(format!(
-                r#"{{"execute": "object-add", "arguments": {{"qom-type": "filter-bennu", "id": "bennu-gate", "netdev": "net0", "queue": "rx", "position": "head", "x-plant-passthrough": {passthrough}}}}}"#
+                r#"{{"execute": "object-add", "arguments": {{"qom-type": "filter-bennu", "id": "bennu-gate", "netdev": "net0", "queue": "rx", "position": "head", "status": "off", "x-plant-passthrough": {passthrough}}}}}"#
             ))
         })?;
         self.gate = Some(g);

@@ -1,0 +1,7 @@
+bennu-gate-verdict 1
+verdict INVALID
+reason bad-evidence gate.log line 7: hold given twice
+committed 0
+emitted 0
+at-switch 0
+held 0

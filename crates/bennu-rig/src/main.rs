@@ -91,6 +91,8 @@ internal (run by the rig inside its namespaces):
       the witness, in the witness namespace (witness.rs)
   bennu-rig fence-agent --listen ADDR [--plant no-cut]
       the fence agent, in the switch namespace, driven by the rig over stdio
+  bennu-rig pinger --to IP --log FILE [--interval-ms N]
+      ICMP echoes to IP one at a time until killed, one line each in FILE
   bennu-rig claim --witness ADDR --term T --node NAME
       one claim of term T+1; prints the witness's reply
 Output directories must not exist yet: evidence is never overwritten.";
@@ -114,6 +116,7 @@ fn main() -> ExitCode {
         "witness" => cmd_witness(rest),
         "fence-agent" => cmd_fence_agent(rest),
         "claim" => cmd_claim(rest),
+        "pinger" => cmd_pinger(rest),
         "poc-report" => cmd_poc_report(rest),
         "policy-report" => cmd_policy_report(rest),
         "silence-report" => cmd_silence_report(rest),
@@ -406,11 +409,13 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
         Some("drop-vq") => bennu_rig::supervisor::Plant::DropVq,
         Some("skip-seed-pass") => bennu_rig::supervisor::Plant::SkipSeedPass,
         Some("release-on-send") => bennu_rig::supervisor::Plant::ReleaseOnSend,
+        Some("late-hold") => bennu_rig::supervisor::Plant::LateHold,
         Some(p) => {
             return Err(format!(
                 "--plant {p}: known: early-release, drop-page, stall-mid-ship, clear-dirty-bit, \
                  blind-trigger, fail-after-clear, dev-field, release-ahead, dev-delta-base, \
-                 fail-fused, xor-base, release-next, drop-vq, skip-seed-pass, release-on-send"
+                 fail-fused, xor-base, release-next, drop-vq, skip-seed-pass, release-on-send, \
+                 late-hold"
             ));
         }
     };
@@ -795,6 +800,20 @@ fn cmd_eval_report(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+
+/// The seed's pinger (`pinger.rs`), in the client's namespace.
+fn cmd_pinger(args: &[String]) -> Result<(), String> {
+    let o = options(args, &["to", "interval-ms", "log"])?;
+    let to = required(&o, "to")?;
+    let ms: u64 = o.get("interval-ms").map_or(Ok(10), |s| {
+        s.parse().map_err(|e| format!("--interval-ms: {e}"))
+    })?;
+    bennu_rig::pinger::run(
+        to.parse().map_err(|e| format!("--to {to}: {e}"))?,
+        Duration::from_millis(ms),
+        Path::new(&required(&o, "log")?),
+    )
+}
 /// One claim to the witness (see `fence.rs`).
 fn cmd_claim(args: &[String]) -> Result<(), String> {
     let o = options(args, &["witness", "term", "node"])?;

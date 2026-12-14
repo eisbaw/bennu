@@ -83,6 +83,13 @@ pub enum GateEvent {
     Open {
         t: u64,
     },
+    /// The queue starts passing frames and holds from here on (TASK-0135):
+    /// frames of epoch 1 first seen at the emitter before it are
+    /// unprotected (no generation existed yet), so they may leave at any
+    /// time. Without it the gate holds from install.
+    Hold {
+        t: u64,
+    },
     /// PoC-G: the supervisor keeps up to `k` closed epochs unreleased;
     /// only right after `install` (without it, one).
     InFlight {
@@ -97,6 +104,7 @@ impl GateEvent {
             GateEvent::Install { t }
             | GateEvent::Epoch { t, .. }
             | GateEvent::Open { t }
+            | GateEvent::Hold { t }
             | GateEvent::InFlight { t, .. } => *t,
         }
     }
@@ -106,6 +114,7 @@ impl GateEvent {
             GateEvent::Install { t } => format!("{t} install\n"),
             GateEvent::Epoch { t, mark, epoch } => format!("{t} {} {epoch}\n", mark.as_str()),
             GateEvent::Open { t } => format!("{t} open\n"),
+            GateEvent::Hold { t } => format!("{t} hold\n"),
             GateEvent::InFlight { t, k } => format!("{t} inflight {k}\n"),
         }
     }
@@ -141,6 +150,9 @@ impl GateLog {
                 [t, "install"] => GateEvent::Install {
                     t: text::parse_u64(t).map_err(|e| bad(&e))?,
                 },
+                [t, "hold"] => GateEvent::Hold {
+                    t: text::parse_u64(t).map_err(|e| bad(&e))?,
+                },
                 [t, "open"] => GateEvent::Open {
                     t: text::parse_u64(t).map_err(|e| bad(&e))?,
                 },
@@ -155,7 +167,7 @@ impl GateLog {
                 },
                 _ => {
                     return Err(bad(
-                        "expected '<t> install', '<t> open' or '<t> <step> <epoch>'",
+                        "expected '<t> install', '<t> hold', '<t> open' or '<t> <step> <epoch>'",
                     ));
                 }
             };
@@ -492,6 +504,8 @@ impl Epoch {
 pub struct Timeline {
     pub install: u64,
     pub open: Option<u64>,
+    /// The queue holds from here on (`hold`); `None`: from install.
+    pub hold: Option<u64>,
     /// Index 0 is epoch 1.
     pub epochs: Vec<Epoch>,
     pub violations: Vec<Reason>,
@@ -523,6 +537,13 @@ impl Timeline {
         ack.or_else(|| self.open.map(|o| ("open", o)))
     }
 
+    /// Whether `p` was emitted before the queue held anything: a frame of
+    /// epoch 1 stamped strictly before `hold`. Only epoch 1: a `hold`
+    /// after the first cut must not excuse a later epoch's frames.
+    pub fn unprotected(&self, p: &Paired) -> bool {
+        p.epoch == 1 && self.hold.is_some_and(|h| p.emit.t < h)
+    }
+
     /// Whether every frame of epoch `e` should have left by the end.
     fn released(&self, e: u64) -> bool {
         self.open.is_some()
@@ -537,6 +558,7 @@ pub fn timeline(log: &GateLog) -> Result<Timeline, String> {
     let mut last_t = 0;
     let mut install = None;
     let mut open = None;
+    let mut hold = None;
     let mut epochs: Vec<Epoch> = Vec::new();
     let mut violations = Vec::new();
     let mut blocked = 0u64;
@@ -569,6 +591,11 @@ pub fn timeline(log: &GateLog) -> Result<Timeline, String> {
                 max_in_flight = k;
             }
             GateEvent::Open { t } => open = Some(t),
+            GateEvent::Hold { t } => {
+                if hold.replace(t).is_some() {
+                    return Err(at("hold given twice".into()));
+                }
+            }
             GateEvent::Epoch { t, mark, epoch } => {
                 let what = format!("{} {epoch}", mark.as_str());
                 if epoch == 0 || epoch > epochs.len() as u64 + 1 {
@@ -648,6 +675,7 @@ pub fn timeline(log: &GateLog) -> Result<Timeline, String> {
     Ok(Timeline {
         install,
         open,
+        hold,
         epochs,
         violations,
     })
@@ -732,6 +760,11 @@ pub fn judge(log: &GateLog, frames: &Frames, acks: Option<&Acks>) -> GateVerdict
     let mut held_across = false;
     for p in &paired {
         let (e, f) = (p.epoch, &p.emit);
+        if tl.unprotected(p) {
+            // Left without a gate: nothing to judge but its arrival.
+            v.at_switch += u64::from(p.switch_t.is_some());
+            continue;
+        }
         match p.switch_t {
             Some(st) => {
                 v.at_switch += 1;
