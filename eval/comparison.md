@@ -102,3 +102,110 @@ the zero marker and lz4. Ratios below are of the KB/cut columns.
   slightly longer hold for 25-80x fewer bytes. On a link that costs
   bandwidth (raw kv is 22-25 MB/s, xlz4 kv 0.7-0.8 MB/s) xlz4 should win
   on hold too; that needs the lab or a shaped link.
+
+## Shaped replication link; PoC-G, K in flight (TASK-0101, TASK-0076)
+
+The rig's replication link is a veth, where bytes are nearly free. Here it
+is shaped with netem on both ends of `primary-repl`: a 1 Gbit rate cap each
+way and half the round trip of delay each way (eval modifiers `-1g`,
+`-1g5`, `-1g20`: RTT 0, 5, 20 ms; replacing the seed's drawn 0-2 ms
+delay, so the older veth rows had a random RTT of 0-4 ms). Candidates on
+the PoC-J path (fused cut, journal, fence): `pocj` (raw pages, K=1, the
+default), `pocj xlz4` (`-xlz4`, PoC-H pages), `pocj k2` (`-k2`, PoC-G:
+two batches in flight, squash-on-queue). New columns: link; the
+standby's staging memory at a commit (the batch plus later batches
+already queued on its socket), max over the window; cuts overlapped (cut
+while the epoch before was unreleased) per run, out of the window's cuts.
+
+Run with `just eval-table 3 1 "pocj-txn-1g pocj-txn-xlz4-1g pocj-txn-1g-k2 pocj-kv-1g pocj-kv-xlz4-1g pocj-kv-1g-k2 pocj-txn-1g5 pocj-txn-xlz4-1g5 pocj-txn-1g5-k2 pocj-kv-1g5 pocj-kv-xlz4-1g5 pocj-kv-1g5-k2"`:
+
+Commit 49b14fc8a163, qemu 8d6dccdee31d;
+host load (1/5/15 min) 5.68 5.90 5.61 before, 5.24 5.16 5.36 after, 48 CPUs;
+seeds 1..3, 0 runs failed. Ranges are min..max over the runs (one value: within 5%).
+
+| candidate | workload | link | runs | pause p50 ms | hold p50 ms | kill -> next reply ms | MB/s | txn/s | guest work/s | KB/cut | sup CPU ms/cut | encode ms | standby decode ms | standby apply ms | changed B/page | standby staged KB max | cuts overlapped |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| pocj | kv | 1000mbit rtt 0ms | 3 | 4.632..9.815 | 12.052..20.062 | 78.900..98.544 | 19.987..22.597 | 32.414..40.324 | 1638.854 | 559.293..620.774 | 2.147..4.380 | - | 0.001..0.002 | 0.544..0.825 | - | 707.129..1925.155 | 0/149 0/149 0/149 |
+| pocj | kv | 1000mbit rtt 5ms | 3 | 4.993..5.405 | 17.817..18.959 | 75.793..103.195 | 19.719..21.180 | 30.924..35.213 | 1612.261 | 605.527..641.937 | 2.298..2.774 | - | 0.001..0.002 | 0.541..0.642 | - | 792.454..1999.078 | 0/149 0/149 0/149 |
+| pocj k2 | kv | 1000mbit rtt 5ms | 3 | 4.904 | 19.316 | 81.745 | 20.340 | 32.931 | 1630.867 | 618.933 | 1.294..1.802 | - | 0.001..0.001 | 0.507..0.591 | - | 809.696..944.367 | 0/149 0/149 0/149 |
+| pocj k2 | kv | 1000mbit rtt 0ms | 3 | 4.895..9.840 | 13.328..21.046 | 82.459..105.289 | 19.355..23.579 | 30.762..41.887 | 1639.018 | 566.692..633.408 | 1.393..3.547 | - | 0.001..0.002 | 0.502..0.829 | - | 719.441..1912.893 | 0/149 0/149 0/149 |
+| pocj xlz4 | kv | 1000mbit rtt 0ms | 3 | 4.442..9.924 | 8.299..19.025 | 78.047..109.565 | 0.636..0.960 | 33.667..52.530 | 1600.595 | 13.883..20.295 | 2.519..6.183 | 0.664..1.863 | 0.567..1.399 | 0.354..0.793 | 147.330..175.568 | 694.817..1990.821 | 0/149 0/149 0/149 |
+| pocj xlz4 | kv | 1000mbit rtt 5ms | 3 | 4.919..5.239 | 14.571 | 77.077..90.346 | 0.657..0.838 | 38.524 | 1626.866 | 16.741..21.342 | 2.901..3.065 | 0.827 | 0.773..0.862 | 0.387 | 165.903..184.592 | 694.784..854.081 | 0/149 0/149 0/149 |
+| pocj | txn | 1000mbit rtt 0ms | 3 | 4.328..4.887 | 8.839..9.807 | 76.380..84.826 | 13.400..14.464 | 47.952..51.611 | - | 279.171 | 1.799..2.025 | - | 0.001..0.001 | 0.283..0.358 | - | 492.857 | 0/149 0/149 0/149 |
+| pocj | txn | 1000mbit rtt 5ms | 3 | 4.641..5.841 | 14.311..16.069 | 72.961..84.751 | 10.491..11.225 | 37.112..40.197 | - | 278.438 | 1.980..2.448 | - | 0.001..0.001 | 0.305..0.380 | - | 370.601..492.852 | 0/149 0/149 0/149 |
+| pocj k2 | txn | 1000mbit rtt 5ms | 3 | 4.763..6.122 | 15.222..17.206 | 83.985 | 10.142..10.818 | 35.417..38.860 | - | 279.498 | 1.064..1.526 | - | 0.001..0.001 | 0.304..0.398 | - | 488.749 | 0/149 0/149 0/149 |
+| pocj k2 | txn | 1000mbit rtt 0ms | 3 | 4.468..5.680 | 10.536..12.277 | 77.615..90.291 | 11.889..12.940 | 42.793..46.124 | - | 275.784 | 1.061..1.581 | - | 0.001..0.001 | 0.274..0.362 | - | 345.977..484.649 | 0/149 0/149 0/149 |
+| pocj xlz4 | txn | 1000mbit rtt 0ms | 3 | 4.400..4.797 | 7.456..8.257 | 78.946..86.066 | 0.287..0.397 | 50.418 | - | 5.735..7.571 | 2.320..2.539 | 0.386 | 0.330..0.416 | 0.259..0.300 | 24.644..34.653 | 320.482..492.866 | 0/149 0/149 0/149 |
+| pocj xlz4 | txn | 1000mbit rtt 5ms | 3 | 4.833..5.587 | 13.249..14.523 | 82.369..88.291 | 0.333..0.442 | 38.458..42.145 | - | 8.005..11.574 | 2.267..2.672 | 0.390..0.464 | 0.377..0.435 | 0.284..0.302 | 26.093..34.655 | 370.601..488.748 | 0/149 0/149 0/149 |
+
+Extras, `just eval-table 3 1 "pocj-writer-1g pocj-writer-xlz4-1g pocj-kv-1g20 pocj-kv-xlz4-1g20 pocj-kv-1g20-k2"`:
+
+Commit 49b14fc8a163, qemu 8d6dccdee31d;
+host load (1/5/15 min) 6.16 5.38 5.42 before, 10.62 6.93 5.98 after, 48 CPUs;
+seeds 1..3, 0 runs failed. Ranges are min..max over the runs (one value: within 5%).
+
+| candidate | workload | link | runs | pause p50 ms | hold p50 ms | kill -> next reply ms | MB/s | txn/s | guest work/s | KB/cut | sup CPU ms/cut | encode ms | standby decode ms | standby apply ms | changed B/page | standby staged KB max | cuts overlapped |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| pocj | kv | 1000mbit rtt 20ms | 3 | 5.249..7.263 | 34.750..37.518 | 78.837..89.702 | 16.213 | 20.595..22.120 | 1648.461 | 755.024 | 2.468..2.723 | - | 0.001..0.002 | 0.670..0.745 | - | 895.052..2027.770 | 0/149 0/149 0/149 |
+| pocj k2 | kv | 1000mbit rtt 20ms | 3 | 5.127..7.444 | 35.360..39.242 | 79.200..92.148 | 15.841 | 20.058..21.748 | 1650.943 | 765.920 | 1.827..2.379 | - | 0.001..0.002 | 0.605..0.946 | - | 895.101..2191.925 | 0/149 0/149 0/149 |
+| pocj xlz4 | kv | 1000mbit rtt 20ms | 3 | 5.072..8.225 | 30.498..37.378 | 79.750..97.821 | 0.589..0.642 | 21.258..24.260 | 1639.251 | 24.600..27.876 | 3.176..5.953 | 1.009..2.094 | 0.963..1.595 | 0.456..0.799 | 143.054..170.404 | 866.370..2163.189 | 0/149 0/149 0/149 |
+| pocj | writer | 1000mbit rtt 0ms | 3 | 7.694 | 51.748 | 90.629 | 70.901 | 15.819 | 84149.088 | 4507.166 | 5.522 | - | 0.001..0.001 | 2.628..3.079 | - | 5602.330 | 0/149 0/149 0/149 |
+| pocj xlz4 | writer | 1000mbit rtt 0ms | 3 | 7.739 | 29.860 | 96.171 | 1.339 | 23.807 | 83920.530 | 55.270..59.189 | 9.461 | 4.773 | 8.136..8.634 | 2.391..2.889 | 2.800..3.573 | 5618.757 | 0/149 0/149 0/149 |
+
+K=1 regression anchor on the veth (`just eval-table 3 1 "pocj-txn pocj-kv"`), against the pocj rows at the top
+(da571a8, a far busier host: kv hold 10.5-13.9, txn 9.5-11.0 ms; kv 534 KB/cut in PoC-H's fused row):
+
+Commit 49b14fc8a163, qemu 8d6dccdee31d;
+host load (1/5/15 min) 10.37 7.12 6.06 before, 7.53 6.85 6.02 after, 48 CPUs;
+seeds 1..3, 0 runs failed. Ranges are min..max over the runs (one value: within 5%).
+
+| candidate | workload | link | runs | pause p50 ms | hold p50 ms | kill -> next reply ms | MB/s | txn/s | guest work/s | KB/cut | sup CPU ms/cut | encode ms | standby decode ms | standby apply ms | changed B/page | standby staged KB max | cuts overlapped |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| pocj | kv | veth | 3 | 4.616 | 9.697..10.927 | 79.763..89.956 | 24.846 | 46.570..49.506 | 1626.984 | 523.946 | 2.038 | - | 0.001..0.001 | 0.360..0.476 | - | 694.023 | 0/149 0/149 0/149 |
+| pocj | txn | veth | 3 | 4.609 | 9.342..11.015 | 76.780..82.620 | 12.344..14.038 | 44.572..50.780 | - | 278.303 | 1.912 | - | 0.001..0.001 | 0.310..0.327 | - | 324.582..513.509 | 0/149 0/149 0/149 |
+
+Reading notes.
+
+- xlz4 vs raw. On 1 Gbit + 5 ms, kv hold p50 is 14.6 ms with xlz4 in
+  all three runs against 17.8-19.0 raw (3-4 ms, about raw's 600 KB/cut
+  on the wire at 1 Gbit, 4.8 ms, less the decode), and txn/s 38.5 against
+  30.9-35.2. On 1 Gbit, RTT 0: txn hold 7.5-8.3 against 8.8-9.8; kv
+  overlaps (8.3-19.0 against 12.1-20.1, noisy). At RTT 20 ms kv overlaps
+  too (30.5-37.4 against 34.8-37.5): the round trip dominates. The RAM
+  writer (4.5 MB/cut raw, 36 ms on the wire) shows the bandwidth cost
+  plainly: hold 29.9 against 51.7 ms, 23.8 against 15.8 txn/s, though
+  the writer flatters xlz4 (PoC-H). Bytes 25-80x fewer throughout. Costs
+  of xlz4: supervisor CPU per cut about +0.5-1 ms on kv, the standby's
+  decode before its ack (0.8-0.9 ms kv, 8 ms writer), and the 128 MiB
+  shadow. Kill -> next reply is the same (PoC-J's detection, fence and
+  promotion; about 75-110 ms).
+- K=2 vs K=1. No cut overlapped in any run: with one synchronous client
+  the next request waits for the release of the previous reply, and
+  the kv and writer workloads emit nothing of their own, so output never
+  waits behind a batch in flight. Hold is the same or slightly worse
+  (txn RTT 0: 10.5-12.3 against 8.8-9.8; the 1 ms ack poll and the
+  ack thread), staging the same order. The `sup CPU` column is not
+  comparable for k2: it stops at the send, without the release. The
+  mechanism itself works where batches do overlap (`pocg-inflight`:
+  periodic cuts, a 450 ms one-way delay; two in flight at the kill,
+  PASS; `pocg-release-next` FAIL missing-id).
+- The writer on a shaped 1 Gbit FIFO did not trip the 50 ms detector,
+  although heartbeats queue behind a 36 ms batch; three runs only.
+- The journal mirror (PoC-J) runs on its own unshaped link here.
+- Host shared with other jobs; load as above (quieter than earlier sections).
+
+Verdict, on these workloads:
+
+| link | raw vs xlz4 | K=1 vs K=2 |
+|---|---|---|
+| veth | neither dominates (PoC-H) | not run (no overlap possible: as below) |
+| 1 Gbit, RTT 0 | xlz4 dominates raw on hold (txn, writer), bytes and txn/s; kv hold overlaps | K=2 dominated (no overlap, hold equal or worse) |
+| 1 Gbit, RTT 5 ms | xlz4 dominates raw on hold (kv, entirely below), bytes and txn/s; txn hold overlaps | K=2 dominated |
+| 1 Gbit, RTT 20 ms (kv) | xlz4 at least equal on hold, far fewer bytes | K=2 dominated |
+
+"Dominates" is on the user-facing metrics (hold, txn/s, bytes, kill ->
+next reply). xlz4 always costs supervisor CPU, the standby's decode and
+a full RAM shadow, so it is not a strict Pareto win; raw keeps those.
+K=2 is dominated only for one synchronous client; a workload with output
+while a batch is in flight (several clients, a chatty guest) is the
+case it exists for and is not measured here.

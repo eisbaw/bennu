@@ -38,7 +38,8 @@ detection and fencing.
   checkpoint contract; add them one at a time later.
 - Replay-based standbys or replay-encoded deltas.
 - Content hashing on the guest write path.
-- Pipelining (more than one checkpoint in flight).
+- Pipelining (more than one checkpoint in flight) as the default. PoC-G
+  (TASK-0076) keeps it as a setting, `--inflight K`, default 1.
 - More than one protected standby. Best-effort archive followers are a later
   addition.
 - Zero pause. Brief pauses at the cut are accepted and measured.
@@ -141,7 +142,7 @@ not by copying.
 |---|---|
 | Guest runs | Set a bit per modified RAM page or disk block. Repeated writes cost nothing extra. |
 | Cut (trigger: decision 8) | Park vCPUs, drain device I/O, close packet epoch `E`. Save CPU/device state to memory, *then* the final dirty sync (device save can dirty RAM). Copy marked pages + device state into batch `E`, clear the bitmap. Resume. |
-| Batch `E` in flight | Send asynchronously. New writes accumulate in the active bitmap. No new cut while the sender is busy. |
+| Batch `E` in flight | Send asynchronously. New writes accumulate in the active bitmap. No new cut while the sender is busy (PoC-G setting: up to K batches in flight; no cut while K are, so later output gathers in the filling epoch). |
 | Standby ACKs `E` | Release packets through `E` in order. Retire the batch. |
 | Transfer interrupted | Keep the batch and retry. On reconnect the standby reports its committed ID. |
 
@@ -753,6 +754,27 @@ link, where bytes are hold. A delta against a wrong base decodes silently
 and stays wrong under later deltas; the full-state oracle names it
 (`poch-xor-base`), a CRC over the decoded pages would refuse it
 (TASK-0098).
+
+**Shaped link and K in flight (TASK-0101, PoC-G TASK-0076; hyp
+H-8f49b5f6, H-4ec8580d).** Eval names take a shaped replication link
+(`-1g`, `-1g5`, `-1g20`: netem 1 Gbit each way, RTT 0, 5, 20 ms) and
+`-k<N>`. On the PoC-J path, 3 seeds per cell (`eval/comparison.md`,
+shaped-link section): with xlz4 pages the kv hold p50 on 1 Gbit + 5 ms is
+14.6 ms against 17.8-19.0 raw, txn/s 38.5 against 31-35; the RAM writer
+on 1 Gbit holds 30 against 52 ms. At RTT 20 ms the round trip dominates
+and kv holds overlap. Recommendation: xlz4 pages on any link that costs
+bandwidth (1 Gbit and below), for its CPU (+0.5-1 ms per cut), the
+standby's decode before the ack, and a full RAM shadow (TASK-0099 bounds
+it); raw stays the veth default. PoC-G: the supervisor setting
+`--inflight K` ships without waiting for the ack, releases on each ack
+in order, and takes no cut while K are in flight (the filling epoch and
+its dirty bitmap are the squash queue); the gate log declares `inflight
+K`. With the eval's one synchronous client no cut ever overlapped, so
+K=2 bought nothing (hold equal or 1-2 ms worse) and stays off; the
+journeys `pocg-inflight` (PASS, two in flight at the kill) and
+`pocg-release-next` (planted release of E+1 on the ack of E: FAIL
+missing-id) show the mechanism and its check. Judge K>1 again only with
+a workload whose output arrives while a batch is in flight.
 
 ## Milestones
 
