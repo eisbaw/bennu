@@ -360,3 +360,14 @@ pocg-inflight PASS
 # release-next`). The reply to K leaves with E+1, the kill drops E+1 in
 # the primary's queue, and the standby promotes E, without K.
 pocg-release-next FAIL reply-timeout missing-id
+# poc-taildrop (TASK-0061): PoC-C, the kv store plus a UDP stream in the
+# guest (as a tunnel sends), the egress queue bounded by tail drop. The
+# standby's receiver is stopped for a while: no ack, the queue fills to
+# its bound and drops new frames. Once it resumes, the guest's TCP
+# recovers and the run goes on to the kill; every acknowledged ID
+# survives on the same connection.
+# poc-taildrop-unbounded: planted, the filter's bound far above the one
+# under test; nothing drops, the survival check still passes (the run's
+# own held-bytes check names the bound broken).
+poc-taildrop PASS
+poc-taildrop-unbounded PASS
