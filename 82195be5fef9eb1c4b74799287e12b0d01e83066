@@ -1,0 +1,4 @@
+gate: LIGHT (implementer run) | 2026-12-14 | runs 1-2 exit=1, run 3 exit=0 (476 s, 62 checks)
+run 1: branch regression (SMP reference guest; APIC irr timer pending), fixed by keeping UP reference guest; hyp E-832e49e1
+run 2: host-load liveness bound miss (poch-production 311 vs 250 ms), not this diff; hyp E-297ee2da
+skipped: lint (advisory); orchestrator did not re-run
