@@ -1,0 +1,3 @@
+gate: LIGHT (implementer run) | 2026-12-14 | exit=0 (implementer-reported)
+ran: nix develop -c just e2e on branch: 450 s total, rig 409 s of 600 at load ~60; just pocg exit 0 (161 s)
+skipped: lint (advisory); orchestrator did not re-run
