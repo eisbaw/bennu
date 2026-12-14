@@ -106,6 +106,17 @@
 //!   encoded against the grandparent's, a base the standby does not
 //!   hold (`planted-dev-delta-base <E>`); the standby must refuse the
 //!   batch by the whole state's CRC.
+//! - `--plant xor-base` (cut, `--pages xlz4`): the first batch after the
+//!   seed with a page whose previous shipped version differs from the
+//!   one before encodes that page against the older one
+//!   (`planted-xor-base <gpa>`); only the full-state oracle can name it.
+//!
+//! `--pages raw|zlz4|xlz4` (cut; PoC-H, `bennu_pagecodec`): how a batch
+//! carries its pages, encoded after cont. raw is today's batch, byte for
+//! byte. zlz4: zero-page markers, else lz4. xlz4: each page XOR the
+//! version the standby holds, then as zlz4; its base is the shadow, kept
+//! as a full copy of guest RAM (128 MiB here), not a bounded cache. The
+//! receiver decodes against its RAM file before the commit.
 //!
 //! `--keep-ram DIR` (cut): a plain copy of the whole RAM at each cut, taken
 //! while the guest is stopped, as `DIR/<epoch>.ram`; the newest two stay.
@@ -137,6 +148,7 @@
 //! epoch). Runs until killed (the rig kills it with the primary) or done;
 //! any error ends it.
 
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream, UdpSocket};
@@ -274,6 +286,13 @@ pub enum Plant {
     /// window, then conts. Once. QEMU must have re-marked the cleared bits,
     /// or the retried batch lacks the pages epoch E wrote.
     FailFused,
+    /// PoC-H, `--pages xlz4`: the first batch after the seed that carries a
+    /// page the batch before it also carried, and whose two versions
+    /// differ, encodes its highest such page against the older one (the
+    /// grandparent's), a base the standby does not hold
+    /// (`planted-xor-base <gpa>`). Nothing on the wire can tell; the
+    /// full-state oracle must name that address.
+    XorBase,
 }
 
 /// The field `--plant dev-field` changes: the 16550 scratch register of
@@ -300,7 +319,8 @@ impl Plant {
             | Plant::ClearDirtyBit
             | Plant::FailAfterClear
             | Plant::DevField
-            | Plant::DevDeltaBase => None,
+            | Plant::DevDeltaBase
+            | Plant::XorBase => None,
         }
     }
 }
@@ -366,6 +386,8 @@ pub struct Config {
     /// Cut mode (PoC-J, `--frames yes`): each batch carries the guest frames
     /// the gate holds for its epoch, which a promoted standby re-emits.
     pub frames: bool,
+    /// Cut mode (PoC-H, `--pages`): how a batch carries its page data.
+    pub pages: delta::Encoding,
 }
 
 /// Delta mode: the guest's RAM file and the shadow of the generation the
@@ -382,12 +404,21 @@ struct Delta {
 }
 
 /// Cut mode (PoC-C): QEMU finds and copies the dirty pages; the RAM file
-/// is mapped only for the reference copy and the cross-check, whose
-/// shadow (`Some` with the cross-check) models the standby: it moves only
-/// by applying a sealed batch, so a page a batch lacks stays visible.
+/// is mapped only for the reference copy and the cross-check. The shadow
+/// (`Some` with the cross-check or `xlz4` pages) models the standby: it
+/// moves only by applying a sealed batch, so a page a batch lacks stays
+/// visible, and it is the base `xlz4` encodes against (a full copy of
+/// guest RAM, not a bounded hot-page cache).
 struct Fork {
     live: Mapped,
     shadow: Option<Vec<u8>>,
+    /// `cut-checked`: the page compare runs at every cut.
+    cross_check: bool,
+    /// `--pages` (PoC-H).
+    pages: delta::Encoding,
+    /// `--plant xor-base`, until it fired: the shadow's values of the pages
+    /// the last batch overwrote (their grandparent version).
+    older_pages: Option<HashMap<u64, Vec<u8>>>,
     parent: u64,
     /// `--victim`, as a page index.
     victim: Option<u64>,
@@ -511,10 +542,14 @@ pub fn run(cfg: &Config) -> Result<()> {
             qmp.execute(X_IGNORE_SHARED)?;
             let f = File::open(ram).map_err(|e| format!("{}: {e}", ram.display()))?;
             let live = Mapped::read_only(&f).map_err(|e| format!("map {}: {e}", ram.display()))?;
-            let shadow = cross_check.then(|| vec![0u8; live.as_slice().len()]);
+            let needs_shadow = *cross_check || cfg.pages == delta::Encoding::Xlz4;
+            let shadow = needs_shadow.then(|| vec![0u8; live.as_slice().len()]);
             Some(Fork {
                 live,
                 shadow,
+                cross_check: *cross_check,
+                pages: cfg.pages,
+                older_pages: (cfg.plant == Plant::XorBase).then(HashMap::new),
                 parent: 0,
                 victim: cfg.victim.map(|g| g / delta::PAGE as u64),
                 fail_victim: cfg
@@ -609,6 +644,7 @@ pub fn run(cfg: &Config) -> Result<()> {
             })?,
         };
         let trigger_t = now_ns();
+        let cpu0 = thread_cpu_ns()?;
         last_cut = Instant::now();
         // Latched before the stop: the cut that follows arming holds.
         let hold = cfg
@@ -704,6 +740,7 @@ pub fn run(cfg: &Config) -> Result<()> {
                 say(&format!("planted-release-ahead {}", r.epoch))?;
             }
         }
+        r.cpu_us = Some(thread_cpu_ns()?.saturating_sub(cpu0) / 1000);
         log.write_all(r.line().as_bytes())
             .and_then(|()| log.flush())
             .map_err(|e| format!("supervisor log: {e}"))?;
@@ -1049,7 +1086,7 @@ fn cut_fork(
     let fail_planted = f.fail_victim.is_some() && f.parent != 0;
     let fused = f.fuse
         && gate.is_queue()
-        && f.shadow.is_none()
+        && !f.cross_check
         && reference.is_none()
         && keep.ram.is_none()
         && hold.is_none()
@@ -1087,6 +1124,7 @@ fn cut_fork(
         let shadow = f
             .shadow
             .as_deref()
+            .filter(|_| f.cross_check)
             .ok_or("--plant clear-dirty-bit needs --capture cut-checked")?;
         Some(
             delta::highest_changed(f.live.as_slice(), shadow)
@@ -1123,7 +1161,9 @@ fn cut_fork(
     };
     // The planted fault waits for the cut whose epoch wrote the victim,
     // after the seed (which carries every page the guest wrote at boot).
-    let (early, fail) = match (f.fail_victim, f.shadow.as_deref()) {
+    // The compare runs with the cross-check only (an xlz4 shadow is a base).
+    let checked = f.shadow.as_deref().filter(|_| f.cross_check);
+    let (early, fail) = match (f.fail_victim, checked) {
         (Some(v), Some(sh)) if f.parent != 0 => {
             let c = compare(sh);
             let hit = c.2.binary_search(&v).is_ok();
@@ -1132,7 +1172,7 @@ fn cut_fork(
         _ => (None, false),
     };
     let (migrate_t, completed_t, first, compared) = thread::scope(|s| -> Result<_> {
-        let concurrent = match (&early, f.shadow.as_deref()) {
+        let concurrent = match (&early, checked) {
             (None, Some(sh)) => Some(s.spawn(move || compare(sh))),
             _ => None,
         };
@@ -1246,7 +1286,7 @@ fn cut_fork(
         delta::Dev::Raw
     };
     payload.extend_from_slice(encoded_dev.as_deref().unwrap_or(&dev));
-    let header = delta::seal(
+    let raw = delta::seal(
         delta::Header {
             epoch,
             parent: f.parent,
@@ -1257,20 +1297,66 @@ fn cut_fork(
             crc: 0,
             dev: dev_kind,
             dev_crc: crc32c(&dev),
+            enc: delta::Encoding::Raw,
+            enc_bytes: 0,
         },
         &payload,
     )?;
-    let shipped = delta::layout(&header, &payload)?;
+    let shipped = delta::layout(&raw, &payload)?;
     let missed = compared.as_ref().map_or_else(Vec::new, |(_, _, changed)| {
         delta::missed(changed, &shipped.pages)
     });
-    if let Some(sh) = f.shadow.as_mut() {
-        // Sealed: the shadow takes exactly what the standby will hold.
-        shipped.apply(sh)?;
-    }
     let carries_victim = f
         .victim
         .is_some_and(|v| shipped.pages.binary_search(&v).is_ok());
+    // PoC-H: encoded against the shadow before it takes this batch.
+    let planted_xor = match (&f.older_pages, f.shadow.as_deref()) {
+        (Some(older), Some(sh)) if f.parent != 0 => shipped
+            .pages
+            .iter()
+            .rev()
+            .find(|&&p| older.get(&p).is_some_and(|o| o[..] != *page_of(sh, p)))
+            .copied(),
+        _ => None,
+    };
+    let enc_t = now_ns();
+    let encoded = if f.pages == delta::Encoding::Raw {
+        None
+    } else {
+        let zero = [0u8; delta::PAGE];
+        let sh = f.shadow.as_deref();
+        let older = f.older_pages.as_ref();
+        let (h, p, st) = delta::encode_pages(
+            &raw,
+            &payload,
+            f.pages,
+            |p| match (sh, older) {
+                (_, Some(o)) if Some(p) == planted_xor => &o[&p][..],
+                (Some(sh), _) => page_of(sh, p),
+                (None, _) => &zero,
+            },
+            sh.is_some(),
+        )?;
+        Some((h, p, st, (now_ns() - enc_t) / 1000))
+    };
+    if let Some(sh) = f.shadow.as_mut() {
+        if let Some(older) = f.older_pages.as_mut() {
+            older.clear();
+            for &p in &shipped.pages {
+                older.insert(p, page_of(sh, p).to_vec());
+            }
+        }
+        // Sealed: the shadow takes exactly what the standby will hold.
+        shipped.apply(sh)?;
+    }
+    if let Some(p) = planted_xor {
+        f.older_pages = None;
+        say(&format!("planted-xor-base {:#x}", p * delta::PAGE as u64))?;
+    }
+    let (header, payload, enc) = match encoded {
+        Some((h, p, st, us)) => (h, p, Some((st, us))),
+        None => (raw, payload, None),
+    };
     if let Some(p) = reference {
         let path = p.with_extension("dev");
         std::fs::write(&path, &dev).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -1294,6 +1380,11 @@ fn cut_fork(
         changed: compared.as_ref().map(|c| c.2.len() as u64),
         missed: compared.as_ref().map(|_| missed.len() as u64),
         dev_bytes: Some(dev.len() as u64),
+        enc_us: enc.map(|e| e.1),
+        enc_same: enc.map(|e| e.0.same),
+        chg_bytes: enc
+            .filter(|_| f.shadow.is_some())
+            .map(|e| e.0.changed_bytes),
         ..EpochRecord::default()
     };
     Ok((
@@ -1403,6 +1494,12 @@ fn check_config(cfg: &Config) -> Result<()> {
         }
         Plant::DevDeltaBase if !fork => {
             Err("--plant dev-delta-base needs --capture cut or cut-checked".into())
+        }
+        Plant::XorBase if !fork || cfg.pages != delta::Encoding::Xlz4 => {
+            Err("--plant xor-base needs --capture cut or cut-checked and --pages xlz4".into())
+        }
+        _ if cfg.pages != delta::Encoding::Raw && !fork => {
+            Err("--pages zlz4|xlz4 needs --capture cut or cut-checked".into())
         }
         Plant::FailFused
             if !fork || checked || !cfg.fuse || cfg.gate != GateKind::Queue || cfg.keep_ram.is_some() =>
@@ -1623,6 +1720,22 @@ fn vcpu_thread(reply: &str) -> Result<u64> {
     digits
         .parse()
         .map_err(|e| format!("query-cpus-fast: thread-id '{digits}': {e}"))
+}
+
+/// CPU time of the calling thread, ns (`/proc/thread-self/schedstat`).
+fn thread_cpu_ns() -> Result<u64> {
+    let s = std::fs::read_to_string("/proc/thread-self/schedstat")
+        .map_err(|e| format!("/proc/thread-self/schedstat: {e}"))?;
+    s.split_whitespace()
+        .next()
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| format!("/proc/thread-self/schedstat: no run time in '{}'", s.trim()))
+}
+
+/// Page index `p` of a RAM image.
+fn page_of(ram: &[u8], p: u64) -> &[u8] {
+    let o = p as usize * delta::PAGE;
+    &ram[o..o + delta::PAGE]
 }
 
 #[cfg(test)]

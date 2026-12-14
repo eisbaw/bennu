@@ -16,7 +16,9 @@
 //! PoC-A2 (`bennu-rig receive --ram FILE`, [`run_delta`]): delta batches
 //! (`delta.rs`) for a resident standby QEMU whose guest RAM is the shared
 //! file FILE. Per batch of epoch E: receive it whole into memory, check
-//! length, CRC and that its parent is the generation held; rebuild its
+//! length, CRC and that its parent is the generation held; decode its
+//! pages if they came encoded (PoC-H: against the RAM file, which holds
+//! the parent, the previous apply having ended); rebuild its
 //! device state if it came as a delta and check that state's CRC; commit
 //! it as `batch-E` (staging file, fsync, rename: the redo record, with the
 //! whole device state); send `committed E`; then write its pages into the
@@ -236,6 +238,7 @@ pub fn run_delta(
         })
         .transpose()?;
     let ram_file = OpenOptions::new()
+        .read(true)
         .write(true)
         .open(ram)
         .map_err(|e| format!("{}: {e}", ram.display()))?;
@@ -323,6 +326,22 @@ fn serve(
             .read_exact(&mut payload)
             .map_err(|e| format!("batch {}: receive: {e}", h.epoch))?;
         let received_t = now_ns();
+        let enc = h.enc;
+        // PoC-H: decoded against the RAM file, which holds the parent
+        // (the apply of the parent ended before this batch was read).
+        let (h, payload) = if h.enc == delta::Encoding::Raw {
+            (h, payload)
+        } else {
+            delta::decode(&h, &payload)?;
+            delta::decode_pages(&h, &payload, |p, buf| {
+                use std::os::unix::fs::FileExt;
+                let off = p * delta::PAGE as u64;
+                ram_file
+                    .read_exact_at(buf, off)
+                    .map_err(|e| format!("base page {off:#x}: {e}"))
+            })?
+        };
+        let decoded_t = now_ns();
         let (batch, prefix) = delta::decode_keeping_prefix(&h, &payload)?;
         let dev = rebuild_dev(&h, batch.blob, &held_dev)?;
         // Before commit: a committed batch that cannot apply would leave no
@@ -380,11 +399,12 @@ fn serve(
         log_line!(
             log,
             "{acked_t} committed {} pages {} blob {} dev {} recv-t {recv_t} received-t \
-             {received_t} committed-t {committed_t}",
+             {received_t} committed-t {committed_t} decoded-t {decoded_t} enc {}",
             h.epoch,
             h.pages,
             h.blob,
-            h.dev.word()
+            h.dev.word(),
+            enc.word()
         )
         .and_then(|()| log.flush())
         .map_err(|e| format!("receiver log: {e}"))?;

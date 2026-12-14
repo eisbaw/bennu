@@ -217,6 +217,14 @@ pub struct PolicyRun {
     pub ship_ack_p50_ms: Option<f64>,
     /// Cuts per trigger word, e.g. `forced 3`.
     pub triggers: Vec<(String, u64)>,
+    /// PoC-H: p50 of the supervisor's CPU time per cut (`cpu-us`) and of
+    /// the page encode (`enc-us`); bytes that differ from the shadow per
+    /// shipped page, over the window (`chg-bytes`, with a shadow only).
+    pub cpu_p50_ms: Option<f64>,
+    pub enc_p50_ms: Option<f64>,
+    pub chg_per_page: Option<f64>,
+    /// The epochs cut in the window, ascending.
+    pub epochs: Vec<u64>,
 }
 
 impl PolicyRun {
@@ -319,6 +327,23 @@ pub fn policy_run(measure: &str, sup_log: &str, gate_log: &str, frames: &str) ->
             .iter()
             .filter_map(|r| Some(ms(r.encoded_t?, r.acked_t?)))
             .collect()),
+        cpu_p50_ms: p50(inside
+            .iter()
+            .filter_map(|r| r.cpu_us)
+            .map(|u| u as f64 / 1e3)
+            .collect()),
+        enc_p50_ms: p50(inside
+            .iter()
+            .filter_map(|r| r.enc_us)
+            .map(|u| u as f64 / 1e3)
+            .collect()),
+        chg_per_page: {
+            let with: Vec<_> = inside.iter().filter(|r| r.chg_bytes.is_some()).collect();
+            let pages: u64 = with.iter().filter_map(|r| r.pages).sum();
+            (pages > 0)
+                .then(|| with.iter().filter_map(|r| r.chg_bytes).sum::<u64>() as f64 / pages as f64)
+        },
+        epochs: inside.iter().map(|r| r.epoch).collect(),
         triggers,
     })
 }
@@ -718,6 +743,52 @@ pub struct EvalRun {
     /// The guest's writer work per second (puts or page writes), from its
     /// console; `None` without a writer.
     pub work_per_s: Option<f64>,
+    /// PoC-H, the standby, p50 over the window's epochs: received to
+    /// decoded (the page decode, before the commit and ack), and the ack to
+    /// `applied` (the page copy into its RAM file, after the ack).
+    pub decode_p50_ms: Option<f64>,
+    pub apply_p50_ms: Option<f64>,
+}
+
+/// Per epoch of `receiver.log`: received-t to decoded-t, and the ack
+/// (the `committed` line's stamp) to the `applied` line, ms. Lines of
+/// logs older than the decode stamp give no decode time. Pure.
+pub fn standby_times(receiver_log: &str) -> Vec<(u64, Option<f64>, Option<f64>)> {
+    let mut out: Vec<(u64, Option<f64>, Option<f64>)> = Vec::new();
+    let mut acked: Vec<(u64, u64)> = Vec::new();
+    for l in receiver_log.lines() {
+        let w: Vec<&str> = l.split(' ').collect();
+        let (Some(t), Some(kind), Some(e)) = (
+            w.first().and_then(|v| v.parse::<u64>().ok()),
+            w.get(1),
+            w.get(2).and_then(|v| v.parse::<u64>().ok()),
+        ) else {
+            continue;
+        };
+        let key = |k: &str| {
+            w.iter()
+                .position(|x| *x == k)
+                .and_then(|i| w.get(i + 1)?.parse::<u64>().ok())
+        };
+        match *kind {
+            "committed" => {
+                acked.push((e, t));
+                let decode = match (key("received-t"), key("decoded-t")) {
+                    (Some(r), Some(d)) => Some(ms(r, d)),
+                    _ => None,
+                };
+                out.push((e, decode, None));
+            }
+            "applied" => {
+                let a = acked.iter().rev().find(|(x, _)| *x == e).map(|&(_, a)| a);
+                if let (Some(a), Some(row)) = (a, out.iter_mut().rev().find(|r| r.0 == e)) {
+                    row.2 = Some(ms(a, t));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Work per second of a console's `bennu-guest: work <name> <count> <ms>`
@@ -743,6 +814,7 @@ pub fn eval_run(
     frames: &str,
     poc: &str,
     console: &str,
+    receiver_log: &str,
 ) -> Result<EvalRun> {
     let candidate = measure
         .lines()
@@ -758,11 +830,18 @@ pub fn eval_run(
         (Some(k), Some(a)) => Some(ms(k, a)),
         _ => None,
     };
+    let run = policy_run(measure, sup_log, gate_log, frames)?;
+    let standby: Vec<_> = standby_times(receiver_log)
+        .into_iter()
+        .filter(|s| run.epochs.binary_search(&s.0).is_ok())
+        .collect();
     Ok(EvalRun {
         candidate,
-        run: policy_run(measure, sup_log, gate_log, frames)?,
         kill_to_reply_ms,
         work_per_s: work_rate(console),
+        decode_p50_ms: p50(standby.iter().filter_map(|s| s.1).collect()),
+        apply_p50_ms: p50(standby.iter().filter_map(|s| s.2).collect()),
+        run,
     })
 }
 
@@ -777,8 +856,9 @@ pub fn eval_table(runs: &[EvalRun]) -> String {
         }
     }
     let mut out = String::from(
-        "| candidate | workload | runs | pause p50 ms | hold p50 ms | kill -> next reply ms | MB/s | txn/s | guest work/s |\n\
-         |---|---|---|---|---|---|---|---|---|\n",
+        "| candidate | workload | runs | pause p50 ms | hold p50 ms | kill -> next reply ms | MB/s | txn/s | guest work/s \
+         | KB/cut | sup CPU ms/cut | encode ms | standby decode ms | standby apply ms | changed B/page |\n\
+         |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n",
     );
     for (c, w) in cells {
         let rs: Vec<&EvalRun> = runs
@@ -787,7 +867,7 @@ pub fn eval_table(runs: &[EvalRun]) -> String {
             .collect();
         let _ = writeln!(
             out,
-            "| {c} | {w} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {c} | {w} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             rs.len(),
             range(
                 rs.iter()
@@ -799,6 +879,16 @@ pub fn eval_table(runs: &[EvalRun]) -> String {
             range(rs.iter().map(|r| r.run.bytes_per_s() / 1e6)),
             range(rs.iter().map(|r| r.run.txn_per_s())),
             range(rs.iter().filter_map(|r| r.work_per_s)),
+            range(
+                rs.iter()
+                    .filter_map(|r| r.run.bytes_per_ckpt())
+                    .map(|b| b / 1e3)
+            ),
+            range(rs.iter().filter_map(|r| r.run.cpu_p50_ms)),
+            range(rs.iter().filter_map(|r| r.run.enc_p50_ms)),
+            range(rs.iter().filter_map(|r| r.decode_p50_ms)),
+            range(rs.iter().filter_map(|r| r.apply_p50_ms)),
+            range(rs.iter().filter_map(|r| r.run.chg_per_page)),
         );
     }
     out
@@ -819,6 +909,7 @@ pub fn eval_report(dirs: &[&Path]) -> Result<String> {
             &read("frames")?,
             &read("poc")?,
             &read("vm-primary/console.log")?,
+            &read("receiver.log")?,
         )?;
         let _ = writeln!(
             lines,
@@ -844,6 +935,20 @@ pub fn eval_report(dirs: &[&Path]) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standby_times_pair_the_ack_with_its_apply() {
+        let log = "bennu-receiver-log 1\n\
+                   2000000 committed 1 pages 3 blob 9 dev raw recv-t 100 received-t 1000000 \
+                   committed-t 1900000 decoded-t 1500000 enc xlz4\n\
+                   5000000 applied 1\n\
+                   6000000 committed 2 pages 1 blob 9 dev raw recv-t 8 received-t 9 committed-t 9\n\
+                   6500000 applied 2\n7000000 closed x\n";
+        assert_eq!(
+            standby_times(log),
+            [(1, Some(0.5), Some(3.0)), (2, None, Some(0.5))]
+        );
+    }
 
     #[test]
     fn work_rate_reads_the_console() {

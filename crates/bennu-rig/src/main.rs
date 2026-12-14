@@ -59,8 +59,10 @@ internal (run by the rig inside its namespaces):
       [--background-ms N]
       [--gate queue|netlink|tc] [--epochs N --reference FILE]
       [--plant early-release|drop-page|stall-mid-ship|clear-dirty-bit|blind-trigger
-               |fail-after-clear|dev-field|release-ahead|dev-delta-base|fail-fused]
+               |fail-after-clear|dev-field|release-ahead|dev-delta-base|fail-fused
+               |xor-base]
       [--victim GPA] [--keep-dev DIR] [--fuse yes|no] [--frames no|yes]
+      [--pages raw|zlz4|xlz4]
       [--keep-ram DIR] [--crash-point mid-cut|mid-transfer|after-ack]
       [--heartbeat ADDR --heartbeat-ms N]
       checkpoint supervisor, in the primary's namespace; --ram: PoC-A2
@@ -346,6 +348,7 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
             "heartbeat-ms",
             "fuse",
             "frames",
+            "pages",
         ],
     )?;
     let ms = |k: &str| -> Result<Option<Duration>, String> {
@@ -380,11 +383,12 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
         Some("release-ahead") => bennu_rig::supervisor::Plant::ReleaseAhead,
         Some("dev-delta-base") => bennu_rig::supervisor::Plant::DevDeltaBase,
         Some("fail-fused") => bennu_rig::supervisor::Plant::FailFused,
+        Some("xor-base") => bennu_rig::supervisor::Plant::XorBase,
         Some(p) => {
             return Err(format!(
                 "--plant {p}: known: early-release, drop-page, stall-mid-ship, clear-dirty-bit, \
                  blind-trigger, fail-after-clear, dev-field, release-ahead, dev-delta-base, \
-                 fail-fused"
+                 fail-fused, xor-base"
             ));
         }
     };
@@ -428,6 +432,9 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
             Some("yes") => true,
             Some(v) => return Err(format!("--frames {v}: want yes or no")),
         },
+        pages: o.get("pages").map_or(Ok(Default::default()), |s| {
+            bennu_rig::delta::Encoding::parse(s)
+        })?,
     });
     match run {
         // Every monitor the supervisor holds is the primary's QEMU: one
