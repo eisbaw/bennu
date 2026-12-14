@@ -1026,3 +1026,62 @@ Reading notes.
   privileges the rig does not have.
 - Host shared and loaded (1-min load 48-133). Three runs per cell;
   ranges, not distributions.
+
+## Cut: the dirty snapshot walked by words (TASK-0122)
+
+Run with `just guest-smp` and `BENNU_GUEST=$PWD/result-guest-smp just
+eval-table 3 1 "fused-kv fused-kv-m1024 fused-kv-m4096 fused-kv-m8192
+fused-kv-m8192-v4"`, rig 44f89a5 (opt-level 3, so not comparable with
+the TASK-0115 rows above), before on qemu 3db00883d65d (per-page test of
+the snapshot), after on qemu 4ddef1939d0 (`x-bennu-cut`,
+`x-bennu-preship` and a failed cut's re-mark visit only the set bits of
+each bitmap word). SMP guest in every cell. Host load (1/5/15 min):
+before 77.57 66.11 68.53 -> 81.63 75.87 71.64, after 75.29 68.94 68.75
+-> 78.98 69.50 68.40, 48 CPUs; seeds 1..3.
+
+| cell | qemu | pause p50 ms | hold p50 ms | txn/s | QEMU sync ms | QEMU scan+copy ms |
+|---|---|---|---|---|---|---|
+| 128 MiB, 1 vCPU | before | 7.521..14.879 | 13.155..27.720 | 23.501..40.046 | 0.137..0.161 | 1.009..1.415 |
+| 128 MiB, 1 vCPU | after | 6.957..9.191 | 11.869..17.074 | 34.208..44.248 | 0.119..0.127 | 0.699..0.803 |
+| 1 GiB, 1 vCPU | before | 12.074..16.090 | 20.248..29.175 | 23.274..28.518 | 0.219..0.246 | 2.766..3.885 |
+| 1 GiB, 1 vCPU | after | 6.811..11.731 | 12.064..20.457 | 29.264..43.776 | 0.224..0.236 | 0.703..0.828 |
+| 4 GiB, 1 vCPU | before | 20.404..28.674 | 27.930..49.299 | 15.078..24.682 | 0.494..0.588 | 8.624..11.657 |
+| 4 GiB, 1 vCPU | after | 7.037..12.065 | 12.114..20.037 | 27.487..42.706 | 0.554..0.609 | 0.766..0.860 |
+| 8 GiB, 1 vCPU | before | 22.247..33.341 | 27.813..48.744 | 14.443..25.686 | 0.837..1.006 | 15.797..18.119 |
+| 8 GiB, 1 vCPU | after | 8.943..11.695 | 14.849..19.985 | 28.761..36.338 | 1.004..1.147 | 0.929..0.983 |
+| 8 GiB, 4 vCPUs | before | 23.268..46.635 | 29.966..59.703 | 9.820..22.946 | 0.873..1.155 | 16.600..25.362 |
+| 8 GiB, 4 vCPUs | after | 8.166..14.148 | 14.055..20.633 | 29.323..39.835 | 0.965..1.062 | 0.984..1.200 |
+
+Full-state oracle `scale-oracle-m8192-v4` on the after build (kv plus a
+4 MiB page writer per vCPU, 12 cuts, cross-check at every cut, full RAM
+compare at the last): 3 of 3 runs equal, cross-check missed 0 pages in
+all 36 cuts. Also on the after build, seed 1: `poc-c-oracle` equal,
+`poc-c-clear-dirty-bit` names its page (0x19b0000),
+`poc-c-fail-after-clear` and `crash-mid-preship` as expected,
+`eval-fused-kv-tau10` (pre-ship rounds) PASS.
+
+Reading notes.
+
+- **The O(RAM) scan is gone.** Scan+copy at 8 GiB 15.8-18.1 -> 0.93-0.98
+  ms (1 vCPU), 16.6-25.4 -> 0.98-1.20 ms (4 vCPUs); it now follows the
+  pages written (a few hundred per cut), 0.7-1.0 ms from 128 MiB to 8
+  GiB. The pause at 8 GiB falls from 22-33 to 8.9-11.7 ms and the hold
+  from 28-49 to 15-20 ms; txn/s at 8 GiB doubles.
+- **8 GiB against 128 MiB, the same eval-table run (TASK-0122 AC 1):**
+  pause p50 range 8.94..11.70 against 6.96..9.19 ms, both ends within
+  2.5 ms. Per seed: +0.7, +4.7 and +2.5 ms; seed 2's excess is the stop
+  handoff (5.2 against 2.9 ms; host noise, it does not scale with RAM).
+  What still grows with RAM inside QEMU is the dirty sync, 0.12 -> 1.0-1.1
+  ms at 8 GiB (KVM's bitmap read and clear), plus about 0.2 ms of copy.
+- **The 128 MiB row improves too** (scan+copy 1.0-1.4 -> 0.7-0.8 ms):
+  the per-page test cost about 0.3 ms even there.
+- **Before, one run failed** (128 MiB seed 3): the liveness bound at high
+  load, heartbeat -> promoted 391 ms against 250 ms, with a 371 ms
+  device-state load (the known E-297ee2da class); the checker said PASS.
+- **Not changed:** the seed cut still reads all RAM (7-10 s at 8 GiB)
+  and faults in every page of the primary's RAM file.
+- **A plant flake, not this change:** `crash-mid-preship-apply-early`
+  ended `whole` instead of `torn` on 2 of 3 seeds both before and after
+  (hyp E-931b74f4); it is not in `just e2e`.
+- Host shared, load ~70-80. Three runs per cell; ranges, not
+  distributions.
