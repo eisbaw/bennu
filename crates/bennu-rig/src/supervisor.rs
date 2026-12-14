@@ -102,8 +102,8 @@
 //!   was cleared (`planted-fail-fused <E>`), the VM left stopped; it is
 //!   retried unfused in the same stopped window, then `cont`. Once.
 //! - `--plant dev-delta-base` (cut): from the first cut whose grandparent's
-//!   device state differs from the parent's on, the device state is
-//!   encoded against the grandparent's, a base the standby does not
+//!   device state differs from the parent's and encodes as a delta
+//!   against it, the device state is encoded so, a base the standby does not
 //!   hold (`planted-dev-delta-base <E>`); the standby must refuse the
 //!   batch by the whole state's CRC.
 //! - `--plant xor-base` (cut, `--pages xlz4`): the first batch after the
@@ -1823,24 +1823,21 @@ fn cut_fork(
     }
     // The plant only bites where the grandparent's state differs from the
     // parent's (a quiet guest cut periodically often repeats it): a delta
-    // against an equal base rebuilds the right state.
-    let wrong_base = f
+    // against an equal base rebuilds the right state. Nor where the delta
+    // against the grandparent's cannot be encoded (another length, or not
+    // smaller than raw): that cut ships normally and the plant waits.
+    let planted_dev = f
         .older_dev
         .as_ref()
-        .filter(|o| plants.dev_delta_base && Some(*o) != f.held_dev.as_ref());
-    let base = match wrong_base {
-        Some(older) => {
+        .filter(|o| plants.dev_delta_base && Some(*o) != f.held_dev.as_ref())
+        .and_then(|older| devdelta::encode(&dev, older));
+    let encoded_dev = match planted_dev {
+        Some(enc) => {
             say(&format!("planted-dev-delta-base {epoch}"))?;
-            Some(older)
+            Some(enc)
         }
-        None => f.held_dev.as_ref(),
+        None => f.held_dev.as_ref().and_then(|b| devdelta::encode(&dev, b)),
     };
-    let encoded_dev = base.and_then(|b| devdelta::encode(&dev, b));
-    if wrong_base.is_some() && encoded_dev.is_none() {
-        return Err(format!(
-            "plant void: epoch {epoch}'s device state ships raw against the grandparent's"
-        ));
-    }
     let dev_kind = if encoded_dev.is_some() {
         delta::Dev::Xor
     } else {
