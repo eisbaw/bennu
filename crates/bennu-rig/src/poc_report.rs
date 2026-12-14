@@ -76,6 +76,19 @@ pub fn add_epochs(s: &mut Samples, log: &str) -> Result<()> {
             r.pause_min_ns() as f64 / 1e6,
         );
         s.push("  stop-cmd-ms", ms(r.stop_t, r.stopped_t));
+        if let (Some(e), Some(p)) = (r.entry_t, r.paused_t) {
+            // Fused cut: QEMU's stamps split the stop handoff.
+            s.push(
+                "    stop-sup-ms (stop mark..cut sent)",
+                ms(r.stop_t, r.migrate_t),
+            );
+            s.push(
+                "    stop-dispatch-ms (cut sent..QEMU entry)",
+                ms(r.migrate_t, e),
+            );
+            s.push("    stop-vcpus-ms (entry..vCPUs paused)", ms(e, p));
+            s.push("    stop-notify-ms (paused..stopped)", ms(p, r.stopped_t));
+        }
         s.push("  block-ms (tc plug block)", ms(r.stopped_t, r.blocked_t));
         s.push(
             "  save-ms (migrate to postmigrate, or x-bennu-cut)",
@@ -84,6 +97,9 @@ pub fn add_epochs(s: &mut Samples, log: &str) -> Result<()> {
         if let (Some(sv), Some(sy), Some(cp)) = (r.save_us, r.sync_us, r.copy_us) {
             // PoC-C: QEMU's own split of x-bennu-cut.
             s.push("    cut-save-ms (device state)", sv as f64 / 1e3);
+            if let Some(c) = r.cpusync_us {
+                s.push("      cut-cpusync-ms (vCPU registers)", c as f64 / 1e3);
+            }
             s.push("    cut-sync-ms (final dirty sync)", sy as f64 / 1e3);
             s.push("    cut-copy-ms (pages + state to file)", cp as f64 / 1e3);
             // The rest of stopped..cont: QMP and setup inside the cut.
@@ -97,6 +113,17 @@ pub fn add_epochs(s: &mut Samples, log: &str) -> Result<()> {
             s.push("  compare-ms (page diff, threads)", ms(a, b));
         }
         s.push("  cont-cmd-ms", ms(r.cont_t, r.resumed_t));
+        if let (Some(n), Some(st)) = (r.notified_t, r.started_t) {
+            s.push(
+                "    cont-notify-ms (cont..resume notifiers done)",
+                ms(r.cont_t, n),
+            );
+            s.push("    cont-vcpus-ms (notified..vCPUs told to run)", ms(n, st));
+            s.push(
+                "    cont-reply-ms (started..reply read)",
+                ms(st, r.resumed_t),
+            );
+        }
         if let Some(p) = r.pages {
             s.push("pages-in-batch", p as f64);
         }

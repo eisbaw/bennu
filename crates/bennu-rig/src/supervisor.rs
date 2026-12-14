@@ -310,6 +310,11 @@ pub enum Plant {
     /// releases E+1 when it is in flight (`planted-release-next <E+1>`),
     /// before the standby committed it. From the start, not armed.
     ReleaseNext,
+    /// PoC-C: every cut asks QEMU to leave the per-queue virtio state of
+    /// queue [`DROP_VQ`] on out of the device state (`plant-drop-vq`), as a
+    /// save that stopped too early would. The standby promotes with
+    /// virtio-net's TX queue unset, so the journey must fail.
+    DropVq,
 }
 
 /// The field `--plant dev-field` changes: the 16550 scratch register of
@@ -321,6 +326,10 @@ pub const DEV_FIELD: &str = "serial/state/scr";
 const DEV_FIELD_SECTION: &str = "serial";
 const DEV_FIELD_OFFSET: usize = 9;
 const DEV_FIELD_XOR: u8 = 0x5a;
+
+/// The first virtio queue `--plant drop-vq` leaves out: virtio-net's TX
+/// queue (0 is RX, 2 the control queue).
+const DROP_VQ: u16 = 1;
 
 impl Plant {
     /// The stdin line that arms it, for plants armed by the rig.
@@ -338,7 +347,8 @@ impl Plant {
             | Plant::DevField
             | Plant::DevDeltaBase
             | Plant::XorBase
-            | Plant::ReleaseNext => None,
+            | Plant::ReleaseNext
+            | Plant::DropVq => None,
         }
     }
 }
@@ -555,6 +565,7 @@ struct ForkPlants {
     dev_delta_base: bool,
     /// `--plant fail-fused`, armed and not yet fired.
     fail_fused: bool,
+    drop_vq: bool,
 }
 
 /// What a PoC-C cut keeps for the rig, besides the batch.
@@ -819,6 +830,7 @@ pub fn run(cfg: &Config) -> Result<()> {
                     dev_field: cfg.plant == Plant::DevField,
                     dev_delta_base: cfg.plant == Plant::DevDeltaBase,
                     fail_fused,
+                    drop_vq: cfg.plant == Plant::DropVq,
                 };
                 let keep = Keep {
                     reference,
@@ -1513,6 +1525,10 @@ fn cut_fork(
     if f.frames {
         args.push_str(r#", "frames": true"#);
     }
+    if plants.drop_vq {
+        args.push_str(&format!(r#", "plant-drop-vq": {DROP_VQ}"#));
+        say(&format!("planted-drop-vq {DROP_VQ} epoch {epoch}"))?;
+    }
     let cut_cmd =
         |extra: &str| format!(r#"{{"execute": "x-bennu-cut", "arguments": {{{args}{extra}}}}}"#);
     let live = f.live.as_slice();
@@ -1614,6 +1630,8 @@ fn cut_fork(
         say(&format!("planted-clear {:#x}", p * delta::PAGE as u64))?;
     }
     let n = |k: &str| qmp::field_u64(&reply, k);
+    // QEMU stamps these only on a cut that stopped and resumed the VM.
+    let stamp = |k: &str| resumed.then(|| n(k)).transpose();
     let mut payload = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let blob_at = usize::try_from(n("blob")?)
         .ok()
@@ -1752,6 +1770,11 @@ fn cut_fork(
         chg_bytes: enc
             .filter(|_| f.shadow.is_some())
             .map(|e| e.0.changed_bytes),
+        cpusync_us: Some(n("cpusync-us")?),
+        entry_t: stamp("entry-t")?,
+        paused_t: stamp("paused-t")?,
+        notified_t: stamp("notified-t")?,
+        started_t: stamp("started-t")?,
         ..EpochRecord::default()
     };
     Ok((
@@ -1908,6 +1931,7 @@ fn check_config(cfg: &Config) -> Result<()> {
         Plant::DevDeltaBase if !fork => {
             Err("--plant dev-delta-base needs --capture cut or cut-checked".into())
         }
+        Plant::DropVq if !fork => Err("--plant drop-vq needs --capture cut or cut-checked".into()),
         Plant::XorBase if !fork || cfg.pages != delta::Encoding::Xlz4 => {
             Err("--plant xor-base needs --capture cut or cut-checked and --pages xlz4".into())
         }

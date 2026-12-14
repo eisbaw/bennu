@@ -1085,3 +1085,86 @@ Reading notes.
   (hyp E-931b74f4); it is not in `just e2e`.
 - Host shared, load ~70-80. Three runs per cell; ranges, not
   distributions.
+
+## Pause: the monitor's byte-at-a-time read and the 1024-entry virtio queue state (TASK-0082)
+
+Run with `just eval-table 3 1 "fused-kv pocj-kv"` (uniprocessor guest,
+128 MiB) and `BENNU_GUEST=$PWD/result-guest-smp just eval-table 3 1
+"fused-kv-m1024-v4 pocj-kv-m1024-v4"` (SMP guest, 1 GiB, 4 vCPUs), rig
+7c92211 plus the new stamps. Before: qemu b6cd754dcbd (4ddef1939d0 plus
+the stamps only); after: qemu b17b94ffbdd. Host load (1/5/15 min),
+48 CPUs: 128 MiB before 82.99 78.56 66.25 -> 72.83 76.31 66.35, after
+70.18 75.56 66.43 -> 61.37 72.46 65.91; SMP before 59.80 71.76 65.75 ->
+71.26 72.82 66.62, after 77.87 74.12 67.18 -> 60.97 69.75 66.16. Seeds
+1..3, 0 runs failed.
+
+| cell | qemu | pause p50 ms | hold p50 ms | txn/s | QEMU save / sync / scan+copy ms |
+|---|---|---|---|---|---|
+| fused-kv, 128 MiB, 1 vCPU | before | 6.808..15.354 | 13.540..26.456 | 24.379..39.720 | 1.901..3.264 / 0.096..0.150 / 0.553..1.084 |
+| fused-kv, 128 MiB, 1 vCPU | after | 2.904..7.014 | 6.755..13.919 | 35.357..57.299 | 0.966..1.284 / 0.112..0.139 / 0.580..0.771 |
+| pocj-kv, 128 MiB, 1 vCPU | before | 7.642..13.494 | 15.208..24.048 | 24.783..37.628 | 1.999..2.906 / 0.113..0.139 / 0.603..0.921 |
+| pocj-kv, 128 MiB, 1 vCPU | after | 2.672..4.896 | 6.702..10.497 | 40.369..57.027 | 0.801..1.223 / 0.100..0.126 / 0.500..0.747 |
+| fused-kv, 1 GiB, 4 vCPUs | before | 9.103..12.892 | 14.836..21.240 | 28.190..33.616 | 3.429..3.699 / 0.268..0.291 / 1.044..1.153 |
+| fused-kv, 1 GiB, 4 vCPUs | after | 4.346..7.433 | 10.624..13.959 | 36.088..43.930 | 1.421..1.829 / 0.246..0.277 / 0.851..1.011 |
+| pocj-kv, 1 GiB, 4 vCPUs | before | 10.114..19.499 | 16.671..31.272 | 21.784..34.343 | 3.382..4.247 / 0.259..0.294 / 1.076..1.269 |
+| pocj-kv, 1 GiB, 4 vCPUs | after | 4.800..7.102 | 11.113..13.847 | 35.475..44.659 | 1.574..1.709 / 0.264 / 0.927..1.028 |
+
+Where the pause goes, p50 per run from `bennu-rig poc-report <run>`,
+ranges over the 6 runs (fused and pocj) of each guest, ms. New QEMU
+stamps in the `x-bennu-cut` reply: `entry-t` (handler entered),
+`paused-t` (first stop notifier: vCPUs paused), `cpusync-us` (the
+register read inside the save), `notified-t`, `started-t`.
+
+| runs | pause | dispatch (sent..entry) | vCPUs pause | stop notifiers | save | of it cpusync | sync | scan+copy | cont..reply |
+|---|---|---|---|---|---|---|---|---|---|
+| 128 MiB, 1 vCPU, before | 6.81..15.53 | 2.12..4.34 | 0.09..0.14 | 0.52..0.89 | 1.90..3.27 | 0.09..0.18 | 0.10..0.15 | 0.55..1.08 | 1.17..2.17 |
+| 128 MiB, 1 vCPU, after | 2.68..7.01 | 0.20..0.38 | 0.08..0.13 | 0.52..1.09 | 0.80..1.28 | 0.09..0.19 | 0.10..0.14 | 0.51..0.77 | 0.34..1.23 |
+| 1 GiB, 4 vCPUs, before | 9.17..19.58 | 2.43..3.18 | 0.17..0.50 | 0.86..3.06 | 3.39..4.37 | 0.39..0.63 | 0.26..0.29 | 1.05..1.29 | 0.74..2.06 |
+| 1 GiB, 4 vCPUs, after | 4.37..7.51 | 0.22..0.68 | 0.15..0.42 | 0.74..1.52 | 1.43..1.86 | 0.36..0.56 | 0.25..0.28 | 0.85..1.04 | 0.59..1.52 |
+
+Reading notes.
+
+- **The stop handoff was the QMP monitor reading one byte per
+  syscall.** strace of the primary: the monitor I/O thread did one
+  `recvmsg` of 1 byte, a `ppoll` and an event-notifier write per byte of
+  every command (QEMU's QMP `can_read` returns 1 so it can suspend after
+  each command); a trace stamp at the in-band enqueue put 2.2 ms between
+  the supervisor's send and the parsed command, 0.13 ms from there to
+  the dispatcher. The fork now parses a whole read when OOB is off
+  (commands still run one at a time, in order). Send to handler entry:
+  2.1-4.3 -> 0.2-0.7 ms. An idle QEMU's `query-status` round trip: 0.79
+  -> 0.42 ms p50. The `cont..reply` part shrank too (before, the monitor
+  thread was busy reading other monitors byte by byte).
+- **The device save was virtio's 1024-entry queue arrays.** Per section
+  (`vmstate_downtime_save`, one traced 128 MiB run): virtio-net 1.86 ms,
+  ich9_ahci 0.21, ICH9LPC 0.12, vmmouse 0.11, cpu 0.07, the rest under
+  0.02 each. `vmstate_virtio`'s virtqueues subsection and virtio-pci's
+  modern state now save a count and the entries up to the last non-zero
+  one (3 of 1024 for virtio-net). Save: 1.9-3.3 -> 0.8-1.3 ms (1 vCPU),
+  3.4-4.4 -> 1.4-1.9 ms (4 vCPUs). A stream-format change: the standby is
+  the same fork; a stock QEMU cannot load it.
+- **The vCPU register read is small:** cpusync 0.09-0.19 ms at 1 vCPU,
+  0.36-0.63 at 4 (one `run_on_cpu` per vCPU), not the 1.3 ms TASK-0080
+  estimated.
+- **Tried and dropped:** kvmclock's stop handler reading all registers
+  instead of the TSC alone (one `run_on_cpu` per vCPU fewer per cut). At
+  1 vCPU the time only moved from the save to the stop notifiers
+  (pause 3.16-7.24 ms, load ~55); at 4 vCPUs the stop notifiers grew to
+  1.6-6.1 ms and the pause to 6.7-13.7 ms (load 63-80). No gain shown;
+  not kept.
+- **What is left at 1 vCPU (about 3 ms):** stop notifiers 0.5-1.1
+  (kvmclock's TSC read and `KVM_GET_CLOCK`, the STOP event to four
+  monitors), save 0.8-1.3, scan+copy 0.5-0.8, cont and reply 0.3-1.2,
+  dispatch 0.2-0.4. At 4 vCPUs the per-vCPU handoffs (`run_on_cpu` for
+  the TSC, the register read and `KVM_KVMCLOCK_CTRL` on resume) add
+  about 1-2 ms and the pause stays above 5 ms in 4 of 6 runs.
+- **txn (the AC's workload), after only:** `just eval-table 3 1 "fused-txn pocj-txn"`, host load 28.80 42.20 56.11 -> 32.27 40.90 54.93 (lower than the kv runs): fused pause p50 2.607..2.879 ms, hold 6.287..7.866; pocj 2.359..3.037, hold 6.472..8.466.
+- **Per section after** (one traced 128 MiB fused-kv run): virtio-net 1.86 -> 0.035 ms; ich9_ahci 0.14, ICH9LPC 0.07, vmmouse 0.06, cpu 0.04 are now the largest.
+- Planted check: `just virtio-save` runs `poc-c-drop-vq` (every cut
+  leaves out virtio-net's queue state from the TX queue on): checker
+  FAIL reply-timeout query-failed, and the device compare names
+  virtio-net's `virtio` field (the standby's load finds VQ 1
+  inconsistent and marks the device broken). Not in `just e2e`: 32 s a
+  run against the 10 min budget.
+- Host shared and loaded (1-min load 55-83). Three runs per cell;
+  ranges, not distributions.

@@ -281,6 +281,14 @@ pub enum Mode {
     Production {
         fail_fused: bool,
     },
+    /// Planted (PoC-C): every cut leaves virtio-net's per-queue state of
+    /// the TX queue on out of the device state (`--plant drop-vq`). Both
+    /// sides of the device-state compare are saved by the same code, so it
+    /// sees the plant only through the standby's load: with the ring
+    /// addresses zero it reads the avail index from guest address 2 (the
+    /// real-mode IVT, 0xf000), finds it inconsistent and marks the device
+    /// broken. The promoted guest cannot send: the journey must fail.
+    DropVq,
 }
 
 impl Mode {
@@ -408,6 +416,7 @@ fn run_with(
         Mode::Clean
         | Mode::Reboot
         | Mode::DevField
+        | Mode::DropVq
         | Mode::Detect
         | Mode::Production { fail_fused: false } => HoldAt::None,
         Mode::EarlyRelease
@@ -551,6 +560,7 @@ fn run_with(
             Mode::KillMidShip => Some("stall-mid-ship"),
             Mode::BlindTrigger => Some("blind-trigger"),
             Mode::DevField => Some("dev-field"),
+            Mode::DropVq => Some("drop-vq"),
             Mode::ReleaseAhead => Some("release-ahead"),
         },
         // The stall, and the planted release ahead, need a cut while the
@@ -954,7 +964,11 @@ fn run_with(
             scenario,
             &primary_dev,
             p.resave.as_deref(),
-            mode == Mode::DevField,
+            match mode {
+                Mode::DevField => DevWant::Alone(crate::supervisor::DEV_FIELD),
+                Mode::DropVq => DevWant::Among(DROP_VQ_FIELD),
+                _ => DevWant::Equal,
+            },
         )?;
     }
     if mode == Mode::Reboot {
@@ -1013,22 +1027,38 @@ fn run_with(
     Ok(())
 }
 
+/// The field `--plant drop-vq` shows up in: virtio-net's virtio state
+/// (status and the broken subsection the standby's load sets).
+const DROP_VQ_FIELD: &str = "0000:00:01.0/virtio-net/virtio";
+
 /// Fields that may differ between the primary's device state at a cut and
 /// the standby's after loading it (`acceptance/devstate.ignore`).
 pub(crate) const DEVSTATE_IGNORE: &str = include_str!("../../../acceptance/devstate.ignore");
+
+/// What the device-state compare at promotion must find.
+#[derive(Debug, Clone, Copy)]
+enum DevWant {
+    /// No field differs (modulo the ignore list).
+    Equal,
+    /// Exactly this field differs (`--plant dev-field`).
+    Alone(&'static str),
+    /// This field differs, maybe with others (`--plant drop-vq`: the
+    /// standby's load finds the queue inconsistent and marks the device
+    /// broken, which also raises an interrupt).
+    Among(&'static str),
+}
 
 /// Device-state equality at promotion (TASK-0047): the primary's device
 /// state at the promoted cut against the standby's, saved after its load
 /// and before `cont`, modulo `acceptance/devstate.ignore`. Writes
 /// `devstate` (the report) and both sides as `dev-primary.json` and
-/// `dev-standby.json`. Clean: no field differs. `plant` (`dev-field`):
-/// exactly one differs, and it is [`crate::supervisor::DEV_FIELD`].
+/// `dev-standby.json`. What must differ is `want`.
 fn promoted_dev_check(
     out: &Path,
     scenario: &str,
     primary: &Path,
     standby: Option<&Path>,
-    plant: bool,
+    want: DevWant,
 ) -> Result<()> {
     let standby =
         standby.ok_or("device-state compare: the promotion saved no device state back")?;
@@ -1044,10 +1074,9 @@ fn promoted_dev_check(
             "bennu-devstate 1\nprimary {}\nstandby {}\nplant {}\n{report}",
             primary.display(),
             standby.display(),
-            if plant {
-                crate::supervisor::DEV_FIELD
-            } else {
-                "none"
+            match want {
+                DevWant::Equal => "none",
+                DevWant::Alone(f) | DevWant::Among(f) => f,
             }
         ),
     )?;
@@ -1055,19 +1084,26 @@ fn promoted_dev_check(
         "{scenario}: device state at promotion: {}",
         report.trim_end().replace('\n', "; ")
     ));
-    if plant {
-        let named: Vec<String> = c.diffs.iter().map(|d| strip_section_id(&d.path)).collect();
-        ensure(named == [crate::supervisor::DEV_FIELD], || {
-            format!(
-                "planted {} not named alone by the device-state compare:\n{report}",
-                crate::supervisor::DEV_FIELD
-            )
-        })?;
-        say(&format!(
-            "{scenario}: the device-state compare names exactly the planted field {}",
-            c.diffs[0].path
-        ));
-        return Ok(());
+    let named: Vec<String> = c.diffs.iter().map(|d| strip_section_id(&d.path)).collect();
+    match want {
+        DevWant::Equal => {}
+        DevWant::Alone(f) => {
+            ensure(named == [f], || {
+                format!("planted {f} not named alone by the device-state compare:\n{report}")
+            })?;
+            say(&format!(
+                "{scenario}: the device-state compare names exactly the planted field {}",
+                c.diffs[0].path
+            ));
+            return Ok(());
+        }
+        DevWant::Among(f) => {
+            ensure(named.iter().any(|n| n == f), || {
+                format!("{f} not named by the device-state compare:\n{report}")
+            })?;
+            say(&format!("{scenario}: the device-state compare names {f}"));
+            return Ok(());
+        }
     }
     ensure(c.diffs.is_empty(), || {
         format!(
@@ -4569,7 +4605,7 @@ pub fn crash_point(
                 scenario,
                 &keep_dir.join(format!("{e}.dev")),
                 p.resave.as_deref(),
-                false,
+                DevWant::Equal,
             );
             let dev_text = match &dev {
                 Ok(()) => "equal".to_string(),

@@ -394,11 +394,12 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
         Some("fail-fused") => bennu_rig::supervisor::Plant::FailFused,
         Some("xor-base") => bennu_rig::supervisor::Plant::XorBase,
         Some("release-next") => bennu_rig::supervisor::Plant::ReleaseNext,
+        Some("drop-vq") => bennu_rig::supervisor::Plant::DropVq,
         Some(p) => {
             return Err(format!(
                 "--plant {p}: known: early-release, drop-page, stall-mid-ship, clear-dirty-bit, \
                  blind-trigger, fail-after-clear, dev-field, release-ahead, dev-delta-base, \
-                 fail-fused, xor-base, release-next"
+                 fail-fused, xor-base, release-next, drop-vq"
             ));
         }
     };

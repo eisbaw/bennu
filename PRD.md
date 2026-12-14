@@ -141,6 +141,10 @@ cut walks the snapshot a word at a time (TASK-0122) scan+copy is
 0.9-1.0 ms at 8 GiB (was 16-18) and the 8 GiB pause 8.9-11.7 ms p50
 against 7.0-9.2 at 128 MiB; what still grows with RAM is the dirty sync
 (about 1 ms at 8 GiB). 2-4 vCPUs overlap the 1-vCPU ranges.
+Since TASK-0082 (the QMP monitor parses whole reads; virtio saves queue
+state only up to the last used queue, a stream-format change) the
+128 MiB, 1-vCPU pause is 2.7-7.0 ms p50 (was 6.8-15.5 at a similar host load);
+at 4 vCPUs 4.4-7.5 ms, held up by the per-vCPU `run_on_cpu` handoffs.
 
 ### Stage 2 protocol (one protected standby)
 
