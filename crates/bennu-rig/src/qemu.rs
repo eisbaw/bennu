@@ -19,7 +19,8 @@ use std::path::Path;
 
 pub const MACHINE: &str = "pc-q35-11.1";
 pub const CPU: &str = "IvyBridge-v2,enforce";
-/// Guest RAM. Checkpoint cost scales with it (PRD decision 3: 128-256 MiB).
+/// Default guest RAM (PRD decision 3: 128-256 MiB); [`Machine`] sets
+/// another size for the scale sweep.
 pub const RAM_MIB: u32 = 128;
 /// Interface name of a VM's tap device in its node namespace; the same
 /// node-bridge port name the stand-in guest uses.
@@ -61,10 +62,47 @@ pub struct Knobs {
     pub writer: Option<Writer>,
     pub kv: Option<Kv>,
     pub marker: bool,
+    pub machine: Machine,
+}
+
+/// The machine's size and KVM's dirty tracking. [`Machine::default`] is
+/// the reference guest: [`RAM_MIB`], one vCPU, the dirty bitmap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Machine {
+    pub ram_mib: u32,
+    pub vcpus: u32,
+    /// `-accel kvm,dirty-ring-size=N` (entries per vCPU) instead of the
+    /// dirty bitmap.
+    pub dirty_ring: Option<u32>,
+}
+
+impl Default for Machine {
+    fn default() -> Machine {
+        Machine {
+            ram_mib: RAM_MIB,
+            vcpus: 1,
+            dirty_ring: None,
+        }
+    }
+}
+
+impl Machine {
+    pub fn ram_bytes(&self) -> u64 {
+        u64::from(self.ram_mib) << 20
+    }
+
+    /// tmpfs size limit of a directory holding this guest's RAM file, one
+    /// plain copy of it (the oracle's reference) and device states. tmpfs
+    /// uses pages only as written. Pure.
+    pub fn tmpfs_size(&self) -> String {
+        format!("{}m", 2 * u64::from(self.ram_mib) + 256)
+    }
 }
 
 /// A guest thread that writes one byte into each of the next `pages`
-/// pages of a `span`-page buffer every `period_ms`, wrapping at its end.
+/// pages of a `span`-page buffer every `period_ms`, wrapping at its end;
+/// `threads` such threads, each on its own buffer (on an SMP guest they
+/// spread over the vCPUs).
 /// `span == pages`: a fixed dirty working set rewritten far faster than
 /// any cut, so a batch holds it whole and squash shows as bytes per
 /// checkpoint that do not grow with the gap. `span > pages`: the set
@@ -74,6 +112,7 @@ pub struct Writer {
     pub pages: u32,
     pub period_ms: u32,
     pub span: u32,
+    pub threads: u32,
 }
 
 /// A guest thread that puts `ops` pseudo-random values every `period_ms`
@@ -119,17 +158,22 @@ fn strings(a: &[&str]) -> Vec<String> {
 
 /// Machine, CPU, accelerator, memory and no default devices: every QEMU
 /// the rig starts begins with these, the KVM smoke check included.
-pub fn machine_args() -> Vec<String> {
-    let mem = format!("{RAM_MIB}M");
+pub fn machine_args(m: &Machine) -> Vec<String> {
+    let mem = format!("{}M", m.ram_mib);
+    let accel = match m.dirty_ring {
+        None => "kvm".to_string(),
+        Some(n) => format!("kvm,dirty-ring-size={n}"),
+    };
+    let vcpus = m.vcpus.to_string();
     strings(&[
         "-machine",
         MACHINE,
         "-cpu",
         CPU,
         "-accel",
-        "kvm",
+        &accel,
         "-smp",
-        "1",
+        &vcpus,
         "-m",
         &mem,
         "-nodefaults",
@@ -155,8 +199,11 @@ pub fn kernel_cmdline(vm: &Vm) -> String {
     }
     if let Some(w) = vm.writer {
         s.push_str(&format!(" bennu_writer={}:{}", w.pages, w.period_ms));
-        if w.span != w.pages {
+        if w.span != w.pages || w.threads != 1 {
             s.push_str(&format!(":{}", w.span));
+        }
+        if w.threads != 1 {
+            s.push_str(&format!(":{}", w.threads));
         }
     }
     if let Some(k) = vm.kv {
@@ -185,11 +232,12 @@ fn opt_path(p: &Path) -> Result<String, String> {
 pub fn guest_args(
     image: &GuestImage,
     vm: &Vm,
+    machine: &Machine,
     start: Start,
     ram: Ram,
 ) -> Result<Vec<String>, String> {
     let mac = crate::topology::fmt_mac(vm.mac);
-    let mut a = machine_args();
+    let mut a = machine_args(machine);
     if ram == Ram::SharedFile {
         let m = a
             .iter()
@@ -198,7 +246,10 @@ pub fn guest_args(
         a[m] = format!("{MACHINE},memory-backend=ram0");
         a.extend([
             "-object".to_string(),
-            format!("memory-backend-file,id=ram0,size={RAM_MIB}M,mem-path={RAM_FILE},share=on"),
+            format!(
+                "memory-backend-file,id=ram0,size={}M,mem-path={RAM_FILE},share=on",
+                machine.ram_mib
+            ),
         ]);
     }
     a.extend(strings(&[
@@ -313,7 +364,7 @@ mod tests {
             kernel: Path::new("/g/bzImage"),
             initrd: Path::new("/g/initrd"),
         };
-        guest_args(&image, &vm(), start, Ram::Private).unwrap()
+        guest_args(&image, &vm(), &Machine::default(), start, Ram::Private).unwrap()
     }
 
     fn args() -> Vec<String> {
@@ -417,7 +468,7 @@ mod tests {
             kernel: Path::new("/g/bzImage"),
             initrd: Path::new("/g/initrd"),
         };
-        let shared = |s| guest_args(&image, &vm(), s, Ram::SharedFile).unwrap();
+        let shared = |s| guest_args(&image, &vm(), &Machine::default(), s, Ram::SharedFile).unwrap();
         let (boot, target) = (shared(Start::Boot), shared(Start::Incoming));
         assert_eq!(
             value_of(&boot, "-machine"),
@@ -441,6 +492,7 @@ mod tests {
             pages: 1024,
             period_ms: 10,
             span: 1024,
+            threads: 1,
         });
         assert!(kernel_cmdline(&v).ends_with(" bennu_forget_seq=5 bennu_writer=1024:10"));
         v.marker = true;
@@ -449,8 +501,40 @@ mod tests {
             pages: 16,
             period_ms: 10,
             span: 8192,
+            threads: 1,
         });
         assert!(kernel_cmdline(&v).ends_with(" bennu_writer=16:10:8192 bennu_marker=1"));
+        v.writer = Some(Writer {
+            pages: 16,
+            period_ms: 10,
+            span: 16,
+            threads: 4,
+        });
+        assert!(kernel_cmdline(&v).ends_with(" bennu_writer=16:10:16:4 bennu_marker=1"));
+    }
+
+    #[test]
+    fn machine_size_and_dirty_ring_reach_the_command_line() {
+        let image = GuestImage {
+            kernel: Path::new("/g/bzImage"),
+            initrd: Path::new("/g/initrd"),
+        };
+        let m = Machine {
+            ram_mib: 8192,
+            vcpus: 4,
+            dirty_ring: Some(4096),
+        };
+        let a = guest_args(&image, &vm(), &m, Start::Boot, Ram::SharedFile).unwrap();
+        assert_eq!(value_of(&a, "-m"), "8192M");
+        assert_eq!(value_of(&a, "-smp"), "4");
+        assert_eq!(value_of(&a, "-accel"), "kvm,dirty-ring-size=4096");
+        assert_eq!(
+            value_of(&a, "-object"),
+            "memory-backend-file,id=ram0,size=8192M,mem-path=guest.ram,share=on"
+        );
+        assert_eq!(m.tmpfs_size(), "16640m");
+        assert_eq!(Machine::default().tmpfs_size(), "512m");
+        assert_eq!(value_of(&args(), "-smp"), "1");
     }
 
     #[test]
@@ -459,7 +543,7 @@ mod tests {
             kernel: Path::new("/g,x/bzImage"),
             initrd: Path::new("/g/initrd"),
         };
-        let e = guest_args(&image, &vm(), Start::Boot, Ram::Private).unwrap_err();
+        let e = guest_args(&image, &vm(), &Machine::default(), Start::Boot, Ram::Private).unwrap_err();
         assert!(e.contains("must not contain ','"), "{e}");
     }
 

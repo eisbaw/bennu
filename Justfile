@@ -112,6 +112,11 @@ qemu-gitlink-check: qemu-check
 guest:
     nix build .#guest -o result-guest
 
+# The same guest with an SMP kernel, linked at result-guest-smp; for runs with
+# several vCPUs (eval -v<N>, scale-oracle): BENNU_GUEST=$PWD/result-guest-smp
+guest-smp:
+    nix build .#guest-smp -o result-guest-smp
+
 # Boot the reference guest under KVM in the rig, run transactions and the exact ID check
 guest-run: qemu-smoke guest
     cargo build --workspace --locked

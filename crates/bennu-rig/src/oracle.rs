@@ -30,23 +30,66 @@ use std::process::Command;
 use crate::delta::PAGE;
 
 /// q35 puts guest RAM below 4 GiB up to this size (`pc_q35.c`: lowmem is
-/// 0xb0000000 for guests smaller than that, else 2 GiB); the rest goes
-/// above 4 GiB. Only the first case is modelled.
+/// 0xb0000000 for guests smaller than that, else [`Q35_SPLIT_LOWMEM`]);
+/// the rest goes at 4 GiB and up. Default `max-ram-below-4g` assumed (the
+/// rig never sets it).
 const Q35_LOWMEM: u64 = 0xb000_0000;
+const Q35_SPLIT_LOWMEM: u64 = 0x8000_0000;
+const FOUR_GIB: u64 = 1 << 32;
 
 /// Guest physical address of byte `offset` of the main RAM block of a q35
-/// guest with `ram_size` bytes. The RAM file starts at guest address 0 and
-/// is contiguous only while all of it fits below 4 GiB.
+/// guest with `ram_size` bytes. The RAM file starts at guest address 0;
+/// a guest of [`Q35_LOWMEM`] or more has its first 2 GiB there and the
+/// rest from 4 GiB.
 pub fn gpa(offset: u64, ram_size: u64) -> Result<u64, String> {
-    if ram_size >= Q35_LOWMEM {
-        return Err(format!(
-            "RAM of {ram_size:#x} bytes is split around 4 GiB on q35; the oracle maps only RAM below {Q35_LOWMEM:#x}"
-        ));
-    }
     if offset >= ram_size {
         return Err(format!("offset {offset:#x} is past RAM ({ram_size:#x})"));
     }
+    if ram_size >= Q35_LOWMEM && offset >= Q35_SPLIT_LOWMEM {
+        return Ok(FOUR_GIB + (offset - Q35_SPLIT_LOWMEM));
+    }
     Ok(offset)
+}
+
+/// [`ram_diff`] of two RAM files of equal length, read in chunks with
+/// `read`: a hole in a tmpfs file reads as zeros without allocating, and
+/// neither file is held whole in memory (the scale sweep's 8 GiB guests).
+pub fn ram_diff_files(a: &Path, b: &Path) -> Result<Vec<PageDiff>, String> {
+    use std::io::Read;
+    const CHUNK: usize = 64 << 20;
+    let open = |p: &Path| {
+        let f = std::fs::File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        let len = f
+            .metadata()
+            .map_err(|e| format!("{}: {e}", p.display()))?
+            .len();
+        Ok::<_, String>((f, len))
+    };
+    let ((mut fa, size), (mut fb, size_b)) = (open(a)?, open(b)?);
+    if size != size_b {
+        return Err(format!("RAM sizes differ: {size} and {size_b}"));
+    }
+    let (mut ba, mut bb) = (vec![0u8; CHUNK], vec![0u8; CHUNK]);
+    let mut out = Vec::new();
+    let mut off = 0u64;
+    while off < size {
+        let n = usize::try_from((size - off).min(CHUNK as u64)).map_err(|e| e.to_string())?;
+        fa.read_exact(&mut ba[..n])
+            .map_err(|e| format!("{}: {e}", a.display()))?;
+        fb.read_exact(&mut bb[..n])
+            .map_err(|e| format!("{}: {e}", b.display()))?;
+        for (i, (pa, pb)) in ba[..n].chunks(PAGE).zip(bb[..n].chunks(PAGE)).enumerate() {
+            if pa != pb {
+                let first_byte = pa.iter().zip(pb).position(|(x, y)| x != y).unwrap_or(0);
+                out.push(PageDiff {
+                    gpa: gpa(off + (i * PAGE) as u64, size)?,
+                    first_byte,
+                });
+            }
+        }
+        off += n as u64;
+    }
+    Ok(out)
 }
 
 /// One differing page: its guest address and the first differing byte in it.
@@ -759,12 +802,38 @@ mod tests {
     }
 
     #[test]
-    fn guest_addresses_only_below_the_q35_split() {
+    fn guest_addresses_follow_the_q35_split() {
         let mib128 = 128 << 20;
         assert_eq!(gpa(0x198_a000, mib128), Ok(0x198_a000));
         assert!(gpa(mib128, mib128).is_err());
-        let e = gpa(0, 4 << 30).unwrap_err();
-        assert!(e.contains("split around 4 GiB"), "{e}");
+        // Just below the split size: all of it below 4 GiB.
+        assert_eq!(gpa(0x9000_0000, 0xaff0_0000), Ok(0x9000_0000));
+        // 8 GiB: 2 GiB low, the rest from 4 GiB.
+        let gib8 = 8 << 30;
+        assert_eq!(gpa(0x7fff_f000, gib8), Ok(0x7fff_f000));
+        assert_eq!(gpa(0x8000_0000, gib8), Ok(0x1_0000_0000));
+        assert_eq!(gpa(gib8 - 0x1000, gib8), Ok(0x2_7fff_f000));
+        assert!(gpa(gib8, gib8).is_err());
+    }
+
+    #[test]
+    fn file_diff_equals_the_slice_diff() {
+        let dir = std::env::temp_dir().join(format!("bennu-oracle-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (pa, pb) = (dir.join("a"), dir.join("b"));
+        let a = vec![0u8; 8 * PAGE];
+        let mut b = a.clone();
+        b[3 * PAGE + 7] = 1;
+        b[7 * PAGE] = 2;
+        std::fs::write(&pa, &a).unwrap();
+        std::fs::write(&pb, &b).unwrap();
+        assert_eq!(ram_diff_files(&pa, &pb).unwrap(), ram_diff(&a, &b).unwrap());
+        std::fs::write(&pb, &b[..PAGE]).unwrap();
+        assert!(ram_diff_files(&pa, &pb).unwrap_err().contains("sizes differ"));
+        for p in [&pa, &pb] {
+            std::fs::remove_file(p).unwrap();
+        }
+        std::fs::remove_dir(&dir).unwrap();
     }
 
     /// Shaped like analyze-migration.py's `-d state` output.

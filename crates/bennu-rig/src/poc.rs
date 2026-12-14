@@ -437,12 +437,13 @@ fn run_with(
         rig.client_rto_min(ms)?;
     }
     let harness = harness(&rig)?;
-    let primary_ram = rig.mount_tmpfs("primary-ram")?;
+    let ram_tmpfs = ship.knobs.machine.tmpfs_size();
+    let primary_ram = rig.mount_tmpfs_sized("primary-ram", &ram_tmpfs)?;
     // PoC-I: the log keeps every record, many times RAM under the writer.
     let standby_ram = if ship.archive {
         rig.mount_tmpfs_sized("standby-ram", crate::poci::ARCHIVE_TMPFS)?
     } else {
-        rig.mount_tmpfs("standby-ram")?
+        rig.mount_tmpfs_sized("standby-ram", &ram_tmpfs)?
     };
     let (primary_file, standby_file) = (primary_ram.join(RAM), standby_ram.join(RAM));
     let shared = variant != Variant::A;
@@ -1173,6 +1174,7 @@ pub const WRITER: crate::qemu::Writer = crate::qemu::Writer {
     pages: 1024,
     period_ms: 10,
     span: 1024,
+    threads: 1,
 };
 /// A writer whose dirty set grows with time: 16 new pages every 10 ms
 /// (about 1600 pages/s, 6.5 MB/s configured) over a 32 MiB span, so the
@@ -1181,6 +1183,7 @@ pub const WALK: crate::qemu::Writer = crate::qemu::Writer {
     pages: 16,
     period_ms: 10,
     span: 8192,
+    threads: 1,
 };
 /// The realistic writer (TASK-0087): 20 puts every 10 ms (about 2000/s)
 /// into the guest's key-value store under a Zipf key popularity.
@@ -1191,6 +1194,9 @@ pub const KV: crate::qemu::Kv = crate::qemu::Kv {
 /// Eval runs kill on this ack, so the window before the kill holds enough
 /// cuts to measure (the seed's own kill point is 3 to 30 acks).
 const EVAL_KILL_ACK: u64 = 150;
+/// Dirty-ring entries per vCPU under the `ring` modifier: QEMU's own
+/// documented example size (a full ring exits the vCPU to be reaped).
+pub const DIRTY_RING: u32 = 4096;
 
 /// `poc-c-production` ([`Mode::Production`], TASK-0083).
 pub fn production(out: &Path, seed: u64, scenario: &str) -> Result<()> {
@@ -1271,7 +1277,8 @@ pub fn pocg(out: &Path, seed: u64, scenario: &str) -> Result<()> {
 /// (PoC-F: pre-ship rounds with that retention) and `b<s>` (output-bg's
 /// background interval in seconds), `log` (PoC-I: the
 /// receiver archives each record; the run measures the log, [`crate::poci`])
-/// and `a<N>` (kill on ack N instead).
+/// `a<N>` (kill on ack N instead), and the scale sweep's `m<MiB>` (guest RAM),
+/// `v<N>` (vCPUs) and `ring` (KVM's dirty ring, [`DIRTY_RING`]).
 pub fn eval(out: &Path, seed: u64, scenario: &str) -> Result<()> {
     let ship = parse_eval(scenario)?;
     if let Some(journal) = ship.isolate {
@@ -1318,7 +1325,8 @@ pub fn parse_eval(scenario: &str) -> Result<Ship> {
     let want = || {
         format!(
             "{scenario}: want eval-<fused|unfused|periodic|pocj|fenced|zlz4|xlz4>-<txn|writer|kv>\
-             [-rto5][-zlz4|-xlz4][-1g|-1g5|-1g20][-k<N>][-tau<ms>][-b<s>][-log][-a<N>]"
+             [-rto5][-zlz4|-xlz4][-1g|-1g5|-1g20][-k<N>][-tau<ms>][-b<s>][-log][-a<N>]\
+             [-m<MiB>][-v<N>][-ring]"
         )
     };
     let rest = scenario.strip_prefix("eval-").ok_or_else(want)?;
@@ -1336,7 +1344,27 @@ pub fn parse_eval(scenario: &str) -> Result<Ship> {
     let (mut rto, mut link, mut inflight) = (None, None, None);
     let (mut archive, mut kill_ack) = (false, None);
     let (mut tau_ms, mut background_ms) = (None, None);
+    let (mut ram_mib, mut vcpus, mut ring) = (None, None, false);
     for m in words {
+        // Scale sweep: `m<MiB>` guest RAM, `v<N>` vCPUs, `ring` KVM's dirty
+        // ring ([`DIRTY_RING`] entries) instead of the bitmap.
+        let positive = |s: &str| s.parse::<u32>().ok().filter(|n| *n > 0);
+        if let Some(n) = m.strip_prefix('m').and_then(positive) {
+            if ram_mib.replace(n).is_some() {
+                return Err(want());
+            }
+            continue;
+        }
+        if let Some(n) = m.strip_prefix('v').and_then(positive) {
+            if vcpus.replace(n).is_some() {
+                return Err(want());
+            }
+            continue;
+        }
+        if m == "ring" && !ring {
+            ring = true;
+            continue;
+        }
         if let Some((t, b)) = tau_or_background(m) {
             if (t.is_some() && tau_ms.is_some()) || (b.is_some() && background_ms.is_some()) {
                 return Err(want());
@@ -1397,7 +1425,7 @@ pub fn parse_eval(scenario: &str) -> Result<Ship> {
         ),
         _ => return Err(want()),
     };
-    let (workload, knobs): (&'static str, crate::qemu::Knobs) = match workload {
+    let (workload, mut knobs): (&'static str, crate::qemu::Knobs) = match workload {
         "txn" => ("txn", crate::qemu::Knobs::default()),
         "writer" => (
             "writer",
@@ -1436,6 +1464,21 @@ pub fn parse_eval(scenario: &str) -> Result<Ship> {
     }
     if archive {
         named.push_str(" log");
+    }
+    let default = crate::qemu::Machine::default();
+    knobs.machine = crate::qemu::Machine {
+        ram_mib: ram_mib.unwrap_or(default.ram_mib),
+        vcpus: vcpus.unwrap_or(default.vcpus),
+        dirty_ring: ring.then_some(DIRTY_RING),
+    };
+    if knobs.machine != default {
+        named.push_str(&format!(
+            " m{} v{}",
+            knobs.machine.ram_mib, knobs.machine.vcpus
+        ));
+    }
+    if ring {
+        named.push_str(" ring");
     }
     if archive && isolate.is_some() {
         return Err(format!(
@@ -2091,6 +2134,89 @@ pub fn oracle(
     plant_kind: OraclePlant,
     pages: Option<&str>,
 ) -> Result<()> {
+    oracle_with(
+        out,
+        scenario,
+        scenario,
+        variant,
+        plant_kind,
+        pages,
+        crate::qemu::Knobs::default(),
+        ORACLE_EPOCHS,
+    )
+}
+
+/// `scale-oracle-m<MiB>-v<N>[-ring]` (TASK-0115): `poc-c-oracle` (cross-check
+/// at every cut, full RAM compare at the last) on a guest of that size,
+/// writing from every vCPU while it is cut: the kv store plus one
+/// [`WRITER`] thread per vCPU, [`SCALE_ORACLE_EPOCHS`] cuts. Judged as
+/// `poc-c-oracle` (equal). Multi-vCPU dirty coverage, and with `ring` the
+/// dirty ring's.
+pub fn scale_oracle(out: &Path, scenario: &str) -> Result<()> {
+    let machine = parse_scale_oracle(scenario)?;
+    let knobs = crate::qemu::Knobs {
+        kv: Some(KV),
+        writer: Some(crate::qemu::Writer {
+            threads: machine.vcpus,
+            ..WRITER
+        }),
+        machine,
+        ..crate::qemu::Knobs::default()
+    };
+    oracle_with(
+        out,
+        scenario,
+        "poc-c-oracle",
+        Variant::C { cross_check: true },
+        OraclePlant::None,
+        None,
+        knobs,
+        SCALE_ORACLE_EPOCHS,
+    )
+}
+
+/// Cuts of a scale oracle: each one a coverage check by the cross-check.
+const SCALE_ORACLE_EPOCHS: u64 = 12;
+
+/// The machine of a `scale-oracle-m<MiB>-v<N>[-ring]` name. Pure.
+pub fn parse_scale_oracle(scenario: &str) -> Result<crate::qemu::Machine> {
+    let want = || format!("{scenario}: want scale-oracle-m<MiB>-v<N>[-ring]");
+    let rest = scenario.strip_prefix("scale-oracle-").ok_or_else(want)?;
+    let mut w = rest.split('-');
+    let num = |s: Option<&str>, p: char| {
+        s.and_then(|s| s.strip_prefix(p))
+            .and_then(|n| n.parse::<u32>().ok())
+            .filter(|n| *n > 0)
+    };
+    let ram_mib = num(w.next(), 'm').ok_or_else(want)?;
+    let vcpus = num(w.next(), 'v').ok_or_else(want)?;
+    let dirty_ring = match w.next() {
+        None => None,
+        Some("ring") => Some(DIRTY_RING),
+        Some(_) => return Err(want()),
+    };
+    if w.next().is_some() {
+        return Err(want());
+    }
+    Ok(crate::qemu::Machine {
+        ram_mib,
+        vcpus,
+        dirty_ring,
+    })
+}
+
+/// `case`: the `acceptance/oracle.expected` line that judges the run.
+#[allow(clippy::too_many_arguments)]
+fn oracle_with(
+    out: &Path,
+    scenario: &str,
+    case: &str,
+    variant: Variant,
+    plant_kind: OraclePlant,
+    pages: Option<&str>,
+    knobs: crate::qemu::Knobs,
+    epochs: u64,
+) -> Result<()> {
     let planted = plant_kind == OraclePlant::Page;
     let xor_base = plant_kind == OraclePlant::XorBase;
     let fork = matches!(variant, Variant::C { .. } | Variant::D { .. });
@@ -2100,22 +2226,17 @@ pub fn oracle(
         (true, false) => ("clear-dirty-bit", "planted-clear"),
         (false, false) => ("drop-page", "dropped-page"),
     };
-    let want = oracle_case(ORACLE_EXPECTED, scenario)?;
+    let want = oracle_case(ORACLE_EXPECTED, case)?;
     let mut rig = Rig::build(out)?;
-    let primary_ram = rig.mount_tmpfs("primary-ram")?;
-    let standby_ram = rig.mount_tmpfs("standby-ram")?;
+    let ram_tmpfs = knobs.machine.tmpfs_size();
+    let primary_ram = rig.mount_tmpfs_sized("primary-ram", &ram_tmpfs)?;
+    let standby_ram = rig.mount_tmpfs_sized("standby-ram", &ram_tmpfs)?;
     let (primary_file, standby_file) = (primary_ram.join(RAM), standby_ram.join(RAM));
     let reference = primary_ram.join("reference.ram");
-    rig.boot_vm(
-        PRIMARY,
-        GUEST_IP,
-        GUEST_MAC,
-        crate::qemu::Knobs::default(),
-        Some(&primary_file),
-    )?;
+    rig.boot_vm(PRIMARY, GUEST_IP, GUEST_MAC, knobs, Some(&primary_file))?;
     install_gate(&mut rig, variant.gate(), false)?;
     rig.gate_hand_over()?;
-    start_resident(&mut rig, out, &standby_file, crate::qemu::Knobs::default())?;
+    start_resident(&mut rig, out, &standby_file, knobs)?;
     let mut recv = start_receiver(&mut rig, out, &standby_ram, Some(&standby_file), &[])?;
     let mut sup = start_supervisor(
         &mut rig,
@@ -2128,7 +2249,7 @@ pub fn oracle(
             // A fixed epoch count, and no client: the guest emits nothing.
             policy: Some("periodic"),
             gate: Some(variant.gate().word()),
-            epochs: Some(ORACLE_EPOCHS),
+            epochs: Some(epochs),
             reference: Some(&reference),
             victim: None,
             keep_dev: None,
@@ -2158,10 +2279,33 @@ pub fn oracle(
     } else {
         None
     };
-    let done = sup.wait_line("done", SUPERVISOR_TIMEOUT)?;
+    // The seed cut reads all RAM (zero pages skipped) and, with the
+    // cross-check, every cut compares all of it: allow for big guests.
+    let ram_gib = u64::from(knobs.machine.ram_mib.div_ceil(1024));
+    let done = sup.wait_line("done", SUPERVISOR_TIMEOUT + Duration::from_secs(15 * ram_gib))?;
+    // An ack means committed; the apply follows. Killing the receiver
+    // before it left part of the last batch unapplied (found with a
+    // writing guest, whose last batch is large).
+    let last: u64 = done
+        .rsplit(' ')
+        .next()
+        .and_then(|e| e.parse().ok())
+        .ok_or_else(|| format!("supervisor: '{done}' names no epoch"))?;
+    wait_applied(out, last)?;
     stop_receiver(&mut recv)?;
-    let read_ram = |p: &Path| fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
-    let ram_diff = oracle::ram_diff(&read_ram(&reference)?, &read_ram(&standby_file)?)?;
+    let ram_diff = oracle::ram_diff_files(&reference, &standby_file)?;
+    // Failure artifacts: the tmpfs goes with the run. Small guests only.
+    if !ram_diff.is_empty() && knobs.machine.ram_mib <= crate::qemu::RAM_MIB * 4 {
+        let keep = out.join("ram-differs");
+        fs::create_dir(&keep).map_err(|e| format!("{}: {e}", keep.display()))?;
+        for (from, name) in [
+            (&reference, "reference.ram"),
+            (&standby_file, "standby.ram"),
+            (&primary_file, "primary-now.ram"),
+        ] {
+            fs::copy(from, keep.join(name)).map_err(|e| format!("{}: {e}", from.display()))?;
+        }
+    }
     let ram_report = oracle::render_ram(&ram_diff, 20);
     // The standby's kept device state (redo also re-applies the pages:
     // idempotent, and the RAM was compared already).
@@ -2490,6 +2634,14 @@ pub fn tracking(out: &Path, scenario: &str, case: Tracking) -> Result<()> {
         }
     }
     let st = sup.wait_exit(SUPERVISOR_TIMEOUT)?;
+    // Every ack came before the supervisor exited: the newest committed
+    // batch is the last; let its apply finish (see `wait_applied`).
+    let last = read(out, "receiver.log")?
+        .lines()
+        .filter_map(|l| l.split(" committed ").nth(1)?.split(' ').next()?.parse::<u64>().ok())
+        .max()
+        .ok_or("receiver.log: nothing committed")?;
+    wait_applied(out, last)?;
     stop_receiver(&mut recv)?;
     rig.stop_captures()?;
     let (gate_text, gate_exit) = judge_gate(&rig, &harness, out, &emitter, install_t)?;
@@ -3503,6 +3655,26 @@ pub(crate) fn wait_receiver_line(out: &Path, word: &str, timeout: Duration) -> R
     }
 }
 
+/// Wait until `receiver.log` says `applied <epoch>`.
+fn wait_applied(out: &Path, epoch: u64) -> Result<()> {
+    let want = format!(" applied {epoch}");
+    let deadline = Instant::now() + SUPERVISOR_TIMEOUT;
+    loop {
+        if read(out, "receiver.log")?
+            .lines()
+            .any(|l| l.ends_with(&want))
+        {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err(format!(
+                "receiver.log: no 'applied {epoch}' within {SUPERVISOR_TIMEOUT:?}"
+            ));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 pub(crate) fn stop_receiver(recv: &mut Child) -> Result<()> {
     recv.kill()
         .and_then(|()| recv.wait().map(drop))
@@ -4461,6 +4633,29 @@ mod tests {
             "eval-fused-kv-b0",
         ] {
             assert!(parse_eval(bad).is_err(), "{bad}");
+        }
+        // Scale sweep: RAM, vCPUs, the dirty ring; `1g` stays the link.
+        let s = parse_eval("eval-fused-kv-m8192-v4-ring-1g").unwrap();
+        assert_eq!(
+            s.knobs.machine,
+            crate::qemu::Machine {
+                ram_mib: 8192,
+                vcpus: 4,
+                dirty_ring: Some(DIRTY_RING)
+            }
+        );
+        assert_eq!(s.eval.unwrap().0, "fused m8192 v4 ring");
+        assert!(s.link.is_some());
+        assert_eq!(parse_eval("eval-fused-kv-v2").unwrap().eval.unwrap().0, "fused m128 v2");
+        assert_eq!(parse_eval("eval-fused-kv").unwrap().knobs.machine, Default::default());
+        for bad in ["eval-fused-kv-m0", "eval-fused-kv-v2-v4", "eval-fused-kv-ring-ring"] {
+            assert!(parse_eval(bad).is_err(), "{bad}");
+        }
+        let m = parse_scale_oracle("scale-oracle-m8192-v4-ring").unwrap();
+        assert_eq!((m.ram_mib, m.vcpus, m.dirty_ring), (8192, 4, Some(DIRTY_RING)));
+        assert_eq!(parse_scale_oracle("scale-oracle-m128-v1").unwrap().dirty_ring, None);
+        for bad in ["scale-oracle-v4", "scale-oracle-m1-v1-x", "scale-oracle-m1-v0"] {
+            assert!(parse_scale_oracle(bad).is_err(), "{bad}");
         }
         // PoC-F: retention and background interval.
         let s = parse_eval("eval-fused-kv-1g-tau100-b10").unwrap();

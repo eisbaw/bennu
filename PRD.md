@@ -134,7 +134,10 @@ guest, 1 vCPU, loaded dev host, few runs each:
   these numbers.
 
 Nothing measured asks for stage 3: the pause is bounded by the device save,
-not by copying.
+not by copying. Scale (TASK-0115, kv): the pause grows about 2 ms per GiB
+of guest RAM (20-25 ms p50 at 8 GiB), almost all of it the cut's O(RAM)
+scan of the dirty snapshot (TASK-0122), not the dirty sync or the copy;
+2-4 vCPUs overlap the 1-vCPU ranges (upper end up to about 45% higher).
 
 ### Stage 2 protocol (one protected standby)
 
@@ -383,8 +386,11 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
   covered at the cut, or the checkpoint silently loses pages. The full-RAM
   comparison oracle exists to catch this. Measured (TASK-0017): the KVM bitmap
   read through QEMU's migration bitmap missed no page for CPU stores and
-  virtio-net receive, 1 vCPU, dirty ring off, low dirty rate. Multi-vCPU, the
-  dirty ring and other writers are untested.
+  virtio-net receive, 1 vCPU, dirty ring off, low dirty rate. Measured
+  (TASK-0115): an SMP guest writing from every vCPU (kv plus a page writer
+  per vCPU), up to 8 GiB and 4 vCPUs, and the dirty ring at 1 and 4 vCPUs:
+  the per-cut cross-check missed no page and the RAM oracle was equal. Other
+  writers (DMA beyond virtio-net) are untested.
 - **Dirty bits are state too.** The fork's cut clears the bitmap before it
   writes the batch, so a failed cut must mark those pages dirty again (it
   does; the supervisor retries the cut once while the guest is stopped).
@@ -835,8 +841,11 @@ a workload whose output arrives while a batch is in flight.
 retention tau (when within an epoch a page ships) and the background
 interval B (how long a silent epoch lasts); every page dirty at a cut
 still ships with it, so effective retention is min(tau, time to the next
-cut). Built on the dirty bitmap, not the dirty ring (no PML on this
-host): the fork's `x-bennu-preship` syncs and clears the bitmap while
+cut). Built on the dirty bitmap (TASK-0115 corrected the earlier reason
+"no PML on this host": KVM's dirty ring runs on write-protect faults
+without PML, this host accepts it, and the fork's cut works in ring
+mode; ring and bitmap paused alike at 128 MiB):
+the fork's `x-bennu-preship` syncs and clears the bitmap while
 the guest runs and counts K clean rounds per page; the supervisor
 (`--preship R,K`, rounds anchored on the last cut) sends due pages as
 `preship <E>`; the standby stages them in memory and folds them into

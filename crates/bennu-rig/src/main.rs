@@ -192,6 +192,7 @@ fn cmd_scenario(args: &[String]) -> Result<(), String> {
         && bennu_rig::poc::parse_measure(name).is_err()
         && bennu_rig::poc::parse_silence(name).is_err()
         && bennu_rig::poc::parse_eval(name).is_err()
+        && bennu_rig::poc::parse_scale_oracle(name).is_err()
         && bennu_rig::profile::parse(name).is_err()
     {
         return Err(format!(

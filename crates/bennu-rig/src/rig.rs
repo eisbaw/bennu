@@ -909,7 +909,18 @@ impl Rig {
         ram: Option<&Path>,
     ) -> Result<Duration> {
         let t0 = self.start_vm(node, ip, mac, knobs, Start::Boot, ram)?;
-        self.wait_listening(node, ip, t0)
+        let d = self.wait_listening(node, ip, t0)?;
+        let console = self.vm_dir(node).join(qemu::CONSOLE);
+        let text = fs::read_to_string(&console).map_err(|e| format!("{}: {e}", console.display()))?;
+        let want = knobs.machine.vcpus;
+        match guest_cpus(&text) {
+            Some(n) if n == want => Ok(d),
+            seen => Err(format!(
+                "VM on {node}: asked for {want} vCPU(s), the guest reports {seen:?} \
+                 ('bennu-guest: cpus' in {}; several vCPUs need the SMP guest, `just guest-smp`)",
+                console.display()
+            )),
+        }
     }
 
     /// Start a migration target on `node` (`-S -incoming defer`) with the same
@@ -1029,7 +1040,7 @@ impl Rig {
                     .write(true)
                     .create_new(true)
                     .open(file)
-                    .and_then(|f| f.set_len(u64::from(qemu::RAM_MIB) << 20))
+                    .and_then(|f| f.set_len(knobs.machine.ram_bytes()))
                     .map_err(|e| format!("{}: {e}", file.display()))?;
                 std::os::unix::fs::symlink(file, dir.join(qemu::RAM_FILE))
                     .map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -1037,7 +1048,13 @@ impl Rig {
             }
             None => qemu::Ram::Private,
         };
-        argv.extend(qemu::guest_args(&guest.image(), &spec, start, backing)?);
+        argv.extend(qemu::guest_args(
+            &guest.image(),
+            &spec,
+            &knobs.machine,
+            start,
+            backing,
+        )?);
         write_new(&dir.join("qemu.cmdline"), &qemu::render(&argv))?;
         self.add_tap(node)?;
 
@@ -1581,6 +1598,14 @@ fn open_rig_log(path: &Path) -> Result<File> {
     Ok(f)
 }
 
+/// The CPU count the guest init prints at start (`bennu-guest: cpus N`).
+/// Pure.
+fn guest_cpus(console: &str) -> Option<u32> {
+    console
+        .lines()
+        .find_map(|l| l.trim_end().strip_prefix("bennu-guest: cpus ")?.parse().ok())
+}
+
 fn guest_ip(addr_show: &str) -> Result<String> {
     // "2: eth0    inet 10.0.0.100/24 scope global eth0 ..."
     addr_show
@@ -1692,6 +1717,13 @@ pub fn write_new(path: &Path, text: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guest_cpus_reads_the_init_line() {
+        assert_eq!(guest_cpus("x\nbennu-guest: cpus 4\ny"), Some(4));
+        assert_eq!(guest_cpus("bennu-guest: cpus x"), None);
+        assert_eq!(guest_cpus("Run /init as init process"), None);
+    }
 
     #[test]
     fn pin_cpus_per_node_side() {

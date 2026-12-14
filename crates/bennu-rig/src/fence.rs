@@ -265,8 +265,9 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         rig.client_rto_min(ms)?;
     }
     let harness = harness(&rig)?;
-    let primary_ram = rig.mount_tmpfs("primary-ram")?;
-    let standby_ram = rig.mount_tmpfs("standby-ram")?;
+    let ram_tmpfs = opts.knobs.machine.tmpfs_size();
+    let primary_ram = rig.mount_tmpfs_sized("primary-ram", &ram_tmpfs)?;
+    let standby_ram = rig.mount_tmpfs_sized("standby-ram", &ram_tmpfs)?;
     let (primary_file, standby_file) = (primary_ram.join(RAM), standby_ram.join(RAM));
     let knobs = opts.knobs;
     let boot = rig.boot_vm(PRIMARY, GUEST_IP, GUEST_MAC, knobs, Some(&primary_file))?;
