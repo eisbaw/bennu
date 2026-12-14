@@ -112,6 +112,12 @@ pub struct Opts {
     pub eval: Option<(&'static str, &'static str)>,
     /// The control: the client's `rto_min`, ms (`None`: the kernel's).
     pub client_rto_min_ms: Option<u32>,
+    /// PoC-H: `--pages` (`None`: raw).
+    pub pages: Option<&'static str>,
+    /// A shaped replication link, replacing the seed's drawn delay.
+    pub link: Option<crate::schedule::Netem>,
+    /// PoC-G: `--inflight` of the supervisor and the journal's replay bound.
+    pub inflight: Option<u64>,
 }
 
 /// `pocj-*` scenarios: PoC-J on the isolated primary. Pure.
@@ -185,6 +191,9 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
             s.transactions = k + (s.transactions - s.kill_after_ack);
             s.kill_after_ack = k;
         }
+        if let Some(l) = opts.link {
+            s.repl_netem = l;
+        }
     })?;
     let mut rig = Rig::build(out)?;
     if let Some(ms) = opts.client_rto_min_ms {
@@ -200,7 +209,9 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     let (install_t, emitter) = install_gate(&mut rig, gate_kind, false)?;
     rig.gate_hand_over()?;
     let manifest = fence_manifest(out, &harness, &sched, case)?;
-    if sched.repl_netem.delay_us > 0 {
+    if sched.repl_netem.rate_mbit.is_some() {
+        rig.shape("primary-repl", sched.repl_netem)?;
+    } else if sched.repl_netem.delay_us > 0 {
         rig.netem("primary-repl", sched.repl_netem.delay_us)?;
     }
     let resident_t = start_resident(&mut rig, out, &standby_file, knobs)?;
@@ -218,6 +229,7 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         .to_string_lossy()
         .into_owned();
     let (wit_s, term) = (witness_at.to_string(), FIRST_TERM.to_string());
+    let inflight = opts.inflight.filter(|&k| k > 1).map(|k| k.to_string());
     let mut receiver_args = vec![
         "--heartbeat",
         &hb_at,
@@ -236,6 +248,9 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         // The receiver opens the journal link when it starts.
         rig.start_journal_mirror()?;
         receiver_args.extend(["--journal", "yes"]);
+        if let Some(k) = &inflight {
+            receiver_args.extend(["--inflight", k]);
+        }
     }
     if opts.journal == Journal::EarlyReemit {
         receiver_args.extend(["--plant", "early-reemit"]);
@@ -264,7 +279,9 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         heartbeat: true,
         fuse: true,
         frames: journal,
-        pages: None,
+        pages: opts.pages,
+        inflight: opts.inflight,
+        period_ms: None,
     };
     let mut sup = start_supervisor(&mut rig, out, &primary_ram, &sup_args)?;
     let first = sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
@@ -478,7 +495,13 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
             )?;
         }
         if let Some((candidate, workload)) = opts.eval {
-            write_measure(out, trigger.t, candidate, workload)?;
+            write_measure(
+                out,
+                trigger.t,
+                candidate,
+                workload,
+                &sched.repl_netem.label(),
+            )?;
         }
     }
     if case == Case::Partition {
@@ -746,7 +769,13 @@ fn isolate_checks(
 
 /// `measure` for `bennu-rig eval-report`: the client's acks up to the
 /// fault's trigger ack (`window_end`).
-fn write_measure(out: &Path, window_end: u64, candidate: &str, workload: &str) -> Result<()> {
+fn write_measure(
+    out: &Path,
+    window_end: u64,
+    candidate: &str,
+    workload: &str,
+    link: &str,
+) -> Result<()> {
     let acks = crate::trigger::scan(&read(out, "client.log")?).acks;
     let start = acks.first().map_or(window_end, |a| a.t);
     let n = acks.iter().filter(|a| a.t <= window_end).count();
@@ -754,7 +783,7 @@ fn write_measure(out: &Path, window_end: u64, candidate: &str, workload: &str) -
         &out.join("measure"),
         &format!(
             "bennu-measure 1\npolicy {}\nworkload {workload}\ngate queue\nwindow-start-t {start}\n\
-             window-end-t {window_end}\nacks {n}\ncandidate {candidate}\n",
+             window-end-t {window_end}\nacks {n}\ncandidate {candidate}\nlink {link}\n",
             crate::policy::DEFAULT
         ),
     )

@@ -293,6 +293,10 @@ pub enum Plant {
     /// (`planted-xor-base <gpa>`). Nothing on the wire can tell; the
     /// full-state oracle must name that address.
     XorBase,
+    /// PoC-G, `--inflight` above 1: on the ack of E, the supervisor also
+    /// releases E+1 when it is in flight (`planted-release-next <E+1>`),
+    /// before the standby committed it. From the start, not armed.
+    ReleaseNext,
 }
 
 /// The field `--plant dev-field` changes: the 16550 scratch register of
@@ -320,7 +324,8 @@ impl Plant {
             | Plant::FailAfterClear
             | Plant::DevField
             | Plant::DevDeltaBase
-            | Plant::XorBase => None,
+            | Plant::XorBase
+            | Plant::ReleaseNext => None,
         }
     }
 }
@@ -388,6 +393,9 @@ pub struct Config {
     pub frames: bool,
     /// Cut mode (PoC-H, `--pages`): how a batch carries its page data.
     pub pages: delta::Encoding,
+    /// PoC-G, `--inflight`: batches shipped and not yet acknowledged at
+    /// once (1: each cut waits for the release of the one before).
+    pub inflight: u64,
 }
 
 /// Delta mode: the guest's RAM file and the shadow of the generation the
@@ -572,6 +580,9 @@ pub fn run(cfg: &Config) -> Result<()> {
         GateKind::Queue => Driver::queue(&cfg.vm_dir, matches!(cfg.policy, Policy::Output { .. }))?,
     };
     let mut gate = Gate::attach(&cfg.gate_log, driver)?;
+    if cfg.inflight > 1 {
+        gate.set_in_flight(cfg.inflight)?;
+    }
     // idle: the vCPU thread whose CPU time tells an idle guest.
     let vcpu = match cfg.policy {
         Policy::Idle { .. } => Some(vcpu_thread(
@@ -617,6 +628,8 @@ pub fn run(cfg: &Config) -> Result<()> {
     let mut first = true;
     let mut done = 0u64;
     let (mut last_cut, mut last_release) = (start, start);
+    // PoC-G: started once the seed was acknowledged.
+    let mut pipe: Option<Pipe> = None;
     // The planted release-ahead fires once.
     let mut released_ahead = false;
     // The planted fused failure fires once.
@@ -627,7 +640,10 @@ pub fn run(cfg: &Config) -> Result<()> {
                 let (next, skipped) = checkpoint::next_tick(tick, start.elapsed(), period);
                 tick = next;
                 let due = start + period * u32::try_from(tick).map_err(|e| e.to_string())?;
-                thread::sleep(due.saturating_duration_since(Instant::now()));
+                match pipe.as_mut() {
+                    Some(p) => p.pump_until(&mut gate, due)?,
+                    None => thread::sleep(due.saturating_duration_since(Instant::now())),
+                }
                 Wait {
                     trigger: if first { Trigger::Seed } else { Trigger::Tick },
                     skipped,
@@ -639,9 +655,15 @@ pub fn run(cfg: &Config) -> Result<()> {
                 skipped: 0,
                 held: None,
             },
-            p => wait_for_cut(&p, &mut gate, vcpu, last_cut, last_release, || {
-                cfg.plant == Plant::BlindTrigger && planted.load(Ordering::SeqCst)
-            })?,
+            p => wait_for_cut(
+                &p,
+                &mut gate,
+                pipe.as_mut(),
+                vcpu,
+                last_cut,
+                last_release,
+                || cfg.plant == Plant::BlindTrigger && planted.load(Ordering::SeqCst),
+            )?,
         };
         let trigger_t = now_ns();
         let cpu0 = thread_cpu_ns()?;
@@ -695,6 +717,31 @@ pub fn run(cfg: &Config) -> Result<()> {
                 .pop()
                 .ok_or("plant void: the last batch has no changed page to drop")?;
             say(&format!("dropped-page {:#x}", p * delta::PAGE as u64))?;
+        }
+        if let (Some(p), Some(f), Some(b)) = (pipe.as_mut(), fork.as_mut(), &batch) {
+            // PoC-G: ship and go on; the ack releases it later.
+            r.bytes = (b.header.line().len() + b.payload.len()) as u64;
+            r.encoded_t = Some(now_ns());
+            link.write_all(b.header.line().as_bytes())
+                .and_then(|()| link.write_all(&b.payload))
+                .map_err(|e| format!("ship batch {}: {e}", r.epoch))?;
+            r.shipped_t = Some(now_ns());
+            f.parent = r.epoch;
+            f.older_dev = f.held_dev.replace(b.dev.clone());
+            // The supervisor's own CPU for the cut, encode and send; the
+            // release comes later, on the ack.
+            r.cpu_us = Some(thread_cpu_ns()?.saturating_sub(cpu0) / 1000);
+            let epoch = r.epoch;
+            p.inflight.push_back(r);
+            say(&format!("sent {epoch} inflight {}", p.inflight.len()))?;
+            p.pump(&mut gate, Duration::ZERO)?;
+            // Squash-on-queue: no cut while K are in flight.
+            while p.full() {
+                p.pump(&mut gate, ACK_WAIT)?;
+            }
+            last_release = Instant::now();
+            done += 1;
+            continue;
         }
         if early {
             // Planted: the epoch's output leaves now; the state that
@@ -767,6 +814,14 @@ pub fn run(cfg: &Config) -> Result<()> {
         }
         if first && !early {
             first = false;
+            if cfg.inflight > 1 {
+                pipe = Some(Pipe::start(
+                    cfg.inflight,
+                    &link,
+                    &log,
+                    cfg.plant == Plant::ReleaseNext,
+                )?);
+            }
             say(&format!("ready {}", r.epoch))?;
         }
         done += 1;
@@ -775,6 +830,153 @@ pub fn run(cfg: &Config) -> Result<()> {
             return Ok(());
         }
     }
+}
+
+/// While epochs are in flight, the wait for the next cut wakes at least
+/// this often to release acknowledged ones: adds up to this to the hold.
+const ACK_POLL: Duration = Duration::from_millis(1);
+/// Wake period of the wait for a free slot; it waits as long as it takes
+/// (as K=1 waits for its one ack: no unprotected mode).
+const ACK_WAIT: Duration = Duration::from_secs(1);
+
+/// PoC-G (`--inflight` K above 1): batches shipped without waiting for
+/// their ack. A thread reads the standby's acks into a channel; the main
+/// thread handles them whenever it waits (for the next cut, or for a slot
+/// while K are in flight), so the gate and QMP stay single-threaded. Acks
+/// come in order (the standby applies strictly in parent order), and each
+/// releases its own epoch.
+///
+/// Squash-on-queue: while K are in flight no cut is taken, so output and
+/// dirty pages of what would have been several cuts gather in the one
+/// filling epoch and its dirty bitmap, shipped as one batch once a slot
+/// frees. No batch is ever queued or merged in the supervisor.
+struct Pipe {
+    k: usize,
+    acks: std::sync::mpsc::Receiver<Result<u64>>,
+    /// Shipped and unacknowledged, oldest first; logged once released.
+    inflight: std::collections::VecDeque<EpochRecord>,
+    log: File,
+    /// `--plant release-next`.
+    release_next: bool,
+    /// The newest epoch released (a planted release may run ahead).
+    released_through: u64,
+}
+
+impl Pipe {
+    /// Start reading acks from `link` (after the seed, whose ack the
+    /// synchronous path read: nothing else is buffered on the stream).
+    fn start(k: u64, link: &TcpStream, log: &File, release_next: bool) -> Result<Pipe> {
+        let stream = link.try_clone().map_err(|e| format!("ack reader: {e}"))?;
+        let (tx, acks) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let mut r = BufReader::new(stream);
+            loop {
+                let mut line = String::new();
+                let got = match r.read_line(&mut line) {
+                    Ok(0) => Err("ack reader: the standby closed the link".to_string()),
+                    Ok(_) => parse_ack(&line),
+                    Err(e) => Err(format!("ack reader: {e}")),
+                };
+                let end = got.is_err();
+                if tx.send(got).is_err() || end {
+                    return;
+                }
+            }
+        });
+        Ok(Pipe {
+            k: usize::try_from(k).map_err(|e| e.to_string())?,
+            acks,
+            inflight: std::collections::VecDeque::new(),
+            log: log
+                .try_clone()
+                .map_err(|e| format!("supervisor log: {e}"))?,
+            release_next,
+            released_through: 0,
+        })
+    }
+
+    fn full(&self) -> bool {
+        self.inflight.len() >= self.k
+    }
+
+    /// Handle the acks that arrive within `wait` (zero: those already
+    /// there). Returns whether any epoch was released.
+    fn pump(&mut self, gate: &mut Gate, wait: Duration) -> Result<bool> {
+        use std::sync::mpsc::RecvTimeoutError;
+        let first = if wait.is_zero() {
+            self.acks.try_recv().ok()
+        } else {
+            match self.acks.recv_timeout(wait) {
+                Ok(a) => Some(a),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err("ack reader ended".into());
+                }
+            }
+        };
+        let Some(first) = first else {
+            return Ok(false);
+        };
+        self.on_ack(gate, first?)?;
+        while let Ok(a) = self.acks.try_recv() {
+            self.on_ack(gate, a?)?;
+        }
+        Ok(true)
+    }
+
+    /// Wait until `due`, handling acks meanwhile.
+    fn pump_until(&mut self, gate: &mut Gate, due: Instant) -> Result<()> {
+        loop {
+            let left = due.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            self.pump(gate, left)?;
+        }
+    }
+
+    fn on_ack(&mut self, gate: &mut Gate, epoch: u64) -> Result<()> {
+        let mut r = self
+            .inflight
+            .pop_front()
+            .ok_or_else(|| format!("ack of batch {epoch} with nothing in flight"))?;
+        if r.epoch != epoch {
+            return Err(format!(
+                "ack of batch {epoch}, but the oldest in flight is {}",
+                r.epoch
+            ));
+        }
+        r.acked_t = Some(now_ns());
+        gate.mark(Mark::Ack, epoch)?;
+        if self.released_through < epoch {
+            r.released_t = now_ns();
+            gate.release(epoch)?;
+            r.release_us = Some((now_ns() - r.released_t) / 1000);
+            self.released_through = epoch;
+        }
+        if self.release_next
+            && let Some(next) = self.inflight.front_mut()
+            && self.released_through < next.epoch
+        {
+            // Planted: E+1 leaves on the ack of E.
+            next.released_t = now_ns();
+            gate.release(next.epoch)?;
+            self.released_through = next.epoch;
+            say(&format!("planted-release-next {}", next.epoch))?;
+        }
+        self.log
+            .write_all(r.line().as_bytes())
+            .and_then(|()| self.log.flush())
+            .map_err(|e| format!("supervisor log: {e}"))
+    }
+}
+
+/// The epoch of a `committed <E>` ack line.
+fn parse_ack(line: &str) -> Result<u64> {
+    line.trim_end()
+        .strip_prefix("committed ")
+        .and_then(|e| e.parse().ok())
+        .ok_or_else(|| format!("batch ack: want 'committed <E>', got '{}'", line.trim_end()))
 }
 
 /// Why and how the supervisor stopped waiting for the next cut.
@@ -796,6 +998,7 @@ struct Wait {
 fn wait_for_cut(
     p: &Policy,
     gate: &mut Gate,
+    pipe: Option<&mut Pipe>,
     vcpu: Option<u64>,
     last_cut: Instant,
     last_release: Instant,
@@ -804,7 +1007,7 @@ fn wait_for_cut(
     if gate.is_queue()
         && let Policy::Output { .. } = p
     {
-        return wait_for_output_event(p, gate, last_cut, last_release, blind);
+        return wait_for_output_event(p, gate, pipe, last_cut, last_release, blind);
     }
     let schedstat = vcpu.map(|tid| format!("/proc/{tid}/schedstat"));
     let cpu_ns = |path: &str| -> Result<u64> {
@@ -893,6 +1096,7 @@ fn wait_held_filling(gate: &mut Gate, timeout: Duration) -> Result<()> {
 fn wait_for_output_event(
     p: &Policy,
     gate: &mut Gate,
+    mut pipe: Option<&mut Pipe>,
     last_cut: Instant,
     last_release: Instant,
     blind: impl Fn() -> bool,
@@ -945,6 +1149,18 @@ fn wait_for_output_event(
             let watch = next_watch.saturating_duration_since(Instant::now());
             // output-bg: wake in time for the background cut.
             policy::background_due(p, last_cut.elapsed()).map_or(watch, |d| watch.min(d))
+        };
+        // PoC-G: release what was acknowledged meanwhile.
+        let wait = match pipe.as_deref_mut() {
+            Some(pp) => {
+                pp.pump(gate, Duration::ZERO)?;
+                if pp.inflight.is_empty() {
+                    wait
+                } else {
+                    wait.min(ACK_POLL)
+                }
+            }
+            None => wait,
         };
         match gate.held_event(wait)? {
             Some(e) if e == gate.filling() => seen |= !blind(),
@@ -1468,7 +1684,37 @@ fn check_config(cfg: &Config) -> Result<()> {
             ..
         }
     );
+    if cfg.inflight == 0 {
+        return Err("--inflight 0: at least one batch is in flight".into());
+    }
+    if cfg.inflight > 1 {
+        // The pipelined path covers the shipping path only; the
+        // synchronous one keeps every oracle, crash point and plant.
+        let fits = matches!(
+            cfg.capture,
+            Capture::Cut {
+                cross_check: false,
+                ..
+            }
+        ) && cfg.gate == GateKind::Queue
+            && matches!(cfg.policy, Policy::Output { .. } | Policy::Periodic { .. })
+            && matches!(cfg.plant, Plant::None | Plant::ReleaseNext)
+            && cfg.crash_point.is_none()
+            && cfg.epochs.is_none()
+            && cfg.keep_ram.is_none();
+        if !fits {
+            return Err(format!(
+                "--inflight {} needs --capture cut, --gate queue, --policy output, output-bg or \
+                 periodic, and no --epochs, --crash-point, --keep-ram or --plant other than \
+                 release-next",
+                cfg.inflight
+            ));
+        }
+    }
     match cfg.plant {
+        Plant::ReleaseNext if cfg.inflight < 2 => {
+            Err("--plant release-next needs --inflight 2 or more".into())
+        }
         Plant::DropPage if !delta || cfg.reference.is_none() => {
             Err("--plant drop-page needs --ram, --epochs and --reference".into())
         }

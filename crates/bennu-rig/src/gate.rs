@@ -17,19 +17,24 @@
 //! protocol (ARP, IPv4, anything) passes it; no classifier can let one
 //! bypass it. The replication and witness links are separate veths.
 
+use std::collections::VecDeque;
+
 /// Byte limit of the gate: room for two epochs (one in flight, one
 /// filling) of the PoC workloads with a wide margin. sch_plug's default
 /// is txqueuelen * MTU, which depends on the device.
 pub const LIMIT_BYTES: u64 = 4 << 20;
 
-/// Epoch bookkeeping of one gate: which epoch is filling, which is closed
-/// and awaiting release. Enforces one epoch in flight.
+/// Epoch bookkeeping of one gate: which epoch is filling, which are closed
+/// and awaiting release, oldest first. Enforces at most `max` in flight:
+/// one for sch_plug; up to K for the in-QEMU queue (PoC-G), whose
+/// release lets out every epoch up to the one named.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plug {
     /// The epoch frames are currently counted into (starts at 1).
     filling: u64,
-    /// The closed epoch awaiting its release, if any.
-    in_flight: Option<u64>,
+    /// The closed epochs awaiting their release, oldest first.
+    in_flight: VecDeque<u64>,
+    max: usize,
     /// Opened for good (`release_indefinite`): no more epochs.
     open: bool,
 }
@@ -38,36 +43,44 @@ impl Default for Plug {
     fn default() -> Self {
         Plug {
             filling: 1,
-            in_flight: None,
+            in_flight: VecDeque::new(),
+            max: 1,
             open: false,
         }
     }
 }
 
 impl Plug {
-    /// Close the filling epoch. Refused while one is in flight (sch_plug
-    /// would lose its boundary) or after the gate was opened.
+    /// Allow up to `k` closed epochs in flight (at least one).
+    pub fn set_max(&mut self, k: usize) {
+        self.max = k.max(1);
+    }
+
+    /// Close the filling epoch. Refused while `max` are in flight
+    /// (sch_plug would lose its boundary) or after the gate was opened.
     pub fn block(&mut self) -> Result<u64, String> {
         if self.open {
             return Err("gate: block after open".into());
         }
-        if let Some(e) = self.in_flight {
+        if self.in_flight.len() >= self.max
+            && let Some(e) = self.in_flight.front()
+        {
             return Err(format!(
-                "gate: block of epoch {} refused: epoch {e} is still in flight (sch_plug tracks one closed epoch)",
-                self.filling
+                "gate: block of epoch {} refused: epoch {e} is still in flight ({} at most)",
+                self.filling, self.max
             ));
         }
         let e = self.filling;
-        self.in_flight = Some(e);
+        self.in_flight.push_back(e);
         self.filling += 1;
         Ok(e)
     }
 
-    /// Release epoch `e`, which must be the one in flight.
+    /// Release epoch `e`, which must be the oldest in flight.
     pub fn release(&mut self, e: u64) -> Result<(), String> {
-        match self.in_flight {
-            Some(f) if f == e => {
-                self.in_flight = None;
+        match self.in_flight.front() {
+            Some(&f) if f == e => {
+                self.in_flight.pop_front();
                 Ok(())
             }
             Some(f) => Err(format!(
@@ -82,15 +95,16 @@ impl Plug {
     /// Open the gate for good (`release_indefinite`).
     pub fn open(&mut self) {
         self.open = true;
-        self.in_flight = None;
+        self.in_flight.clear();
     }
 
     pub fn filling(&self) -> u64 {
         self.filling
     }
 
+    /// The oldest closed epoch awaiting its release.
     pub fn in_flight(&self) -> Option<u64> {
-        self.in_flight
+        self.in_flight.front().copied()
     }
 }
 
@@ -186,6 +200,20 @@ mod tests {
         assert_eq!(p.block(), Ok(2));
         p.open();
         assert!(p.block().unwrap_err().contains("after open"));
+    }
+
+    #[test]
+    fn k_epochs_in_flight_release_in_order() {
+        let mut p = Plug::default();
+        p.set_max(2);
+        assert_eq!(p.block(), Ok(1));
+        assert_eq!(p.block(), Ok(2));
+        let e = p.block().unwrap_err();
+        assert!(e.contains("epoch 1 is still in flight (2 at most)"), "{e}");
+        assert!(p.release(2).unwrap_err().contains("epoch 1 is in flight"));
+        assert_eq!(p.release(1), Ok(()));
+        assert_eq!(p.block(), Ok(3));
+        assert_eq!(p.in_flight(), Some(2));
     }
 
     #[test]

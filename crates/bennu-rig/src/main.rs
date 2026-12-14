@@ -60,9 +60,9 @@ internal (run by the rig inside its namespaces):
       [--gate queue|netlink|tc] [--epochs N --reference FILE]
       [--plant early-release|drop-page|stall-mid-ship|clear-dirty-bit|blind-trigger
                |fail-after-clear|dev-field|release-ahead|dev-delta-base|fail-fused
-               |xor-base]
+               |xor-base|release-next]
       [--victim GPA] [--keep-dev DIR] [--fuse yes|no] [--frames no|yes]
-      [--pages raw|zlz4|xlz4]
+      [--pages raw|zlz4|xlz4] [--inflight K]
       [--keep-ram DIR] [--crash-point mid-cut|mid-transfer|after-ack]
       [--heartbeat ADDR --heartbeat-ms N]
       checkpoint supervisor, in the primary's namespace; --ram: PoC-A2
@@ -72,7 +72,7 @@ internal (run by the rig inside its namespaces):
   bennu-rig receive --listen ADDR --dir DIR --log FILE [--ram FILE]
       [--plant ack-before-publication|early-detector|early-reemit] [--crash-point after-commit|mid-apply]
       [--heartbeat ADDR --heartbeat-timeout-ms N --vm-dir DIR
-       [--witness ADDR --term T --node NAME [--journal yes]]]
+       [--witness ADDR --term T --node NAME [--journal yes [--inflight K]]]]
       checkpoint receiver, in the standby's namespace; --ram: PoC-A2, apply
       delta batches to that shared RAM file; --witness: promote only once
       the witness granted term T+1; --journal: PoC-J, after the grant and
@@ -349,6 +349,7 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
             "fuse",
             "frames",
             "pages",
+            "inflight",
         ],
     )?;
     let ms = |k: &str| -> Result<Option<Duration>, String> {
@@ -384,11 +385,12 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
         Some("dev-delta-base") => bennu_rig::supervisor::Plant::DevDeltaBase,
         Some("fail-fused") => bennu_rig::supervisor::Plant::FailFused,
         Some("xor-base") => bennu_rig::supervisor::Plant::XorBase,
+        Some("release-next") => bennu_rig::supervisor::Plant::ReleaseNext,
         Some(p) => {
             return Err(format!(
                 "--plant {p}: known: early-release, drop-page, stall-mid-ship, clear-dirty-bit, \
                  blind-trigger, fail-after-clear, dev-field, release-ahead, dev-delta-base, \
-                 fail-fused, xor-base"
+                 fail-fused, xor-base, release-next"
             ));
         }
     };
@@ -435,6 +437,9 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
         pages: o.get("pages").map_or(Ok(Default::default()), |s| {
             bennu_rig::delta::Encoding::parse(s)
         })?,
+        inflight: o.get("inflight").map_or(Ok(1), |s| {
+            s.parse().map_err(|e| format!("--inflight {s}: {e}"))
+        })?,
     });
     match run {
         // Every monitor the supervisor holds is the primary's QEMU: one
@@ -465,6 +470,7 @@ fn cmd_receive(args: &[String]) -> Result<(), String> {
             "term",
             "node",
             "journal",
+            "inflight",
         ],
     )?;
     let witness = match (o.get("witness"), o.get("term"), o.get("node")) {
@@ -497,6 +503,14 @@ fn cmd_receive(args: &[String]) -> Result<(), String> {
         Some("yes") => true,
         Some(v) => return Err(format!("--journal {v}: want yes or no")),
     };
+    let inflight: u64 = o.get("inflight").map_or(Ok(1), |s| {
+        s.parse().map_err(|e| format!("--inflight {s}: {e}"))
+    })?;
+    if inflight == 0 || (inflight > 1 && !journal) {
+        return Err(
+            "--inflight K (K >= 1) sets the journal's replay bound: give --journal yes".into(),
+        );
+    }
     if (journal || early_reemit) && !o.contains_key("witness") {
         // Re-emission and injection wait for the grant; without a witness
         // nothing orders them after the fence.
@@ -528,6 +542,7 @@ fn cmd_receive(args: &[String]) -> Result<(), String> {
                 witness,
                 journal,
                 plant_early_reemit: early_reemit,
+                inflight,
             })
         }
         _ => return Err("--heartbeat, --heartbeat-timeout-ms and --vm-dir go together".into()),

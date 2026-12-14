@@ -396,10 +396,13 @@ fn serve(
         reply
             .write_all(delta::ack(h.epoch).as_bytes())
             .map_err(|e| format!("{peer}: ack {}: {e}", h.epoch))?;
+        // Staging memory at the commit: this batch (decoded, as committed)
+        // plus the later batches already waiting on the link (PoC-G).
+        let staged = payload.len() as u64 + input.buffer().len() as u64 + queued(input.get_ref());
         log_line!(
             log,
             "{acked_t} committed {} pages {} blob {} dev {} recv-t {recv_t} received-t \
-             {received_t} committed-t {committed_t} decoded-t {decoded_t} enc {}",
+             {received_t} committed-t {committed_t} decoded-t {decoded_t} enc {} staged {staged}",
             h.epoch,
             h.pages,
             h.blob,
@@ -476,6 +479,9 @@ pub struct Detect {
     /// batch that carries frames has them re-emitted at once, before its
     /// ack: a standby emitting while the primary holds authority.
     pub plant_early_reemit: bool,
+    /// PoC-G: batches the primary keeps in flight (the journal replays
+    /// from the ack of the promoted epoch's K-th ancestor).
+    pub inflight: u64,
 }
 
 /// The witness a detector must ask before it promotes.
@@ -627,7 +633,7 @@ fn run_detector(
         |_| Ok(now_ns()),
     )?;
     if let Some(ring) = ring {
-        after_promotion(dir, log, p.epoch, &ring)?;
+        after_promotion(dir, log, p.epoch, &ring, d.inflight)?;
     }
     append(log, &detect::render_self_promoted(&p)).map(drop)
 }
@@ -637,7 +643,13 @@ fn run_detector(
 /// journaled client frames since the ack of its parent into the guest's
 /// tap. Logs `re-emitted <E> frames <n>` and `injected <n> since <t>
 /// overflowed <n>`.
-fn after_promotion(dir: &Path, log: &Path, epoch: u64, ring: &Mutex<journal::Ring>) -> Result<()> {
+fn after_promotion(
+    dir: &Path,
+    log: &Path,
+    epoch: u64,
+    ring: &Mutex<journal::Ring>,
+    inflight: u64,
+) -> Result<()> {
     let path = dir.join(delta::batch_name(epoch));
     let record = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let nl = record
@@ -651,6 +663,7 @@ fn after_promotion(dir: &Path, log: &Path, epoch: u64, ring: &Mutex<journal::Rin
     let bound = journal::replay_bound(
         &fs::read_to_string(log).map_err(|e| format!("{}: {e}", log.display()))?,
         h.parent,
+        inflight,
     );
     let (mut frames, overflowed) = {
         let r = ring.lock().map_err(|e| format!("journal: {e}"))?;
@@ -680,6 +693,25 @@ fn reemit_frames(section: &[u8]) -> Result<usize> {
         up.send(f)?;
     }
     Ok(frames.len())
+}
+
+unsafe extern "C" {
+    fn ioctl(fd: i32, request: u64, ...) -> i32;
+}
+
+/// Bytes the kernel holds unread on `s` (`FIONREAD`); 0 if it cannot say,
+/// which only makes the `staged` figure an underestimate.
+fn queued(s: &std::net::TcpStream) -> u64 {
+    use std::os::fd::AsRawFd;
+    const FIONREAD: u64 = 0x541b;
+    let mut n: i32 = 0;
+    // SAFETY: FIONREAD writes one int through the pointer.
+    let rc = unsafe { ioctl(s.as_raw_fd(), FIONREAD, &mut n as *mut i32) };
+    if rc == 0 {
+        u64::try_from(n).unwrap_or(0)
+    } else {
+        0
+    }
 }
 
 /// Append `<t> <line>` to the log through its own handle; returns `t`.

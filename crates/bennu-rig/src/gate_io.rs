@@ -225,6 +225,21 @@ impl Gate {
         }
     }
 
+    /// PoC-G: keep up to `k` closed epochs unreleased, declared in the
+    /// log as `inflight <k>` (right after install, so before any cut).
+    /// Only behind the queue: sch_plug keeps one closed-epoch count.
+    pub fn set_in_flight(&mut self, k: u64) -> Result<()> {
+        if k > 1 && !self.is_queue() {
+            return Err(format!(
+                "gate on {}: {k} epochs in flight need the in-QEMU queue",
+                self.node
+            ));
+        }
+        self.plug
+            .set_max(usize::try_from(k).map_err(|e| e.to_string())?);
+        self.append(|t| GateEvent::InFlight { t, k }).map(drop)
+    }
+
     /// Whether QEMU's queue is the gate (epochs are closed by the cut).
     pub fn is_queue(&self) -> bool {
         matches!(self.driver, Driver::Queue(_))

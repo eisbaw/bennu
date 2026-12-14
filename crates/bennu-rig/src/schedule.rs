@@ -26,7 +26,27 @@ pub const WITNESS_FLAPS: (u64, u64) = (0, 2);
 /// egress only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Netem {
+    /// One way, so the round trip adds twice this.
     pub delay_us: u64,
+    /// Rate cap each way (netem `rate`), Mbit/s; `None`: the veth's own.
+    /// Eval runs set it (a shaped link); the seed never draws it.
+    pub rate_mbit: Option<u32>,
+}
+
+impl Netem {
+    pub fn is_set(self) -> bool {
+        self.delay_us > 0 || self.rate_mbit.is_some()
+    }
+
+    /// The link as the eval table names it: `veth` (unshaped, whatever
+    /// delay the seed drew), else rate and round trip, e.g.
+    /// `1000mbit rtt 5ms`. Pure.
+    pub fn label(self) -> String {
+        match self.rate_mbit {
+            None => "veth".into(),
+            Some(r) => format!("{r}mbit rtt {}ms", 2.0 * self.delay_us as f64 / 1000.0),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,6 +103,7 @@ pub fn schedule(seed: u64, witness_links: &[String]) -> Schedule {
     let payload_bytes = r.range(PAYLOAD_BYTES);
     let repl_netem = Netem {
         delay_us: r.range(REPL_DELAY_US),
+        rate_mbit: None,
     };
     let mut faults = Vec::new();
     if !witness_links.is_empty() {
@@ -127,6 +148,9 @@ impl Schedule {
             self.kill_after_ack,
             self.repl_netem.delay_us
         );
+        if let Some(r) = self.repl_netem.rate_mbit {
+            let _ = writeln!(s, "repl-rate-mbit {r}");
+        }
         for f in &self.faults {
             let (verb, link) = match &f.action {
                 Action::Cut(l) => ("cut", l),

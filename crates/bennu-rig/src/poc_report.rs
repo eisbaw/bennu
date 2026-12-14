@@ -748,6 +748,54 @@ pub struct EvalRun {
     /// `applied` (the page copy into its RAM file, after the ack).
     pub decode_p50_ms: Option<f64>,
     pub apply_p50_ms: Option<f64>,
+    /// The replication link (`measure` `link`; `veth` before it was
+    /// recorded).
+    pub link: String,
+    /// The standby's staging memory, max over the window's epochs: the
+    /// committed batch plus later batches already waiting on the link
+    /// (`staged` of `receiver.log`), bytes.
+    pub staged_max: Option<u64>,
+    /// Cuts in the window closed while the epoch before was unreleased
+    /// (PoC-G: only possible with K above 1).
+    pub overlapped: u64,
+}
+
+/// Of `epochs`, those whose `block` came before the release of the epoch
+/// before them (or with that one never released): cut while it was in
+/// flight. Pure.
+pub fn overlapped_cuts(gate_log: &str, epochs: &[u64]) -> Result<u64> {
+    let log = GateLog::parse(gate_log, "gate.log").map_err(|e| e.to_string())?;
+    let tl = oracle::timeline(&log)?;
+    Ok(epochs
+        .iter()
+        .filter(|&&e| {
+            let block = tl.epoch(e).and_then(|x| x.block);
+            let prev = e
+                .checked_sub(1)
+                .filter(|&p| p > 0)
+                .and_then(|p| tl.epoch(p));
+            match (block, prev) {
+                (Some(b), Some(p)) => p.release.is_none_or(|r| r > b),
+                _ => false,
+            }
+        })
+        .count() as u64)
+}
+
+/// `staged` of each `committed` line of `receiver.log`, by epoch. Pure.
+pub fn staged_bytes(receiver_log: &str) -> Vec<(u64, u64)> {
+    receiver_log
+        .lines()
+        .filter_map(|l| {
+            let w: Vec<&str> = l.split(' ').collect();
+            if w.get(1) != Some(&"committed") {
+                return None;
+            }
+            let e = w.get(2)?.parse().ok()?;
+            let i = w.iter().position(|x| *x == "staged")?;
+            Some((e, w.get(i + 1)?.parse().ok()?))
+        })
+        .collect()
 }
 
 /// Per epoch of `receiver.log`: received-t to decoded-t, and the ack
@@ -841,6 +889,17 @@ pub fn eval_run(
         work_per_s: work_rate(console),
         decode_p50_ms: p50(standby.iter().filter_map(|s| s.1).collect()),
         apply_p50_ms: p50(standby.iter().filter_map(|s| s.2).collect()),
+        link: measure
+            .lines()
+            .find_map(|l| l.strip_prefix("link "))
+            .unwrap_or("veth")
+            .to_string(),
+        staged_max: staged_bytes(receiver_log)
+            .into_iter()
+            .filter(|(e, _)| run.epochs.binary_search(e).is_ok())
+            .map(|(_, b)| b)
+            .max(),
+        overlapped: overlapped_cuts(gate_log, &run.epochs)?,
         run,
     })
 }
@@ -848,26 +907,27 @@ pub fn eval_run(
 /// The comparison table, markdown: one row per (candidate, workload),
 /// ranges over its runs. Pure.
 pub fn eval_table(runs: &[EvalRun]) -> String {
-    let mut cells: Vec<(&str, &str)> = Vec::new();
+    let key = |r: &EvalRun| (r.candidate.clone(), r.run.workload.clone(), r.link.clone());
+    let mut cells: Vec<(String, String, String)> = Vec::new();
     for r in runs {
-        let k = (r.candidate.as_str(), r.run.workload.as_str());
-        if !cells.contains(&k) {
-            cells.push(k);
+        if !cells.contains(&key(r)) {
+            cells.push(key(r));
         }
     }
     let mut out = String::from(
-        "| candidate | workload | runs | pause p50 ms | hold p50 ms | kill -> next reply ms | MB/s | txn/s | guest work/s \
-         | KB/cut | sup CPU ms/cut | encode ms | standby decode ms | standby apply ms | changed B/page |\n\
-         |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n",
+        "| candidate | workload | link | runs | pause p50 ms | hold p50 ms | kill -> next reply ms | MB/s | txn/s \
+         | guest work/s | KB/cut | sup CPU ms/cut | encode ms | standby decode ms | standby apply ms \
+         | changed B/page | standby staged KB max | cuts overlapped |\n\
+         |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n",
     );
-    for (c, w) in cells {
+    for (c, w, l) in cells {
         let rs: Vec<&EvalRun> = runs
             .iter()
-            .filter(|r| (r.candidate.as_str(), r.run.workload.as_str()) == (c, w))
+            .filter(|r| key(r) == (c.clone(), w.clone(), l.clone()))
             .collect();
         let _ = writeln!(
             out,
-            "| {c} | {w} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {c} | {w} | {l} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             rs.len(),
             range(
                 rs.iter()
@@ -889,6 +949,15 @@ pub fn eval_table(runs: &[EvalRun]) -> String {
             range(rs.iter().filter_map(|r| r.decode_p50_ms)),
             range(rs.iter().filter_map(|r| r.apply_p50_ms)),
             range(rs.iter().filter_map(|r| r.run.chg_per_page)),
+            range(
+                rs.iter()
+                    .filter_map(|r| r.staged_max)
+                    .map(|b| b as f64 / 1e3)
+            ),
+            rs.iter()
+                .map(|r| format!("{}/{}", r.overlapped, r.run.ckpts))
+                .collect::<Vec<_>>()
+                .join(" "),
         );
     }
     out
@@ -913,11 +982,12 @@ pub fn eval_report(dirs: &[&Path]) -> Result<String> {
         )?;
         let _ = writeln!(
             lines,
-            "{}: {} {}: {:.2} s, {} ckpts, pause p50 {:.2} ms, hold p50 {:?} ms, kill -> reply {:?} ms, \
+            "{}: {} {} ({}): {:.2} s, {} ckpts, pause p50 {:.2} ms, hold p50 {:?} ms, kill -> reply {:?} ms, \
              {:.3} MB/s, {:.1} txn/s, work {:?}/s",
             d.display(),
             r.candidate,
             r.run.workload,
+            r.link,
             r.run.window_s,
             r.run.ckpts,
             r.run.pause_p50_ms,
@@ -948,6 +1018,20 @@ mod tests {
             standby_times(log),
             [(1, Some(0.5), Some(3.0)), (2, None, Some(0.5))]
         );
+    }
+
+    #[test]
+    fn overlapped_cuts_are_blocks_before_the_previous_release() {
+        let log = "bennu-gate-log 1\nclock realtime\nnode primary\nlimit 1\n1000 install\n\
+                   1010 inflight 2\n2000 stop 1\n2100 block 1\n2200 cont 1\n3000 stop 2\n\
+                   3100 block 2\n3200 cont 2\n3300 ack 1\n3400 release 1\n4000 stop 3\n\
+                   4100 block 3\n4200 cont 3\n";
+        // 2 was cut while 1 was in flight, 3 while 2 was (never released).
+        assert_eq!(overlapped_cuts(log, &[2]).unwrap(), 1);
+        assert_eq!(overlapped_cuts(log, &[1, 2, 3]).unwrap(), 2);
+        let staged =
+            "bennu-receiver-log 1\n5 committed 2 pages 1 enc raw staged 8192\n6 applied 2\n";
+        assert_eq!(staged_bytes(staged), vec![(2, 8192)]);
     }
 
     #[test]

@@ -147,21 +147,35 @@ fn fold(mut acc: u32) -> u16 {
 }
 
 /// The stamp from which journaled frames are injected after promoting
-/// epoch `epoch` with parent `parent`: the `committed <parent>` line of the
-/// receiver log (stamped just before that ack left). `0` (everything kept)
-/// for the seed, or if the line is not there. Pure.
-pub fn replay_bound(receiver_log: &str, parent: u64) -> u64 {
+/// epoch `epoch` with parent `parent`, with up to `k` batches in flight
+/// (PoC-G): the cut of `epoch` followed the primary's read of the ack of
+/// its `k`-th ancestor, so the bound is that ancestor's `committed` line
+/// in the receiver log (stamped just before its ack left; commits are in
+/// parent order, so the ancestor is `k - 1` commits before `parent`'s).
+/// `0` (everything kept) when the chain starts at the seed, or if the line
+/// is not there. Over-replay costs only duplicates the guest's TCP drops.
+/// Pure.
+pub fn replay_bound(receiver_log: &str, parent: u64, k: u64) -> u64 {
     if parent == 0 {
         return 0;
     }
-    receiver_log
+    let commits: Vec<(u64, u64)> = receiver_log
         .lines()
-        .find_map(|l| {
+        .filter_map(|l| {
             let mut w = l.split(' ');
             let t = w.next()?.parse().ok()?;
-            (w.next() == Some("committed") && w.next()?.parse() == Ok(parent)).then_some(t)
+            (w.next() == Some("committed"))
+                .then(|| w.next()?.parse().ok())
+                .flatten()
+                .map(|e| (e, t))
         })
-        .unwrap_or(0)
+        .collect();
+    let back = usize::try_from(k.max(1) - 1).unwrap_or(usize::MAX);
+    commits
+        .iter()
+        .position(|&(e, _)| e == parent)
+        .and_then(|i| i.checked_sub(back))
+        .map_or(0, |i| commits[i].1)
 }
 
 unsafe extern "C" {
@@ -384,9 +398,20 @@ mod tests {
     fn replay_starts_at_the_parents_ack() {
         let log = "bennu-receiver-log 1\n100 committed 1 pages 3\n150 applied 1\n\
                    200 committed 2 pages 1\n";
-        assert_eq!(replay_bound(log, 1), 100);
-        assert_eq!(replay_bound(log, 2), 200);
-        assert_eq!(replay_bound(log, 0), 0);
-        assert_eq!(replay_bound(log, 7), 0);
+        assert_eq!(replay_bound(log, 1, 1), 100);
+        assert_eq!(replay_bound(log, 2, 1), 200);
+        assert_eq!(replay_bound(log, 0, 1), 0);
+        assert_eq!(replay_bound(log, 7, 1), 0);
+    }
+
+    #[test]
+    fn with_k_in_flight_replay_starts_at_the_kth_ancestors_ack() {
+        let log = "bennu-receiver-log 1\n100 committed 1 pages 3\n150 applied 1\n\
+                   200 committed 3 pages 1\n250 applied 3\n300 committed 4 pages 2\n";
+        assert_eq!(replay_bound(log, 4, 2), 200);
+        assert_eq!(replay_bound(log, 3, 2), 100);
+        // The chain reaches back past the first commit: everything.
+        assert_eq!(replay_bound(log, 1, 2), 0);
+        assert_eq!(replay_bound(log, 4, 3), 100);
     }
 }
