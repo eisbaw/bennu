@@ -86,3 +86,18 @@ poc-c-dev-delta-base refused-dev-state
 # the oracle must name exactly that page.
 poch-oracle equal
 poch-xor-base names-dropped-page
+#
+# PoC-I (TASK-0078), the checkpoint stream as a log
+# (crates/bennu-rig/src/poci.rs; `just poci`, not in `just e2e`).
+# poci-pitr: PoC-C batches for a few cuts, each committed record archived.
+# Generation G (the one before the last) is folded from the seed and the
+# records after it (newest page version wins) into the RAM file of a fresh
+# paused QEMU, which must equal the primary's plain copy at G; compaction
+# writes key-G and the head restored from it must equal the copy at the
+# head; the device state at G loaded in that QEMU must equal the primary's
+# modulo devstate.ignore; then G is promoted and its guest must answer.
+# poci-pitr-wrong-squash: planted, the fold applies records newest first,
+# so a page keeps its oldest version. The oracle must name exactly the
+# pages where that fold differs from the honest one.
+poci-pitr equal
+poci-pitr-wrong-squash names-wrong-squash
