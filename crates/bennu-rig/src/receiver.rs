@@ -44,6 +44,7 @@ use crate::checkpoint;
 use crate::crashpoint::{self, CrashPoint};
 use crate::delta;
 use crate::detect;
+use crate::journal;
 use crate::promote;
 use crate::qmp::Qmp;
 use crate::rig::Result;
@@ -205,6 +206,16 @@ pub fn run_delta(
     if crash_point.is_some() {
         watch_stdin(Arc::clone(&armed), log.to_path_buf(), crashpoint::ARM);
     }
+    // PoC-J's plant: armed on its own flag, cleared once it fired.
+    let reemit = Arc::new(AtomicBool::new(false));
+    if detect.as_ref().is_some_and(|d| d.plant_early_reemit) {
+        watch_stdin(Arc::clone(&reemit), log.to_path_buf(), "early-reemit");
+    }
+    // Started before `listening`, so it holds every frame from the start.
+    let ring = match &detect {
+        Some(d) if d.journal => Some(journal::start(crate::topology::GUEST_MAC)?),
+        _ => None,
+    };
     let listener = TcpListener::bind(listen).map_err(|e| format!("bind {listen}: {e}"))?;
     let log_path = log;
     let mut log = OpenOptions::new()
@@ -219,7 +230,10 @@ pub fn run_delta(
     )
     .map_err(|e| format!("receiver log: {e}"))?;
     let detector = detect
-        .map(|d| start_detector(d, dir, ram, log_path, Arc::clone(&apply), Arc::clone(&held)))
+        .map(|d| {
+            let shared = (Arc::clone(&apply), Arc::clone(&held), ring.clone());
+            start_detector(d, dir, ram, log_path, shared)
+        })
         .transpose()?;
     let ram_file = OpenOptions::new()
         .write(true)
@@ -233,6 +247,7 @@ pub fn run_delta(
         &ram_file,
         &mut log,
         (plant, crash_point, &armed),
+        &reemit,
         &apply,
         &held,
     );
@@ -252,13 +267,15 @@ pub fn run_delta(
 
 /// Serve one supervisor connection of delta batches (see [`run_delta`]).
 /// `plants`: the ack-before-publication plant, the crash-point hook and
-/// their stdin flag.
+/// their stdin flag; `reemit`: PoC-J's early-reemit plant, armed.
+#[allow(clippy::too_many_arguments)]
 fn serve(
     listener: &TcpListener,
     dir: &Path,
     ram_file: &File,
     log: &mut File,
     plants: (bool, Option<CrashPoint>, &AtomicBool),
+    reemit: &AtomicBool,
     apply: &Mutex<()>,
     held_gen: &AtomicU64,
 ) -> Result<()> {
@@ -335,6 +352,19 @@ fn serve(
         let committed_t = now_ns();
         held = h.epoch;
         held_gen.store(held, Ordering::SeqCst);
+        if !batch.frames.is_empty() && reemit.swap(false, Ordering::SeqCst) {
+            // Planted: emits while the primary holds authority, before
+            // this ack lets the primary release the same frames.
+            let n = reemit_frames(batch.frames)?;
+            log_line!(
+                log,
+                "{} planted-early-reemit {} frames {n}",
+                now_ns(),
+                h.epoch
+            )
+            .and_then(|()| log.flush())
+            .map_err(|e| format!("receiver log: {e}"))?;
+        }
         if hold == Some(CrashPoint::AfterCommit) {
             hold_at(
                 log,
@@ -418,6 +448,14 @@ pub struct Detect {
     /// Promote only once this witness granted the next term
     /// (`witness.rs`); `None`: promote on the detection alone.
     pub witness: Option<Witness>,
+    /// PoC-J (`journal.rs`): journal the client's frames from the journal
+    /// link; after the grant and the promotion, re-emit the promoted
+    /// epoch's held frames and inject the journaled ones.
+    pub journal: bool,
+    /// Planted (PoC-J): once stdin says `early-reemit`, the next committed
+    /// batch that carries frames has them re-emitted at once, before its
+    /// ack: a standby emitting while the primary holds authority.
+    pub plant_early_reemit: bool,
 }
 
 /// The witness a detector must ask before it promotes.
@@ -456,6 +494,14 @@ fn claim_until_granted(w: &Witness, log: &Path) -> Result<u64> {
     }
 }
 
+/// What the detector shares with the main loop: the apply lock, the held
+/// generation, and the journal's ring (PoC-J).
+type Shared = (
+    Arc<Mutex<()>>,
+    Arc<AtomicU64>,
+    Option<Arc<Mutex<journal::Ring>>>,
+);
+
 /// Connect to the standby QEMU, then run [`run_detector`] on its own
 /// thread. It ends the process: exit 0 once promoted, 1 on any error.
 fn start_detector(
@@ -463,8 +509,7 @@ fn start_detector(
     dir: &Path,
     ram: &Path,
     log: &Path,
-    apply: Arc<Mutex<()>>,
-    held: Arc<AtomicU64>,
+    (apply, held, ring): Shared,
 ) -> Result<std::thread::JoinHandle<()>> {
     let qmp = Qmp::connect(
         &d.vm_dir,
@@ -478,7 +523,7 @@ fn start_detector(
     }
     let (dir, ram, log) = (dir.to_path_buf(), ram.to_path_buf(), log.to_path_buf());
     Ok(std::thread::spawn(move || {
-        let r = run_detector(&d, qmp, &dir, &ram, &log, &apply, &held, &early);
+        let r = run_detector(&d, qmp, &dir, &ram, &log, (&apply, &held, &early), ring);
         if let Err(e) = r {
             eprintln!("bennu-rig receive: detector: {e}");
             std::process::exit(1);
@@ -489,17 +534,16 @@ fn start_detector(
 
 /// Wait until heartbeats stop for the timeout while a generation is held,
 /// then, holding the apply lock (no ack from here on), log `detected`,
-/// promote ([`promote::resident`]) and log `self-promoted`.
-#[allow(clippy::too_many_arguments)]
+/// promote ([`promote::resident`]), with a journal re-emit and inject
+/// ([`after_promotion`]), and log `self-promoted`.
 fn run_detector(
     d: &Detect,
     mut qmp: Qmp,
     dir: &Path,
     ram: &Path,
     log: &Path,
-    apply: &Mutex<()>,
-    held: &AtomicU64,
-    early: &AtomicBool,
+    (apply, held, early): (&Mutex<()>, &AtomicU64, &AtomicBool),
+    ring: Option<Arc<Mutex<journal::Ring>>>,
 ) -> Result<()> {
     let mut last: Option<detect::Heard> = None;
     let mut buf = [0u8; 128];
@@ -562,7 +606,60 @@ fn run_detector(
         ("split-detect-ms", detected_t),
         |_| Ok(now_ns()),
     )?;
+    if let Some(ring) = ring {
+        after_promotion(dir, log, p.epoch, &ring)?;
+    }
     append(log, &detect::render_self_promoted(&p)).map(drop)
+}
+
+/// PoC-J, once granted and promoted (the guest runs): re-emit the held
+/// frames of the promoted epoch `epoch` on the uplink, then inject the
+/// journaled client frames since the ack of its parent into the guest's
+/// tap. Logs `re-emitted <E> frames <n>` and `injected <n> since <t>
+/// overflowed <n>`.
+fn after_promotion(dir: &Path, log: &Path, epoch: u64, ring: &Mutex<journal::Ring>) -> Result<()> {
+    let path = dir.join(delta::batch_name(epoch));
+    let record = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let nl = record
+        .iter()
+        .position(|&b| b == b'\n')
+        .ok_or_else(|| format!("{}: no header line", path.display()))?;
+    let h = delta::Header::parse(&String::from_utf8_lossy(&record[..=nl]))?;
+    let b = delta::layout(&h, &record[nl + 1..])?;
+    let n = reemit_frames(b.frames)?;
+    append(log, &format!("re-emitted {epoch} frames {n}"))?;
+    let bound = journal::replay_bound(
+        &fs::read_to_string(log).map_err(|e| format!("{}: {e}", log.display()))?,
+        h.parent,
+    );
+    let (mut frames, overflowed) = {
+        let r = ring.lock().map_err(|e| format!("journal: {e}"))?;
+        (r.since(bound), r.overflowed)
+    };
+    let tap = journal::RawLink::open(crate::qemu::TAP, false)?;
+    for f in &mut frames {
+        journal::fix_checksums(f);
+        tap.send(f)?;
+    }
+    append(
+        log,
+        &format!(
+            "injected {} since {bound} overflowed {overflowed}",
+            frames.len()
+        ),
+    )
+    .map(drop)
+}
+
+/// Send each frame of a held-frames section out of the node's uplink, in
+/// order; returns how many.
+fn reemit_frames(section: &[u8]) -> Result<usize> {
+    let frames = delta::frames(section)?;
+    let up = journal::RawLink::open(crate::topology::Segment::Up.name(), false)?;
+    for f in &frames {
+        up.send(f)?;
+    }
+    Ok(frames.len())
 }
 
 /// Append `<t> <line>` to the log through its own handle; returns `t`.

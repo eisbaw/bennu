@@ -288,10 +288,10 @@ guest-profile: qemu-bin guest
     done
     echo "runs in $dir"
 
-# Candidate comparison (TASK-0088): eval-<candidate>-<workload> for every candidate
-# and workload, seeds FIRST..FIRST+N-1, cells interleaved per seed; prints one
+# Candidate comparison (TASK-0088): eval-<cell> for each of CELLS (<candidate>-<workload>[-rto5],
+# see poc::parse_eval), seeds FIRST..FIRST+N-1, cells interleaved per seed; prints one
 # markdown table (bennu-rig eval-report) headed by the commit and host load
-eval-table n="3" first="1": qemu-bin guest
+eval-table n="3" first="1" cells="fused-txn fused-kv pocj-txn pocj-kv": qemu-bin guest
     #!/usr/bin/env bash
     set -euo pipefail
     cargo build --workspace --locked
@@ -300,7 +300,8 @@ eval-table n="3" first="1": qemu-bin guest
     load_before=$(cut -d' ' -f1-3 /proc/loadavg)
     bad=0
     for seed in $(seq {{ first }} $(({{ first }} + {{ n }} - 1))); do
-        for s in eval-{fused,unfused,periodic}-{txn,writer,kv}; do
+        for c in {{ cells }}; do
+            s="eval-$c"
             if ! target/debug/bennu-rig scenario "$s" --out "$dir/$s-$seed" --seed "$seed" >"$dir/$s-$seed.log" 2>&1; then
                 bad=$((bad + 1))
                 echo "$s seed $seed failed, see $dir/$s-$seed.log" >&2

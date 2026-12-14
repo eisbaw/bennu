@@ -544,14 +544,87 @@ impl Rig {
         }
         self.run_stdin(topo::SWITCH, &["tc", "-batch", "-"], &cut_batch(links))?;
         let mut last = 0;
-        for l in links {
+        for (i, l) in links.iter().enumerate() {
             last = self.event(|t| RigEvent::LinkDown {
                 t,
                 link: l.clone(),
-                after_ack,
+                // One trigger line per run (FORMATS.md `one-trigger`): the first.
+                after_ack: after_ack.filter(|_| i == 0),
             })?;
         }
         Ok(last)
+    }
+
+    /// Cut every link in `links` in one batch as the fault of a fence run
+    /// triggered by client ack `after_ack`: the first `link-down` carries it.
+    pub fn cut_all_on_ack(&mut self, links: &[String], after_ack: u64) -> Result<u64> {
+        self.cut_links(links, Some(after_ack))
+    }
+
+    /// PoC-J (`journal.rs`): a journal link to the standby, not bridged
+    /// (`standby-jrn` in the switch, `jrn` in the standby), and a mirror
+    /// of every frame the client sends into it (`tc mirred` on the
+    /// client's switch port, ingress). The client's port is never cut, so
+    /// its clsact is free for this. Not a topology link: nothing is
+    /// captured or cut on it, and the guest's own traffic never uses it.
+    pub fn start_journal_mirror(&mut self) -> Result<()> {
+        let (sw, node) = (crate::journal::SWITCH_END, crate::journal::LINK);
+        let pid = self.pid(topo::STANDBY)?.to_string();
+        self.run(
+            topo::SWITCH,
+            &[
+                "ip", "link", "add", sw, "type", "veth", "peer", "name", node, "netns", &pid,
+            ],
+        )?;
+        self.run(topo::SWITCH, &["ip", "link", "set", "dev", sw, "up"])?;
+        self.run(
+            topo::STANDBY,
+            &["ip", "link", "set", "dev", node, "promisc", "on", "up"],
+        )?;
+        self.run_stdin(
+            topo::SWITCH,
+            &["tc", "-batch", "-"],
+            &format!(
+                "qdisc replace dev client-up clsact\n\
+                 filter add dev client-up ingress matchall action mirred egress mirror dev {sw}\n"
+            ),
+        )?;
+        self.wait_carrier(topo::STANDBY, node)?;
+        self.event(|t| RigEvent::Note {
+            t,
+            text: format!("journal: client-up ingress mirrored to {sw} ({node} on the standby)"),
+        })
+        .map(drop)
+    }
+
+    /// A control run: the client's TCP `rto_min` lowered to
+    /// `ms` on its one route (the guest segment), before it connects.
+    pub fn client_rto_min(&mut self, ms: u32) -> Result<()> {
+        let net = u32::from(topo::CLIENT_IP) & (u32::MAX << (32 - u32::from(PREFIX_LEN)));
+        let cidr = format!("{}/{PREFIX_LEN}", Ipv4Addr::from(net));
+        let (src, rto) = (topo::CLIENT_IP.to_string(), format!("{ms}ms"));
+        let up = Segment::Up.name();
+        self.run(
+            topo::CLIENT,
+            &[
+                "ip", "route", "replace", &cidr, "dev", up, "proto", "kernel", "scope", "link",
+                "src", &src, "rto_min", &rto,
+            ],
+        )?;
+        let routes = self.run(topo::CLIENT, &["ip", "route", "show"])?;
+        if !routes.contains(&format!("rto_min lock {rto}"))
+            && !routes.contains(&format!("rto_min {rto}"))
+        {
+            return Err(format!("client route without rto_min {rto}: {routes}"));
+        }
+        self.event(|t| RigEvent::Note {
+            t,
+            text: format!(
+                "client rto_min {rto}: {}",
+                routes.trim().replace('\n', "; ")
+            ),
+        })
+        .map(drop)
     }
 
     /// Fence `node` by cutting its switch ports; the node keeps running.
