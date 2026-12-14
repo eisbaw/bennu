@@ -42,6 +42,9 @@ usage:
   bennu-rig eval-report DIR...
       the candidate comparison table (markdown): pause, hold, kill -> next reply,
       MB/s, txn/s and guest work rate per candidate and workload over eval-* run dirs
+  bennu-rig weather-report DIR...
+      network weather impact (markdown): verdicts, MB/s, KB per cut, hold p50/p99,
+      pause, fault -> promoted and -> next reply per weather-* scenario (dirs <scenario>-<tag>)
   bennu-rig ram-diff A B [--limit N]
       full-state oracle, RAM: every differing page of two RAM images by
       guest physical address (q35, RAM below 4 GiB); exit 1 if any differ
@@ -115,6 +118,7 @@ fn main() -> ExitCode {
         "policy-report" => cmd_policy_report(rest),
         "silence-report" => cmd_silence_report(rest),
         "eval-report" => cmd_eval_report(rest),
+        "weather-report" => cmd_weather_report(rest),
         "ram-diff" => cmd_ram_diff(rest),
         "dev-diff" => cmd_dev_diff(rest),
         "__inner" => cmd_inner(rest),
@@ -196,6 +200,7 @@ fn cmd_scenario(args: &[String]) -> Result<(), String> {
         && !name.starts_with("poc-c-live-seed-oracle-m")
         && bennu_rig::rejoin::parse(name).is_err()
         && bennu_rig::profile::parse(name).is_err()
+        && bennu_rig::weather::parse_scenario(name).is_err()
     {
         return Err(format!(
             "unknown scenario '{name}' (known: {})",
@@ -400,11 +405,12 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
         Some("release-next") => bennu_rig::supervisor::Plant::ReleaseNext,
         Some("drop-vq") => bennu_rig::supervisor::Plant::DropVq,
         Some("skip-seed-pass") => bennu_rig::supervisor::Plant::SkipSeedPass,
+        Some("release-on-send") => bennu_rig::supervisor::Plant::ReleaseOnSend,
         Some(p) => {
             return Err(format!(
                 "--plant {p}: known: early-release, drop-page, stall-mid-ship, clear-dirty-bit, \
                  blind-trigger, fail-after-clear, dev-field, release-ahead, dev-delta-base, \
-                 fail-fused, xor-base, release-next, drop-vq, skip-seed-pass"
+                 fail-fused, xor-base, release-next, drop-vq, skip-seed-pass, release-on-send"
             ));
         }
     };
@@ -798,4 +804,46 @@ fn cmd_claim(args: &[String]) -> Result<(), String> {
         t.parse().map_err(|e| format!("--term {t}: {e}"))?,
         &required(&o, "node")?,
     )
+}
+
+/// Network weather impact table (see `weather::table`) over `weather-*`
+/// run directories: each run's `verdict`, and `measure` with the
+/// supervisor and gate logs (ride-out) or `fence-timing` (failover).
+fn cmd_weather_report(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err("weather-report: give one or more weather-* run directories".into());
+    }
+    let mut runs = Vec::new();
+    for a in args {
+        let d = Path::new(a);
+        let read = |f: &str| std::fs::read_to_string(d.join(f));
+        let need = |f: &str| read(f).map_err(|e| format!("{}/{f}: {e}", d.display()));
+        need("weather")?;
+        // A run directory is named <scenario>-<tag>: drop the tag.
+        let name = d
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.rsplit_once('-'))
+            .map(|(s, _)| s.to_string())
+            .ok_or_else(|| format!("{}: not <scenario>-<tag>", d.display()))?;
+        let window = match read("measure") {
+            Ok(m) => Some(bennu_rig::poc_report::policy_run(
+                &m,
+                &need("supervisor.log")?,
+                &need("gate.log")?,
+                &need("frames")?,
+            )?),
+            Err(_) => None,
+        };
+        let timing = read("fence-timing").unwrap_or_default();
+        runs.push(bennu_rig::weather::Run {
+            scenario: name,
+            verdict: bennu_rig::weather::verdict_codes(&need("verdict")?),
+            window,
+            to_promoted_ms: bennu_rig::weather::timing_ms(&timing, "fault-to-promoted-rarp-ms"),
+            to_reply_ms: bennu_rig::weather::timing_ms(&timing, "fault-to-next-reply-ms"),
+        });
+    }
+    print!("{}", bennu_rig::weather::table(&runs));
+    Ok(())
 }

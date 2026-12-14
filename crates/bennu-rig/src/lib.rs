@@ -48,4 +48,5 @@ pub mod supervisor;
 pub mod topology;
 pub mod trigger;
 pub mod vm;
+pub mod weather;
 pub mod witness;

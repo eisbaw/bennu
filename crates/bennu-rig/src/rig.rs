@@ -717,6 +717,38 @@ impl Rig {
         self.event(|t| RigEvent::Note { t, text }).map(drop)
     }
 
+    /// Apply one weather step to `link` (TASK-0128): change both netem
+    /// bands that [`Rig::shape`] installed (it must have run), the
+    /// heartbeat band without the step's rate. Logged once `tc` returned:
+    /// `weather <link> <label>`, carrying `after_ack` if it is the fault.
+    pub fn weather(
+        &mut self,
+        link: &str,
+        step: &crate::weather::Step,
+        after_ack: Option<u64>,
+    ) -> Result<u64> {
+        let l = topo::link(link).ok_or_else(|| format!("weather: unknown link '{link}'"))?;
+        let mut ends = vec![(l.node, l.segment.name().to_string())];
+        if step.ends == crate::weather::Ends::Both {
+            ends.push((topo::SWITCH, link.to_string()));
+        }
+        let hb = crate::weather::heartbeat_band(&step.netem);
+        for (ns, dev) in ends {
+            let batch = format!(
+                "qdisc change dev {dev} parent 1:1 handle 10: netem {hb} limit {NETEM_LIMIT_PKTS}\n\
+                 qdisc change dev {dev} parent 1:2 handle 20: netem {} limit {NETEM_LIMIT_PKTS}\n",
+                step.netem
+            );
+            self.run_stdin(ns, &["tc", "-batch", "-"], &batch)?;
+        }
+        self.event(|t| RigEvent::Weather {
+            t,
+            link: link.to_string(),
+            label: step.label.clone(),
+            after_ack,
+        })
+    }
+
     /// Delay only what `link` carries away from its node: netem on the
     /// node-side end, so a frame still queued there when the link is cut
     /// meets the cut at the switch port and is dropped (in flight from a

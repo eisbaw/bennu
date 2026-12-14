@@ -24,7 +24,7 @@ pub const WITNESS_FLAPS: (u64, u64) = (0, 2);
 
 /// Netem shaping for one link, applied on both veth ends (netem shapes
 /// egress only).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Netem {
     /// One way, so the round trip adds twice this.
     pub delay_us: u64,

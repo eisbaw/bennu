@@ -236,6 +236,8 @@ pub struct PolicyRun {
     /// (`None`: no frame).
     pub hold_p50_ms: Option<f64>,
     pub hold_max_ms: Option<f64>,
+    /// The 99th percentile of the same holds (nearest rank).
+    pub hold_p99_ms: Option<f64>,
     /// Frames emitted in the window that never reached the switch (still
     /// held when the run ended); not in the hold numbers.
     pub unreleased: u64,
@@ -288,6 +290,13 @@ impl PolicyRun {
             100.0 * self.pre_bytes as f64 / self.bytes as f64
         }
     }
+}
+
+/// Nearest-rank 99th percentile.
+fn p99(mut v: Vec<f64>) -> Option<f64> {
+    v.sort_by(f64::total_cmp);
+    let i = (v.len() * 99).div_ceil(100).checked_sub(1)?;
+    v.get(i).copied()
 }
 
 fn p50(mut v: Vec<f64>) -> Option<f64> {
@@ -357,6 +366,7 @@ pub fn policy_run(measure: &str, sup_log: &str, gate_log: &str, frames: &str) ->
         pause_p50_ms: of(&|r| r.pause_ns() as f64 / 1e6),
         hold_p50_ms: p50(holds.clone()),
         hold_max_ms: holds.iter().copied().reduce(f64::max),
+        hold_p99_ms: p99(holds.clone()),
         unreleased,
         block_p50_ms: of(&|r| ms(r.stopped_t, r.blocked_t)),
         release_p50_ms: p50(inside
@@ -411,7 +421,7 @@ pub fn policy_run(measure: &str, sup_log: &str, gate_log: &str, frames: &str) ->
 }
 
 /// `min..max` of a value over the runs of a cell.
-fn range(v: impl Iterator<Item = f64>) -> String {
+pub(crate) fn range(v: impl Iterator<Item = f64>) -> String {
     let v: Vec<f64> = v.collect();
     match (
         v.iter().copied().reduce(f64::min),

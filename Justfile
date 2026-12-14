@@ -458,3 +458,47 @@ rejoin seed="1": qemu-bin guest
     done
     echo "runs in $dir; $bad failed"
     [ "$bad" -eq 0 ]
+
+# TASK-0128, outside the e2e budget: network weather on the replication link (weather.rs). Every
+# weather-* scenario N times (ride-out, failover, the primary killed during the condition, and
+# the release-on-send plant), each asserting its acceptance/journey.expected verdict; then the
+# impact table (bennu-rig weather-report). One kernel and one CPU pool: protocol and timing, not NICs
+weather n="3" seed="1": qemu-bin guest
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build --workspace --locked
+    dir="target/weather/$(date +%Y%m%dT%H%M%S)-$$"
+    mkdir -p "$dir"
+    steady="clear rate-10m rate-100m rate-1g rate-10g jitter loss-0.1 loss-1 loss-5 burst reorder oneway-loss wan-loss"
+    cells=""
+    for w in $steady outage-20 outage-50 outage-80 outage-200 outage-2000 flap; do cells="$cells weather-$w"; done
+    for w in $steady; do cells="$cells weather-$w-kill"; done
+    cells="$cells weather-loss-5-kill-release-on-send weather-wan-loss-kill-release-on-send"
+    bad=0
+    for r in $(seq 1 {{ n }}); do
+        for s in $cells; do
+            if ! target/debug/bennu-rig scenario "$s" --out "$dir/$s-r$r" --seed {{ seed }} >"$dir/$s-r$r.log" 2>&1; then
+                bad=$((bad + 1))
+                echo "$s run $r: not as declared, see $dir/$s-r$r.log" >&2
+            fi
+        done
+    done
+    runs=$(for d in "$dir"/*/; do [ -f "$d/verdict" ] && [ -f "$d/weather" ] && echo "$d"; done)
+    # shellcheck disable=SC2086
+    target/debug/bennu-rig weather-report $runs | tee "$dir/table.md"
+    echo "runs in $dir; $bad not as declared"
+    [ "$bad" -eq 0 ]
+
+# TASK-0128, the short weather check (about 30 s): a 20 ms outage and 1 % loss ridden out, each
+# asserting its declared verdict
+weather-short seed="1": qemu-bin guest
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build --workspace --locked
+    dir="target/weather/$(date +%Y%m%dT%H%M%S)-$$-short"
+    mkdir -p "$dir"
+    for s in weather-outage-20 weather-loss-1; do
+        target/debug/bennu-rig scenario "$s" --out "$dir/$s-r1" --seed {{ seed }} >"$dir/$s.log" 2>&1 \
+            || { echo "$s: not as declared, see $dir/$s.log" >&2; exit 1; }
+        echo "$s: $(sed -n 's/^verdict //p' "$dir/$s-r1/verdict")"
+    done
