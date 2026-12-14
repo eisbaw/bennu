@@ -412,7 +412,9 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
 - **Failover comes in TCP retransmit steps.** After promotion the next reply
   waits for the client's retransmit (200 ms floor, doubling); a long packet
   hold inflates that timeout. Hold time is a failover input, not only
-  steady-state latency.
+  steady-state latency. PoC-J's packet journal removes the wait (see
+  "Packet journal" below); the replay and re-emission are a second emitter
+  unless they follow the fence.
 - **Flakes and submodules.** Flakes ignore submodule contents unless told
   otherwise (`inputs.self.submodules = true`, Nix 2.27+). Verified on Nix
   2.34.8; which QEMU source `nix build .#qemu` sees depends on whether a
@@ -712,6 +714,26 @@ Both registered targets were missed: ship+ack under 10 ms held in some runs
 only (TASK-0085: the standby's commit), txn pause p50 at most 5 ms in one
 run of six. The pause floor is now QEMU's own: the device save (virtio-net's
 1024-queue arrays, about 1.1 ms quiet) and the vCPU register sync (TASK-0082).
+
+**Packet journal (PoC-J, TASK-0081, hyp H-c24468ec).** The client's
+frames are mirrored to the standby (on the rig `tc mirred` of the
+client's switch port into a journal link) and kept in a ring; each batch
+carries the guest frames the gate held for its epoch (`x-bennu-cut`
+`frames`). Only after the witness's grant and the promotion does the
+standby re-emit the promoted epoch's frames and inject the client frames
+journaled since the ack of that epoch's parent (the cut of E follows the
+primary's read of that ack); duplicates are dropped by TCP. Measured with
+the primary isolated (every link cut on ack 150), the fence path,
+3 seeds each on txn and kv: fault -> next reply 77-91 ms (p50 about
+83 ms) against 217-224 ms for the same fence path without the journal
+and for the shipping path's kill; the target (p50 under 150 ms, stock
+client) is met. With the client's `rto_min` at 5 ms, PoC-J measures the
+same (68-84 ms), so the client's timer no longer decides it; what is
+left is detection (about 47 ms of the 50 ms timeout), fence and grant
+(about 5 ms) and promotion (about 20 ms, 8 of them a test-only resave,
+TASK-0096). A standby that re-emits before the fence is caught as
+`two-emitters` (`pocj-early-reemit`). Local rig only, loaded host; the
+lab's mirror and its failure modes are TASK-0097.
 
 ## Milestones
 
