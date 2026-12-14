@@ -1,0 +1,160 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 800" width="1000" height="800" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#57606a"/>
+    </marker>
+    <marker id="arg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#9a6700"/>
+    </marker>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#cf222e"/>
+    </marker>
+    <marker id="arp" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8250df"/>
+    </marker>
+    <style>
+      .t  { font-size: 13px; fill: #1f2328; }
+      .s  { font-size: 12px; fill: #1f2328; }
+      .m  { font-size: 11px; fill: #57606a; }
+      .h  { font-size: 14px; font-weight: bold; fill: #1f2328; }
+      .host { fill: #f6f8fa; stroke: #8c959f; stroke-width: 1.5; }
+      .qemu { fill: #ddf4ff; stroke: #0969da; stroke-width: 1.5; }
+      .fork { fill: #dafbe1; stroke: #1a7f37; stroke-width: 1.5; }
+      .ours { fill: #fff8c5; stroke: #9a6700; stroke-width: 1.5; }
+      .opt  { fill: #ffffff; stroke: #8c959f; stroke-width: 1.2; stroke-dasharray: 5 4; }
+      .wit  { fill: #fbefff; stroke: #8250df; stroke-width: 1.5; }
+      .ln   { stroke: #57606a; stroke-width: 1.6; fill: none; }
+      .rep  { stroke: #9a6700; stroke-width: 2.4; fill: none; }
+      .hb   { stroke: #cf222e; stroke-width: 1.4; fill: none; stroke-dasharray: 3 3; }
+      .wl   { stroke: #8250df; stroke-width: 1.6; fill: none; }
+    </style>
+  </defs>
+  <rect width="1000" height="800" fill="#ffffff"/>
+
+  <text x="20" y="30" class="h" style="font-size:18px">Bennu: the current best design (after five pruning rounds)</text>
+  <text x="20" y="50" class="m">Fused cut + output/background policy + in-QEMU packet gate + packet journal + witness/fence + raw or XOR+lz4 pages. Numbers: local rig, loaded host, ~3 runs per cell.</text>
+
+  <!-- client / switch -->
+  <rect x="400" y="66" width="200" height="44" rx="6" class="host"/>
+  <text x="500" y="86" class="t" text-anchor="middle" font-weight="bold">Clients / switch</text>
+  <text x="500" y="102" class="m" text-anchor="middle">sees only released replies</text>
+
+  <!-- PRIMARY -->
+  <rect x="20" y="130" width="450" height="390" rx="10" class="host"/>
+  <text x="34" y="152" class="h">Primary host</text>
+
+  <rect x="36" y="164" width="418" height="196" rx="6" class="qemu"/>
+  <text x="50" y="183" class="t" font-weight="bold">QEMU + Bennu fork</text>
+
+  <rect x="50" y="194" width="110" height="60" rx="5" class="qemu" style="fill:#fff"/>
+  <text x="105" y="218" class="s" text-anchor="middle">guest VM</text>
+  <text x="105" y="236" class="m" text-anchor="middle">runs; RAM pages</text>
+  <text x="105" y="248" class="m" text-anchor="middle">tracked dirty</text>
+
+  <rect x="180" y="194" width="260" height="60" rx="5" class="fork"/>
+  <text x="310" y="214" class="s" text-anchor="middle" font-weight="bold">filter-bennu: egress gate</text>
+  <text x="310" y="231" class="m" text-anchor="middle">each outgoing frame tagged with its epoch,</text>
+  <text x="310" y="245" class="m" text-anchor="middle">held until the standby ACKs that epoch</text>
+  <path d="M160,224 L180,224" class="ln" marker-end="url(#ar)"/>
+
+  <rect x="50" y="270" width="390" height="78" rx="5" class="fork"/>
+  <text x="245" y="290" class="s" text-anchor="middle" font-weight="bold">x-bennu-cut: one fused QMP command</text>
+  <text x="245" y="308" class="m" text-anchor="middle">stop → device state (delta) → dirty sync → copy dirty pages → resume</text>
+  <text x="245" y="326" class="m" text-anchor="middle">seals epoch E: checkpoint E = E-1 + Δ</text>
+  <text x="245" y="342" class="s" text-anchor="middle">guest pause p50 4.4–6.4 ms</text>
+
+  <rect x="36" y="372" width="418" height="136" rx="6" class="ours"/>
+  <text x="50" y="391" class="t" font-weight="bold">Supervisor (Rust)</text>
+  <text x="50" y="410" class="s">when: cut as soon as output is held (OUTPUT_HELD event),</text>
+  <text x="50" y="426" class="s">      plus a background cut after 1 s of silence</text>
+  <text x="50" y="446" class="s">pages: raw on a local link; XOR vs last sent + lz4 on a</text>
+  <text x="50" y="462" class="s">      real network (25–80× fewer bytes)</text>
+  <text x="50" y="482" class="s">on ACK E: x-bennu-release ≤ E → frames leave</text>
+  <text x="50" y="500" class="m">heartbeat every 10 ms in its own priority band</text>
+
+  <!-- STANDBY -->
+  <rect x="530" y="130" width="450" height="390" rx="10" class="host"/>
+  <text x="544" y="152" class="h">Standby host</text>
+
+  <rect x="546" y="164" width="418" height="120" rx="6" class="ours"/>
+  <text x="560" y="183" class="t" font-weight="bold">Receiver (Rust)</text>
+  <text x="560" y="202" class="s">1 decode batch E (CRC-32C checked)</text>
+  <text x="560" y="219" class="s">2 commit it as a redo record → send ACK E</text>
+  <text x="560" y="236" class="s">3 apply pages + device state to the paused copy</text>
+  <text x="560" y="256" class="m">after the detector fires: no batch is ever ACKed again</text>
+  <text x="560" y="272" class="m">(a falsely promoting standby cannot keep committing)</text>
+
+  <rect x="546" y="296" width="200" height="70" rx="6" class="qemu"/>
+  <text x="646" y="318" class="s" text-anchor="middle" font-weight="bold">paused QEMU</text>
+  <text x="646" y="336" class="m" text-anchor="middle">RAM = last applied</text>
+  <text x="646" y="350" class="m" text-anchor="middle">checkpoint</text>
+
+  <rect x="760" y="296" width="204" height="70" rx="6" class="ours"/>
+  <text x="862" y="318" class="s" text-anchor="middle" font-weight="bold">packet journal</text>
+  <text x="862" y="336" class="m" text-anchor="middle">copy of every client frame</text>
+  <text x="862" y="350" class="m" text-anchor="middle">since the last ACKed epoch</text>
+
+  <rect x="546" y="378" width="200" height="56" rx="6" class="ours"/>
+  <text x="646" y="400" class="s" text-anchor="middle" font-weight="bold">detector</text>
+  <text x="646" y="418" class="m" text-anchor="middle">no heartbeat for 50 ms</text>
+
+  <rect x="760" y="378" width="204" height="56" rx="6" class="opt"/>
+  <text x="862" y="400" class="s" text-anchor="middle">opt-in: checkpoint log</text>
+  <text x="862" y="418" class="m" text-anchor="middle">restore any generation (PoC-I)</text>
+
+  <rect x="660" y="446" width="304" height="62" rx="6" class="opt"/>
+  <text x="672" y="466" class="s">opt-in: pre-ship during silence (PoC-F)</text>
+  <text x="672" y="484" class="m">first reply after silence 50–95 → 30–66 ms</text>
+  <text x="672" y="499" class="m">costs more bytes while silent</text>
+
+  <!-- flows -->
+  <path d="M440,302 C490,302 500,224 546,224" class="rep" marker-end="url(#arg)"/>
+  <text x="474" y="268" class="m" style="fill:#9a6700">batch E</text>
+  <path d="M546,240 C505,240 490,470 454,470" class="rep" marker-end="url(#arg)"/>
+  <text x="482" y="400" class="m" style="fill:#9a6700">ACK E</text>
+  <path d="M454,500 L500,500 L500,406 L546,406" class="hb" marker-end="url(#arr)"/>
+  <text x="474" y="534" class="m" style="fill:#cf222e">heartbeat</text>
+  <path d="M390,194 L390,88 L400,88" class="ln" marker-end="url(#ar)"/>
+  <text x="300" y="124" class="m">released frames</text>
+  <path d="M600,88 L862,88 L862,296" class="ln" marker-end="url(#ar)"/>
+  <text x="700" y="82" class="m">client frames mirrored</text>
+  <path d="M646,284 L646,296" class="ln"/>
+
+  <!-- WITNESS -->
+  <rect x="330" y="540" width="340" height="64" rx="8" class="wit"/>
+  <text x="500" y="562" class="s" text-anchor="middle" font-weight="bold">witness (third node)</text>
+  <text x="500" y="580" class="m" text-anchor="middle">grants term T+1 only after fencing the old primary</text>
+  <text x="500" y="595" class="m" text-anchor="middle">(switch-port cut); fails closed on a 2 s fence timeout</text>
+  <path d="M600,434 L600,540" class="wl" marker-end="url(#arp)"/>
+  <text x="606" y="470" class="m" style="fill:#8250df">claim T</text>
+  <path d="M330,572 L245,572 L245,520" class="wl" marker-end="url(#arp)"/>
+  <text x="252" y="540" class="m" style="fill:#8250df">fence (cut links)</text>
+
+  <!-- failover timeline -->
+  <text x="20" y="636" class="t" font-weight="bold">Failover (primary killed → client's next reply: 77–91 ms; 131 ms median at host load ~100)</text>
+  <rect x="20"  y="648" width="376" height="34" rx="4" class="ours"/>
+  <text x="208" y="670" class="s" text-anchor="middle">detect: ~47 ms (50 ms timeout)</text>
+  <rect x="396" y="648" width="80" height="34" rx="4" class="wit"/>
+  <text x="436" y="663" class="m" text-anchor="middle">fence+grant</text>
+  <text x="436" y="676" class="m" text-anchor="middle">5–14 ms</text>
+  <rect x="476" y="648" width="160" height="34" rx="4" class="qemu"/>
+  <text x="556" y="663" class="m" text-anchor="middle">promote ~20 ms (8 ms is a</text>
+  <text x="556" y="676" class="m" text-anchor="middle">test-only step, TASK-0096)</text>
+  <rect x="636" y="648" width="344" height="34" rx="4" class="fork"/>
+  <text x="808" y="663" class="m" text-anchor="middle">re-emit the ACKed epoch's held replies, replay journaled</text>
+  <text x="808" y="676" class="m" text-anchor="middle">client frames: no wait for the client's TCP retransmit</text>
+
+  <!-- numbers -->
+  <text x="20" y="712" class="t" font-weight="bold">Steady state</text>
+  <text x="20" y="732" class="s">reply delay (hold) p50: 9.5–14 ms local; 13–15 ms on 1 Gbit + 5 ms RTT; ~30 ms for a heavy RAM writer at 1 Gbit</text>
+  <text x="20" y="750" class="s">replication bandwidth: 13–25 MB/s raw; 0.3–1.0 MB/s with XOR + lz4 (txn, key-value workloads)</text>
+  <text x="20" y="768" class="m">Open: false failovers under load (2/66, fenced so harmless but needless); unbounded egress queue; 128 MiB / 1 vCPU guests only; one shared host, not two machines.</text>
+
+  <rect x="20" y="778" width="12" height="12" class="qemu"/><text x="38" y="789" class="m">QEMU</text>
+  <rect x="90" y="778" width="12" height="12" class="fork"/><text x="108" y="789" class="m">our QEMU fork code</text>
+  <rect x="230" y="778" width="12" height="12" class="ours"/><text x="248" y="789" class="m">our Rust code</text>
+  <rect x="340" y="778" width="12" height="12" class="opt"/><text x="358" y="789" class="m">opt-in</text>
+  <line x1="410" y1="784" x2="440" y2="784" class="rep"/><text x="446" y="789" class="m">replication</text>
+  <line x1="520" y1="784" x2="550" y2="784" class="hb"/><text x="556" y="789" class="m">heartbeat</text>
+  <line x1="620" y1="784" x2="650" y2="784" class="wl"/><text x="656" y="789" class="m">witness / fence</text>
+</svg>
