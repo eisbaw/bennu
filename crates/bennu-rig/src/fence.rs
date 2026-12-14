@@ -307,7 +307,11 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         POSITIVE_REPLY_TIMEOUT_MS
     };
     let delayed = matches!(case, Case::DelayedAck { .. });
-    let hold = if delayed {
+    // An outage case declares that the primary emits nothing after the
+    // fault, so no reply may be in flight at it: the client holds after
+    // ack K and is released once the fault took effect (otherwise an ack
+    // that crossed just before the cut releases one more epoch after it).
+    let hold = if delayed || outage {
         HoldAt::KillAck
     } else {
         HoldAt::None
@@ -629,6 +633,9 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         "{scenario}: fault on ack {} at {fault_t}",
         trigger.seq
     ));
+    if outage {
+        write_new(&release, "released\n")?;
+    }
     let promotes = case.outcome() == Outcome::Promoted;
     let promotion = if promotes {
         Some(detected_promotion(out, &mut recv, &standby_ram, false)?)
