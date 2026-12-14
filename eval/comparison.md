@@ -187,7 +187,7 @@ Reading notes.
   ack thread), staging the same order. The `sup CPU` column is not
   comparable for k2: it stops at the send, without the release. The
   mechanism itself works where batches do overlap (`pocg-inflight`:
-  periodic cuts, a 450 ms one-way delay; two in flight at the kill,
+  periodic 1 s cuts, a 1.2 s one-way delay; two in flight at the kill,
   PASS; `pocg-release-next` FAIL missing-id).
 - The writer on a shaped 1 Gbit FIFO did not trip the 50 ms detector,
   although heartbeats queue behind a 36 ms batch; three runs only.

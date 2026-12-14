@@ -331,20 +331,22 @@ pub struct Ship {
 /// PoC-G journeys (`pocg-*`): cut periodic every [`POCG_PERIOD_MS`], the
 /// primary's replication egress delayed [`POCG_DELAY_US`] one way (netem
 /// in its namespace, so a batch still queued there meets the kill's cut),
-/// K = 2. At the ack of E, E+1 was cut a period after E and still waits
-/// `delay - period` in the primary's queue, far above the rig's kill
-/// latency (ack to kill, a few ms).
+/// K = 2. E+1 is cut a period after E, so at the ack of E it is in the
+/// primary's queue and arrives one period later: the window in which the
+/// kill must cut the link. The rig's client ack to link cut is a few ms
+/// on a quiet host; about 460 ms was seen at load 116 (with a 300 ms
+/// period, the plant then went void), hence a whole second.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pipelined {
     /// `--plant release-next`.
     pub release_next: bool,
 }
 
-const POCG_PERIOD_MS: u64 = 300;
-const POCG_DELAY_US: u64 = 450_000;
+const POCG_PERIOD_MS: u64 = 1000;
+const POCG_DELAY_US: u64 = 1_200_000;
 /// The kill ack of the PoC-G journeys: early, as each transaction waits
 /// about one delay and part of a period.
-const POCG_KILL_ACK: u64 = 8;
+const POCG_KILL_ACK: u64 = 6;
 const _: () = assert!(POCG_DELAY_US > POCG_PERIOD_MS * 1000);
 
 /// The standby QEMU's word that the stream it loaded had no vmdesc.
