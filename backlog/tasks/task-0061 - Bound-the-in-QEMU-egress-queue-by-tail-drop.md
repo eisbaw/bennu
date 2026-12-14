@@ -5,7 +5,7 @@ status: Done
 assignee:
   - '@claude'
 created_date: '2026-12-13T16:09:11Z'
-updated_date: '2026-12-14T16:56:42Z'
+updated_date: '2026-12-14T16:57:06Z'
 labels:
   - poc
   - wave-3
@@ -50,6 +50,8 @@ Results (eval/comparison.md 'Egress queue bounded by tail drop'): 3 seeds + a 4t
 Gotchas: (1) the gate oracle's emitter capture is filter-dump ahead of the queue, so drops are missing-frame by construction: the journeys expect FAIL missing-frame only (early-frame still fails), and the run checks missing == dropped. (2) A byte bound leaves up to one frame of slack: with 1000-byte datagrams the guest's small TCP segments always fit and none was dropped; the journey uses 60-byte datagrams. (3) The heartbeat detector would read a SIGSTOPped receiver's backlog as a gap, so the journeys run without it (rig promotes). (4) Review found a pre-existing silent drop on the release path (net/queue.c nq_maxlen 10000, no sent_cb); comments corrected, follow-up task filed after merging origin. (5) GSO frames are left out of re-emission with only a warning: TASK-0124, not touched here.
 
 Gate: nix develop -c just e2e exit 0, 538 s, 62 checks (run b2). Run b1 on the previous revision failed only poc-c-dev-delta-base with outcome not-refused-3, the known flake (hyp H-0a374009); code changed after it (equality check, comments), hence b2.
+
+Release-path drop follow-up: TASK-0125.
 <!-- SECTION:NOTES:END -->
 
 ## Final Summary
