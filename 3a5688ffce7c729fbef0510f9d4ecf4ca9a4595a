@@ -1,0 +1,5 @@
+gate: LIGHT (implementer run) | 2026-12-14 | exit=0 (implementer-reported)
+ran: nix develop -c just e2e on merged tree: 272 unit tests pass, selftest 63; 589 s of 600 s budget
+also: just poci (poci-pitr PASS, poci-pitr-wrong-squash red as planted)
+skipped: lint (advisory); orchestrator did not re-run
+slip: 6c917fb, 6f9077b committed before the gate ran
