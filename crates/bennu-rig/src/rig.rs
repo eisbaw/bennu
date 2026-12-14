@@ -1170,6 +1170,31 @@ impl Rig {
         })
     }
 
+    /// Stop `pid` (`process`, a process this rig started) for `dur`, then
+    /// let it go on: a stall, not a fault, so it is logged as a `note`
+    /// (a run's one `after-ack` line is its fault). Returns the stamp of
+    /// the stop (every thread seen stopped).
+    pub fn stall(&mut self, process: &str, pid: u32, dur: Duration) -> Result<u64> {
+        freeze(pid)?;
+        let stopped = now_ns();
+        thread::sleep(dur);
+        let st = Command::new("kill")
+            .args(["-CONT", &pid.to_string()])
+            .status()
+            .map_err(|e| format!("kill -CONT {pid}: {e}"))?;
+        if !st.success() {
+            return Err(format!("kill -CONT {pid}: {st}"));
+        }
+        self.event(|t| RigEvent::Note {
+            t,
+            text: format!(
+                "stalled {process} stopped-t {stopped} for {} ms",
+                (t - stopped) / 1_000_000
+            ),
+        })?;
+        Ok(stopped)
+    }
+
     // ---- probes ---------------------------------------------------------
 
     /// Start one traffic check of `path`; its exit status says if it got

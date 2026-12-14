@@ -173,12 +173,21 @@ pub struct Opts {
     pub link: Option<crate::schedule::Netem>,
     /// PoC-G: `--inflight` of the supervisor and the journal's replay bound.
     pub inflight: Option<u64>,
+    /// Before the fault, on ack ceil(K/2): stall the primary's supervisor
+    /// for [`STALL`], so the standby's timeout passes, the probe is
+    /// answered and the claim refused; the standby must go on applying
+    /// and later promote a newer generation (TASK-0112).
+    pub stall_first: bool,
 }
+
+/// The supervisor stall of [`Opts::stall_first`]: past the 50 ms
+/// detection timeout, well inside `detect::SILENT_BOUND`.
+const STALL: Duration = Duration::from_millis(100);
 
 /// `pocj-*` scenarios: PoC-J on the isolated primary. Pure.
 pub fn parse_pocj(scenario: &str) -> Result<Opts> {
     let journal = match scenario {
-        "pocj-isolate" | "pocj-isolate-rto5" => Journal::On,
+        "pocj-isolate" | "pocj-isolate-rto5" | "pocj-refused-isolate" => Journal::On,
         "pocj-early-reemit" => Journal::EarlyReemit,
         "fence-isolate" | "fence-isolate-rto5" => Journal::Off,
         _ => return Err(format!("{scenario}: not a PoC-J scenario")),
@@ -191,6 +200,7 @@ pub fn parse_pocj(scenario: &str) -> Result<Opts> {
             "pocj-isolate"
         }),
         client_rto_min_ms: scenario.ends_with("-rto5").then_some(RTO_MIN_CONTROL_MS),
+        stall_first: scenario == "pocj-refused-isolate",
         ..Opts::default()
     })
 }
@@ -384,6 +394,23 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
             pre.kill_after_ack
         ));
     }
+    let stalled_t = if opts.stall_first {
+        let mut pre = sched.clone();
+        pre.kill_after_ack = sched.kill_after_ack.div_ceil(2);
+        if let Err(e) = wait_kill_ack(&mut rig, &mut client, out, &pre) {
+            return Err(sup.explain(e));
+        }
+        rest.faults.retain(|f| f.after_ack > pre.kill_after_ack);
+        let t = rig.stall(&format!("{PRIMARY}-supervisor"), sup.pid(), STALL)?;
+        say(&format!(
+            "{scenario}: supervisor stalled {} ms after ack {}",
+            STALL.as_millis(),
+            pre.kill_after_ack
+        ));
+        Some(t)
+    } else {
+        None
+    };
     let trigger = match wait_kill_ack(&mut rig, &mut client, out, &rest) {
         Ok(a) => a,
         Err(e) => return Err(sup.explain(e)),
@@ -552,6 +579,9 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     if let Case::Freeze(what) = case {
         freeze_check(out, scenario, what, fault_t)?;
     }
+    if let Some(t) = stalled_t {
+        refused_then_promoted(out, scenario, t, fault_t)?;
+    }
     // The standby's first guest frame after the fault: its RARP, or a
     // frame PoC-J re-emitted or the guest sent before the RARP.
     let first_standby = standby_frames_after(&seen, fault_t).first().copied();
@@ -643,6 +673,45 @@ fn freeze_check(out: &Path, scenario: &str, what: Frozen, fault_t: u64) -> Resul
             )
         },
     )
+}
+
+/// [`Opts::stall_first`]: between the stall (at `stalled_t`) and the fault
+/// the standby refused at least one claim on an answered probe, committed
+/// a batch after its last refusal (it went on applying), and then
+/// promoted that batch or a newer one, by `receiver.log`.
+fn refused_then_promoted(out: &Path, scenario: &str, stalled_t: u64, fault_t: u64) -> Result<()> {
+    let log = read(out, "receiver.log")?;
+    let stamped = |l: &str| l.split(' ').next().and_then(|t| t.parse::<u64>().ok());
+    let word = |l: &str, i: usize| l.split(' ').nth(i).map(str::to_string);
+    let refused: Vec<u64> = log
+        .lines()
+        .filter(|l| word(l, 1).as_deref() == Some("probe-answered"))
+        .filter_map(stamped)
+        .filter(|&t| t >= stalled_t && t < fault_t)
+        .collect();
+    let last_refusal = *refused.last().ok_or_else(|| {
+        format!("no claim refused on an answered probe between the stall at {stalled_t} and the fault")
+    })?;
+    let committed_after = log
+        .lines()
+        .filter(|l| word(l, 1).as_deref() == Some("committed"))
+        .filter(|l| stamped(l).is_some_and(|t| t > last_refusal && t < fault_t))
+        .filter_map(|l| word(l, 2)?.parse::<u64>().ok())
+        .max()
+        .ok_or_else(|| format!("no batch committed after the refusal at {last_refusal}"))?;
+    let promoted = log
+        .lines()
+        .find(|l| word(l, 1).as_deref() == Some("self-promoted"))
+        .and_then(|l| word(l, 2)?.parse::<u64>().ok())
+        .ok_or("receiver.log: no self-promoted line")?;
+    say(&format!(
+        "{scenario}: {} claim(s) refused after the stall; batch {committed_after} committed after \
+         the last; promoted {promoted}",
+        refused.len()
+    ));
+    ensure(promoted >= committed_after, || {
+        format!("promoted {promoted}, older than batch {committed_after} committed after the refusal")
+    })
 }
 
 /// The manifest, with the case's outcome declared before the run. The
