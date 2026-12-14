@@ -135,7 +135,7 @@ impl Params<'_> {
              client-interval-ms {}\nclient-reply-timeout-ms {}\nclient-ack {}\n\
              client-hold-after-ack {}\n\
              guest-ip {}\nguest-mac {}\nguest-port {}\n\
-             qemu-machine {}\nqemu-cpu {}\nqemu-ram-mib {}\n",
+             qemu-machine {}\nqemu-cpu {}\nqemu-ram-mib-default {}\n",
             self.scenario,
             self.host_kernel.trim(),
             self.bennu_commit.trim(),

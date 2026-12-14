@@ -179,7 +179,7 @@ pub fn check_smoke_output(stdout: &str) -> Result<()> {
 /// KVM, ask QMP whether KVM is enabled and that there are no block devices,
 /// quit. A QEMU that builds but cannot start the pinned machine fails here.
 pub fn smoke(bin: &Path) -> Result<String> {
-    let mut argv = qemu::machine_args();
+    let mut argv = qemu::machine_args(&qemu::Machine::default());
     argv.extend(["-S", "-qmp", "stdio"].map(String::from));
     let mut child = Command::new(bin)
         .args(&argv)

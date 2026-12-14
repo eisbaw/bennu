@@ -826,3 +826,87 @@ per-record encoding if the log leaves RAM. Not built here: a delayed
 follower as a running process (here: a cursor restored and promoted on
 demand, one epoch behind), retention, compaction off the rig's process,
 and disks.
+
+## Scale sweep: RAM, vCPUs, and the dirty ring (TASK-0115)
+
+Run with `just guest-smp` and `BENNU_GUEST=$PWD/result-guest-smp just eval-table 3 1 "fused-kv fused-kv-m1024 fused-kv-m4096 fused-kv-m8192 fused-kv-v2 fused-kv-v4 fused-kv-m8192-v4 fused-kv-ring"`.
+New eval modifiers: `m<MiB>` guest RAM, `v<N>` vCPUs, `ring` KVM's
+dirty ring (4096 entries per vCPU) instead of the bitmap. New columns:
+QEMU's own split of the fused cut, p50: device save, the final dirty
+sync with the bitmap snapshot-and-clear, and the scan of that snapshot
+over every page plus the page write (`migration/bennu.c` `save-us`,
+`sync-us`, `copy-us`). Every cell ran the SMP guest (`just guest-smp`:
+SMP, ACPI, up to 8 CPUs), the 1-vCPU cells included; the rig checks
+the guest's own CPU count against `-smp`. The gate's reference guest
+stays uniprocessor (with SMP+ACPI, PoC-A's device compare saw a timer
+interrupt pending in the standby's APIC, hyp E-832e49e1). The `fused`
+row, 5.2-6.7 ms, matches the uniprocessor numbers above.
+
+Commit 9b80f0d8f577 (dirty), qemu 5c0ba845602f;
+host load (1/5/15 min) 42.47 57.91 74.10 before, 11.39 33.18 59.31 after, 48 CPUs;
+seeds 1..3, 0 runs failed. Ranges are min..max over the runs (one value: within 5%).
+| candidate | workload | link | runs | pause p50 ms | hold p50 ms | kill -> next reply ms | MB/s | txn/s | guest work/s | KB/cut | sup CPU ms/cut | encode ms | standby decode ms | standby apply ms | changed B/page | standby staged KB max | cuts overlapped | pre-shipped % | QEMU save ms | QEMU sync ms | QEMU scan+copy ms |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| fused | kv | veth | 3 | 5.214..6.659 | 12.265 | 218.836 | 23.544 | 41.923 | 1623.506 | 548.602 | 2.344..3.076 | - | 0.001..0.001 | 0.479..0.692 | - | 805.521..2035.903 | 0/149 0/149 0/149 | 0.000 | 1.922..2.319 | 0.097..0.124 | 0.757..0.911 |
+| fused m1024 v1 | kv | veth | 3 | 6.923..11.290 | 13.699..18.419 | 224.153 | 19.547..21.962 | 32.659..40.262 | 1603.960 | 542.376..602.538 | 2.315..3.275 | - | 0.001..0.001 | 0.481..0.805 | - | 792.468..2007.170 | 0/149 0/149 0/149 | 0.000 | 1.891..3.096 | 0.175..0.243 | 2.364..3.818 |
+| fused m4096 v1 | kv | veth | 3 | 12.725..20.584 | 19.558..27.615 | 231.497 | 14.661..17.352 | 25.813..32.357 | 1612.265 | 535.742..571.798 | 2.275..3.309 | - | 0.001..0.001 | 0.481..0.771 | - | 809.625..1009.805 | 0/149 0/149 0/149 | 0.000 | 1.800..3.055 | 0.452..0.623 | 7.980..12.352 |
+| fused m8192 v1 | kv | veth | 3 | 20.531..25.014 | 26.881..31.861 | 235.481 | 12.142..13.968 | 22.144..25.987 | 1624.835 | 538.523 | 2.267..3.094 | - | 0.001..0.001 | 0.494..0.677 | - | 767.764..899.260 | 0/149 0/149 0/149 | 0.000 | 1.793..2.200 | 0.816..1.012 | 15.432..17.618 |
+| fused m8192 v4 | kv | veth | 3 | 22.056..36.565 | 28.012..43.699 | 245.974 | 14.557..18.091 | 18.920..24.274 | 1620.370 | 750.281 | 2.556..3.434 | - | 0.001..0.001 | 0.623..0.933 | - | 940.273..1104.429 | 0/149 0/149 0/149 | 0.000 | 2.207..3.552 | 0.843..1.046 | 15.648..26.607 |
+| fused m128 v1 ring | kv | veth | 3 | 5.125..7.319 | 10.308..13.953 | 220.415 | 23.016..24.770 | 39.720..46.694 | 1614.350 | 534.029..583.346 | 2.191..3.167 | - | 0.001..0.001 | 0.502..0.734 | - | 714.426..1826.645 | 0/149 0/149 0/149 | 0.000 | 1.825..2.426 | 0.136..0.159 | 0.739..1.033 |
+| fused m128 v2 | kv | veth | 3 | 5.474..8.522 | 11.107..15.776 | 221.979 | 24.638..28.903 | 36.237..45.702 | 1609.499 | 636.667..684.476 | 2.335..3.256 | - | 0.001..0.001 | 0.546..0.846 | - | 821.473..2101.615 | 0/149 0/149 0/149 | 0.000 | 1.960..3.041 | 0.096..0.130 | 0.814..1.158 |
+| fused m128 v4 | kv | veth | 3 | 5.877..10.242 | 11.964..18.090 | 223.746 | 26.827..32.751 | 33.036..44.449 | 1585.406 | 741.753..817.512 | 2.335..3.534 | - | 0.001..0.001 | 0.617..0.948 | - | 899.502..2355.300 | 0/149 0/149 0/149 | 0.000 | 2.128..3.603 | 0.098..0.160 | 0.812..1.415 |
+
+Full-state oracle (`scale-oracle-m<MiB>-v<N>[-ring]`: `poc-c-oracle`
+with the kv store plus one 4 MiB page writer per vCPU, 12 cuts, the
+cross-check at every cut, the full RAM compare at the last):
+
+| point | runs | cross-check missed | RAM oracle |
+|---|---|---|---|
+| 8 GiB, 4 vCPUs | 3 | none | equal |
+| 8 GiB, 4 vCPUs, ring | 1 | none | equal |
+| 128 MiB, 4 vCPUs | 2 | none | equal |
+| 128 MiB, 4 vCPUs, ring | 1 | none | equal |
+| 128 MiB, 1 vCPU, ring | 1 | none | equal (two earlier runs void: the harness race below) |
+
+Each eval run above is also a failover judged PASS by the checker
+(8 GiB / 4 vCPUs included; the ring at 128 MiB, 1 vCPU).
+
+Reading notes.
+
+- **Pause scales with RAM, about 2 ms per GiB.** p50 5.2-6.7 ms at
+  128 MiB, 6.9-11.3 at 1 GiB, 12.7-20.6 at 4 GiB, 20.5-25.0 at 8 GiB
+  (1 vCPU). Almost all of the growth is QEMU's scan+copy: 0.8 -> 15.4-17.6
+  ms, the per-page `physical_memory_snapshot_get_dirty` test over every
+  page of the block (2M pages at 8 GiB), while the pages written stay
+  about 540 KB per cut. The dirty sync itself grows only 0.1 -> 0.8-1.0
+  ms; the device save does not grow. The hold follows the pause (12 ->
+  27-32 ms) and the client's txn/s drops (42 -> 22-26).
+- **vCPUs: no clear cost.** 128 MiB at 1, 2, 4 vCPUs: pause 5.2-6.7,
+  5.5-8.5, 5.9-10.2 ms (overlapping ranges, the upper end rises); the
+  SMP guest also ships more per cut (549 -> 742 KB/cut at 4 vCPUs;
+  per-CPU kernel data is a guess, unmeasured). 8 GiB at 4 vCPUs: 22.1-36.6 ms against 20.5-25.0
+  at 1 vCPU: overlapping ranges, the upper end up to about 45% higher;
+  scan+copy 15.6-26.6 against 15.4-17.6 ms, a wider spread (host load 42).
+- **Where it hurts.** Against the 5 ms baseline, 1 GiB adds 0.2-6 ms and
+  4 GiB doubles to triples the pause. The cost is the O(RAM) scan, not
+  copying: walking the snapshot by words (skip zero words) instead of
+  testing each page would remove most of it; not done here (follow-up
+  TASK-0122).
+- **Seed cut.** The first cut reads all RAM (zero pages skipped): 0.18 s
+  at 128 MiB, 7.4-10.4 s at 8 GiB (eval runs), a one-time pause when protection
+  starts, and it faults in every page of the primary's RAM file.
+- **Dirty ring.** Accepted on this host (Xeon E5-2697 v2, `kvm_intel
+  pml=N`): QEMU enables it without its fallback warning and
+  `calc-dirty-rate` in `dirty-ring` mode is allowed (refused with the
+  bitmap). KVM's ring works on write-protect faults; PML only
+  accelerates it. The fork's cut works unchanged in ring mode (QEMU
+  reaps the rings in the final sync): 128 MiB ring pause 5.1-7.3 ms, the
+  same as the bitmap, and the oracle is equal at 1 and 4 vCPUs and at
+  8 GiB.
+- **A harness race found on the way:** the oracle stopped the receiver
+  after the last ack (committed) and before its apply finished, so the
+  tail of a large last batch was missing from the standby's file
+  (`differs-192-pages`, the cross-check silent). Not a tracking bug; the
+  oracle and tracking runs now wait for `applied E`.
+- Host shared, load as above (1-min load 42 before). Three runs per cell;
+  ranges, not distributions.

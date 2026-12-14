@@ -281,6 +281,7 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
             crate::fence::run_with(out, seed, n, Fence::Isolate, opts)
         }
         n if n.starts_with("eval-") => crate::poc::eval(out, seed, n),
+        n if n.starts_with("scale-oracle-") => crate::poc::scale_oracle(out, n),
         n if n.starts_with("profile-") => crate::profile::run(out, n),
         n if n.starts_with("measure-") => crate::poc::measure(out, seed, n),
         n if n.starts_with("silence-") => crate::poc::silence(out, seed, n),

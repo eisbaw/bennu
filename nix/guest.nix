@@ -20,12 +20,22 @@
   cpio,
   # Cargo workspace source (Cargo.toml, Cargo.lock, crates/).
   workspaceSrc,
+  # Extra kernel options on top of guest/kernel.config (the SMP guest).
+  extraFragment ? null,
+  # Name suffix of the outputs, e.g. "-smp".
+  variant ? "",
 }:
 let
-  fragment = ./guest/kernel.config;
+  fragment =
+    if extraFragment == null then
+      ./guest/kernel.config
+    else
+      runCommand "bennu-guest${variant}-kernel.config" { } ''
+        cat ${./guest/kernel.config} ${extraFragment} > $out
+      '';
 
   kernel = stdenv.mkDerivation {
-    pname = "bennu-guest-kernel";
+    pname = "bennu-guest${variant}-kernel";
     inherit (linux_6_18) version src;
     nativeBuildInputs = [
       flex
@@ -113,7 +123,7 @@ let
       | cpio --null --create --format=newc --owner=0:0 --reproducible --quiet > $out
   '';
 in
-runCommand "bennu-guest-${kernel.version}"
+runCommand "bennu-guest${variant}-${kernel.version}"
   {
     passthru = { inherit kernel init initrd; };
     meta.platforms = [ "x86_64-linux" ];

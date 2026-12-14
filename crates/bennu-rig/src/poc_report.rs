@@ -216,6 +216,11 @@ pub struct PolicyRun {
     /// encoded (the supervisor reads and seals the batch), and of encoded
     /// to acked (send, the standby's checks and commit, the ack): ship+ack.
     pub save_p50_ms: Option<f64>,
+    /// p50 of the rest of QEMU's split of a fused cut (PoC-C): the final
+    /// dirty sync with the bitmap snapshot-and-clear (`sync-us`), and the
+    /// scan of that snapshot over all pages plus the page write (`copy-us`).
+    pub sync_p50_ms: Option<f64>,
+    pub copy_p50_ms: Option<f64>,
     pub seal_p50_ms: Option<f64>,
     pub ship_ack_p50_ms: Option<f64>,
     /// Cuts per trigger word, e.g. `forced 3`.
@@ -332,6 +337,16 @@ pub fn policy_run(measure: &str, sup_log: &str, gate_log: &str, frames: &str) ->
         save_p50_ms: p50(inside
             .iter()
             .filter_map(|r| r.save_us)
+            .map(|u| u as f64 / 1e3)
+            .collect()),
+        sync_p50_ms: p50(inside
+            .iter()
+            .filter_map(|r| r.sync_us)
+            .map(|u| u as f64 / 1e3)
+            .collect()),
+        copy_p50_ms: p50(inside
+            .iter()
+            .filter_map(|r| r.copy_us)
             .map(|u| u as f64 / 1e3)
             .collect()),
         seal_p50_ms: p50(inside
@@ -962,8 +977,9 @@ pub fn eval_table(runs: &[EvalRun]) -> String {
     let mut out = String::from(
         "| candidate | workload | link | runs | pause p50 ms | hold p50 ms | kill -> next reply ms | MB/s | txn/s \
          | guest work/s | KB/cut | sup CPU ms/cut | encode ms | standby decode ms | standby apply ms \
-         | changed B/page | standby staged KB max | cuts overlapped | pre-shipped % |\n\
-         |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n",
+         | changed B/page | standby staged KB max | cuts overlapped | pre-shipped % \
+         | QEMU save ms | QEMU sync ms | QEMU scan+copy ms |\n\
+         |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n",
     );
     for (c, w, l) in cells {
         let rs: Vec<&EvalRun> = runs
@@ -972,7 +988,7 @@ pub fn eval_table(runs: &[EvalRun]) -> String {
             .collect();
         let _ = writeln!(
             out,
-            "| {c} | {w} | {l} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {c} | {w} | {l} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             rs.len(),
             range(
                 rs.iter()
@@ -1004,6 +1020,9 @@ pub fn eval_table(runs: &[EvalRun]) -> String {
                 .collect::<Vec<_>>()
                 .join(" "),
             range(rs.iter().map(|r| r.run.pre_pct())),
+            range(rs.iter().filter_map(|r| r.run.save_p50_ms)),
+            range(rs.iter().filter_map(|r| r.run.sync_p50_ms)),
+            range(rs.iter().filter_map(|r| r.run.copy_p50_ms)),
         );
     }
     out

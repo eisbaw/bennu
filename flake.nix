@@ -71,6 +71,13 @@
         };
       };
 
+      # The same guest with an SMP kernel (several vCPUs), for the scale
+      # sweep; the gate keeps the uniprocessor reference guest.
+      guest-smp = guest.override {
+        extraFragment = ./nix/guest/kernel-smp.config;
+        variant = "-smp";
+      };
+
       # Runs a Justfile recipe on the tracked sources inside the sandbox, so
       # `nix flake check` and the dev shell share one definition of each gate.
       justCheck =
@@ -109,7 +116,7 @@
       "bennu needs Nix >= ${minNix}, found ${builtins.nixVersion}";
     {
       packages.${system} = {
-        inherit qemu guest;
+        inherit qemu guest guest-smp;
       };
 
       devShells.${system}.default = pkgs.mkShell {

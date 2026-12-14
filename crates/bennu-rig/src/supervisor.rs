@@ -2163,11 +2163,11 @@ fn start_heartbeat(to: SocketAddr, period: Duration, vm_dir: &Path) -> Result<He
 /// What the heartbeat thread reads to report QEMU's stall
 /// ([`crate::detect::Stall`]): when the outstanding liveness query was
 /// sent (ns, 0 while none is), and the schedstat files of QEMU's main
-/// thread, its vCPU thread and the liveness thread.
+/// thread, its vCPU threads and the liveness thread.
 struct Liveness {
     pending: Arc<AtomicU64>,
     qemu_main: PathBuf,
-    vcpu: PathBuf,
+    vcpus: Vec<PathBuf>,
     thread: Arc<OnceLock<PathBuf>>,
 }
 
@@ -2181,7 +2181,8 @@ impl Liveness {
         let wait = crate::policy::parse_schedstat_wait;
         crate::detect::Progress {
             qemu_busy_ns: read(&self.qemu_main, crate::policy::parse_schedstat_busy),
-            vcpu_wait_ns: read(&self.vcpu, wait),
+            // Any vCPU waiting for a CPU is QEMU not getting one.
+            vcpu_wait_ns: self.vcpus.iter().map(|p| read(p, wait)).sum(),
             liveness_wait_ns: self
                 .thread
                 .get()
@@ -2192,7 +2193,7 @@ impl Liveness {
 
 /// Ask QEMU `query-status` on its liveness monitor every `period`, from a
 /// thread of its own; first find QEMU's main and vCPU threads
-/// (`query-cpus-fast`, the vCPU's thread group). On an error (QEMU gone,
+/// (`query-cpus-fast`, the vCPUs' thread group). On an error (QEMU gone,
 /// or no reply within the QMP timeout) the thread logs it and ends with
 /// the query left outstanding.
 fn start_liveness(vm_dir: &Path, period: Duration) -> Result<Liveness> {
@@ -2202,8 +2203,8 @@ fn start_liveness(vm_dir: &Path, period: Duration) -> Result<Liveness> {
         Path::new("/dev/null"),
         "QEMU liveness",
     )?;
-    let vcpu = vcpu_thread(&q.execute(r#"{"execute": "query-cpus-fast"}"#)?)?;
-    let status = format!("/proc/{vcpu}/status");
+    let vcpus = vcpu_threads(&q.execute(r#"{"execute": "query-cpus-fast"}"#)?)?;
+    let status = format!("/proc/{}/status", vcpus[0]);
     let pid = std::fs::read_to_string(&status)
         .ok()
         .and_then(|t| crate::policy::parse_status_tgid(&t))
@@ -2212,7 +2213,7 @@ fn start_liveness(vm_dir: &Path, period: Duration) -> Result<Liveness> {
     let live = Liveness {
         pending: Arc::new(AtomicU64::new(0)),
         qemu_main: task(pid),
-        vcpu: task(vcpu),
+        vcpus: vcpus.into_iter().map(task).collect(),
         thread: Arc::new(OnceLock::new()),
     };
     let (sent, me) = (Arc::clone(&live.pending), Arc::clone(&live.thread));
@@ -2319,23 +2320,41 @@ pub fn parse_gpa(s: &str) -> Result<u64> {
     Ok(v)
 }
 
-/// The host thread id of the one vCPU from a `query-cpus-fast` reply: the
-/// first `thread-id` (the CPU's `props` carry a topology `thread-id` too).
-/// Pure.
-fn vcpu_thread(reply: &str) -> Result<u64> {
+/// The host thread ids of the vCPUs from a `query-cpus-fast` reply, in
+/// order: each CPU's first `thread-id` (its `props` carry a topology
+/// `thread-id` too). Pure.
+fn vcpu_threads(reply: &str) -> Result<Vec<u64>> {
     let key = "\"thread-id\":";
-    let rest = reply
-        .split_once(key)
-        .map(|(_, r)| r.trim_start())
-        .ok_or_else(|| format!("query-cpus-fast: no thread-id in {reply}"))?;
-    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    let n = reply.matches("\"cpu-index\":").count();
-    if n != 1 {
-        return Err(format!("query-cpus-fast: want one vCPU, got {n}: {reply}"));
+    let segments: Vec<&str> = reply.split("\"cpu-index\":").collect();
+    let ids = segments[..segments.len() - 1]
+        .iter()
+        .map(|seg| {
+            let rest = seg
+                .split_once(key)
+                .map(|(_, r)| r.trim_start())
+                .ok_or_else(|| format!("query-cpus-fast: a CPU without thread-id in {reply}"))?;
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            digits
+                .parse()
+                .map_err(|e| format!("query-cpus-fast: thread-id '{digits}': {e}"))
+        })
+        .collect::<Result<Vec<u64>>>()?;
+    if ids.is_empty() {
+        return Err(format!("query-cpus-fast: no vCPU in {reply}"));
     }
-    digits
-        .parse()
-        .map_err(|e| format!("query-cpus-fast: thread-id '{digits}': {e}"))
+    Ok(ids)
+}
+
+/// The one vCPU's host thread ([`vcpu_threads`]); the idle policy reads
+/// one vCPU's CPU time. Pure.
+fn vcpu_thread(reply: &str) -> Result<u64> {
+    match vcpu_threads(reply)?[..] {
+        [t] => Ok(t),
+        ref ts => Err(format!(
+            "query-cpus-fast: want one vCPU, got {}: {reply}",
+            ts.len()
+        )),
+    }
 }
 
 /// CPU time of the calling thread, ns (`/proc/thread-self/schedstat`).
@@ -2402,6 +2421,9 @@ mod tests {
         let two =
             r#"{"return": [{"thread-id": 1, "cpu-index": 0}, {"thread-id": 2, "cpu-index": 1}]}"#;
         assert!(vcpu_thread(two).unwrap_err().contains("one vCPU"));
+        assert_eq!(vcpu_threads(two), Ok(vec![1, 2]));
+        let four = r#"{"return": [{"thread-id": 103, "props": {"core-id": 0, "thread-id": 0}, "cpu-index": 0}, {"thread-id": 104, "props": {"core-id": 1, "thread-id": 0}, "cpu-index": 1}, {"thread-id": 105, "props": {"thread-id": 0}, "cpu-index": 2}, {"thread-id": 106, "props": {"thread-id": 0}, "cpu-index": 3}]}"#;
+        assert_eq!(vcpu_threads(four), Ok(vec![103, 104, 105, 106]));
         assert!(vcpu_thread(r#"{"return": []}"#).is_err());
     }
 

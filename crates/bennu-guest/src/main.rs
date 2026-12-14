@@ -36,12 +36,14 @@ struct Config {
     /// ACK transaction seq N, then drop it from the store, so the ID query
     /// misses an acknowledged ID. Absent in every honest run.
     forget_seq: Option<u64>,
-    /// `bennu_writer=PAGES:MS[:SPAN]`: a RAM-heavy workload for cut-policy
+    /// `bennu_writer=PAGES:MS[:SPAN[:THREADS]]`: a RAM-heavy workload for cut-policy
     /// measurements. Every MS milliseconds a thread writes one byte into
     /// each of the next PAGES pages of its own SPAN-page buffer, wrapping
     /// at its end. SPAN defaults to PAGES: the same pages every time, a
     /// fixed working set; a larger SPAN makes the set dirtied since the
-    /// last cut grow with time, up to SPAN. Absent: no such thread.
+    /// last cut grow with time, up to SPAN. THREADS (default 1) such
+    /// threads, each on its own buffer; only the first reports its work.
+    /// Absent: no such thread.
     writer: Option<Writer>,
     /// `bennu_kv=OPS:MS`: a key-value store under a skewed write load
     /// ([`kv`]). Absent: no such thread.
@@ -80,7 +82,7 @@ fn parse_config(get: impl Fn(&str) -> Option<String>) -> Result<Config, String> 
     let writer = match get("bennu_writer") {
         None => None,
         Some(s) => Some(parse_writer(&s).ok_or_else(|| {
-            format!("bennu_writer={s}: want PAGES:MS[:SPAN], all > 0, SPAN >= PAGES")
+            format!("bennu_writer={s}: want PAGES:MS[:SPAN[:THREADS]], all > 0, SPAN >= PAGES")
         })?),
     };
     let kv = match get("bennu_kv") {
@@ -110,6 +112,7 @@ struct Writer {
     pages: usize,
     ms: u64,
     span: usize,
+    threads: usize,
 }
 
 fn parse_writer(s: &str) -> Option<Writer> {
@@ -120,17 +123,25 @@ fn parse_writer(s: &str) -> Option<Writer> {
         None => pages,
         Some(v) => v.parse().ok()?,
     };
-    (f.next().is_none() && pages > 0 && ms > 0 && span >= pages).then_some(Writer {
-        pages,
-        ms,
-        span,
-    })
+    let threads: usize = match f.next() {
+        None => 1,
+        Some(v) => v.parse().ok()?,
+    };
+    (f.next().is_none() && pages > 0 && ms > 0 && span >= pages && threads > 0).then_some(
+        Writer {
+            pages,
+            ms,
+            span,
+            threads,
+        },
+    )
 }
 
 /// Every `w.ms` milliseconds, write one byte into each of the next
 /// `w.pages` pages of a `w.span`-page buffer, wrapping at its end;
-/// forever. Volatile writes, so the compiler keeps every store.
-fn write_pages(w: Writer) {
+/// forever. Volatile writes, so the compiler keeps every store. Only a
+/// `report`ing thread prints its work (the rig reads one counter).
+fn write_pages(w: Writer, report: bool) {
     const PAGE: usize = 4096;
     let mut buf = vec![0u8; w.span * PAGE];
     let (mut next, mut round) = (0usize, 0u8);
@@ -138,7 +149,7 @@ fn write_pages(w: Writer) {
     let (mut writes, mut next_report) = (0u64, std::time::Duration::from_secs(1));
     loop {
         let t = start.elapsed();
-        if t >= next_report {
+        if report && t >= next_report {
             report_work("writer", writes, t);
             next_report = t + std::time::Duration::from_secs(1);
         }
@@ -242,6 +253,10 @@ fn serve_connection(stream: &mut std::net::TcpStream, store: &Mutex<Store>, forg
 
 fn run() -> Result<(), String> {
     let c = parse_config(|k| std::env::var(k).ok())?;
+    // The rig checks this against the -smp it asked for: a uniprocessor
+    // kernel would run on one vCPU and say nothing.
+    let cpus = std::thread::available_parallelism().map_or(0, |n| n.get());
+    eprintln!("bennu-guest: cpus {cpus}");
     configure_network(&c)?;
     let listen = SocketAddr::from((c.ip, c.port));
     let listener = TcpListener::bind(listen).map_err(|e| format!("bind {listen}: {e}"))?;
@@ -250,10 +265,12 @@ fn run() -> Result<(), String> {
     }
     if let Some(w) = c.writer {
         eprintln!(
-            "bennu-guest: writer: {} pages every {} ms over {} pages",
-            w.pages, w.ms, w.span
+            "bennu-guest: writer: {} pages every {} ms over {} pages, {} thread(s)",
+            w.pages, w.ms, w.span, w.threads
         );
-        std::thread::spawn(move || write_pages(w));
+        for i in 0..w.threads {
+            std::thread::spawn(move || write_pages(w, i == 0));
+        }
     }
     if let Some(k) = c.kv {
         eprintln!("bennu-guest: kv: {} puts every {} ms", k.ops, k.ms);
@@ -336,7 +353,8 @@ mod tests {
             Some(Writer {
                 pages: 1024,
                 ms: 10,
-                span: 1024
+                span: 1024,
+                threads: 1
             })
         );
         assert_eq!(
@@ -344,9 +362,11 @@ mod tests {
             Some(Writer {
                 pages: 16,
                 ms: 10,
-                span: 8192
+                span: 8192,
+                threads: 1
             })
         );
+        assert_eq!(parse_writer("16:10:16:4").map(|w| w.threads), Some(4));
         let c = cfg(&[
             ("bennu_ip", "10.0.0.100/24"),
             ("bennu_port", "7000"),
@@ -384,7 +404,7 @@ mod tests {
         ];
         assert!(e(&bad_kv).contains("bennu_kv"));
         for w in [
-            "1024", "0:10", "1024:0", "x:1", "16:10:8", "16:10:0", "1:1:1:1", "1:1:x",
+            "1024", "0:10", "1024:0", "x:1", "16:10:8", "16:10:0", "1:1:1:0", "1:1:1:1:1", "1:1:x",
         ] {
             let bad = [
                 ("bennu_ip", "10.0.0.1/24"),
