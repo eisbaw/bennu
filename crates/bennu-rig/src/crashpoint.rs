@@ -29,6 +29,9 @@ pub enum CrashPoint {
     /// Planted, receiver: the ACK of E sent before its redo record was
     /// written (a bug: nothing of E survives the kill).
     AckBeforeCommit,
+    /// Receiver (PoC-F): pages of epoch E pre-shipped and staged, batch E
+    /// not received.
+    MidPreship,
 }
 
 /// Which process holds the hook.
@@ -39,13 +42,14 @@ pub enum Side {
 }
 
 impl CrashPoint {
-    pub const ALL: [CrashPoint; 6] = [
+    pub const ALL: [CrashPoint; 7] = [
         CrashPoint::MidCut,
         CrashPoint::MidTransfer,
         CrashPoint::AfterCommit,
         CrashPoint::AfterAck,
         CrashPoint::MidApply,
         CrashPoint::AckBeforeCommit,
+        CrashPoint::MidPreship,
     ];
 
     pub fn name(self) -> &'static str {
@@ -56,6 +60,7 @@ impl CrashPoint {
             CrashPoint::AfterAck => "after-ack",
             CrashPoint::MidApply => "mid-apply",
             CrashPoint::AckBeforeCommit => "ack-before-commit",
+            CrashPoint::MidPreship => "mid-preship",
         }
     }
 
@@ -83,9 +88,10 @@ impl CrashPoint {
     pub fn side(self) -> Side {
         match self {
             CrashPoint::MidCut | CrashPoint::MidTransfer | CrashPoint::AfterAck => Side::Supervisor,
-            CrashPoint::AfterCommit | CrashPoint::MidApply | CrashPoint::AckBeforeCommit => {
-                Side::Receiver
-            }
+            CrashPoint::AfterCommit
+            | CrashPoint::MidApply
+            | CrashPoint::AckBeforeCommit
+            | CrashPoint::MidPreship => Side::Receiver,
         }
     }
 }

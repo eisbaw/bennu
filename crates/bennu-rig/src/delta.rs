@@ -29,6 +29,23 @@
 //!                         the pages to its RAM file after this)
 //! ```
 //!
+//! PoC-F, pre-ship rounds: between two batches, pages of the filling epoch
+//! that stayed clean for some rounds may go ahead of its batch, never
+//! acknowledged on their own:
+//!
+//! ```text
+//! -> preship <epoch> <pages> <crc32c>\n
+//!    <pages> x u64 LE page index (ascending)
+//!    <pages> x 4096 bytes of page data, same order (raw)
+//! ```
+//!
+//! The standby stages them for `<epoch>`, outside its RAM file and its
+//! committed records, and folds them under that epoch's batch when it
+//! commits it ([`merge_staged`]: a page the batch also carries takes the
+//! batch's version, which is newer). A promotion before that commit
+//! discards them, so a pre-shipped page never reaches the RAM file
+//! before the commit of its epoch.
+//!
 //! The CRC-32C covers everything after the header line; `<dev-crc32c>`
 //! covers the whole device state (rebuilt from a delta). The receiver
 //! refuses a batch whose parent is not the generation it holds. A
@@ -548,6 +565,141 @@ pub fn decode_pages(
     Ok((h, out))
 }
 
+/// PoC-F: the header of a pre-ship message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Preship {
+    /// The filling epoch: the batch these pages are folded into.
+    pub epoch: u64,
+    pub pages: u64,
+    pub crc: u32,
+}
+
+impl Preship {
+    pub fn line(&self) -> String {
+        format!("preship {} {} {:08x}\n", self.epoch, self.pages, self.crc)
+    }
+
+    /// `None` for a line that is not a pre-ship header (a batch's).
+    pub fn parse(line: &str) -> Option<Result<Preship, String>> {
+        let rest = line.strip_prefix("preship ")?;
+        let bad = || format!("preship header: want 'preship <epoch> <pages> <crc32c>', got '{}'", line.trim_end());
+        let w: Vec<&str> = rest.trim_end_matches('\n').split(' ').collect();
+        let [e, n, c] = w[..] else {
+            return Some(Err(bad()));
+        };
+        Some((|| {
+            Ok(Preship {
+                epoch: e.parse().map_err(|_| bad())?,
+                pages: n.parse().map_err(|_| bad())?,
+                crc: u32::from_str_radix(c, 16).map_err(|_| bad())?,
+            })
+        })())
+    }
+
+    pub fn payload_len(&self) -> Result<usize, String> {
+        usize::try_from(self.pages)
+            .ok()
+            .and_then(|n| n.checked_mul(8 + PAGE))
+            .ok_or_else(|| format!("preship {}: payload length overflows", self.epoch))
+    }
+}
+
+/// PoC-F, sender: a pre-ship message of `pages` (ascending) of the
+/// filling `epoch`, read from `ram`. Pure.
+pub fn encode_preship(epoch: u64, pages: &[u64], ram: &[u8]) -> (Preship, Vec<u8>) {
+    let mut payload = Vec::with_capacity(pages.len() * (8 + PAGE));
+    for p in pages {
+        payload.extend_from_slice(&p.to_le_bytes());
+    }
+    for &p in pages {
+        let o = p as usize * PAGE;
+        payload.extend_from_slice(&ram[o..o + PAGE]);
+    }
+    let h = Preship {
+        epoch,
+        pages: pages.len() as u64,
+        crc: crc32c(&payload),
+    };
+    (h, payload)
+}
+
+/// PoC-F, receiver: the `(page, data)` of a pre-ship payload, checked
+/// against its header (length, CRC, ascending pages). Pure.
+pub fn decode_preship<'a>(h: &Preship, payload: &'a [u8]) -> Result<Vec<(u64, &'a [u8])>, String> {
+    if payload.len() != h.payload_len()? {
+        return Err(format!(
+            "preship {}: payload is {} bytes, the header says {}",
+            h.epoch,
+            payload.len(),
+            h.payload_len()?
+        ));
+    }
+    let crc = crc32c(payload);
+    if crc != h.crc {
+        return Err(format!(
+            "preship {}: crc32c {crc:08x}, the header says {:08x}",
+            h.epoch, h.crc
+        ));
+    }
+    let (idx, data) = payload.split_at(h.pages as usize * 8);
+    let pages: Vec<u64> = idx
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|b| u64::from_le_bytes(*b))
+        .collect();
+    if !pages.is_sorted_by(|a, b| a < b) {
+        return Err(format!(
+            "preship {}: page indices not strictly ascending",
+            h.epoch
+        ));
+    }
+    Ok(pages
+        .into_iter()
+        .zip(data.as_chunks::<PAGE>().0.iter().map(|d| d.as_slice()))
+        .collect())
+}
+
+/// PoC-F, receiver: the raw batch `h`/`payload` (CRC checked) with the
+/// pages `staged` for its epoch folded in, as one batch: the union of
+/// pages, ascending, the batch's version where both have one; blocks,
+/// frames and device state as they were; resealed. Pure.
+pub fn merge_staged(
+    h: &Header,
+    payload: &[u8],
+    staged: &std::collections::BTreeMap<u64, Vec<u8>>,
+) -> Result<(Header, Vec<u8>), String> {
+    if h.enc != Encoding::Raw {
+        return Err(format!("batch {}: merging staged pages into encoded pages", h.epoch));
+    }
+    let b = layout(h, payload)?;
+    let mut pages: std::collections::BTreeMap<u64, &[u8]> =
+        staged.iter().map(|(&p, d)| (p, d.as_slice())).collect();
+    for (&p, d) in b.pages.iter().zip(b.data.as_chunks::<PAGE>().0) {
+        pages.insert(p, d.as_slice());
+    }
+    let rest = &payload[b.pages.len() * (8 + PAGE)..];
+    let mut out = Vec::with_capacity(pages.len() * (8 + PAGE) + rest.len());
+    for p in pages.keys() {
+        out.extend_from_slice(&p.to_le_bytes());
+    }
+    for d in pages.values() {
+        if d.len() != PAGE {
+            return Err(format!("batch {}: a staged page of {} bytes", h.epoch, d.len()));
+        }
+        out.extend_from_slice(d);
+    }
+    out.extend_from_slice(rest);
+    let merged = seal(
+        Header {
+            pages: pages.len() as u64,
+            ..h.clone()
+        },
+        &out,
+    )?;
+    Ok((merged, out))
+}
+
 /// The receiver's acknowledgement: the batch of `epoch` is committed.
 pub fn ack(epoch: u64) -> String {
     format!("committed {epoch}\n")
@@ -871,6 +1023,41 @@ mod tests {
         assert_eq!(highest_changed(&live, &shadow), Some(4));
         assert_eq!(highest_changed(&shadow, &shadow), None);
         assert_eq!(shadow, ram(6));
+    }
+
+    #[test]
+    fn preship_round_trips_and_merges_under_the_batch() {
+        let mut ram = ram(8);
+        write(&mut ram, 1, 0x11);
+        write(&mut ram, 3, 0x33);
+        let (ph, pp) = encode_preship(5, &[1, 3], &ram);
+        let line = ph.line();
+        assert_eq!(Preship::parse(&line), Some(Ok(ph)));
+        assert_eq!(Preship::parse("batch 1 0 0 0 0 0 raw 0 0\n"), None);
+        assert!(Preship::parse("preship 1 x 0\n").unwrap().is_err());
+        let got = decode_preship(&ph, &pp).unwrap();
+        assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), vec![1, 3]);
+        let mut bad = pp.clone();
+        bad[20] ^= 1;
+        assert!(decode_preship(&ph, &bad).unwrap_err().contains("crc32c"));
+        let staged: std::collections::BTreeMap<u64, Vec<u8>> =
+            got.into_iter().map(|(p, d)| (p, d.to_vec())).collect();
+
+        // Page 3 is rewritten after it was pre-shipped: the batch carries
+        // its newer version, which must win; page 1 comes only from staging.
+        write(&mut ram, 3, 0x34);
+        write(&mut ram, 6, 0x66);
+        let (h, payload) = encode(5, 4, &[3, 6], &ram, b"dev");
+        let (mh, mp) = merge_staged(&h, &payload, &staged).unwrap();
+        let b = decode(&mh, &mp).unwrap();
+        assert_eq!(b.pages, vec![1, 3, 6]);
+        assert_eq!(b.blob, b"dev");
+        let mut standby = vec![0u8; ram.len()];
+        b.apply(&mut standby).unwrap();
+        assert_eq!(standby, ram, "staged pages under the batch give the state at the cut");
+        // Nothing staged: the same batch.
+        let (eh, ep) = merge_staged(&h, &payload, &Default::default()).unwrap();
+        assert_eq!((eh, ep), (h, payload));
     }
 
     #[test]

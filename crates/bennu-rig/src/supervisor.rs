@@ -118,6 +118,19 @@
 //! as a full copy of guest RAM (128 MiB here), not a bounded cache. The
 //! receiver decodes against its RAM file before the commit.
 //!
+//! `--preship R,K` (cut, raw pages, output or output-bg, K=1; PoC-F):
+//! pre-ship rounds while the guest runs. Every R after the last cut the
+//! supervisor asks QEMU for one round (`x-bennu-preship`: dirty sync and
+//! clear while running, a countdown of K clean rounds per page), reads the
+//! pages that came due from its mapping of the RAM file and sends them as
+//! `preship <E>` (E the filling epoch; `delta.rs`). A page is so held back
+//! for a retention tau of K*R to (K+1)*R after its last write; pages still
+//! pending at the cut ride in its batch. Rounds are anchored on the last
+//! cut, so tau at or above the interval between cuts ships nothing early:
+//! today's batches. Each round is a `preship` line in `supervisor.log`;
+//! the epoch's record sums them (`pre-rounds`, `pre-pages`, `pre-bytes`).
+//! With the cross-check the shadow takes the pre-shipped pages as sent.
+//!
 //! `--keep-ram DIR` (cut): a plain copy of the whole RAM at each cut, taken
 //! while the guest is stopped, as `DIR/<epoch>.ram`; the newest two stay.
 //! The reference for a crash point's generation (the held cut or its
@@ -396,6 +409,97 @@ pub struct Config {
     /// PoC-G, `--inflight`: batches shipped and not yet acknowledged at
     /// once (1: each cut waits for the release of the one before).
     pub inflight: u64,
+    /// PoC-F, `--preship R,K`: a pre-ship round every R after the last
+    /// cut; a page ships once clean for K rounds (1 to 3).
+    pub preship: Option<(Duration, u8)>,
+}
+
+/// PoC-F: the pre-ship rounds of the filling epoch (see `--preship`).
+struct Preship {
+    period: Duration,
+    rounds: u8,
+    /// QEMU's index file of the pages due, beside the cut file.
+    file: PathBuf,
+    /// The next round, anchored on the last cut.
+    next: Instant,
+    /// Rounds, pages and bytes of the filling epoch so far.
+    done: (u64, u64, u64),
+}
+
+impl Preship {
+    /// One round: ask QEMU, ship the pages that came due as pre-ship
+    /// message of `epoch` (read from the RAM mapping after QEMU cleared
+    /// their bits, so a write racing the read marks them dirty again and
+    /// the cut carries them), log it, and schedule the next round.
+    fn round(
+        &mut self,
+        qmp: &mut Qmp,
+        link: &mut TcpStream,
+        f: &mut Fork,
+        epoch: u64,
+        log: &mut File,
+    ) -> Result<()> {
+        let t0 = now_ns();
+        let reply = qmp.execute(&format!(
+            r#"{{"execute": "x-bennu-preship", "arguments": {{"filename": "{}", "rounds": {}}}}}"#,
+            opt_path(&self.file)?,
+            self.rounds
+        ))?;
+        let n = qmp::field_u64(&reply, "pages")?;
+        let mut bytes = 0;
+        if n > 0 {
+            let raw = std::fs::read(&self.file)
+                .map_err(|e| format!("{}: {e}", self.file.display()))?;
+            if raw.len() as u64 != n * 8 {
+                return Err(format!(
+                    "x-bennu-preship: {n} pages, the index file has {} bytes",
+                    raw.len()
+                ));
+            }
+            let idx: Vec<u64> = raw
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|b| u64::from_le_bytes(*b))
+                .collect();
+            let (h, payload) = delta::encode_preship(epoch, &idx, f.live.as_slice());
+            if let Some(sh) = f.shadow.as_mut() {
+                // The shadow models the standby, which stages what was sent.
+                let data = &payload[idx.len() * 8..];
+                for (&p, d) in idx.iter().zip(data.as_chunks::<{ delta::PAGE }>().0) {
+                    let o = p as usize * delta::PAGE;
+                    sh[o..o + delta::PAGE].copy_from_slice(d);
+                }
+            }
+            let line = h.line();
+            link.write_all(line.as_bytes())
+                .and_then(|()| link.write_all(&payload))
+                .map_err(|e| format!("preship {epoch}: send: {e}"))?;
+            bytes = (line.len() + payload.len()) as u64;
+        }
+        let t1 = now_ns();
+        self.done.0 += 1;
+        self.done.1 += n;
+        self.done.2 += bytes;
+        writeln!(
+            log,
+            "preship {epoch} t {t0} pages {n} dirty {} pending {} bytes {bytes} sync-us {} \
+             scan-us {} round-us {}",
+            qmp::field_u64(&reply, "dirty")?,
+            qmp::field_u64(&reply, "pending")?,
+            qmp::field_u64(&reply, "sync-us")?,
+            qmp::field_u64(&reply, "scan-us")?,
+            (t1 - t0) / 1000
+        )
+        .map_err(|e| format!("supervisor log: {e}"))?;
+        self.next += self.period;
+        let now = Instant::now();
+        if self.next <= now {
+            // A round slower than the period: no catching up.
+            self.next = now + self.period;
+        }
+        Ok(())
+    }
 }
 
 /// Delta mode: the guest's RAM file and the shadow of the generation the
@@ -630,6 +734,14 @@ pub fn run(cfg: &Config) -> Result<()> {
     let (mut last_cut, mut last_release) = (start, start);
     // PoC-G: started once the seed was acknowledged.
     let mut pipe: Option<Pipe> = None;
+    // PoC-F: rounds run once the seed was cut (QEMU tracks from then on).
+    let mut preship = cfg.preship.map(|(period, rounds)| Preship {
+        period,
+        rounds,
+        file: cfg.file.with_extension("preship"),
+        next: start + period,
+        done: (0, 0, 0),
+    });
     // The planted release-ahead fires once.
     let mut released_ahead = false;
     // The planted fused failure fires once.
@@ -655,19 +767,36 @@ pub fn run(cfg: &Config) -> Result<()> {
                 skipped: 0,
                 held: None,
             },
-            p => wait_for_cut(
-                &p,
-                &mut gate,
-                pipe.as_mut(),
-                vcpu,
-                last_cut,
-                last_release,
-                || cfg.plant == Plant::BlindTrigger && planted.load(Ordering::SeqCst),
-            )?,
+            p => {
+                let epoch = gate.filling();
+                let mut round = |now: Instant| -> Result<Option<Instant>> {
+                    let (Some(pre), Some(f)) = (preship.as_mut(), fork.as_mut()) else {
+                        return Ok(None);
+                    };
+                    if now >= pre.next {
+                        pre.round(&mut qmp, &mut link, f, epoch, &mut log)?;
+                    }
+                    Ok(Some(pre.next))
+                };
+                wait_for_cut(
+                    &p,
+                    &mut gate,
+                    pipe.as_mut(),
+                    vcpu,
+                    last_cut,
+                    last_release,
+                    || cfg.plant == Plant::BlindTrigger && planted.load(Ordering::SeqCst),
+                    &mut round,
+                )?
+            }
         };
         let trigger_t = now_ns();
         let cpu0 = thread_cpu_ns()?;
         last_cut = Instant::now();
+        let pre_done = preship.as_mut().map(|p| {
+            p.next = last_cut + p.period;
+            std::mem::take(&mut p.done)
+        });
         // Latched before the stop: the cut that follows arming holds.
         let hold = cfg
             .crash_point
@@ -706,6 +835,9 @@ pub fn run(cfg: &Config) -> Result<()> {
         let stall = armed && cfg.plant == Plant::StallMidShip;
         let ahead = armed && cfg.plant == Plant::ReleaseAhead && !released_ahead;
         r.skipped = w.skipped;
+        if let Some((rounds, pages, bytes)) = pre_done {
+            (r.pre_rounds, r.pre_pages, r.pre_bytes) = (Some(rounds), Some(pages), Some(bytes));
+        }
         r.trigger = Some(w.trigger.word().to_string());
         r.trigger_t = Some(trigger_t);
         r.held = w.held;
@@ -995,6 +1127,7 @@ struct Wait {
 /// held for [`policy::STALL`] without a cut print `stalled-epoch` and end
 /// the run with an error. Under `idle` each window reads the vCPU thread's
 /// CPU time (`/proc/<tid>/schedstat`).
+#[allow(clippy::too_many_arguments)]
 fn wait_for_cut(
     p: &Policy,
     gate: &mut Gate,
@@ -1003,11 +1136,12 @@ fn wait_for_cut(
     last_cut: Instant,
     last_release: Instant,
     blind: impl Fn() -> bool,
+    round: &mut dyn FnMut(Instant) -> Result<Option<Instant>>,
 ) -> Result<Wait> {
     if gate.is_queue()
         && let Policy::Output { .. } = p
     {
-        return wait_for_output_event(p, gate, pipe, last_cut, last_release, blind);
+        return wait_for_output_event(p, gate, pipe, last_cut, last_release, blind, round);
     }
     let schedstat = vcpu.map(|tid| format!("/proc/{tid}/schedstat"));
     let cpu_ns = |path: &str| -> Result<u64> {
@@ -1093,6 +1227,8 @@ fn wait_held_filling(gate: &mut Gate, timeout: Duration) -> Result<()> {
 /// watchdog asks the queue itself every [`WATCH`]: frames of the filling
 /// epoch held for [`policy::STALL`] without a cut print `stalled-epoch`
 /// and end the run. The planted `blind-trigger` drops the events.
+/// `round(now)` runs a PoC-F pre-ship round if one is due and says when
+/// the next one is (`None`: no rounds); it runs only while no cut is due.
 fn wait_for_output_event(
     p: &Policy,
     gate: &mut Gate,
@@ -1100,6 +1236,7 @@ fn wait_for_output_event(
     last_cut: Instant,
     last_release: Instant,
     blind: impl Fn() -> bool,
+    round: &mut dyn FnMut(Instant) -> Result<Option<Instant>>,
 ) -> Result<Wait> {
     let mut seen = false;
     let mut held_since: Option<Instant> = None;
@@ -1148,7 +1285,13 @@ fn wait_for_output_event(
         } else {
             let watch = next_watch.saturating_duration_since(Instant::now());
             // output-bg: wake in time for the background cut.
-            policy::background_due(p, last_cut.elapsed()).map_or(watch, |d| watch.min(d))
+            let wait =
+                policy::background_due(p, last_cut.elapsed()).map_or(watch, |d| watch.min(d));
+            // PoC-F: and for the next pre-ship round.
+            match round(Instant::now())? {
+                Some(next) => wait.min(next.saturating_duration_since(Instant::now())),
+                None => wait,
+            }
         };
         // PoC-G: release what was acknowledged meanwhile.
         let wait = match pipe.as_deref_mut() {
@@ -1709,6 +1852,22 @@ fn check_config(cfg: &Config) -> Result<()> {
                  release-next",
                 cfg.inflight
             ));
+        }
+    }
+    if let Some((period, rounds)) = cfg.preship {
+        let fits = fork
+            && cfg.pages == delta::Encoding::Raw
+            && cfg.gate == GateKind::Queue
+            && matches!(cfg.policy, Policy::Output { .. })
+            && cfg.inflight == 1;
+        if !fits || !(1..=3).contains(&rounds) || period.is_zero() {
+            // xlz4 would need each pre-shipped page XORed against what the
+            // standby holds at that moment (TASK-0098's base question).
+            return Err(
+                "--preship R,K needs R > 0, K 1 to 3, --capture cut or cut-checked, raw pages, \
+                 --gate queue, --policy output or output-bg and --inflight 1"
+                    .into(),
+            );
         }
     }
     match cfg.plant {

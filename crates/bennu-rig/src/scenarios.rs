@@ -28,7 +28,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 69] = [
+pub const NAMES: [&str; 71] = [
     "gate-kernel",
     "gate",
     "gate-early-release",
@@ -84,6 +84,8 @@ pub const NAMES: [&str; 69] = [
     "crash-mid-apply-no-redo",
     "crash-unreached",
     "crash-ack-before-commit",
+    "crash-mid-preship",
+    "crash-mid-preship-apply-early",
     "fence-partition",
     "fence-grant-before-fence",
     "fence-delayed-ack",
@@ -223,6 +225,13 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
                 policy: "output",
                 plug: false,
             },
+        ),
+        "crash-mid-preship-apply-early" => crate::poc::crash_point(
+            out,
+            seed,
+            name,
+            CrashPoint::MidPreship,
+            CrashMode::PreshipApplyEarly,
         ),
         "crash-mid-apply-no-redo" => {
             crate::poc::crash_point(out, seed, name, CrashPoint::MidApply, CrashMode::NoRedo)

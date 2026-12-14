@@ -62,7 +62,7 @@ internal (run by the rig inside its namespaces):
                |fail-after-clear|dev-field|release-ahead|dev-delta-base|fail-fused
                |xor-base|release-next]
       [--victim GPA] [--keep-dev DIR] [--fuse yes|no] [--frames no|yes]
-      [--pages raw|zlz4|xlz4] [--inflight K]
+      [--pages raw|zlz4|xlz4] [--inflight K] [--preship R,K]
       [--keep-ram DIR] [--crash-point mid-cut|mid-transfer|after-ack]
       [--heartbeat ADDR --heartbeat-ms N]
       checkpoint supervisor, in the primary's namespace; --ram: PoC-A2
@@ -70,7 +70,8 @@ internal (run by the rig inside its namespaces):
       x-bennu-cut; cut-checked: plus the page compare as a cross-check),
       else PoC-A full checkpoints
   bennu-rig receive --listen ADDR --dir DIR --log FILE [--ram FILE]
-      [--plant ack-before-publication|early-detector|early-reemit] [--crash-point after-commit|mid-apply]
+      [--plant ack-before-publication|early-detector|early-reemit|preship-apply-early]
+      [--crash-point after-commit|mid-apply|mid-preship]
       [--heartbeat ADDR --heartbeat-timeout-ms N --vm-dir DIR
        [--witness ADDR --term T --node NAME [--journal yes [--inflight K]]]]
       checkpoint receiver, in the standby's namespace; --ram: PoC-A2, apply
@@ -350,6 +351,7 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
             "frames",
             "pages",
             "inflight",
+            "preship",
         ],
     )?;
     let ms = |k: &str| -> Result<Option<Duration>, String> {
@@ -440,6 +442,17 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
         inflight: o.get("inflight").map_or(Ok(1), |s| {
             s.parse().map_err(|e| format!("--inflight {s}: {e}"))
         })?,
+        preship: o
+            .get("preship")
+            .map(|s| {
+                let bad = || format!("--preship {s}: want R,K (round period ms, clean rounds)");
+                let (r, k) = s.split_once(',').ok_or_else(bad)?;
+                Ok::<_, String>((
+                    Duration::from_millis(r.parse().map_err(|_| bad())?),
+                    k.parse().map_err(|_| bad())?,
+                ))
+            })
+            .transpose()?,
     });
     match run {
         // Every monitor the supervisor holds is the primary's QEMU: one
@@ -488,16 +501,18 @@ fn cmd_receive(args: &[String]) -> Result<(), String> {
         absolute(&required(&o, "log")?)?,
     );
     let (plant, early, early_reemit) = match o.get("plant").map(String::as_str) {
-        None => (false, false, false),
+        None | Some("preship-apply-early") => (false, false, false),
         Some("ack-before-publication") => (true, false, false),
         Some("early-detector") => (false, true, false),
         Some("early-reemit") => (false, false, true),
         Some(p) => {
             return Err(format!(
-                "--plant {p}: known: ack-before-publication, early-detector, early-reemit"
+                "--plant {p}: known: ack-before-publication, early-detector, early-reemit, \
+                 preship-apply-early"
             ));
         }
     };
+    let apply_early = o.get("plant").is_some_and(|p| p == "preship-apply-early");
     let journal = match o.get("journal").map(String::as_str) {
         None | Some("no") => false,
         Some("yes") => true,
@@ -551,12 +566,21 @@ fn cmd_receive(args: &[String]) -> Result<(), String> {
         return Err("--witness needs --heartbeat: only the detector asks it".into());
     }
     match o.get("ram") {
-        None if plant || hook.is_some() || detect.is_some() => {
+        None if plant || apply_early || hook.is_some() || detect.is_some() => {
             Err("--plant, --crash-point and --heartbeat need --ram".into())
         }
         None => bennu_rig::receiver::run(listen, &dir, &log),
         Some(r) => {
-            bennu_rig::receiver::run_delta(listen, &dir, &absolute(r)?, &log, plant, hook, detect)
+            bennu_rig::receiver::run_delta(
+                listen,
+                &dir,
+                &absolute(r)?,
+                &log,
+                plant,
+                hook,
+                detect,
+                apply_early,
+            )
         }
     }
 }

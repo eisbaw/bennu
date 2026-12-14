@@ -99,7 +99,7 @@ fn expect_refusal(out: &std::process::Output, want: &str) -> Result<()> {
 
 /// Every journey scenario of the selftest: each is re-judged by
 /// [`replay_journeys`].
-const JOURNEYS: [&str; 31] = [
+const JOURNEYS: [&str; 32] = [
     "unprotected",
     "unprotected-noop-kill",
     "migration",
@@ -117,6 +117,7 @@ const JOURNEYS: [&str; 31] = [
     "poc-d-output-bg-quiet",
     "poc-e-release-ahead",
     "crash-after-commit",
+    "crash-mid-preship",
     "poc-detect",
     "poc-detect-early-detector",
     "poc-c-production",
@@ -510,6 +511,10 @@ pub fn selftest(out: &Path, seed: u64) -> Result<()> {
         (
             "crash point after-commit, killed while held: the new generation, whole",
             Box::new(|| scenario(out, "crash-after-commit", seed)),
+        ),
+        (
+            "PoC-F: killed with pre-shipped pages of E staged: the standby activates E-1, whole",
+            Box::new(|| scenario(out, "crash-mid-preship", seed)),
         ),
         (
             "planted promote-without-redo at mid-apply: the RAM oracle names a page",
