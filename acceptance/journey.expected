@@ -295,3 +295,28 @@ fence-witness-unreachable INVALID no-kill
 # as a primary that degraded to unprotected would emit. The outage check
 # must name output without an ack. INVALID no-kill as above.
 fence-standby-killed-unprotected INVALID no-kill
+#
+# PoC-J (TASK-0081): a packet journal on the standby, so failover need not
+# wait for the client's TCP retransmit. The witness and fence journeys'
+# shipping path, with the primary isolated: every link of it cut in one
+# batch on ack K (the network's view of a power pull; its QEMU keeps
+# running, cut off). The standby detects, claims, the agent fences (cuts
+# the links again, logged), the witness grants, the standby promotes.
+# The switch mirrors what the client sends to a journal link of the
+# standby; each batch carries the guest frames the gate held for its
+# epoch. Only after the grant and the promotion does the standby re-emit
+# the promoted epoch's frames on its uplink and inject the client frames
+# journaled since the ack of that epoch's parent into the guest; a
+# duplicate the client or the guest already has is dropped by TCP.
+# pocj-isolate: PASS. Checked in the run: the fence precedes the RARP
+# and the standby's first guest frame of the whole run; by the
+# receiver's log, re-emission and injection follow the grant. Also run
+# by eval-pocj-* (`just eval-table`), judged by this line.
+pocj-isolate PASS
+# pocj-early-reemit: planted, as pocj-isolate; armed after ack K-2, the
+# standby re-emits the next committed batch's frames at once, before its
+# ack, while the primary still serves: the primary releases the same
+# epoch after it, so the switch sees primary, standby, primary. Checked
+# in the run: the plant fired before the fault and the verdict names
+# two-emitters primary standby.
+pocj-early-reemit FAIL two-emitters
