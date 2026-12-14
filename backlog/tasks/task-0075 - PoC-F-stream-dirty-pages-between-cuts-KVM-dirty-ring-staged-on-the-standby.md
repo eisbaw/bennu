@@ -4,7 +4,7 @@ title: 'PoC-F: stream dirty pages between cuts (KVM dirty ring), staged on the s
 status: To Do
 assignee: []
 created_date: '2026-12-13T19:35:07Z'
-updated_date: '2026-12-14T01:29:01Z'
+updated_date: '2026-12-14T02:22:13Z'
 labels:
   - poc
   - wave-4
@@ -43,4 +43,6 @@ forward-carried from TASK-0080: baseline for later PoCs is target/poc-policies/t
 COMPASS: measure with the realistic writer (TASK-0087) as well as the RAM writer.
 
 forward-carried from TASK-0077: page encodings (--pages xlz4) compose with streaming only if each streamed page is XORed against the version the standby holds at that moment; the standby decodes against its RAM file before commit, which assumes the previous apply ended. A streamed page applied out of that order would make the XOR base wrong, silently (TASK-0098).
+
+forward-carried from TASK-0076: --inflight K exists (shipping path only). With one synchronous client no cut overlaps, so K gives nothing on the eval workloads; streaming would need its own overlap. Shaped-link eval modifiers -1g/-1g5/-1g20 (TASK-0101) are the cheap way to make bytes cost on the rig.
 <!-- SECTION:NOTES:END -->
