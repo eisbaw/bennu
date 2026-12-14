@@ -4,7 +4,7 @@ title: Bound the in-QEMU egress queue and backpressure the guest via sent_cb
 status: To Do
 assignee: []
 created_date: '2026-12-13T16:09:11Z'
-updated_date: '2026-12-13T18:01:32Z'
+updated_date: '2026-12-14T06:25:41Z'
 labels:
   - poc
   - wave-3
@@ -32,4 +32,6 @@ The filter-remus queue is unbounded. Bound it and backpressure the guest through
 forward-carried from TASK-0050: filter_remus_receive_iov returns the size and drops sent_cb; to backpressure, return 0 when over the bound and keep the packet with sent_cb (net/net.c then stops the NIC's tx until qemu_net_queue flush calls it). qemu_netfilter_pass_to_next at release passes sent_cb NULL. The watchdog reads x-remus-queue held-bytes.
 
 forward-carried from TASK-0049: under the default output-bg a background cut also closes epochs while nothing is held; an empty epoch still needs its x-remus-release (one epoch in flight). A bound/backpressure design should not assume every epoch holds frames.
+
+Fable consult 2026-12-14: a cheaper first option is tail drop above a byte bound in filter-bennu (a frame that never leaves cannot violate output commit; guest TCP reads it as congestion). No net.c change, avoids the return-0 trap. Costs: deviates from the PRD's 'apply backpressure' wording (owner decision), UDP/ARP lost outright, recovery after a stall costs an RTO where sent_cb backpressure is lossless. Falsifier: stall the standby under kv; held bytes stay bounded, guest recovers within 1-2 RTOs.
 <!-- SECTION:NOTES:END -->
