@@ -1,0 +1,3 @@
+gate: LIGHT (implementer run) | 2026-12-15 | run 1 exit=1 (poc-c-dev-delta-base not-refused-3, known flake H-0a374009, evidence added); rerun exit=0, 65 checks, 481 s
+fork c27ba91954b on qemu-bennu bennu; skipped: lint; not re-run by orchestrator
+eval: re-protection 8 GiB delta 1.37-1.65 s vs full live seed 1.99-2.31 s; QEMU start dominates
