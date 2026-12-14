@@ -95,7 +95,7 @@ pub enum Case {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Frozen {
     /// QEMU: the supervisor keeps sending heartbeats, which report QEMU's
-    /// liveness query unanswered (`detect::Cause::QemuStalled`).
+    /// QEMU stalled on its liveness query (`detect::Cause::QemuStalled`).
     Qemu,
     /// The supervisor: heartbeats stop while the kernel answers the probe
     /// (`detect::Cause::SilentBound`).

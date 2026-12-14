@@ -189,6 +189,24 @@ pub fn parse_schedstat_wait(text: &str) -> Option<u64> {
     text.split_whitespace().nth(1)?.parse().ok()
 }
 
+/// The first two fields of `/proc/<tid>/schedstat` summed: time on a CPU
+/// plus time runnable but waiting for one, ns.
+pub fn parse_schedstat_busy(text: &str) -> Option<u64> {
+    let mut w = text.split_whitespace();
+    let on_cpu: u64 = w.next()?.parse().ok()?;
+    let waiting: u64 = w.next()?.parse().ok()?;
+    Some(on_cpu + waiting)
+}
+
+/// The thread group (process id) of `/proc/<tid>/status`.
+pub fn parse_status_tgid(text: &str) -> Option<u64> {
+    text.lines()
+        .find_map(|l| l.strip_prefix("Tgid:"))?
+        .trim()
+        .parse()
+        .ok()
+}
+
 /// Major page faults (field 12) of `/proc/<tid>/stat`; the command name in
 /// parentheses may hold spaces, so fields count from its closing one.
 pub fn parse_stat_majflt(text: &str) -> Option<u64> {
@@ -325,6 +343,11 @@ mod tests {
         assert_eq!(busy_pct(ms(1), Duration::ZERO), 100);
         assert_eq!(parse_schedstat("123456 789 10\n"), Ok(123_456));
         assert!(parse_schedstat("").is_err());
+        assert_eq!(parse_schedstat_busy("123456 789 10\n"), Some(124_245));
+        assert_eq!(parse_schedstat_busy("123456\n"), None);
+        let status = "Name:\tqemu\nUmask:\t0022\nState:\tS\nTgid:\t4242\nNgid:\t0\nPid:\t4250\n";
+        assert_eq!(parse_status_tgid(status), Some(4242));
+        assert_eq!(parse_status_tgid("Name:\tx\n"), None);
     }
 
     #[test]
