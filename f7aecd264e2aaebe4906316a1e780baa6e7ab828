@@ -1,0 +1,5 @@
+gate: LIGHT (implementer run) | 2026-12-14 | exit=0, 538 s, 62 checks (prior run on earlier revision: known flake poc-c-dev-delta-base only)
+also: just taildrop (4 bounded runs + unbounded plant) as reported
+fork 3db00883 pushed to qemu-bennu before the parent gitlink
+skipped: lint (advisory, rustfmt not clean); orchestrator did not re-run
+note: 28 MB core from an unidentified bennu-rig process during gate run 1, hyp E-4c2f17b8
