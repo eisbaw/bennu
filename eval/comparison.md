@@ -496,6 +496,86 @@ The split is not a quieter baseline: pause and hold overlap, pinned at
 most about 1 ms higher (ten CPUs per side, SMT siblings included, against
 48 to float over).
 
+## A kernel-answered probe before the claim (TASK-0113)
+
+When the detector's timeout passes (and no late heartbeat waits in the
+socket), the standby sends one ICMP echo to the primary's replication
+address and waits up to 10 ms (`probe.rs`). An answer refuses the claim
+before acks stop and re-arms the timeout; after 3 refusals in a row it
+claims anyway, so a hung supervisor or QEMU on a live kernel (TASK-0072)
+costs about 200 ms more, not an endless outage. Shaped links carry ICMP in
+the heartbeat band. Method of TASK-0114: 1-minute load steered to ~100
+with busy loops in their own cgroup, unpinned, cells `fused-writer-1g`,
+`fused-writer-1g-tau10`, `pocj-kv-1g-xlz4`, arms interleaved per seed and
+cell. Runs and scripts in the session scratchpad (not in git); the
+falsifier data is hyp D-870fe9c5.
+
+**Falsifier first (AC 1).** `ping -D -i 0.01` from the standby's namespace
+to 10.0.1.1 during 90 runs without the probe (seeds 1-30, load p50 98,
+64..123), compared per receiver `heartbeat-gaps` window (about 1 s):
+
+| | per-window largest, p50 | p99 | max |
+|---|---|---|---|
+| heartbeat receive gap, ms | 15.1 | 31.7 | 54.0 |
+| echo round trip, ms | 0.12 | 0.80 | 2.2 |
+| gap between echo replies, ms | 17.0 | 84 | 198 |
+
+In all 13 windows with a heartbeat gap of 30 ms or more the echo round trip
+was 0.10-0.80 ms. These runs had 8 false detections (sender gaps 52-89 ms,
+all run-queue wait); during each silence the primary side answered 4-8
+echoes in 0.09-0.14 ms, none unanswered. The large reply gaps are the
+pinging process's own stalls on the standby (round trips stay small), the
+same CPU waits the heartbeat sender suffers. So echo gaps do not reach 30
+ms when heartbeat gaps do: not falsified (hyp H-5e8fd023, supported 0.8).
+
+**Caveat that bounds all of this:** on the rig both nodes share one host
+kernel, and veth delivery runs in the sender's softirq. An answer here
+proves the path is up and *a* kernel answers, not that a separate primary
+host is alive. The lab (or two VMs) must repeat the falsifier before the
+probe is trusted there; softirq deferral to ksoftirqd on a loaded real
+host is untested.
+
+**Before and after (AC 2).** Before: 4cbe968 plus the ICMP band filter
+(no probe). Two interleaved batches (seeds 1-20 with a third arm at a
+25 ms timeout, then seeds 21-40), load p50 93-99 per arm (max 188):
+
+| arm | runs | false detections | claims refused (answered probe) | probe-cap | heard -> detected p50 ms |
+|---|---|---|---|---|---|
+| before, 50 ms | 120 | 3 | - | - | 50-51 |
+| probe, 50 ms | 120 | 0 (+1, see below) | 4 | 0 | 61-62 |
+| probe, 25 ms | 60 | 0 | 4 | 0 | 37-38 |
+
+Kill -> next reply (PASS runs, p50 per batch):
+
+| cell | before | probe 50 ms | probe 25 ms (batch 1) |
+|---|---|---|---|
+| fused-writer-1g | 279 / 289 | 282 / 292 | 280 |
+| fused-writer-1g-tau10 | 284 / 308 | 280 / 295 | 281 |
+| pocj-kv-1g-xlz4 | 123 / 92 | 98 / 86 | 130 |
+
+Reading:
+- 3 of 120 against 0 of 120 is not significant on its own, and the first
+  batch saw no false detection in any arm. Each refused claim, though,
+  is a timeout that would have been a spurious failover: every one had
+  the probe answered in 0.09-0.19 ms, and heartbeats resumed before a
+  second timeout (no cap reached). Together with the falsifier (8 of 8
+  false detections had the primary answering throughout) the mechanism
+  is clear; the rate needs more runs or a quieter control.
+- The probe adds its 10 ms deadline (plus about 1 ms) to every true
+  detection. The client's retransmit hides it on the fused cells; pocj
+  moves within this host's noise.
+- A 25 ms timeout with the probe: no false detection in 60 runs, 4
+  refusals, detection 12-13 ms earlier than today's 50 ms without probe,
+  but kill -> next reply did not improve: the fused cells wait for the
+  client's retransmit (200 ms RTO floor), and pocj stayed in its noise.
+  Not adopted; the timeout stays 50 ms.
+- The +1: one probe run (and one before run) had a sender stall of
+  69-84 ms while the seed was still being shipped; the detector then
+  exited with "no generation held" before probing. The check now runs
+  after the drain and the probe (not remeasured).
+- One probe run at load 156-188 failed the gate oracle with
+  `missing-frame` after a true detection (one frame emitted, not at the
+  switch); unexplained, not tied to the probe so far (hyp).
 ## PoC-I: the checkpoint stream as a log (TASK-0078)
 
 The receiver's `--archive DIR` hard-links each committed redo record

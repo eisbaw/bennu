@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# TASK-0113 falsifier: as stress4.sh (busy loops in their own cgroup, load steered to TARGET),
+# unpinned only, and during each run `ping -D -i 0.01` from the standby's namespace to the
+# primary's replication address (10.0.1.1), into <run>.ping. The rig's namespaces are found
+# by the user namespace of the holder this script started; only PIDs started here are killed.
+# Usage: stress5.sh OUT_DIR TARGET "cells" "seeds" [ARM...]   (ARM is just a label, env from ARM_ENV_<arm>)
+set -uo pipefail
+out=$1 target=$2 cells=$3 seeds=$4
+shift 4
+arms=("${@:-ping}")
+repo=/home/agent/topics/remus
+bin=${BIN:-$repo/target/debug}
+export QEMU_BIN=$repo/build/qemu/qemu-system-x86_64 BENNU_GUEST=$repo/result-guest
+mkdir -p "$out"
+pids=()
+scope=bennu-load-$$
+systemd-run --user --scope -q --unit="$scope" sleep 8h &
+holder=$!
+cg=/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/$scope.scope
+for _ in $(seq 50); do [ -d "$cg" ] && break; sleep 0.1; done
+[ -d "$cg" ] || { echo "no scope cgroup $cg" >&2; exit 1; }
+cleanup() { [ ${#pids[@]} -gt 0 ] && kill "${pids[@]}" 2>/dev/null; kill "$holder" 2>/dev/null; wait 2>/dev/null; }
+trap cleanup EXIT
+steer() {
+    local load want
+    load=$(cut -d' ' -f1 /proc/loadavg)
+    want=$(awk -v n=${#pids[@]} -v l="$load" -v t="$target" \
+        'BEGIN { w = n + int((t - l) / 2); if (w < 0) w = 0; if (w > 90) w = 90; print w }')
+    while [ ${#pids[@]} -lt "$want" ]; do
+        sh -c 'echo $$ > '"$cg"'/cgroup.procs && exec timeout 8h sh -c "while :; do :; done"' &
+        pids+=($!)
+    done
+    while [ ${#pids[@]} -gt "$want" ]; do
+        kill "${pids[-1]}" 2>/dev/null
+        unset 'pids[-1]'
+    done
+}
+# Ping from the standby namespace of the rig whose holder is $1 until that namespace's
+# holding process is gone. Writes $2.
+ping_rig() {
+    local rig=$1 dst=$2 uns p ns="" pp
+    for _ in $(seq 600); do
+        kill -0 "$rig" 2>/dev/null || return
+        uns=$(readlink /proc/"$rig"/ns/user 2>/dev/null)
+        for p in $(pgrep -u "$(id -u)" -x sleep); do
+            [ "$(readlink /proc/"$p"/ns/user 2>/dev/null)" = "$uns" ] || continue
+            if nsenter -t "$p" -U --preserve-credentials -n ip -4 -o addr show dev repl 2>/dev/null | grep -q ' 10\.0\.1\.2/'; then
+                ns=$p; break 2
+            fi
+        done
+        sleep 0.1
+    done
+    [ -n "$ns" ] || { echo "no standby namespace" >"$dst"; return; }
+    nsenter -t "$ns" -U --preserve-credentials -n ping -n -D -O -i 0.01 -W 1 10.0.1.1 >"$dst" 2>&1 &
+    pp=$!
+    while kill -0 "$ns" 2>/dev/null && kill -0 "$rig" 2>/dev/null; do sleep 0.2; done
+    kill "$pp" 2>/dev/null
+    wait "$pp" 2>/dev/null
+}
+steer; sleep 30; steer; sleep 30
+cd "$repo"
+for seed in $seeds; do
+    for c in $cells; do
+        for arm in "${arms[@]}"; do
+            steer
+            d="$out/$arm/eval-$c-$seed"
+            mkdir -p "$out/$arm"
+            l0=$(cut -d' ' -f1 /proc/loadavg)
+            envv="ARM_ENV_$arm"
+            # shellcheck disable=SC2086
+            binv="BIN_$arm"
+            env ${!envv:-} "${!binv:-$bin}/bennu-rig" scenario "eval-$c" --out "$d" --seed "$seed" >"$d.log" 2>&1 &
+            rp=$!
+            [ -n "${PING:-}" ] && ping_rig "$rp" "$d.ping" &
+            wp=$!
+            wait "$rp"
+            st=$?
+            wait "$wp" 2>/dev/null
+            echo "$arm eval-$c $seed exit $st load $l0 $(cut -d' ' -f1 /proc/loadavg) loops ${#pids[@]}" | tee -a "$out/runs"
+        done
+    done
+done
+echo "exit=done" >>"$out/runs"

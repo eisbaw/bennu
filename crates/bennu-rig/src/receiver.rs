@@ -697,13 +697,6 @@ fn run_detector(
             detect::Next::Wait(ns) => Some(Duration::from_nanos(ns)),
             detect::Next::Expired => {
                 let h = last.expect("expired after a heartbeat");
-                if held.load(Ordering::SeqCst) == 0 {
-                    return Err(format!(
-                        "no heartbeat since {} ({timeout_ms} ms) and no generation held: \
-                         nothing to promote",
-                        h.recv_t
-                    ));
-                }
                 // Heartbeats that arrived while this thread waited for a
                 // CPU are still in the socket: the primary was heard, the
                 // detector was late. Expire only on an empty socket.
@@ -734,6 +727,15 @@ fn run_detector(
                             &format!("probe-cap refusals {refusals} after-heartbeat {}", h.seq),
                         )?;
                     }
+                }
+                // After the drain and the probe: a sender stall during the
+                // seed is ridden out like any other, not taken for a death.
+                if held.load(Ordering::SeqCst) == 0 {
+                    return Err(format!(
+                        "no heartbeat since {} ({timeout_ms} ms) and no generation held: \
+                         nothing to promote",
+                        h.recv_t
+                    ));
                 }
                 break h;
             }
