@@ -5,7 +5,7 @@ status: In Progress
 assignee:
   - '@claude'
 created_date: '2026-12-14T22:18:48Z'
-updated_date: '2026-12-14T23:22:34Z'
+updated_date: '2026-12-14T23:22:58Z'
 labels:
   - mvp
   - perf
@@ -37,4 +37,8 @@ Fable review 2026-12-14 (code read; the eval note 'What the seed still costs' sa
 
 <!-- SECTION:NOTES:BEGIN -->
 Landed: the rig adds filter-bennu with status off; the supervisor switches it on (qom-set, logged 'hold') right before its first cut (gate_io Gate::hold). No QEMU change (netfilter status is stock; filter-bennu refuses only switching off). Oracle: frames of epoch 1 emitted before 'hold' are unprotected (FORMATS 'Unprotected frames'); only epoch 1 is excused. Measured with a new pinger (bennu-rig pinger, ICMP to the guest across the seed, seed-hold file), eval/comparison.md 'Output through the seed': longest wait before/after 128 MiB 689-822 -> 0.4-4.8 ms; 8 GiB 1241-1819 -> 131-133 ms; rejoin-full 334-1057 -> 0.9-7.5; rejoin-full-m8192 666-876 -> 59-102. AC#1 met at 128 MiB, NOT at 8 GiB: the 59-133 ms left is x-bennu-seed-pass pass 1 holding QEMU's main loop 111-135 ms (dirty sync + 2M-page index scan), not the gate (every longest echo was sent within ms of that QMP call). AC#2: poc-c-late-hold gives early-frame epoch 2 in 3/3, poc-c PASS 3/3; kept out of just e2e (budget), runnable as a scenario. Gotcha: in a before-run the pinger hit the documented install-window gap (unknown-frame); with the queue installed passing the window is microseconds. Rejoins have no steady client: their steady reference is the eval rows. policy-report run line now prints hold p99.
+
+Follow-up for the 8 GiB residue: see the task 'Seed pass 1 holds QEMU's main loop' (filed on merge). Merged 86b5119; left In Progress since AC#1 holds at 128 MiB only.
+
+Follow-up is TASK-0152.
 <!-- SECTION:NOTES:END -->
