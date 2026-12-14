@@ -74,11 +74,13 @@ internal (run by the rig inside its namespaces):
       [--plant ack-before-publication|promote-before-grant|early-reemit|preship-apply-early]
       [--crash-point after-commit|mid-apply|mid-preship]
       [--heartbeat ADDR --heartbeat-timeout-ms N --vm-dir DIR
-       --witness ADDR --term T --node NAME [--journal yes [--inflight K]]]
+       --witness ADDR --term T --node NAME [--journal yes [--inflight K]]
+       [--probe IP]]
       checkpoint receiver, in the standby's namespace; --ram: PoC-A2, apply
       delta batches to that shared RAM file; --heartbeat: promote only once
       the witness granted term T+1; --journal: PoC-J, after the grant and
       promotion re-emit the promoted epoch's frames and inject the journaled ones;
+      --probe: confirm a timeout with one ICMP echo to IP before claiming;
       --archive: PoC-I, hard-link each committed record into DIR after its ACK
   bennu-rig witness --listen ADDR --state FILE --log FILE --fence-agent ADDR
       --init-holder NODE [--fence-timeout-ms N] [--plant grant-before-fence]
@@ -487,6 +489,7 @@ fn cmd_receive(args: &[String]) -> Result<(), String> {
             "journal",
             "inflight",
             "archive",
+            "probe",
         ],
     )?;
     let witness = match (o.get("witness"), o.get("term"), o.get("node")) {
@@ -563,12 +566,20 @@ fn cmd_receive(args: &[String]) -> Result<(), String> {
                 journal,
                 plant_early_reemit: early_reemit,
                 inflight,
+                probe: o
+                    .get("probe")
+                    .map(|a| {
+                        a.parse::<std::net::Ipv4Addr>()
+                            .map_err(|e| format!("--probe {a}: {e}"))
+                            .and_then(bennu_rig::probe::Probe::open)
+                    })
+                    .transpose()?,
             })
         }
         _ => return Err("--heartbeat, --heartbeat-timeout-ms and --vm-dir go together".into()),
     };
-    if detect.is_none() && o.contains_key("witness") {
-        return Err("--witness needs --heartbeat: only the detector asks it".into());
+    if detect.is_none() && (o.contains_key("witness") || o.contains_key("probe")) {
+        return Err("--witness and --probe need --heartbeat: only the detector uses them".into());
     }
     match o.get("ram") {
         None if plant

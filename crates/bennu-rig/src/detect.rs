@@ -65,6 +65,35 @@ pub fn next(last: Option<Heard>, now: u64, timeout_ns: u64) -> Next {
     }
 }
 
+/// How long the detector waits for the primary's kernel to answer its
+/// liveness probe (`probe.rs`) once the timeout passed. It adds to every
+/// true failover.
+pub const PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_millis(10);
+/// Claims refused in a row on an answered probe before the detector
+/// claims anyway: a live kernel under a hung supervisor or QEMU must not
+/// hold off a failover for ever (a stopgap until TASK-0072's progress
+/// check). Each refusal re-arms the full timeout, so with a 50 ms timeout
+/// a sender silent for up to about 200 ms is ridden out.
+pub const PROBE_MAX_REFUSALS: u32 = 3;
+
+/// The `receiver.log` line of a probe after heartbeat `h` timed out:
+/// answered after `rtt_us` (the claim refused, `refusals` in a row now),
+/// or not within the deadline. Pure.
+pub fn render_probe(h: &Heard, seq: u16, rtt_us: Option<u128>, refusals: u32) -> String {
+    match rtt_us {
+        Some(us) => format!(
+            "probe-answered {seq} rtt-us {us} refusals {refusals} after-heartbeat {} recv-t {}",
+            h.seq, h.recv_t
+        ),
+        None => format!(
+            "probe-unanswered {seq} deadline-ms {} after-heartbeat {} recv-t {}",
+            PROBE_DEADLINE.as_millis(),
+            h.seq,
+            h.recv_t
+        ),
+    }
+}
+
 /// The detection line of `receiver.log`, after the stamp.
 pub fn render_detected(h: &Heard, timeout_ms: u64) -> String {
     format!(
@@ -281,7 +310,10 @@ mod tests {
         let ms = 1_000_000;
         assert_eq!(g.add(&hb(1, 0, ms), &hb(2, 10 * ms, 11 * ms)), None);
         // The sender kept time, the path held one for 60 ms.
-        assert_eq!(g.add(&hb(2, 10 * ms, 11 * ms), &hb(3, 20 * ms, 71 * ms)), None);
+        assert_eq!(
+            g.add(&hb(2, 10 * ms, 11 * ms), &hb(3, 20 * ms, 71 * ms)),
+            None
+        );
         let line = g.add(&hb(3, 20 * ms, 71 * ms), &hb(4, 30 * ms, 1001 * ms));
         assert_eq!(
             line.as_deref(),

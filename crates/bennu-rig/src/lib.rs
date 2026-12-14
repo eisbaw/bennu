@@ -33,6 +33,7 @@ pub mod poc;
 pub mod poc_report;
 pub mod poci;
 pub mod policy;
+pub mod probe;
 pub mod profile;
 pub mod promote;
 pub mod qemu;
