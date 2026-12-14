@@ -112,15 +112,16 @@ impl Frozen {
 
     /// The detection cause the standby must log, and the bound on fault
     /// -> detected it is stated with: the stall or silence bound plus
-    /// what the detector adds on top (a heartbeat period and a liveness
-    /// query not yet sent at the freeze; the timeout's granularity and
-    /// the probe's deadline).
+    /// what the detector adds on top (QEMU: a period until a liveness
+    /// query is outstanding, one until the first sample without progress,
+    /// one until the heartbeat that reports the stall; supervisor: the
+    /// timeout's granularity and the probe's deadline).
     fn expected(self) -> (crate::detect::Cause, Duration) {
         let period = Duration::from_millis(crate::poc::HEARTBEAT_MS);
         match self {
             Frozen::Qemu => (
                 crate::detect::Cause::QemuStalled,
-                crate::detect::QEMU_STALL + period * 2,
+                crate::detect::QEMU_STALL + period * 3,
             ),
             Frozen::Supervisor => (
                 crate::detect::Cause::SilentBound,

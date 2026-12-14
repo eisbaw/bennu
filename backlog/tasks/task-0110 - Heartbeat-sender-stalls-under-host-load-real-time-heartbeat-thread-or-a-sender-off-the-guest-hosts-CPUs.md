@@ -6,7 +6,7 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-14T05:54:59Z'
-updated_date: '2026-12-14T11:57:54Z'
+updated_date: '2026-12-14T13:27:38Z'
 labels:
   - hardening
   - wave-4
@@ -27,4 +27,6 @@ From TASK-0109. At host load ~100 the supervisor's heartbeat thread waits for a 
 forward-carried from TASK-0114: on this shared host, pinning the sender alone to one CPU did not help (46-59 ms run-queue waits from other jobs on that CPU; no cpuset delegated). Some false detections had the sender blocked rather than runnable (0 run-queue wait; one most likely in send_to), so SCHED_FIFO alone would not cover every case. The supervisor now logs send-us for a slow send: check it first. Successor hypothesis H-28268fb8.
 
 forward-carried from TASK-0113: a kernel-answered ICMP confirm step now refuses claims while the primary's kernel answers (0/120 false detections at load ~100 vs 3/120; on the rig only, one kernel for both nodes). The sender's scheduling still matters for a real separate host and for the cap (3 refusals ~ 200 ms).
+
+forward-carried from TASK-0072: the probe's refusal cap is now SILENT_BOUND (200 ms since the last heartbeat); a sender stall past 200 ms on a live kernel is a spurious failover. QEMU's own stalls are judged by schedstat progress (detect::Stall), not by time.
 <!-- SECTION:NOTES:END -->
