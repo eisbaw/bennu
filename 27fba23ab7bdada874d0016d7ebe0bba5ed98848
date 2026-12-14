@@ -1,0 +1,2 @@
+gate: FAST | 2026-12-14 | exit=0 (implementer-reported) e2e on 27fba23: 262 tests, selftest 63, rig 590/600 s at load 90-116 (budget risk TASK-0105)
+earlier: merge 3a6eedc FAILED gate (pocg-release-next timing at load 116), never pushed; poc-a2 oracle flake run1 (hyp E-5a5f297b)
