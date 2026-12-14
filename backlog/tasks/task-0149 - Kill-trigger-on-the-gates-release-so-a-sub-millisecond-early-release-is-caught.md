@@ -6,10 +6,12 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-14T22:30:41Z'
+updated_date: '2026-12-14T23:28:03Z'
 labels:
   - hardening
   - wave-5
 dependencies: []
+priority: low
 ordinal: 147000
 ---
 
@@ -24,3 +26,9 @@ The release-on-send plant (TASK-0128) is not caught under random loss on the rig
 - [ ] #1 weather-loss-5-kill-release-on-send gives FAIL missing-id in 3 of 3 with the new trigger
 - [ ] #2 The honest weather-loss-5-kill still PASSes with it
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Fable backlog refinement 2 (2026-12-15): low. The release-on-send plant has a biting case (weather-wan-loss-kill-release-on-send, FAIL 6 of 6), so output commit under loss is not untested; this closes the sub-millisecond blind spot on a fast link only.
+<!-- SECTION:NOTES:END -->

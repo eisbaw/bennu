@@ -4,7 +4,7 @@ title: 'Operator view: bennu status on either host'
 status: To Do
 assignee: []
 created_date: '2026-12-14T22:19:42Z'
-updated_date: '2026-12-14T22:19:57Z'
+updated_date: '2026-12-14T23:28:06Z'
 labels:
   - mvp
 dependencies:
@@ -24,3 +24,9 @@ Today the state of a protected guest is read from supervisor.log, receiver.log, 
 - [ ] #1 During a fence-standby-killed-style run the primary's status reads protected before the fault and unprotected (or holding) within 2 s after; during rejoin it reads seeding, then protected
 - [ ] #2 The numbers shown agree with poc-report on the same run within rounding (one test)
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Fable backlog refinement 2 (2026-12-15): stays medium, but its smallest slice is needed by TASK-0136: the owner wants run-unprotected loud (a log line, a status field, the witness term). Land the status file with role, term and protected yes|no together with TASK-0136; the numbers (hold, pause, bytes/s) can follow.
+<!-- SECTION:NOTES:END -->

@@ -4,11 +4,12 @@ title: 'Hold outside the pause: where 3-5 ms go, and the largest part cut'
 status: To Do
 assignee: []
 created_date: '2026-12-14T22:19:51Z'
+updated_date: '2026-12-14T23:28:02Z'
 labels:
   - perf
   - fable-review
 dependencies: []
-priority: medium
+priority: high
 ordinal: 144000
 ---
 
@@ -23,3 +24,9 @@ After TASK-0082 txn pause p50 is 2.6-2.9 ms but hold p50 6.3-7.9 ms (fused and p
 - [ ] #1 Per-frame hold split on fused-txn and fused-kv (3 runs): the five parts above as p50/p99, and the share of frames held across two cuts; table in eval/comparison.md
 - [ ] #2 One change aimed at the largest part, hold p50 before and after on the same host load; kept only if the ranges do not overlap
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Fable backlog refinement 2 (2026-12-15): high: the one perf task on the steady-state hold. The weather clear-link baseline repeats the gap on the witness+fence path: hold p50 3.7-4.6 ms against pause p50 2.3-3.0 ms, p99 7-12 ms. Do AC 1 (the split) first; it costs a few stamps.
+<!-- SECTION:NOTES:END -->

@@ -6,7 +6,7 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-14T05:54:59Z'
-updated_date: '2026-12-14T22:21:04Z'
+updated_date: '2026-12-14T23:28:07Z'
 labels:
   - hardening
   - wave-4
@@ -38,4 +38,6 @@ forward-carried from TASK-0113: a kernel-answered ICMP confirm step now refuses 
 forward-carried from TASK-0072: the probe's refusal cap is now SILENT_BOUND (200 ms since the last heartbeat); a sender stall past 200 ms on a live kernel is a spurious failover. QEMU's own stalls are judged by schedstat progress (detect::Stall), not by time.
 
 Fable backlog refinement 2026-12-14: medium: a false detection is a spurious failover of a healthy guest. The rig cannot raise priority; on real hosts the systemd unit can (TASK-0139). Measure there.
+
+Fable backlog refinement 2 (2026-12-15): note for TASK-0150: if the heartbeat to the witness is sent by the same thread as the heartbeat to the standby, a sender stall silences both detectors at once and the second detector adds nothing against this failure. Either two senders or accept it and say so; the kernel-answered probe stays the guard.
 <!-- SECTION:NOTES:END -->

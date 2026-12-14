@@ -4,10 +4,11 @@ title: 'Lineage on the link: the receiver and the supervisor compare terms at co
 status: To Do
 assignee: []
 created_date: '2026-12-14T22:19:45Z'
+updated_date: '2026-12-14T23:28:02Z'
 labels:
   - mvp
 dependencies: []
-priority: medium
+priority: high
 ordinal: 141000
 ---
 
@@ -22,3 +23,9 @@ PRD invariant 6 says checkpoints carry a leadership term and a former primary ca
 - [ ] #1 Planted on the rejoin journey: the old primary's supervisor (term T) reconnects to the rejoined standby's receiver (term T+1) after the heal: refused naming both terms, nothing written to the RAM file; red (accepted) then green
 - [ ] #2 Unit: hello parse and the two refusals
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Fable backlog refinement 2 (2026-12-15): high. With run-unprotected on by default (TASK-0136, --unprotected-after 1000) the term bump at the witness is the only thing between a stale standby and a promotion onto state the primary has since released past. The same must hold on the replication stream: a primary at term T+1 that reconnects after the link heals must not resume shipping deltas onto a standby at term T that stopped at an old generation (it needs a seed), and that standby must not accept them. The hello in this task is that check; do it with or right after TASK-0136.
+<!-- SECTION:NOTES:END -->

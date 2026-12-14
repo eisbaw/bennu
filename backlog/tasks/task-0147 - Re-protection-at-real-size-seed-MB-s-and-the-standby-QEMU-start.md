@@ -4,6 +4,7 @@ title: 'Re-protection at real size: seed MB/s and the standby QEMU start'
 status: To Do
 assignee: []
 created_date: '2026-12-14T22:19:53Z'
+updated_date: '2026-12-14T23:28:07Z'
 labels:
   - perf
   - fable-review
@@ -23,3 +24,9 @@ TASK-0116/0127 numbers are for a guest that wrote about 160 MB: seed 0.7-1.0 s (
 - [ ] #1 rejoin-full with a guest that wrote 6 of 8 GiB: seed MB/s, pass-1 BQL time and QEMU start, 3 runs; the slowest stage named
 - [ ] #2 One change on that stage with before and after
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Fable backlog refinement 2 (2026-12-15): stays low. The convergence of the seed on a slow link is TASK-0155 (a correctness-of-pause matter, medium); this task keeps raw seed speed and the standby QEMU start.
+<!-- SECTION:NOTES:END -->

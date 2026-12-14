@@ -4,7 +4,7 @@ title: 'Encoding choice per cut: pipelined xlz4 vs a wire-time heuristic (raw vs
 status: To Do
 assignee: []
 created_date: '2026-12-14T06:19:19Z'
-updated_date: '2026-12-14T22:21:09Z'
+updated_date: '2026-12-14T23:28:08Z'
 labels:
   - poc
   - wave-5
@@ -30,4 +30,6 @@ Owner ask: decide when to use xlz4. The data says the trigger is not 'heavy RAM 
 
 <!-- SECTION:NOTES:BEGIN -->
 Fable backlog refinement 2026-12-14: low: for the MVP the encoding is one config setting chosen per link (raw on 10 Gbit, xlz4 at 1 Gbit and below, per eval/comparison.md). A per-cut heuristic waits for a real link.
+
+Fable backlog refinement 2 (2026-12-15): stays low. Weather data point: bytes per cut stay about 280 KB whatever the link, so at 100 Mbit the hold p50 is wire time (26 ms) and at 10 Mbit 230 ms; xlz4 as the configured encoding below 1 Gbit is the MVP answer, measured by one weather-rate-100m run with --pages xlz4 when someone next runs the matrix.
 <!-- SECTION:NOTES:END -->

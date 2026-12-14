@@ -4,7 +4,7 @@ title: QEMU death under a live supervisor waits out the 200 ms silent bound
 status: To Do
 assignee: []
 created_date: '2026-12-14T21:55:02Z'
-updated_date: '2026-12-14T22:21:06Z'
+updated_date: '2026-12-14T23:28:04Z'
 labels:
   - wave-4
   - hardening
@@ -29,4 +29,6 @@ Partition matrix (TASK-0067, partition-qemu-dies): when the primary's QEMU is SI
 
 <!-- SECTION:NOTES:BEGIN -->
 Fable backlog refinement 2026-12-14: medium. TASK-0117 (dying gasp) was the same problem stated as a mechanism and is archived into this one: the supervisor sees QMP EOF, sends a term-tagged 'primary dead' notice, the standby claims at once (still through the witness and the fence). AC 2 here covers TASK-0117's forged-notice check.
+
+Fable backlog refinement 2 (2026-12-15): stays medium. With the witness as second detector (TASK-0150) the 'QEMU is gone' notice has to reach the witness as well as the standby, or the standby's question to the witness waits out the witness's own timeout and the gain is lost. AC 1's 60 ms is on the composed path, witness asked.
 <!-- SECTION:NOTES:END -->
