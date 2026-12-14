@@ -49,7 +49,9 @@ through on the way to released. Its ingress counterpart is not a state
 of E either: after the same grant and promotion, the standby injects
 into the guest the client frames it journaled since the ack of E's
 parent (`receiver.log` `injected <n> since <t>`); a segment the guest
-already has is a duplicate its TCP drops.
+already has is a duplicate its TCP drops. With K epochs in flight
+(PoC-G) the cut of E follows the primary's read of the ack of E's K-th
+ancestor, so the journal is replayed from that ack instead.
 
 ## Transaction ID
 
@@ -544,6 +546,9 @@ node <node>                  node whose uplink carries the gate
 limit <bytes>                sch_plug byte limit
 <t> install                  plug installed (starts blocked); first event
                              queue: once filter-bennu holds
+<t> inflight <K>             optional, at most once, right after install:
+                             the supervisor keeps up to K closed epochs
+                             unreleased (PoC-G, queue only); without it, K=1
 <t> stop <E>                 guest stopped: end of epoch E's running window
 <t> block <E>                after `plug block` returned: epoch E closed
                              queue: after the `x-bennu-cut` that closed E
@@ -615,10 +620,10 @@ an ack, only after `open`; with neither, not at all.
 
 | code | class | when |
 |------|-------|------|
-| `bad-evidence` | INVALID | a file is missing or malformed; time goes back; install not first; an event after open; epochs out of sequence or a step given twice; `stop E` while epoch E-1 never resumed; `ack`/`release` before `block` of that epoch; a frame at the switch before its emission. Reported alone |
+| `bad-evidence` | INVALID | a file is missing or malformed; time goes back; install not first; `inflight` anywhere but right after install, or K below 1; an event after open; epochs out of sequence or a step given twice; `stop E` while epoch E-1 never resumed; `ack`/`release` before `block` of that epoch; a frame at the switch before its emission. Reported alone |
 | `vacuous` | INVALID | no other reason, and no frame of an acked epoch reached the switch: the run cannot show the gate |
 | `release-before-ack` | FAIL | `release E` with no `ack E` before it |
-| `second-block-in-flight` | FAIL | `block E` while epoch E-1 was not released (sch_plug keeps one closed-epoch count) |
+| `second-block-in-flight` | FAIL | `block E` while epoch E-K was not released, K from `inflight` (1 without it: sch_plug keeps one closed-epoch count) |
 | `block-while-running` | FAIL | `block E` with no `stop E` before it, or `cont E` before `block E` |
 | `early-frame` | FAIL | a frame reached the switch at or before its epoch's ack (or open), or at all for an epoch never acked or opened; one reason per epoch naming its first such frame |
 | `missing-frame` | FAIL | a frame of an epoch that was acked and released (or of any epoch once the gate opened) never reached the switch: dropped; one reason per epoch |

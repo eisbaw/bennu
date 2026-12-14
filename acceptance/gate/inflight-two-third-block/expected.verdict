@@ -1,0 +1,7 @@
+bennu-gate-verdict 1
+verdict FAIL
+reason second-block-in-flight epoch 3: block at 4100 while epoch 1 was not released
+committed 3
+emitted 3
+at-switch 3
+held 0

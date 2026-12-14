@@ -320,3 +320,23 @@ pocj-isolate PASS
 # in the run: the plant fired before the fault and the verdict names
 # two-emitters primary standby.
 pocj-early-reemit FAIL two-emitters
+#
+# PoC-G (TASK-0076): up to K=2 epochs in flight. The supervisor ships a
+# batch without waiting for its ack and cuts the next epoch while one is
+# in flight; with two in flight the next cut waits, so later output
+# gathers in the filling epoch (squash-on-queue). Acks come in order and
+# each releases its own epoch. The shipping path (as poc-c-production
+# without its plant), pinned for a deterministic overlap: cut periodic
+# every 1 s, and the primary's replication egress delayed 1.2 s one way
+# (netem in the primary's namespace, before its switch port), so at the
+# ack of E the batch E+1 is still in the primary's queue, and the kill's
+# cut drops it there. Killed on ack K.
+# pocg-inflight: PASS. Checked in the run: the supervisor had two epochs
+# in flight before the kill, and the standby promoted an epoch older
+# than the newest one shipped.
+pocg-inflight PASS
+# pocg-release-next: planted, as pocg-inflight; on the ack of E the
+# supervisor also releases E+1 while it is in flight (`--plant
+# release-next`). The reply to K leaves with E+1, the kill drops E+1 in
+# the primary's queue, and the standby promotes E, without K.
+pocg-release-next FAIL reply-timeout missing-id
