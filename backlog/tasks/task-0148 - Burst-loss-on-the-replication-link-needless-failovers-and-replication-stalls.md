@@ -4,6 +4,7 @@ title: 'Burst loss on the replication link: needless failovers and replication s
 status: To Do
 assignee: []
 created_date: '2026-12-14T22:30:39Z'
+updated_date: '2026-12-14T23:03:14Z'
 labels:
   - wave-5
   - detection
@@ -24,3 +25,9 @@ Found by the weather matrix (TASK-0128, weather-burst: netem loss gemodel 1% 30%
 - [ ] #2 A replication stall with heartbeats alive is detected and ends in a fenced failover within a stated bound, shown by a weather case
 - [ ] #3 Kill -> promoted on a clear link stays within 20 ms of today's (66-123 ms)
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Scope narrowed 2026-12-15 (owner design): in this task fix only failure mode 2 (the 10 s replication stall while heartbeats get through) and record the held-queue waterlevel. Failure mode 1 (needless failover when a burst eats heartbeats and probe) moves to the witness-arbiter task, which decides from all three links instead of a second-path probe.
+<!-- SECTION:NOTES:END -->
