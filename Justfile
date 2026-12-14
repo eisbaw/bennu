@@ -379,7 +379,7 @@ freeze seed="1": qemu-bin guest
     for s in fence-freeze-qemu fence-freeze-supervisor pocj-refused-isolate; do
         if target/debug/bennu-rig scenario "$s" --out "$dir/$s" --seed {{ seed }} >"$dir/$s.log" 2>&1 \
             && target/debug/bennu-harness replay --run "$dir/$s" | grep -q '^replay reproduced '; then
-            echo "$s: as expected, replay reproduced; $(tr '\n' ' ' <"$dir/$s/freeze-timing" 2>/dev/null)"
+            echo "$s: as expected, replay reproduced; $(tr '\n' ' ' 2>/dev/null <"$dir/$s/freeze-timing")"
         else
             bad=$((bad + 1))
             echo "$s: not as expected, see $dir/$s.log" >&2
