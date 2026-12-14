@@ -71,3 +71,18 @@ poc-c-drop-rom-byte names-dropped-rom-byte
 # wrong state is committed, and only the device-state compare of the kept
 # state would name it.
 poc-c-dev-delta-base refused-dev-state
+#
+# PoC-H (TASK-0077), pages encoded as xlz4 (XOR against the version the
+# standby holds, then zero-page markers and lz4), cross-check on.
+# poch-oracle: as poc-c-oracle; the standby decodes each batch against
+# its RAM file (the parent generation) and must equal the copy.
+# poch-xor-base: planted, the first batch after the seed that carries a
+# page the batch before it also carried, with two different versions,
+# encodes its highest such page against the older version (a base the
+# standby does not hold; planted-xor-base <gpa>). The batch CRC covers the
+# encoded bytes, so nothing on the wire can tell, and the cross-check
+# sees nothing (the shadow takes the raw page). The error is sticky under
+# XOR (later deltas apply on top of the wrong page), so at the last cut
+# the oracle must name exactly that page.
+poch-oracle equal
+poch-xor-base names-dropped-page
