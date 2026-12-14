@@ -1,11 +1,11 @@
 ---
 id: TASK-0116
 title: Delta rejoin of the fenced old primary; time to re-protection as a metric
-status: In Progress
+status: Done
 assignee:
   - '@claude'
 created_date: '2026-12-14T06:25:34Z'
-updated_date: '2026-12-14T21:12:37Z'
+updated_date: '2026-12-14T21:31:06Z'
 labels:
   - poc
   - wave-5
@@ -39,3 +39,9 @@ Falsifier (AC 1) holds: rejoin-falsify (pocj-isolate, then stop the old QEMU, x-
 
 Rejoin built (rejoin.rs; rejoin-delta in e2e, just rejoin for full + second failover). 8 GiB re-protection delta 1.37-1.65 s vs full live seed 1.99-2.31 s; standby QEMU start is 1.2-1.5 s of it (128 MiB: no difference, QEMU start dominates). Oracle equal at the first cut (delta and full, 128 MiB x3); second failover 3/3 (client done, 0 missing, next reply 215-219 ms). Gotchas: the old primary's set added 0 pages in every run (deterministic guest: the new primary rewrites a superset), so a planted delta without it did not bite and was dropped; the falsifier shows the set is complete. Gaps: inflight 1 only; refused after preship; no lineage/term check on the rejoined receiver; second failover is the rig's promotion, judged on client log + query, not the checker. Follow-up idea (not filed): start the new standby QEMU before killing the stopped old one to take ~1 s off.
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Falsifier held (old RAM vs promoted generation within x-bennu-dirty's set, 18 runs; bitmap-only control misses 17-59 pages). Delta rejoin: old RAM file kept, new primary tracks from promotion, live seed of the union. 8 GiB re-protection 1.37-1.65 s vs 1.99-2.31 s full live seed (QEMU start 1.2-1.5 s of it); RAM oracle equal at the first cut; second failover 3/3, no acked ID missing. rejoin-delta in e2e; just rejoin for full + second failover. Gate: just e2e exit 0, 65 checks (one earlier run hit the known poc-c-dev-delta-base flake H-0a374009).
+<!-- SECTION:FINAL_SUMMARY:END -->
