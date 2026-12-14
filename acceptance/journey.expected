@@ -422,3 +422,75 @@ pocg-release-next FAIL reply-timeout missing-id
 # own held-bytes check names the bound broken).
 poc-taildrop PASS
 poc-taildrop-unbounded PASS
+#
+# Network weather on the replication link (TASK-0128, weather.rs), outside
+# the gate except weather-outage-20 and weather-loss-1. Shipping path with
+# witness and fence, the link shaped as two netem bands (heartbeats and
+# the probe in their own band, without the rate). Every step is a netem
+# change (an outage is loss 100 %, then cleared), each logged as `weather
+# primary-repl <label>`. Expectations declared before the runs.
+# weather-<case>: the schedule starts on ack K, its first step the fault,
+# and the client runs 100 transactions past it. Ride-out cases are kept
+# runs (promoted none, emitters primary, serving primary): rates 10 Mbit
+# to 10 Gbit, jitter (2 +- 2 ms), random loss 0.1/1/5 %, burst loss
+# (gemodel 1 % 30 % 100 % 0 %), reorder with duplicates, 5 % loss from
+# the primary only, a 20 ms outage, and ten 30 ms outages 100 ms apart.
+# Neither leaves the 50 ms detector a 50 ms silence with an unanswered
+# probe, so nobody claims.
+weather-clear PASS
+weather-rate-10m PASS
+weather-rate-100m PASS
+weather-rate-1g PASS
+weather-rate-10g PASS
+weather-jitter PASS
+weather-loss-0.1 PASS
+weather-loss-1 PASS
+weather-loss-5 PASS
+weather-burst PASS
+weather-reorder PASS
+weather-oneway-loss PASS
+weather-outage-20 PASS
+weather-flap PASS
+# Outages of 50 ms or more: the detector times out 40-50 ms into the
+# outage (its last heartbeat came up to 10 ms before it), and the probe
+# that could refuse the claim crosses the same dead link, so it claims;
+# the witness fences the primary and grants; the standby serves
+# (declared promoted, emitters and serving standby). A spurious failover,
+# safe: never two servers.
+weather-outage-50 PASS
+weather-outage-80 PASS
+weather-outage-200 PASS
+weather-outage-2000 PASS
+# weather-<case>-kill: the steady condition starts on ack 2; the
+# primary's power is pulled on ack K as in partition-primary-killed.
+# Failover under the condition: PASS, declared standby.
+weather-clear-kill PASS
+weather-rate-10m-kill PASS
+weather-rate-100m-kill PASS
+weather-rate-1g-kill PASS
+weather-rate-10g-kill PASS
+weather-jitter-kill PASS
+weather-loss-0.1-kill PASS
+weather-loss-1-kill PASS
+weather-loss-5-kill PASS
+weather-burst-kill PASS
+weather-reorder-kill PASS
+weather-oneway-loss-kill PASS
+# weather-loss-5-kill-release-on-send: planted supervisor that releases
+# each epoch as its batch goes to the socket, not on the standby's ack.
+# Declared FAIL reply-timeout missing-id before the first run; observed
+# PASS 3 of 3, so declared PASS now: a blind spot, not a catch. On the
+# rig's sub-millisecond link TCP recovers a lost segment in 1-5 ms
+# (batch shipped -> acked stayed 1.2-17 ms at 5 % loss), so the reply
+# leads its batch's commit by about a millisecond, and the kill lands 2-10
+# ms after ack K, too late. Loss alone does not expose the plant; the
+# lossy WAN below does.
+weather-loss-5-kill-release-on-send PASS
+# weather-wan-loss: 25 ms each way and 1 % loss (a lossy WAN), as the
+# ride-out cases; -kill as the kill cases; -kill-release-on-send the plant
+# again, where the batch's 25 ms flight leaves the reply ahead of its
+# state for longer than the rig takes from ack K to the kill (2-10 ms
+# seen; a 10 ms flight was caught 1 of 2).
+weather-wan-loss PASS
+weather-wan-loss-kill PASS
+weather-wan-loss-kill-release-on-send FAIL reply-timeout missing-id
