@@ -171,6 +171,12 @@ poc-c-dev-field PASS
 # avail index and marks virtio-net broken, so the compare must name
 # virtio-net's virtio field.
 poc-c-drop-vq FAIL reply-timeout query-failed
+# poc-c-late-hold (TASK-0135): planted, the supervisor switches the queue
+# on before the second cut instead of the first, so the client's replies
+# in the second of epoch 2 leave unheld. Killed on ack 200, after that
+# epoch was cut and acked: the failover passes, and only the gate oracle
+# (gate.expected) sees the early frames.
+poc-c-late-hold PASS
 #
 # Crash points (crashpoint.expected says how each is reached and what the
 # standby must activate). Every reached point fails over with every

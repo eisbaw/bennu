@@ -1224,16 +1224,75 @@ Reading notes.
   primary's RAM file stays sparse. A write that races either step marks
   its page dirty again (the clear came first), so a later pass or the
   first cut carries it.
-- **What the seed still costs:** the guest runs throughout, but its
-  output is held until the first cut is acknowledged (no generation
-  before that), so a client waits for the seed total, now about 1 s at
-  8 GiB for a guest that wrote 160 MB; it grows with the RAM the guest
-  wrote, not with its size.
+- **What the seed still costs:** until TASK-0135 the output was held
+  from the gate's install until the first cut was acknowledged, so a
+  client waited for the whole seed (0.7-1.8 s here). Since TASK-0135
+  output flows until the first cut; see "Output through the seed".
 - **Not the default.** `--live-seed N` is a setting (eval `ls<N>`); the
   gate's journeys still seed with the stopped first cut, except the two
   live-seed oracle journeys.
 - Host shared, load 40-60. Three runs per cell; ranges, not
   distributions.
+
+## Output through the seed (TASK-0135)
+
+The queue used to hold from its install, before the standby QEMU, the
+receiver and the supervisor started, until the first cut was acked. It
+protected nothing: until generation 1 is committed there is nothing to
+fail over to. Now the rig adds `filter-bennu` switched off and the
+supervisor switches it on (`hold` in `gate.log`) right before its first
+cut.
+
+Measured with a pinger (`bennu-rig pinger`, `pinger.rs`): ICMP echoes
+from the client namespace to the guest, one at a time, 10 ms apart,
+from guest boot (rejoin: from just before the gate install) until the
+supervisor's `ready`. The guest's kernel answers, so each reply is gated
+guest output. Longest round trip = longest wait for any guest frame
+across the seed (`seed-hold`). Steady hold p99 = tap -> switch of the kv
+client's frames after `ready`, in the same run (`policy-report`). The
+rejoins run no client after `ready`, so the eval rows above give their
+steady reference. `--live-seed 2`, kv guest, shipping path, 1 vCPU, 8 GiB
+on the SMP guest, seeds 1..3, host load 10-20. Before: branch
+task-0135-seed-output with the pinger only (b80d206 behaviour); after:
+the change.
+
+| case | before: longest wait ms | after: longest wait ms | steady hold p99 ms (before; after) |
+|---|---|---|---|
+| eval-fused-kv-ls2 (128 MiB, first protection) | 822, 689, 715 | 0.4, 2.8, 4.8 | 11.7, 14.8, 17.1; 10.2, 12.6, 14.5 |
+| eval-fused-kv-m8192-ls2 (8 GiB, first protection) | 1241, 1398, 1819 | 131, 133, 133 | 9.5, 12.5, 16.8; 14.6, 13.1, 15.8 |
+| rejoin-full (128 MiB, re-protection) | 334, 457, 1057 | 2.5, 0.9, 7.5 | - |
+| rejoin-full-m8192 (8 GiB, re-protection) | 876, 798, 666 | 102, 59, 85 | - |
+
+Reading notes.
+
+- **128 MiB: the seed no longer holds output.** The longest wait fell
+  from 0.3-1.1 s to under 8 ms, below the steady p99.
+- **8 GiB: 59-133 ms remain, and the gate is not the cause.** In every
+  8 GiB run the longest echo was sent within a few ms of seed pass 1's
+  `x-bennu-seed-pass`. That command holds QEMU's main loop for 111-135 ms
+  (dirty sync 14-35 ms plus the index scan of 2M pages, 91-92 ms), and
+  the guest's frames cannot reach the tap meanwhile. The gate was
+  switched on 0.1 ms before the first cut (seed 1), long after. AC #1
+  (within 2x steady p99) is met at 128 MiB and not at 8 GiB, and the rest
+  is QEMU's seed pass, not output commit.
+- The first-cut window (hold to ack 1) is a few ms with a live seed. A
+  stopped first cut (no `--live-seed`) still holds output for that whole
+  cut, by design: that cut is the first protected one.
+- `seed-and-first-cut-ms` of the rejoins (332-1060 ms before, 473-950
+  after) did not shrink: the seed itself is unchanged, only the hold is
+  gone.
+- One before-run (8 GiB, seed 3) failed the gate oracle with
+  `unknown-frame`. An echo reply emitted while the queue was being
+  installed was dumped before the `install` stamp and released after
+  it: the install window in FORMATS.md "Gate gaps", hit because the
+  pinger ran across the install. With the queue installed passing, such
+  a frame leaves at once, so the window is microseconds instead of the
+  whole seed.
+- Planted `poc-c-late-hold` (queue switched on before the second cut):
+  gate oracle `early-frame` for epoch 2 in 3 of 3 runs (66-70 frames
+  early). The journey verdict is PASS by design, since the kill lands
+  after epoch 2 is acked. `poc-c` without the plant: PASS 3 of 3, gate
+  PASS.
 
 ## Rejoin of the fenced old primary: delta against a full live seed (TASK-0116)
 

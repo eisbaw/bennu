@@ -197,6 +197,17 @@ inner TCP recovers). Not `sent_cb` backpressure: no net.c change, no
 lossless pause of the guest's NIC. The stock-QEMU PoCs (A, A2) still gate
 with `sch_plug` on the node uplink.
 
+Output commit starts at the first protected cut (TASK-0135). Until a
+standby has committed generation 1 there is nothing to fail over to, so
+holding output buys nothing: the rig adds `filter-bennu` switched off,
+and the supervisor switches it on (`qom-set status on`, logged `hold`)
+just before its first cut. The guest's output flows through the seed,
+live or stopped, at first protection and at every re-protection after a
+failover. Frames of epoch 1 emitted before `hold` are unprotected by
+design; the gate oracle excuses only those (`acceptance/FORMATS.md`,
+"Unprotected frames"), and a queue switched on one cut late is
+`early-frame` (`poc-c-late-hold`).
+
 ### Deferred and rejected alternatives
 
 Kept so they are not re-proposed without new evidence.

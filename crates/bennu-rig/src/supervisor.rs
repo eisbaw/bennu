@@ -111,6 +111,10 @@
 //!   (`planted-release-on-send <E>`); caught when the kill lands while the
 //!   batch is still in flight (TASK-0128: on a lossy WAN, not under loss
 //!   alone on the rig's sub-millisecond link).
+//! - `--plant late-hold` (`--gate queue`): the queue, installed passing,
+//!   is switched on before the second cut instead of the first
+//!   (`planted-late-hold <E>`), so epoch 2 leaves unheld; the gate oracle
+//!   names it `early-frame` (TASK-0135).
 //! - `--plant xor-base` (cut, `--pages xlz4`): the first batch after the
 //!   seed with a page whose previous shipped version differs from the
 //!   one before encodes that page against the older one
@@ -340,6 +344,10 @@ pub enum Plant {
     /// that pass carried and no later write repaired. The full-state
     /// oracle must find only such pages.
     SkipSeedPass,
+    /// The queue: switched on before the second cut instead of the first
+    /// (`planted-late-hold`), so the output of the epoch after the first
+    /// protected cut leaves before its ack. From the start, not armed.
+    LateHold,
 }
 
 /// The field `--plant dev-field` changes: the 16550 scratch register of
@@ -375,7 +383,8 @@ impl Plant {
             | Plant::ReleaseNext
             | Plant::ReleaseOnSend
             | Plant::DropVq
-            | Plant::SkipSeedPass => None,
+            | Plant::SkipSeedPass
+            | Plant::LateHold => None,
         }
     }
 }
@@ -940,6 +949,11 @@ pub fn run(cfg: &Config) -> Result<()> {
     let mut released_ahead = false;
     // The planted fused failure fires once.
     let mut failed_fused = false;
+    // TASK-0135: the queue passes output until the cut it holds before
+    // (the first; planted: the second), so a client is not held through
+    // the seed, when no generation exists yet to fail over to.
+    let hold_before = if cfg.plant == Plant::LateHold { 1 } else { 0 };
+    let mut holding = !gate.is_queue();
     loop {
         let w = match cfg.policy {
             Policy::Periodic { period } => {
@@ -984,6 +998,13 @@ pub fn run(cfg: &Config) -> Result<()> {
                 )?
             }
         };
+        if !holding && done == hold_before {
+            gate.hold()?;
+            holding = true;
+            if cfg.plant == Plant::LateHold {
+                say(&format!("planted-late-hold {}", gate.filling()))?;
+            }
+        }
         let trigger_t = now_ns();
         let cpu0 = thread_cpu_ns()?;
         last_cut = Instant::now();
@@ -2136,6 +2157,9 @@ fn check_config(cfg: &Config) -> Result<()> {
             Err("--plant dev-delta-base needs --capture cut or cut-checked".into())
         }
         Plant::DropVq if !fork => Err("--plant drop-vq needs --capture cut or cut-checked".into()),
+        Plant::LateHold if cfg.gate != GateKind::Queue => {
+            Err("--plant late-hold needs --gate queue".into())
+        }
         Plant::ReleaseOnSend if !fork || cfg.inflight > 1 => Err(
             "--plant release-on-send needs --capture cut or cut-checked and one batch in flight"
                 .into(),

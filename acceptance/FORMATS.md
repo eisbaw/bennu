@@ -584,6 +584,10 @@ limit <bytes>                sch_plug byte limit
 <t> inflight <K>             optional, at most once, right after install:
                              the supervisor keeps up to K closed epochs
                              unreleased (PoC-G, queue only); without it, K=1
+<t> hold                     optional, at most once (queue only): the queue
+                             was installed passing frames and holds from
+                             here on (stamped once QEMU switched it on);
+                             without it, the gate holds from install
 <t> stop <E>                 guest stopped: end of epoch E's running window
 <t> block <E>                after `plug block` returned: epoch E closed
                              queue: after the `x-bennu-cut` that closed E
@@ -601,6 +605,18 @@ stamped exactly at `cont E` is epoch E: the stamp precedes the resume).
 Frames after the last `cont` belong to the epoch after it. `cont`, not
 `stop`, is the boundary: a frame sent before the stop may be seen at the
 emitter after it and still be counted into epoch E by the gate.
+
+**Unprotected frames (TASK-0135).** With `hold`, a frame of epoch 1
+first seen at the emitter strictly before the `hold` stamp left before
+any standby held a generation: nothing could fail over to, so no
+checkpoint has to cover it, and it may reach the switch at any time.
+The supervisor switches the queue on just before its first cut, so
+the guest's output flows through the seed and is held from the first
+protected cut on. Only epoch 1 is excused: a `hold` logged after
+`cont 1` leaves every later epoch's frames judged as usual, so a queue
+that stays open past the first cut gives `early-frame`. Unprotected
+frames count in `emitted` and `at-switch` only; they are never early,
+missing or held, and never make a run non-vacuous.
 
 ### Gate frames (`frames`), version 1
 
@@ -655,7 +671,7 @@ an ack, only after `open`; with neither, not at all.
 
 | code | class | when |
 |------|-------|------|
-| `bad-evidence` | INVALID | a file is missing or malformed; time goes back; install not first; `inflight` anywhere but right after install, or K below 1; an event after open; epochs out of sequence or a step given twice; `stop E` while epoch E-1 never resumed; `ack`/`release` before `block` of that epoch; a frame at the switch before its emission. Reported alone |
+| `bad-evidence` | INVALID | a file is missing or malformed; time goes back; install not first; `inflight` anywhere but right after install, or K below 1; `hold` twice; an event after open; epochs out of sequence or a step given twice; `stop E` while epoch E-1 never resumed; `ack`/`release` before `block` of that epoch; a frame at the switch before its emission. Reported alone |
 | `vacuous` | INVALID | no other reason, and no frame of an acked epoch reached the switch: the run cannot show the gate |
 | `release-before-ack` | FAIL | `release E` with no `ack E` before it |
 | `second-block-in-flight` | FAIL | `block E` while epoch E-K was not released, K from `inflight` (1 without it: sch_plug keeps one closed-epoch count) |

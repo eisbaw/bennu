@@ -28,7 +28,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 91] = [
+pub const NAMES: [&str; 92] = [
     "gate-kernel",
     "gate",
     "gate-early-release",
@@ -62,6 +62,7 @@ pub const NAMES: [&str; 91] = [
     "poc-c-reboot",
     "poc-c-dev-field",
     "poc-c-drop-vq",
+    "poc-c-late-hold",
     "poc-detect",
     "fence-promote-without-grant",
     "poc-c-production",
@@ -163,6 +164,7 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
         "poc-c-reboot" => crate::poc::run(out, seed, name, Mode::Reboot, C_CHECKED),
         "poc-c-dev-field" => crate::poc::run(out, seed, name, Mode::DevField, C_CHECKED),
         "poc-c-drop-vq" => crate::poc::run(out, seed, name, Mode::DropVq, C_CHECKED),
+        "poc-c-late-hold" => crate::poc::late_hold(out, seed, name),
         "poc-detect" => crate::poc::run(out, seed, name, Mode::Detect, C_CHECKED),
         "poc-c-drop-rom-byte" => {
             crate::poc::oracle(out, name, C_CHECKED, OraclePlant::RomByte, None)

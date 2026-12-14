@@ -155,8 +155,9 @@ impl Gate {
 
     /// Gate `node` with QEMU's queue: install `sch_plug` on its uplink and
     /// open it for good at once (it only observes), then `add_filters`
-    /// (the rig adds `filter-dump` and `filter-bennu` over QMP), then
-    /// create `log`. The install stamp is taken once the queue holds.
+    /// (the rig adds `filter-dump`, and `filter-bennu` switched off, over
+    /// QMP: it passes frames until [`Gate::hold`]), then
+    /// create `log`. The install stamp is taken once the queue is in place.
     /// Returns an observer handle and the stamp.
     pub fn install_queue(
         node: &str,
@@ -251,6 +252,18 @@ impl Gate {
     /// Whether QEMU's queue is the gate (epochs are closed by the cut).
     pub fn is_queue(&self) -> bool {
         matches!(self.driver, Driver::Queue(_))
+    }
+
+    /// The queue, installed passing (`status` off): switch it on, so it
+    /// holds every frame from here on, and log `hold` once QEMU answered
+    /// (a frame before the stamp may have passed). Called before the
+    /// first protected cut: until a generation is committed nothing can
+    /// fail over, so holding output protects nothing (TASK-0135).
+    pub fn hold(&mut self) -> Result<u64> {
+        self.queue()?.execute(
+            r#"{"execute": "qom-set", "arguments": {"path": "/objects/bennu-gate", "property": "status", "value": "on"}}"#,
+        )?;
+        self.append(|t| GateEvent::Hold { t })
     }
 
     fn queue(&mut self) -> Result<&mut Qmp> {

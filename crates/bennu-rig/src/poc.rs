@@ -289,6 +289,11 @@ pub enum Mode {
     /// real-mode IVT, 0xf000), finds it inconsistent and marks the device
     /// broken. The promoted guest cannot send: the journey must fail.
     DropVq,
+    /// Planted (PoC-C, TASK-0135): the queue is switched on before the
+    /// second cut instead of the first (`--plant late-hold`), so the
+    /// client's replies in the epoch after the first cut leave unheld.
+    /// The gate oracle must give `early-frame` for that epoch.
+    LateHold,
 }
 
 impl Mode {
@@ -419,6 +424,7 @@ fn run_with(
         | Mode::Reboot
         | Mode::DevField
         | Mode::DropVq
+        | Mode::LateHold
         | Mode::Detect
         | Mode::Production { fail_fused: false } => HoldAt::None,
         Mode::EarlyRelease
@@ -474,6 +480,11 @@ fn run_with(
         shared.then_some(standby_file.as_path()),
     );
     let boot = rig.boot_vm(PRIMARY, GUEST_IP, GUEST_MAC, ship.knobs, primary_shared)?;
+    // TASK-0135: how long the guest's output waits across the seed.
+    let pinger = match ship.live_seed {
+        Some(_) => Some(start_seed_pinger(&mut rig, out)?),
+        None => None,
+    };
     let gate_kind = variant.gate();
     let (install_t, emitter) = install_gate(&mut rig, gate_kind, false)?;
     if let Some(td) = ship.taildrop {
@@ -563,6 +574,7 @@ fn run_with(
             Mode::BlindTrigger => Some("blind-trigger"),
             Mode::DevField => Some("dev-field"),
             Mode::DropVq => Some("drop-vq"),
+            Mode::LateHold => Some("late-hold"),
             Mode::ReleaseAhead => Some("release-ahead"),
         },
         // The stall, and the planted release ahead, need a cut while the
@@ -594,6 +606,9 @@ fn run_with(
     };
     let mut sup = start_supervisor(&mut rig, out, &primary_ram, &sup_args)?;
     let first = sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
+    if let Some(p) = pinger {
+        stop_seed_pinger(p, out)?;
+    }
     rig.event(|t| RigEvent::Note {
         t,
         text: format!(
@@ -1567,6 +1582,29 @@ pub fn production(out: &Path, seed: u64, scenario: &str) -> Result<()> {
 
 /// `poch-production` (PoC-H, TASK-0077): the shipping path with `xlz4`
 /// pages, under the kv writer (whose pages change in part), judged as
+/// `poc-c-late-hold` (TASK-0135, [`Mode::LateHold`]): killed on ack
+/// [`LATE_HOLD_KILL_ACK`], well after the background cut (1 s after the
+/// first) that the planted hold waits for, so the failover itself passes
+/// and only the gate oracle sees the frames that left unheld.
+pub fn late_hold(out: &Path, seed: u64, scenario: &str) -> Result<()> {
+    run_with(
+        out,
+        seed,
+        scenario,
+        scenario,
+        Mode::LateHold,
+        Variant::C { cross_check: true },
+        Ship {
+            kill_after_ack: Some(LATE_HOLD_KILL_ACK),
+            ..Ship::default()
+        },
+    )
+}
+
+/// About 100 transactions fit in the unheld second at the rig's 10 ms
+/// client interval; the kill must come after it.
+const LATE_HOLD_KILL_ACK: u64 = 200;
+
 /// `poc-c-production` without its plant: the standby decodes every batch
 /// against its RAM file, and the promoted node must hold every
 /// acknowledged ID.
@@ -3607,6 +3645,38 @@ fn check_target_cmdline(out: &Path) -> Result<()> {
     ensure(s == p.replace('\n', " -S -incoming defer\n"), || {
         format!("standby command line is not the primary's plus -S -incoming defer:\n{p}{s}")
     })
+}
+
+/// TASK-0135: ping the guest from the client while a node is being
+/// protected (`pinger.rs`); [`stop_seed_pinger`] once its first cut is
+/// acknowledged.
+pub(crate) fn start_seed_pinger(rig: &mut Rig, out: &Path) -> Result<(Child, PathBuf)> {
+    let (exe, log) = (rig.exe().to_string_lossy().into_owned(), out.join("seed-pings"));
+    let (to, l) = (GUEST_IP.to_string(), log.to_string_lossy().into_owned());
+    let argv = [exe.as_str(), "pinger", "--to", &to, "--interval-ms", "10", "--log", &l];
+    Ok((rig.spawn_logged(CLIENT, &argv, &out.join("pinger.stderr"))?, log))
+}
+
+/// Kill the pinger and write `seed-hold` from its log: the longest the
+/// client waited for a guest reply across the seed.
+pub(crate) fn stop_seed_pinger((mut c, log): (Child, PathBuf), out: &Path) -> Result<()> {
+    if let Some(st) = c.try_wait().map_err(|e| format!("pinger: {e}"))? {
+        return Err(format!("pinger ended early ({st}), see pinger.stderr"));
+    }
+    c.kill().map_err(|e| format!("pinger: {e}"))?;
+    c.wait().map_err(|e| format!("pinger: {e}"))?;
+    let text = fs::read_to_string(&log).map_err(|e| format!("{}: {e}", log.display()))?;
+    let s = crate::pinger::summary(&text)?;
+    ensure(s.echoes > 0, || "seed pinger: no echo answered or lost".to_string())?;
+    let hold = format!(
+        "bennu-seed-hold 1\nechoes {}\nlost {}\nmax-rtt-ms {:.1}\n",
+        s.echoes,
+        s.lost,
+        s.max_rtt_us as f64 / 1000.0
+    );
+    write_new(&out.join("seed-hold"), &hold)?;
+    say(&format!("seed hold: {}", hold.replace('\n', "; ")));
+    Ok(())
 }
 
 /// The primary's replication address: what the detector's liveness probe
