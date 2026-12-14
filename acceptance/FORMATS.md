@@ -226,6 +226,7 @@ primary is killed while it is held):
 | `after-ack` | supervisor: ACK of E received and marked, epoch E not released | E (new) |
 | `mid-apply` | receiver: batch E committed and ACKed, half of its pages written to the RAM file; promotion redoes it | E (new) |
 | `ack-before-commit` | planted, receiver: the ACK of E sent, its redo record not written (a bug the generation check names) | E (new); E-1 is activated |
+| `mid-preship` | receiver (PoC-F): at least one pre-shipped page of epoch E staged, batch E not received | E-1 (old) |
 
 ## Rig log (`rig.log`), version 3
 

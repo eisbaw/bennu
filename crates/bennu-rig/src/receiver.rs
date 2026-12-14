@@ -29,6 +29,15 @@
 //! or all of it: [`redo_latest`] re-applies it (idempotent), which gives
 //! exactly generation E. The device state stays in the batch file until
 //! promotion loads it.
+//!
+//! PoC-F: `preship <E>` messages (`delta.rs`) carry pages of the epoch the
+//! primary is filling. They are staged in memory, never written to the RAM
+//! file or a committed record on their own, and folded under batch E when
+//! it commits ([`delta::merge_staged`]): the redo record of E holds them,
+//! so redo and promotion stay as they were, and a promotion before that
+//! commit drops them with the process. `--plant preship-apply-early`
+//! writes them into the RAM file on arrival instead (a bug: a promotion
+//! mid-epoch then activates E-1 with pages of E in it, a torn generation).
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -188,6 +197,7 @@ pub fn run_delta(
     plant: bool,
     crash_point: Option<CrashPoint>,
     detect: Option<Detect>,
+    preship_apply_early: bool,
 ) -> Result<()> {
     if crash_point.is_some_and(|p| p.side() != crashpoint::Side::Receiver) {
         return Err("--crash-point: that point is the supervisor's".into());
@@ -250,6 +260,7 @@ pub fn run_delta(
         &ram_file,
         &mut log,
         (plant, crash_point, &armed),
+        preship_apply_early,
         &reemit,
         &apply,
         &held,
@@ -270,7 +281,8 @@ pub fn run_delta(
 
 /// Serve one supervisor connection of delta batches (see [`run_delta`]).
 /// `plants`: the ack-before-publication plant, the crash-point hook and
-/// their stdin flag; `reemit`: PoC-J's early-reemit plant, armed.
+/// their stdin flag; `apply_early`: PoC-F's planted early apply;
+/// `reemit`: PoC-J's early-reemit plant, armed.
 #[allow(clippy::too_many_arguments)]
 fn serve(
     listener: &TcpListener,
@@ -278,6 +290,7 @@ fn serve(
     ram_file: &File,
     log: &mut File,
     plants: (bool, Option<CrashPoint>, &AtomicBool),
+    apply_early: bool,
     reemit: &AtomicBool,
     apply: &Mutex<()>,
     held_gen: &AtomicU64,
@@ -289,6 +302,10 @@ fn serve(
     let mut held = 0u64;
     // The device state of generation `held`: the base of the next delta.
     let mut held_dev: Vec<u8> = Vec::new();
+    // PoC-F: pages pre-shipped for epoch `staged_for`, newest version of
+    // each, until that epoch's batch commits.
+    let mut pre: std::collections::BTreeMap<u64, Vec<u8>> = Default::default();
+    let mut staged_for = 0u64;
     loop {
         let mut line = String::new();
         let n = input
@@ -299,8 +316,54 @@ fn serve(
             return Ok(());
         }
         let recv_t = now_ns();
-        let h = delta::Header::parse(&line)?;
         let hold = crash_point.filter(|_| armed.load(Ordering::SeqCst));
+        if let Some(ph) = delta::Preship::parse(&line) {
+            let ph = ph?;
+            if ph.epoch <= held || (!pre.is_empty() && ph.epoch != staged_for) {
+                return Err(format!(
+                    "preship {}: this standby holds generation {held} and stages epoch \
+                     {staged_for} ({} pages)",
+                    ph.epoch,
+                    pre.len()
+                ));
+            }
+            let mut payload = vec![0u8; ph.payload_len()?];
+            input
+                .read_exact(&mut payload)
+                .map_err(|e| format!("preship {}: receive: {e}", ph.epoch))?;
+            let pages = delta::decode_preship(&ph, &payload)?;
+            if apply_early {
+                // Planted: into the RAM file before epoch E commits.
+                use std::os::unix::fs::FileExt;
+                for (p, d) in &pages {
+                    ram_file
+                        .write_all_at(d, p * delta::PAGE as u64)
+                        .map_err(|e| format!("preship {}: write: {e}", ph.epoch))?;
+                }
+            }
+            staged_for = ph.epoch;
+            for (p, d) in pages {
+                pre.insert(p, d.to_vec());
+            }
+            log_line!(
+                log,
+                "{recv_t} preship {} pages {} bytes {} staged-pages {}{}",
+                ph.epoch,
+                ph.pages,
+                line.len() + payload.len(),
+                pre.len(),
+                if apply_early { " planted-applied" } else { "" }
+            )
+            .map_err(|e| format!("receiver log: {e}"))?;
+            if hold == Some(CrashPoint::MidPreship) && ph.pages > 0 {
+                hold_at(
+                    log,
+                    &crashpoint::held_line(CrashPoint::MidPreship, ph.epoch, held),
+                );
+            }
+            continue;
+        }
+        let h = delta::Header::parse(&line)?;
         if plant && armed.load(Ordering::SeqCst) {
             // Planted: ACK first, publish never.
             reply
@@ -342,6 +405,20 @@ fn serve(
             })?
         };
         let decoded_t = now_ns();
+        // PoC-F: the staged pages of E go into E's redo record, under the
+        // batch's own (newer) versions.
+        let preshipped = pre.len();
+        let (h, payload) = if pre.is_empty() {
+            (h, payload)
+        } else if staged_for != h.epoch {
+            return Err(format!(
+                "batch {}: {} pages staged for epoch {staged_for}",
+                h.epoch,
+                pre.len()
+            ));
+        } else {
+            delta::merge_staged(&h, &payload, &pre)?
+        };
         let (batch, prefix) = delta::decode_keeping_prefix(&h, &payload)?;
         let dev = rebuild_dev(&h, batch.blob, &held_dev)?;
         // Before commit: a committed batch that cannot apply would leave no
@@ -402,7 +479,8 @@ fn serve(
         log_line!(
             log,
             "{acked_t} committed {} pages {} blob {} dev {} recv-t {recv_t} received-t \
-             {received_t} committed-t {committed_t} decoded-t {decoded_t} enc {} staged {staged}",
+             {received_t} committed-t {committed_t} decoded-t {decoded_t} enc {} staged {staged} \
+             preshipped {preshipped}",
             h.epoch,
             h.pages,
             h.blob,
@@ -426,6 +504,7 @@ fn serve(
         apply_file(&batch, ram_file)?;
         drop_older(dir, h.epoch)?;
         held_dev = dev;
+        pre.clear();
         log_line!(log, "{} applied {}", now_ns(), h.epoch)
             .and_then(|()| log.flush())
             .map_err(|e| format!("receiver log: {e}"))?;

@@ -326,6 +326,21 @@ pub struct Ship {
     /// PoC-G journeys: two batches in flight made deterministic, and the
     /// planted release of E+1 on the ack of E.
     pub pipelined: Option<Pipelined>,
+    /// PoC-F: pre-ship retention tau, ms ([`preship_arg`]; `None`: no
+    /// pre-ship rounds).
+    pub tau_ms: Option<u64>,
+    /// output-bg's background interval, ms (`None`: the default).
+    pub background_ms: Option<u64>,
+}
+
+/// Clean rounds before a pre-shipped page is due: the 2-bit counter's
+/// middle value, so a round is tau / 2.
+pub const PRESHIP_ROUNDS: u64 = 2;
+
+/// `--preship R,K` for a retention `tau_ms` (R = tau / K, at least 1 ms).
+/// Pure.
+pub fn preship_arg(tau_ms: u64) -> String {
+    format!("{},{PRESHIP_ROUNDS}", (tau_ms / PRESHIP_ROUNDS).max(1))
 }
 
 /// PoC-G journeys (`pocg-*`): cut periodic every [`POCG_PERIOD_MS`], the
@@ -479,6 +494,7 @@ fn run_with(
     let mut recv = start_receiver(&mut rig, out, &standby_ram, standby_shared, &receiver_args)?;
     // The primary's side of the device-state compare at promotion.
     let keep_dir = primary_ram.join("dev");
+    let preship = ship.tau_ms.map(preship_arg);
     let sup_args = SupArgs {
         ram: primary_shared,
         capture: variant.capture(),
@@ -521,6 +537,8 @@ fn run_with(
         pages: ship.pages,
         inflight: ship.inflight,
         period_ms: ship.pipelined.map(|_| POCG_PERIOD_MS),
+        preship: preship.as_deref(),
+        background_ms: ship.background_ms,
     };
     let mut sup = start_supervisor(&mut rig, out, &primary_ram, &sup_args)?;
     let first = sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
@@ -1255,7 +1273,9 @@ pub fn pocg(out: &Path, seed: u64, scenario: &str) -> Result<()> {
 /// only), `writer` ([`WRITER`]), `kv` ([`KV`]). Modifiers: `rto5` (the
 /// client's rto_min control), `zlz4`/`xlz4` (pages), a shaped
 /// replication link `1g`, `1g5`, `1g20` (1 Gbit with RTT 0, 5, 20 ms;
-/// [`shaped_link`]), and `k<N>` (PoC-G: N batches in flight).
+/// [`shaped_link`]), `k<N>` (PoC-G: N batches in flight), `tau<ms>`
+/// (PoC-F: pre-ship rounds with that retention) and `b<s>` (output-bg's
+/// background interval in seconds).
 pub fn eval(out: &Path, seed: u64, scenario: &str) -> Result<()> {
     let ship = parse_eval(scenario)?;
     if let Some(journal) = ship.isolate {
@@ -1301,7 +1321,7 @@ pub fn parse_eval(scenario: &str) -> Result<Ship> {
     let want = || {
         format!(
             "{scenario}: want eval-<fused|unfused|periodic|pocj|fenced|zlz4|xlz4>-<txn|writer|kv>\
-             [-rto5][-zlz4|-xlz4][-1g|-1g5|-1g20][-k<N>]"
+             [-rto5][-zlz4|-xlz4][-1g|-1g5|-1g20][-k<N>][-tau<ms>][-b<s>]"
         )
     };
     let rest = scenario.strip_prefix("eval-").ok_or_else(want)?;
@@ -1317,7 +1337,16 @@ pub fn parse_eval(scenario: &str) -> Result<Ship> {
         c => (c, None),
     };
     let (mut rto, mut link, mut inflight) = (None, None, None);
+    let (mut tau_ms, mut background_ms) = (None, None);
     for m in words {
+        if let Some((t, b)) = tau_or_background(m) {
+            if (t.is_some() && tau_ms.is_some()) || (b.is_some() && background_ms.is_some()) {
+                return Err(want());
+            }
+            tau_ms = tau_ms.or(t);
+            background_ms = background_ms.or(b);
+            continue;
+        }
         match m {
             "rto5" if rto.is_none() => rto = Some(crate::fence::RTO_MIN_CONTROL_MS),
             "zlz4" | "xlz4" if pages.is_none() => {
@@ -1389,10 +1418,16 @@ pub fn parse_eval(scenario: &str) -> Result<Ship> {
         (None, Some(_)) => label_rto.to_string(),
         (None, None) => label.to_string(),
     };
-    let named = match inflight {
+    let mut named = match inflight {
         Some(k) => format!("{base} k{k}"),
         None => base,
     };
+    if let Some(t) = tau_ms {
+        named.push_str(&format!(" tau{t}"));
+    }
+    if let Some(b) = background_ms {
+        named.push_str(&format!(" b{}", b / 1000));
+    }
     Ok(Ship {
         knobs,
         unfused,
@@ -1406,7 +1441,20 @@ pub fn parse_eval(scenario: &str) -> Result<Ship> {
         link,
         inflight,
         pipelined: None,
+        tau_ms,
+        background_ms,
     })
+}
+
+/// The PoC-F modifiers of eval and silence names: `tau<ms>` (pre-ship
+/// retention) or `b<s>` (background interval), as `(tau ms, background
+/// ms)`; `None` for any other word. Pure.
+pub fn tau_or_background(m: &str) -> Option<(Option<u64>, Option<u64>)> {
+    if let Some(t) = m.strip_prefix("tau") {
+        return t.parse().ok().map(|t| (Some(t), None));
+    }
+    let b: u64 = m.strip_prefix('b')?.parse().ok().filter(|b| *b > 0)?;
+    Some((None, Some(b * 1000)))
 }
 
 /// Silence runs: transactions before the silence (the client holds after
@@ -1426,13 +1474,45 @@ pub struct Silence {
     pub silence: Duration,
     /// Armed when the silence starts: `-early-release`, `-release-ahead`.
     pub plant: Option<MeasurePlant>,
+    /// `kv`: the key-value writer instead of a RAM writer.
+    pub kv: Option<crate::qemu::Kv>,
+    /// Modifiers: a shaped link (`-1g`...), PoC-F's retention
+    /// (`-tau<ms>`), the background interval (`-b<s>`).
+    pub link: Option<crate::schedule::Netem>,
+    pub tau_ms: Option<u64>,
+    pub background_ms: Option<u64>,
+    /// `-checked`: every cut runs the page compare as a cross-check
+    /// (unfused), and a changed page no batch or pre-ship carried ends
+    /// the run.
+    pub checked: bool,
+}
+
+impl Silence {
+    /// The modifiers as `measure`'s `variant` (`-` without any).
+    pub fn variant(&self) -> String {
+        let mut v: Vec<String> = Vec::new();
+        if let Some(l) = self.link {
+            v.push(l.label().replace(' ', "_"));
+        }
+        if let Some(b) = self.background_ms {
+            v.push(format!("b{}", b / 1000));
+        }
+        if let Some(t) = self.tau_ms {
+            v.push(format!("tau{t}"));
+        }
+        if self.checked {
+            v.push("checked".into());
+        }
+        if v.is_empty() { "-".into() } else { v.join(",") }
+    }
 }
 
 /// Parse a `silence-` scenario name. Pure.
 pub fn parse_silence(scenario: &str) -> Result<Silence> {
     let want = || {
         format!(
-            "{scenario}: want silence-<plain|bg>-<none|walk|set>-<T>s[-early-release|-release-ahead]"
+            "{scenario}: want silence-<plain|bg>-<none|walk|set|kv>-<T>s[-1g|-1g5|-1g20][-b<s>]\
+             [-tau<ms>][-checked][-early-release|-release-ahead]"
         )
     };
     let rest = scenario.strip_prefix("silence-").ok_or_else(want)?;
@@ -1444,20 +1524,38 @@ pub fn parse_silence(scenario: &str) -> Result<Silence> {
         (rest, None)
     };
     let mut f = rest.split('-');
-    let (Some(p), Some(w), Some(t), None) = (f.next(), f.next(), f.next(), f.next()) else {
+    let (Some(p), Some(w), Some(t)) = (f.next(), f.next(), f.next()) else {
         return Err(want());
     };
+    let (mut link, mut tau_ms, mut background_ms) = (None, None, None);
+    let mut checked = false;
+    for m in f {
+        if m == "checked" && !checked {
+            checked = true;
+            continue;
+        }
+        match (shaped_link(m), tau_or_background(m)) {
+            (Some(l), _) if link.is_none() => link = Some(l),
+            (_, Some((Some(t), None))) if tau_ms.is_none() => tau_ms = Some(t),
+            (_, Some((None, Some(b)))) if background_ms.is_none() => background_ms = Some(b),
+            _ => return Err(want()),
+        }
+    }
     let policy = match p {
         "plain" => "output",
         "bg" => "output-bg",
         _ => return Err(want()),
     };
-    let (writer, writer_word) = match w {
-        "none" => (None, "none"),
-        "walk" => (Some(WALK), "walk"),
-        "set" => (Some(WRITER), "set"),
+    let (writer, writer_word, kv) = match w {
+        "none" => (None, "none", None),
+        "walk" => (Some(WALK), "walk", None),
+        "set" => (Some(WRITER), "set", None),
+        "kv" => (None, "kv", Some(KV)),
         _ => return Err(want()),
     };
+    if background_ms.is_some() && policy != "output-bg" {
+        return Err(format!("{scenario}: -b<s> needs bg"));
+    }
     // The client gives up a hold at HOLD_LIMIT.
     let limit = bennu_harness::client::HOLD_LIMIT;
     let secs: u64 = t
@@ -1473,6 +1571,11 @@ pub fn parse_silence(scenario: &str) -> Result<Silence> {
         writer_word,
         silence: Duration::from_secs(secs),
         plant,
+        kv,
+        link,
+        tau_ms,
+        background_ms,
+        checked,
     })
 }
 /// Length of an idle measurement window.
@@ -1545,6 +1648,12 @@ pub fn measure(out: &Path, seed: u64, scenario: &str) -> Result<()> {
             writer: (workload == Workload::Writer).then_some(WRITER),
             silence: None,
             plant: None,
+            kv: None,
+            link: None,
+            tau_ms: None,
+            background_ms: None,
+            variant: "-".into(),
+            checked: false,
         },
     )
 }
@@ -1578,6 +1687,12 @@ pub fn silence(out: &Path, seed: u64, scenario: &str) -> Result<()> {
             writer: s.writer,
             silence: Some((s.silence, s.writer_word)),
             plant: s.plant,
+            kv: s.kv,
+            link: s.link,
+            tau_ms: s.tau_ms,
+            background_ms: s.background_ms,
+            variant: s.variant(),
+            checked: s.checked,
         },
     )
 }
@@ -1615,6 +1730,16 @@ struct Spec {
     /// [`Workload::Silence`]: how long, and the writer's name for `measure`.
     silence: Option<(Duration, &'static str)>,
     plant: Option<MeasurePlant>,
+    /// The key-value writer (silence runs).
+    kv: Option<crate::qemu::Kv>,
+    /// A shaped replication link, PoC-F's retention, the background
+    /// interval, and their `measure` label.
+    link: Option<crate::schedule::Netem>,
+    tau_ms: Option<u64>,
+    background_ms: Option<u64>,
+    variant: String,
+    /// `cut-checked` instead of `cut`.
+    checked: bool,
 }
 
 /// `poc-e-queue-passthrough` (PoC-E): planted, the in-QEMU queue holds
@@ -1636,6 +1761,12 @@ pub fn queue_passthrough(out: &Path, seed: u64, scenario: &str) -> Result<()> {
             writer: None,
             silence: None,
             plant: Some(MeasurePlant::Passthrough),
+            kv: None,
+            link: None,
+            tau_ms: None,
+            background_ms: None,
+            variant: "-".into(),
+            checked: false,
         },
     )
 }
@@ -1654,12 +1785,17 @@ fn measure_run(out: &Path, seed: u64, scenario: &str, spec: &Spec) -> Result<()>
     let (primary_file, standby_file) = (primary_ram.join(RAM), standby_ram.join(RAM));
     let knobs = crate::qemu::Knobs {
         writer: spec.writer,
+        kv: spec.kv,
         ..crate::qemu::Knobs::default()
     };
     rig.boot_vm(PRIMARY, GUEST_IP, GUEST_MAC, knobs, Some(&primary_file))?;
     let (install_t, emitter) = install_gate(&mut rig, gate_kind, passthrough)?;
     rig.gate_hand_over()?;
     let manifest = journey_manifest(out, &harness, &sched, &[STANDBY], None)?;
+    if let Some(l) = spec.link {
+        rig.shape("primary-repl", l)?;
+    }
+    let preship = spec.tau_ms.map(preship_arg);
     start_resident(&mut rig, out, &standby_file, knobs)?;
     let mut recv = start_receiver(&mut rig, out, &standby_ram, Some(&standby_file), &[])?;
     let mut sup = start_supervisor(
@@ -1668,7 +1804,7 @@ fn measure_run(out: &Path, seed: u64, scenario: &str, spec: &Spec) -> Result<()>
         &primary_ram,
         &SupArgs {
             ram: Some(&primary_file),
-            capture: Some("cut"),
+            capture: Some(if spec.checked { "cut-checked" } else { "cut" }),
             plant: spec.plant.and_then(MeasurePlant::supervisor_word),
             policy: Some(policy),
             gate: Some(gate_kind.word()),
@@ -1684,6 +1820,8 @@ fn measure_run(out: &Path, seed: u64, scenario: &str, spec: &Spec) -> Result<()>
             pages: None,
             inflight: None,
             period_ms: None,
+            preship: preship.as_deref(),
+            background_ms: spec.background_ms,
         },
     )?;
     sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
@@ -1756,9 +1894,10 @@ fn measure_run(out: &Path, seed: u64, scenario: &str, spec: &Spec) -> Result<()>
     let (gate_text, gate_exit) = judge_gate(&rig, &harness, out, &emitter, install_t)?;
     let text = format!(
         "bennu-measure 1\npolicy {policy}\nworkload {}\ngate {}\nwindow-start-t {start}\n\
-         window-end-t {end}\nacks {acks}\n{silence_lines}",
+         window-end-t {end}\nacks {acks}\nvariant {}\n{silence_lines}",
         workload.word(),
         gate_kind.word(),
+        spec.variant,
     );
     write_new(&out.join("measure"), &text)?;
     if let Some(e) = planted_ahead {
@@ -1982,6 +2121,8 @@ pub fn oracle(
             pages,
             inflight: None,
             period_ms: None,
+            preship: None,
+            background_ms: None,
         },
     )?;
     let dropped = if planted || xor_base {
@@ -2153,6 +2294,8 @@ pub fn dev_delta_base(out: &Path, scenario: &str, variant: Variant) -> Result<()
             pages: None,
             inflight: None,
             period_ms: None,
+            preship: None,
+            background_ms: None,
         },
     )?;
     let planted = sup.wait_line("planted-dev-delta-base", SUPERVISOR_TIMEOUT)?;
@@ -2290,6 +2433,8 @@ pub fn tracking(out: &Path, scenario: &str, case: Tracking) -> Result<()> {
             pages: None,
             inflight: None,
             period_ms: None,
+            preship: None,
+            background_ms: None,
         },
     )?;
     sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
@@ -2855,6 +3000,10 @@ pub(crate) struct SupArgs<'a> {
     pub(crate) inflight: Option<u64>,
     /// `--period-ms` (`None`: [`PERIOD_MS`]).
     pub(crate) period_ms: Option<u64>,
+    /// `--preship R,K` (PoC-F; `None`: no pre-ship rounds).
+    pub(crate) preship: Option<&'a str>,
+    /// `--background-ms` (output-bg; `None`: the supervisor's default).
+    pub(crate) background_ms: Option<u64>,
 }
 
 pub(crate) fn start_supervisor(
@@ -2951,6 +3100,13 @@ pub(crate) fn start_supervisor(
     let inflight = a.inflight.map(|k| k.to_string());
     if let Some(k) = &inflight {
         argv.extend(["--inflight", k]);
+    }
+    if let Some(p) = a.preship {
+        argv.extend(["--preship", p]);
+    }
+    let background = a.background_ms.map(|b| b.to_string());
+    if let Some(b) = &background {
+        argv.extend(["--background-ms", b]);
     }
     let stderr = out.join("supervisor.stderr");
     let mut child = rig.spawn_piped(PRIMARY, &argv, &stderr)?;
@@ -3490,7 +3646,15 @@ pub enum CrashMode {
     /// so no cut reaches it: the checker must say INVALID
     /// crash-point-not-reached.
     Unreached,
+    /// PoC-F, planted on the standby (`--plant preship-apply-early`):
+    /// pre-shipped pages go into the RAM file on arrival. The run ends at
+    /// the RAM oracle after redo, which must name a guest address.
+    PreshipApplyEarly,
 }
+
+/// PoC-F crash journeys: retention of the pre-ship rounds, short so that
+/// pages of the walking writer come due within a few rounds of arming.
+const CRASH_PRESHIP_TAU_MS: u64 = 20;
 
 const CRASHPOINT_EXPECTED: &str = include_str!("../../../acceptance/crashpoint.expected");
 /// Bounds the wait for an armed point to be held: a cut follows the
@@ -3527,7 +3691,7 @@ pub fn crash_point(
     })?;
     // A torn guest, or a planted wrong generation, has no deterministic
     // verdict: those runs end at the oracle or the generation check.
-    let want = if mode == CrashMode::NoRedo || point.planted() {
+    let want = if matches!(mode, CrashMode::NoRedo | CrashMode::PreshipApplyEarly) || point.planted() {
         None
     } else {
         Some(journey_case(JOURNEY_EXPECTED, scenario)?)
@@ -3540,13 +3704,15 @@ pub fn crash_point(
     let primary_ram = rig.mount_tmpfs("primary-ram")?;
     let standby_ram = rig.mount_tmpfs("standby-ram")?;
     let (primary_file, standby_file) = (primary_ram.join(RAM), standby_ram.join(RAM));
-    rig.boot_vm(
-        PRIMARY,
-        GUEST_IP,
-        GUEST_MAC,
-        crate::qemu::Knobs::default(),
-        Some(&primary_file),
-    )?;
+    // PoC-F: the walking writer dirties pages that then stay clean (one
+    // write per 5 s lap), so pre-ship rounds have pages to ship while the
+    // client holds.
+    let preship = point == CrashPoint::MidPreship;
+    let knobs = crate::qemu::Knobs {
+        writer: preship.then_some(WALK),
+        ..crate::qemu::Knobs::default()
+    };
+    rig.boot_vm(PRIMARY, GUEST_IP, GUEST_MAC, knobs, Some(&primary_file))?;
     let gate_kind = default_gate(Some("cut-checked"));
     let (install_t, emitter) = install_gate(&mut rig, gate_kind, false)?;
     rig.gate_hand_over()?;
@@ -3554,9 +3720,12 @@ pub fn crash_point(
     if sched.repl_netem.delay_us > 0 {
         rig.netem("primary-repl", sched.repl_netem.delay_us)?;
     }
-    let resident_t = start_resident(&mut rig, out, &standby_file, crate::qemu::Knobs::default())?;
+    let resident_t = start_resident(&mut rig, out, &standby_file, knobs)?;
     let side = point.side();
-    let recv_hook = ["--crash-point", point.name()];
+    let mut recv_hook = vec!["--crash-point", point.name()];
+    if mode == CrashMode::PreshipApplyEarly {
+        recv_hook.extend(["--plant", "preship-apply-early"]);
+    }
     let mut recv = start_receiver(
         &mut rig,
         out,
@@ -3568,6 +3737,7 @@ pub fn crash_point(
             &[]
         },
     )?;
+    let preship_arg = preship.then(|| preship_arg(CRASH_PRESHIP_TAU_MS));
     let (keep_dir, ram_dir) = (primary_ram.join("dev"), primary_ram.join("ram"));
     let sup_args = SupArgs {
         ram: Some(&primary_file),
@@ -3589,6 +3759,8 @@ pub fn crash_point(
         pages: None,
         inflight: None,
         period_ms: None,
+        preship: preship_arg.as_deref(),
+        background_ms: None,
     };
     let mut sup = start_supervisor(&mut rig, out, &primary_ram, &sup_args)?;
     let first = sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
@@ -3619,7 +3791,11 @@ pub fn crash_point(
         Side::Supervisor => sup.arm(crashpoint::ARM)?,
         Side::Receiver => arm_receiver(&mut recv, out, crashpoint::ARM)?,
     };
-    if mode != CrashMode::Unreached {
+    // Released after promotion instead: no point a cut reaches, and
+    // mid-preship needs the guest quiet (a released client cuts every
+    // epoch within a round or two, so nothing would come due).
+    let release_late = mode == CrashMode::Unreached || preship;
+    if !release_late {
         write_new(&release, "released\n")?;
     }
     let held = match side {
@@ -3704,10 +3880,12 @@ pub fn crash_point(
         ));
         return Ok(());
     }
-    if mode == CrashMode::NoRedo {
+    if matches!(mode, CrashMode::NoRedo | CrashMode::PreshipApplyEarly) {
         stop_receiver(&mut recv)?;
-        let (activated, _) = receiver::activate(&standby_ram, &standby_file, &receiver_log, false)?;
-        let e = expected.ok_or("plant void: the mid-apply point was never held")?;
+        let redo = mode == CrashMode::PreshipApplyEarly;
+        let (activated, _) = receiver::activate(&standby_ram, &standby_file, &receiver_log, redo)?;
+        let e = expected
+            .ok_or_else(|| format!("plant void: the {} point was never held", point.name()))?;
         let diff = ram_compare(&reference(e), &standby_file)?;
         let outcome = if activated == e && !diff.is_empty() {
             "torn"
@@ -3738,8 +3916,7 @@ pub fn crash_point(
             )
         })?;
         say(&format!(
-            "{scenario}: promotion without redo activated {activated}; the RAM oracle names {} \
-             page(s), first {:#x}",
+            "{scenario}: activated {activated}; the RAM oracle names {} page(s), first {:#x}",
             diff.len(),
             diff[0].gpa
         ));
@@ -3755,7 +3932,7 @@ pub fn crash_point(
         &receiver_log,
         Some(&snapshot),
     )?;
-    if mode == CrashMode::Unreached {
+    if release_late {
         write_new(&release, "released\n")?;
     }
     ensure(resident_t < kill_t, || {
@@ -4191,9 +4368,19 @@ mod tests {
             "eval-pocj-txn-kx",
             "eval-xlz4-txn-xlz4",
             "eval-pocj-txn-2g",
+            "eval-fused-kv-tau10-tau20",
+            "eval-fused-kv-b0",
         ] {
             assert!(parse_eval(bad).is_err(), "{bad}");
         }
+        // PoC-F: retention and background interval.
+        let s = parse_eval("eval-fused-kv-1g-tau100-b10").unwrap();
+        assert_eq!(
+            (s.eval, s.tau_ms, s.background_ms),
+            (Some(("fused tau100 b10", "kv")), Some(100), Some(10_000))
+        );
+        assert_eq!(preship_arg(100), "50,2");
+        assert_eq!(preship_arg(1), "1,2");
     }
 
     #[test]
@@ -4231,6 +4418,14 @@ mod tests {
             assert!(parse_silence(bad).is_err(), "{bad}");
         }
         assert!(parse_silence("silence-plain-walk-59s").is_ok());
+        let s = parse_silence("silence-bg-kv-16s-1g-b10-tau50-checked").unwrap();
+        assert_eq!(
+            (s.writer_word, s.kv, s.tau_ms, s.background_ms, s.checked),
+            ("kv", Some(KV), Some(50), Some(10_000), true)
+        );
+        assert_eq!(s.variant(), "1000mbit_rtt_0ms,b10,tau50,checked");
+        assert_eq!(parse_silence("silence-bg-walk-4s").unwrap().variant(), "-");
+        assert!(parse_silence("silence-plain-walk-4s-b10").is_err());
     }
 
     #[test]

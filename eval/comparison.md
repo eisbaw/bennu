@@ -209,3 +209,118 @@ a full RAM shadow, so it is not a strict Pareto win; raw keeps those.
 K=2 is dominated only for one synchronous client; a workload with output
 while a batch is in flight (several clients, a chatty guest) is the
 case it exists for and is not measured here.
+
+## PoC-F: pre-ship rounds, retention tau and background interval B (TASK-0075)
+
+Pre-ship rounds (`--preship R,K`, fork `x-bennu-preship`): while the
+guest runs, every R after the last cut the dirty bitmap is synced and
+cleared; a page that stays clean for K=2 rounds ships ahead of its cut
+(retention tau = K*R to (K+1)*R; eval and silence modifier `-tau<ms>`,
+R = tau/2), staged on the standby and folded into the batch's redo record
+at its commit. `-b<s>` sets output-bg's background interval B. Fused
+path, raw pages, 1 Gbit RTT 0 (`-1g`). New columns: pre-shipped % (of
+the bytes, which include pre-ship messages; KB/cut too); silence:
+variant, silent pre %.
+
+Steady state, `just eval-table 3 1 "fused-kv-1g xlz4-kv-1g fused-kv-1g-tau10 fused-kv-1g-tau50 fused-kv-1g-tau200 fused-kv-1g-tau2000 fused-writer-1g xlz4-writer-1g fused-writer-1g-tau5 fused-writer-1g-tau10 fused-writer-1g-tau50 fused-writer-1g-tau200 fused-writer-1g-tau2000"`.
+The host was at load 75-103 from other jobs; 12 of 39 runs failed, all
+on the 50 ms detector (false promotion or the 250 ms kill-to-promoted
+bound; tau2000, which ships nothing early, and plain fused failed too),
+and their rows keep only the runs that wrote `measure`:
+
+Commit 28cafcc13348, qemu 5c0ba845602f;
+host load (1/5/15 min) 102.97 86.33 75.51 before, 82.79 95.56 86.96 after, 48 CPUs;
+seeds 1..3, 12 runs failed. Ranges are min..max over the runs (one value: within 5%).
+
+| candidate | workload | link | runs | pause p50 ms | hold p50 ms | kill -> next reply ms | MB/s | txn/s | guest work/s | KB/cut | sup CPU ms/cut | encode ms | standby decode ms | standby apply ms | changed B/page | standby staged KB max | cuts overlapped | pre-shipped % |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| fused | kv | 1000mbit rtt 0ms | 3 | 7.756..20.272 | 16.808..38.229 | 219.656..249.996 | 14.435..18.395 | 18.773..29.431 | 1513.341 | 629.202..774.090 | 3.252..3.536 | - | 0.002..0.003 | 0.770..0.909 | - | 1900.485 | 0/149 0/149 0/149 | 0.000 |
+| fused tau10 | kv | 1000mbit rtt 0ms | 3 | 8.150..17.069 | 19.950..34.167 | 226.243..944.562 | 14.184..18.503 | 18.594..28.280 | 1474.759 | 658.664..767.922 | 3.476..3.706 | - | 0.003..0.003 | 0.823..0.970 | - | 1769.147..2295.281 | 0/149 0/149 0/149 | 0.000..0.756 |
+| fused tau2000 | kv | 1000mbit rtt 0ms | 3 | 9.139..12.939 | 19.448..28.412 | 8.160..239.631 | 14.867..18.353 | 22.998..27.939 | 1494.436..1598.255 | 661.299..729.089 | 3.216..3.612 | - | 0.003..0.003 | 0.786..0.945 | - | 1867.594..2023.594 | 0/149 0/133 0/149 | 0.000 |
+| fused tau200 | kv | 1000mbit rtt 0ms | 2 | 7.209..16.910 | 15.854..33.310 | 230.885..248.157 | 14.874..20.309 | 20.201..33.482 | 1466.645..1582.090 | 610.648..741.261 | 2.974..3.666 | - | 0.002..0.003 | 0.766..1.017 | - | 1979.273 | 0/149 0/149 | 0.000 |
+| fused tau50 | kv | 1000mbit rtt 0ms | 3 | 8.558..16.741 | 18.423..32.492 | 238.223 | 14.624..19.000 | 19.667..29.543 | 1437.465..1573.089 | 647.453..748.557 | 3.296..3.641 | - | 0.003 | 0.796..0.953 | - | 2089.128..2451.200 | 0/149 0/149 0/149 | 0.000 |
+| fused | writer | 1000mbit rtt 0ms | 3 | 12.864..29.756 | 61.243..94.560 | 10.437..278.646 | 25.532..56.723 | 12.594..18.788 | 77014.557 | 4529.954 | 7.488..7.887 | - | 0.002..0.003 | 4.582..12.685 | - | 4646.873..5701.568 | 0/149 0/45 0/77 | 0.000 |
+| fused tau10 | writer | 1000mbit rtt 0ms | 3 | 11.739..19.922 | 61.696..77.746 | 4.693..564.805 | 21.018..55.977 | 12.025..33.175 | 78327.667 | 4521.444 | 7.404..8.455 | - | 0.002..0.002 | 4.059..10.918 | - | 4630.424..5626.730 | 0/149 0/21 0/149 | 0.000..0.364 |
+| fused tau2000 | writer | 1000mbit rtt 0ms | 3 | 12.613..23.315 | 60.328..88.054 | 16.754..274.104 | 38.863..58.013 | 11.475..12.881 | 79473.798 | 4522.998 | 7.678 | - | 0.002..0.002 | 4.274..12.142 | - | 5606.348 | 0/149 0/112 0/149 | 0.000 |
+| fused tau200 | writer | 1000mbit rtt 0ms | 3 | 12.084..31.487 | 59.196..96.636 | 5.739..286.963 | 29.945..57.706 | 12.720..15.737 | 77839.365 | 4523.260 | 7.548 | - | 0.002..0.002 | 4.228..12.190 | - | 4655.048..5697.497 | 0/149 0/63 0/149 | 0.000 |
+| fused tau50 | writer | 1000mbit rtt 0ms | 3 | 11.605..21.118 | 58.322..79.746 | 5.590..296.177 | 46.237..57.542 | 10.222..12.816 | 75902.867..80494.845 | 4519.933 | 7.672 | - | 0.002 | 4.158..9.800 | - | 5614.544 | 0/149 0/149 0/148 | 0.000..0.021 |
+| fused tau5 | writer | 1000mbit rtt 0ms | 3 | 11.976..29.224 | 60.066..93.545 | 1.121..684.915 | 39.377..58.780 | 8.624..15.838 | 74911.345..80198.906 | 4557.400 | 7.526..8.139 | - | 0.002..0.002 | 4.350..13.506 | - | 5602.234 | 0/149 0/149 0/110 | 0.472..1.235 |
+| xlz4 | kv | 1000mbit rtt 0ms | 3 | 5.279..16.649 | 10.047..33.402 | 203.451..270.778 | 0.774..1.102 | 19.130..36.905 | 1482.213..1578.555 | 21.109..57.993 | 3.072..4.995 | 0.764..2.235 | 0.775..1.247 | 0.489..5.741 | 127.420..187.970 | 945.065..1998.818 | 0/149 0/149 0/149 | 0.000 |
+| xlz4 | writer | 1000mbit rtt 0ms | 3 | 11.450..37.181 | 42.652..117.780 | 269.537..584.365 | 0.531..0.910 | 7.192..15.974 | 74462.052..80784.648 | 56.475..73.862 | 13.849..14.646 | 7.437..15.350 | 11.137..25.950 | 3.964..11.480 | 2.892..3.730 | 5630.961 | 0/149 0/150 0/149 | 0.000 |
+
+First reply after a 16 s silence (`silence-bg-<walk|kv|set>-16s-1g[-b10][-tau<ms>]`,
+a script loop over `bennu-rig scenario` and `bennu-rig silence-report`;
+runs in target/pocf/silence-20261214T051020-2343941):
+
+Commit 28cafcc13348, qemu 5c0ba845602f; host load 111.24 101.84 89.41 before, 85.96 79.07 75.82 after, 48 CPUs; seeds 1..3, 0 runs failed.
+# Ranges are min..max over the runs of a cell (one value: within 5%).
+# silent: cuts started inside the silence (per trigger) and their MB/s.
+# reply batch: the first cut after the silence; rate = its dirty pages / time since the cut before.
+# first hold: tap -> switch of the first guest frame after the silence; RTT: client send -> ack.
+# variant: shaped link, background interval b<s>, PoC-F retention tau<ms>; pre %: of the silent bytes.
+policy | writer | variant | T s | runs | silent cuts | silent MB/s | silent pre % | bg batch pages | reply trigger | reply pages | rate pages/s | reply MB | reply pause ms | reply cut-to-release ms | first hold ms | first RTT ms | steady hold p50 ms | steady RTT p50 ms
+output-bg | kv | 1000mbit_rtt_0ms | 16 | 3 | background 15 | 3.666 | 0.000 | 948.000 | background | 980.000 | 973.965 | 4.022 | 9.526..43.220 | 52.326..91.559 | 52.258..95.030 | 52.970..95.911 | 15.084..29.060 | 15.861..25.764
+output-bg | kv | 1000mbit_rtt_0ms,b10 | 16 | 3 | background 1 | 0.604 | 0.000 | 2353.000 | output | 2138.000 | 354.439 | 8.775 | 14.251..31.034 | 102.558..143.155 | 103.785..147.177 | 104.523..148.191 | 15.281..25.650 | 15.901..24.517
+output-bg | kv | 1000mbit_rtt_0ms,b10,tau50 | 16 | 3 | background 1 | 4.791 | 98.821 | 180.000..203.000 | output | 341.000..362.000 | 56.532..59.923 | 1.400..1.486 | 6.552..25.622 | 40.599..87.449 | 41.478..95.222 | 46.548..101.612 | 18.810..39.851 | 19.434..38.198
+output-bg | kv | 1000mbit_rtt_0ms,tau50 | 16 | 3 | background 15 | 7.396 | 89.485 | 193.000..205.000 | background, output | 156.000..385.000 | 155.469..384.159 | 0.640..1.580 | 10.937..19.282 | 25.783..48.698 | 29.849..57.646 | 36.896..69.495 | 19.446..27.288 | 20.118..30.157
+output-bg | set | 1000mbit_rtt_0ms,b10 | 16 | 3 | background 1 | 0.283 | 0.000 | 1102.000 | output | 1117.000 | 183.696 | 4.585 | 8.409..31.207 | 55.926..87.272 | 57.249..94.473 | 58.080..96.367 | 56.500..75.431 | 57.142..76.994
+output-bg | set | 1000mbit_rtt_0ms,b10,tau50 | 16 | 3 | background 1 | 0.409 | 33.650 | 1048.000 | output | 1231.000 | 202.620 | 5.052 | 11.268..33.973 | 68.861..96.788 | 69.867..101.339 | 74.370..114.325 | 55.970..79.719 | 56.014..80.457
+output-bg | walk | 1000mbit_rtt_0ms | 16 | 3 | background 16, background 15 | 5.283..5.613 | 0.000 | 1364.000 | output, background | 170.000..1348.000 | 1345.126..2488.620 | 0.698..5.532 | 7.725..23.398 | 16.202..80.561 | 69.874..77.637 | 70.857..99.424 | 13.819..23.599 | 14.400..20.971
+output-bg | walk | 1000mbit_rtt_0ms,b10 | 16 | 3 | background 1 | 2.148 | 0.000 | 8374.000 | output | 7982.000 | 1322.270 | 32.758 | 34.791..43.702 | 366.134..390.810 | 367.396..393.189 | 368.178..394.641 | 13.257..28.552 | 13.016..31.064
+output-bg | walk | 1000mbit_rtt_0ms,b10,tau200 | 16 | 3 | background 1 | 3.439 | 96.233 | 425.000..505.000 | output | 356.000..405.000 | 59.318..66.906 | 1.461..1.662 | 8.241..38.270 | 89.293..154.133 | 90.801..156.651 | 91.665..163.389 | 14.301..30.326 | 14.835..32.413
+output-bg | walk | 1000mbit_rtt_0ms,b10,tau2000 | 16 | 3 | background 1 | 3.442 | 69.830 | 4029.000 | output | 2747.000 | 455.753 | 11.274 | 24.997..33.686 | 188.345..230.987 | 192.597..232.387 | 193.588..233.692 | 13.672..30.304 | 14.170..33.872
+output-bg | walk | 1000mbit_rtt_0ms,b10,tau50 | 16 | 3 | background 1 | 3.529 | 99.101 | 106.000..122.000 | output | 287.000..310.000 | 47.582..51.457 | 1.178..1.272 | 6.883..26.802 | 84.751..161.867 | 86.092..164.238 | 87.638..172.376 | 14.180..17.667 | 15.206..16.480
+output-bg | walk | 1000mbit_rtt_0ms,tau200 | 16 | 3 | background 15 | 5.181 | 69.408 | 425.000 | output | 421.000..468.000 | 434.502..467.987 | 1.728..1.921 | 8.900..26.881 | 38.478..69.550 | 39.496..71.114 | 40.319..72.048 | 13.518..26.758 | 13.912..28.212
+output-bg | walk | 1000mbit_rtt_0ms,tau2000 | 16 | 3 | background 15 | 5.158 | 0.000 | 1332.000 | background, output | 1334.000 | 1332.600 | 5.475..5.776 | 14.776..49.303 | 72.522..110.715 | 74.231..95.800 | 74.967..141.106 | 13.051..41.023 | 13.158..42.591
+output-bg | walk | 1000mbit_rtt_0ms,tau50 | 16 | 3 | background 15 | 5.422 | 90.823 | 125.000 | background, output | 145.000..324.000 | 144.824..329.459 | 0.595..1.330 | 8.358..31.951 | 29.197..64.572 | 42.495..66.122 | 53.999..75.888 | 14.801..17.160 | 15.272..18.403
+
+Guest work/s during the silence runs (per seed, the writer's own count):
+walk 1312-1329 without pre-ship, 1288-1330 with it (any tau, B); kv
+1624-1662 against 1625-1651; RAM writer (set, B=10) 83676-84335 against
+80565-82110 with tau50, 2-4.5% slower (each round write-protects the hot
+set again). In the eval runs the work rate is within the host-load noise.
+
+Reading notes.
+
+- Under a steady client (eval), cuts come every 30-50 ms, so a page is
+  rarely clean for two rounds before the cut: pre-shipped 0-1.2% of the
+  bytes at any tau, hold and KB/cut within the noise of fused. tau2000
+  (at or above the cut interval) ships nothing early: the regression
+  anchor holds (kv 661-729 against 629-774 KB/cut, writer 4523 against
+  4530).
+- The model's cliff (scratchpad tau/sim.py: everything streams once tau
+  is under the hot set's 10 ms rewrite interval) did not show: a round
+  costs 2-5 ms (QMP, sync, a scan of 32768 pages), and K=2 needs two
+  clean rounds, so the effective tau stays above 10 ms; the RAM writer
+  at tau5 pre-shipped 0.5-1.2%.
+- The win is where the model put it, in silent-but-writing phases with
+  a large B. Walking writer, B=10 s: first hold 367-393 ms without
+  pre-ship (a 33 MB reply batch), 86-164 ms with tau 50-200 (1.2-1.7 MB
+  tail; tau2000 193-232). B=1 s: 70-78 against 42-66 (tau50) and 39-71
+  (tau200); tau2000 ships nothing (74-96). kv: B=10 104-147 against
+  41-95; B=1 52-95 against 30-58. RAM writer: no gain (B=10 57-94
+  against 70-101) and 1.4x the silent bytes.
+- What is left of the B=10 reply is the standby's commit: folding about
+  8000 staged pages into a 33 MB redo record takes 70-100 ms received to
+  committed, against 35-38 ms for the same batch shipped whole, which
+  waits 265-280 ms on the wire instead (TASK-0106).
+- Bytes: pre-ship ships about what the walk dirties (B=10: 3.4-3.5 MB/s
+  against 2.1 without); kv at B=10 4.8 against 0.6 MB/s, since its hot
+  pages go out once per clean spell instead of once per 10 s.
+- Pre-ship below the cliff fills the shaped FIFO, and heartbeats queue
+  behind it (TASK-0104); with K=2 and R >= 3 ms it did not get there.
+
+Verdict (1 Gbit, against the default path):
+
+| phase | fused (raw) vs PoC-F | xlz4 vs PoC-F | PoC-J |
+|---|---|---|---|
+| steady client (kv, writer) | equal within noise (PoC-F ships nothing early) | xlz4 dominates both on bytes, kv hold overlaps | orthogonal (failover time); PoC-F not built on the fence path |
+| silence, walk, B=1 | PoC-F tau50 dominates on first hold (42-66 vs 70-78) at the same MB/s and work | not measured (needs the XOR base for pre-shipped pages, TASK-0098) | orthogonal |
+| silence, walk or kv, B=10 | PoC-F tau50-200 dominates on first hold (2-4x lower) for 1.6-8x the silent bytes | not measured | orthogonal |
+| silence, RAM writer | PoC-F dominated (no gain, more bytes, 2-4.5% guest slowdown) | - | - |
+
+PoC-F is not Pareto-dominated: it is the only candidate that lowers the
+first reply after a silence of a writing guest. It stays a setting, off
+by default; B=10 with pre-ship does not beat B=1 with pre-ship on the
+first hold, so the default B stays 1 s. Next for it: staging off the
+commit path (TASK-0106) and composition with xlz4 (TASK-0107).

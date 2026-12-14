@@ -152,6 +152,11 @@ pub struct EpochRecord {
     /// The supervisor's CPU time (its main thread) from the trigger to the
     /// release, microseconds.
     pub cpu_us: Option<u64>,
+    /// PoC-F: pre-ship rounds run in this epoch before its cut, and the
+    /// pages and bytes (messages as sent) they shipped ahead of it.
+    pub pre_rounds: Option<u64>,
+    pub pre_pages: Option<u64>,
+    pub pre_bytes: Option<u64>,
 }
 
 impl EpochRecord {
@@ -165,7 +170,8 @@ impl EpochRecord {
              cont-t {} resumed-t {} bytes {} qemu-total-ms {} qemu-downtime-ms {} shipped-t {} \
              acked-t {} released-t {} compare-t {} compared-t {} pages {} encoded-t {} dirty {} save-us {} \
              sync-us {} copy-us {} changed {} missed {} trigger {} trigger-t {} held {} release-us {} \
-             dev-bytes {} enc-us {} enc-same {} chg-bytes {} cpu-us {}",
+             dev-bytes {} enc-us {} enc-same {} chg-bytes {} cpu-us {} pre-rounds {} pre-pages {} \
+             pre-bytes {}",
             self.epoch,
             self.skipped,
             self.stop_t,
@@ -199,7 +205,10 @@ impl EpochRecord {
             opt(self.enc_us),
             opt(self.enc_same),
             opt(self.chg_bytes),
-            opt(self.cpu_us)
+            opt(self.cpu_us),
+            opt(self.pre_rounds),
+            opt(self.pre_pages),
+            opt(self.pre_bytes)
         );
         s
     }
@@ -270,6 +279,9 @@ impl EpochRecord {
             enc_same: new("enc-same")?,
             chg_bytes: new("chg-bytes")?,
             cpu_us: new("cpu-us")?,
+            pre_rounds: new("pre-rounds")?,
+            pre_pages: new("pre-pages")?,
+            pre_bytes: new("pre-bytes")?,
         })
     }
 
@@ -361,6 +373,9 @@ mod tests {
             enc_same: Some(1),
             chg_bytes: Some(300),
             cpu_us: Some(2500),
+            pre_rounds: Some(4),
+            pre_pages: Some(12),
+            pre_bytes: Some(49_200),
         };
         assert_eq!(EpochRecord::parse(r.line().trim_end()), Ok(r.clone()));
         assert_eq!((r.pause_ns(), r.pause_min_ns()), (90, 71));

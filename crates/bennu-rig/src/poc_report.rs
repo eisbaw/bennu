@@ -194,7 +194,10 @@ pub struct PolicyRun {
     pub window_s: f64,
     /// Checkpoints cut in the window (the seed excluded).
     pub ckpts: u64,
+    /// Batches and PoC-F pre-ship messages of the window's epochs.
     pub bytes: u64,
+    /// Of `bytes`, pre-shipped ahead of the cuts (PoC-F).
+    pub pre_bytes: u64,
     pub acks: u64,
     pub pause_p50_ms: f64,
     /// Packet hold, tap to switch, of the frames emitted in the window
@@ -239,6 +242,14 @@ impl PolicyRun {
     }
     pub fn txn_per_s(&self) -> f64 {
         self.acks as f64 / self.window_s
+    }
+    /// PoC-F: the share of the bytes pre-shipped, percent.
+    pub fn pre_pct(&self) -> f64 {
+        if self.bytes == 0 {
+            0.0
+        } else {
+            100.0 * self.pre_bytes as f64 / self.bytes as f64
+        }
     }
 }
 
@@ -300,7 +311,11 @@ pub fn policy_run(measure: &str, sup_log: &str, gate_log: &str, frames: &str) ->
         gate: get("gate")?.to_string(),
         window_s: (end - start) as f64 / 1e9,
         ckpts: inside.len() as u64,
-        bytes: inside.iter().map(|r| r.bytes).sum(),
+        bytes: inside
+            .iter()
+            .map(|r| r.bytes + r.pre_bytes.unwrap_or(0))
+            .sum(),
+        pre_bytes: inside.iter().filter_map(|r| r.pre_bytes).sum(),
         acks: num("acks")?,
         pause_p50_ms: of(&|r| r.pause_ns() as f64 / 1e6),
         hold_p50_ms: p50(holds.clone()),
@@ -459,13 +474,18 @@ pub fn policy_report(dirs: &[&Path]) -> Result<String> {
 pub struct SilenceRun {
     pub policy: String,
     pub writer: String,
+    /// `measure`'s `variant`: link, background interval, PoC-F's tau.
+    pub variant: String,
     /// Configured silence.
     pub silence_ms: u64,
     /// Measured: the client's ack before the silence to its release.
     pub silent_s: f64,
     /// Cuts that started inside the silence, per trigger word.
     pub silent_cuts: Vec<(String, u64)>,
+    /// Batches cut in the silence and pre-ship messages before them.
     pub silent_bytes: u64,
+    /// Of `silent_bytes`, pre-shipped (PoC-F).
+    pub silent_pre_bytes: u64,
     /// Pages QEMU reported dirty per background batch in the silence, p50.
     pub bg_pages_p50: Option<f64>,
     /// The first cut after the silence (the reply's): its trigger, the
@@ -597,10 +617,15 @@ pub fn silence_run(
     Ok(SilenceRun {
         policy: get("policy")?.to_string(),
         writer: get("writer")?.to_string(),
+        variant: get("variant").unwrap_or("-").to_string(),
         silence_ms: num("silence-ms")?,
         silent_s: (q_end - q_start) as f64 / 1e9,
         silent_cuts,
-        silent_bytes: silent.iter().map(|r| r.bytes).sum(),
+        silent_bytes: silent
+            .iter()
+            .map(|r| r.bytes + r.pre_bytes.unwrap_or(0))
+            .sum(),
+        silent_pre_bytes: silent.iter().filter_map(|r| r.pre_bytes).sum(),
         bg_pages_p50: p50(silent
             .iter()
             .filter(|r| r.trigger.as_deref() == Some("background"))
@@ -629,9 +654,14 @@ pub fn silence_run(
 /// The silence table: one row per (policy, writer, silence) cell with
 /// the range over its runs. Pure.
 pub fn silence_table(runs: &[SilenceRun]) -> String {
-    let mut cells: Vec<(&str, &str, u64)> = Vec::new();
+    let mut cells: Vec<(&str, &str, u64, &str)> = Vec::new();
     for r in runs {
-        let k = (r.policy.as_str(), r.writer.as_str(), r.silence_ms);
+        let k = (
+            r.policy.as_str(),
+            r.writer.as_str(),
+            r.silence_ms,
+            r.variant.as_str(),
+        );
         if !cells.contains(&k) {
             cells.push(k);
         }
@@ -642,12 +672,20 @@ pub fn silence_table(runs: &[SilenceRun]) -> String {
          # silent: cuts started inside the silence (per trigger) and their MB/s.\n\
          # reply batch: the first cut after the silence; rate = its dirty pages / time since the cut before.\n\
          # first hold: tap -> switch of the first guest frame after the silence; RTT: client send -> ack.\n\
-         policy | writer | T s | runs | silent cuts | silent MB/s | bg batch pages | reply trigger | reply pages | rate pages/s | reply MB | reply pause ms | reply cut-to-release ms | first hold ms | first RTT ms | steady hold p50 ms | steady RTT p50 ms\n",
+         # variant: shaped link, background interval b<s>, PoC-F retention tau<ms>; pre %: of the silent bytes.\n\
+         policy | writer | variant | T s | runs | silent cuts | silent MB/s | silent pre % | bg batch pages | reply trigger | reply pages | rate pages/s | reply MB | reply pause ms | reply cut-to-release ms | first hold ms | first RTT ms | steady hold p50 ms | steady RTT p50 ms\n",
     );
-    for (p, w, t) in cells {
+    for (p, w, t, v) in cells {
         let rs: Vec<&SilenceRun> = runs
             .iter()
-            .filter(|r| (r.policy.as_str(), r.writer.as_str(), r.silence_ms) == (p, w, t))
+            .filter(|r| {
+                (
+                    r.policy.as_str(),
+                    r.writer.as_str(),
+                    r.silence_ms,
+                    r.variant.as_str(),
+                ) == (p, w, t, v)
+            })
             .collect();
         let mut cuts: Vec<String> = Vec::new();
         for r in &rs {
@@ -673,11 +711,18 @@ pub fn silence_table(runs: &[SilenceRun]) -> String {
         }
         let _ = writeln!(
             out,
-            "{p} | {w} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {}",
+            "{p} | {w} | {v} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {}",
             t as f64 / 1e3,
             rs.len(),
             cuts.join(", "),
             range(rs.iter().map(|r| r.silent_mb_per_s())),
+            range(rs.iter().map(|r| {
+                if r.silent_bytes == 0 {
+                    0.0
+                } else {
+                    100.0 * r.silent_pre_bytes as f64 / r.silent_bytes as f64
+                }
+            })),
             range(rs.iter().filter_map(|r| r.bg_pages_p50)),
             trig.join(", "),
             range(rs.iter().map(|r| r.reply_pages as f64)),
@@ -917,8 +962,8 @@ pub fn eval_table(runs: &[EvalRun]) -> String {
     let mut out = String::from(
         "| candidate | workload | link | runs | pause p50 ms | hold p50 ms | kill -> next reply ms | MB/s | txn/s \
          | guest work/s | KB/cut | sup CPU ms/cut | encode ms | standby decode ms | standby apply ms \
-         | changed B/page | standby staged KB max | cuts overlapped |\n\
-         |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n",
+         | changed B/page | standby staged KB max | cuts overlapped | pre-shipped % |\n\
+         |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n",
     );
     for (c, w, l) in cells {
         let rs: Vec<&EvalRun> = runs
@@ -927,7 +972,7 @@ pub fn eval_table(runs: &[EvalRun]) -> String {
             .collect();
         let _ = writeln!(
             out,
-            "| {c} | {w} | {l} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {c} | {w} | {l} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             rs.len(),
             range(
                 rs.iter()
@@ -958,6 +1003,7 @@ pub fn eval_table(runs: &[EvalRun]) -> String {
                 .map(|r| format!("{}/{}", r.overlapped, r.run.ckpts))
                 .collect::<Vec<_>>()
                 .join(" "),
+            range(rs.iter().map(|r| r.run.pre_pct())),
         );
     }
     out
@@ -1130,7 +1176,7 @@ mod tests {
         let t = silence_table(&[r.clone(), r]);
         assert!(
             t.contains(
-                "output-bg | walk | 2.5 | 2 | background 2 | 4.915 | 1600.000 | output | 800.000"
+                "output-bg | walk | - | 2.5 | 2 | background 2 | 4.915 | 0.000 | 1600.000 | output | 800.000"
             ),
             "{t}"
         );

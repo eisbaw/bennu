@@ -776,6 +776,29 @@ journeys `pocg-inflight` (PASS, two in flight at the kill) and
 missing-id) show the mechanism and its check. Judge K>1 again only with
 a workload whose output arrives while a batch is in flight.
 
+**Pre-ship rounds (PoC-F, TASK-0075, hyp H-fd21007f).** The dials are
+retention tau (when within an epoch a page ships) and the background
+interval B (how long a silent epoch lasts); every page dirty at a cut
+still ships with it, so effective retention is min(tau, time to the next
+cut). Built on the dirty bitmap, not the dirty ring (no PML on this
+host): the fork's `x-bennu-preship` syncs and clears the bitmap while
+the guest runs and counts K clean rounds per page; the supervisor
+(`--preship R,K`, rounds anchored on the last cut) sends due pages as
+`preship <E>`; the standby stages them in memory and folds them into
+batch E's redo record at its commit, never into the RAM file before
+(`crash-mid-preship` activates E-1 whole; the planted early apply is
+`torn`). Raw pages only. 1 Gbit, 3 seeds (`eval/comparison.md`): with a
+steady client nothing comes due before the cut (0-1.2% pre-shipped, the
+same bytes and hold; tau at or above the cut interval ships nothing);
+after a 16 s silence of the walking writer the first reply holds
+86-164 ms at B=10 s with tau 50-200 ms against 367-393 without, and
+42-66 against 70-78 at B=1 s; kv 41-95 against 104-147 (B=10); no gain
+for the RAM writer, whose hot set never comes due, at 2-4.5% guest
+slowdown. The model's cliff below the hot set's rewrite interval is not
+reachable with K=2 and 2-5 ms rounds. Recommendation: a setting, off by
+default, B stays 1 s; next the standby's commit of a large staged set
+(70-100 ms, TASK-0106) and xlz4 composition (TASK-0107).
+
 ## Milestones
 
 0. **Spikes and PoC (local only).** Which COLO/migration mechanisms the design

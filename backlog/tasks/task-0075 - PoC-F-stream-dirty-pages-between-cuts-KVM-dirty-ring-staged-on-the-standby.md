@@ -1,10 +1,11 @@
 ---
 id: TASK-0075
 title: 'PoC-F: stream dirty pages between cuts (KVM dirty ring), staged on the standby'
-status: To Do
-assignee: []
+status: In Progress
+assignee:
+  - '@claude'
 created_date: '2026-12-13T19:35:07Z'
-updated_date: '2026-12-14T02:22:13Z'
+updated_date: '2026-12-14T03:19:54Z'
 labels:
   - poc
   - wave-4
@@ -28,6 +29,12 @@ Owner idea, 2026-12-13: trace guest memory writes continuously and squash the tr
 - [ ] #5 Retention tau is a setting; tau >= the cut interval (send nothing before the cut) reproduces today's bytes per epoch and hold within noise (regression anchor against PoC-C/D')
 - [ ] #6 A sweep of tau (e.g. 0, 5, 20 ms, and >= the cut interval) and of the background-cut interval B (e.g. 1 s, 10 s) on the txn and RAM-writer workloads gives the hold vs bytes-per-second curve, including the first reply after a silence; one adaptive heuristic is placed on that curve
 <!-- AC:END -->
+
+## Implementation Plan
+
+<!-- SECTION:PLAN:BEGIN -->
+Pre-ship rounds on the dirty bitmap (no dirty ring). Fork: x-bennu-preship (running VM): dirty sync, snapshot-and-clear the shared block, per-page countdown (k<=3 clean rounds, the 2-bit counter), returns the cold pages' index file; pages still pending are added to the next cut. Supervisor: --preship R,k under output/output-bg, rounds anchored on the last cut (tau = k*R; tau >= cut interval ships nothing early), pages read from its RAM mapping and sent as a 'preship <E>' message; raw pages only. Receiver: stages preship pages per epoch in memory, merges them under the batch at its commit (one redo record), never into the RAM file before; crash point mid-preship (old generation) and planted --preship-apply-early (torn). Eval/silence modifiers -tau<ms>, -b<s>; sweep on -1g for kv and the RAM writer (and walk for silence) against fused/xlz4; hyp registered before measuring; compare with sim.py.
+<!-- SECTION:PLAN:END -->
 
 ## Implementation Notes
 

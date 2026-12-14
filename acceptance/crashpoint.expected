@@ -63,3 +63,18 @@ crash-unreached after-commit none not-reached
 # survives the kill, so the standby activates E-1 while the contract says
 # E. The run ends at the generation check.
 crash-ack-before-commit ack-before-commit new wrong-generation
+# PoC-F (TASK-0075), pre-ship rounds: the supervisor runs a round every
+# 10 ms while the guest runs and ships pages clean for two rounds (tau
+# 20 ms) as `preship <E>` for the filling epoch E; the guest runs the
+# walking writer (16 new pages every 10 ms), so pages come due while the
+# client holds. mid-preship: the receiver staged at least one pre-shipped
+# page of E and has not received batch E; nothing of E is committed, so
+# the standby must activate E-1 whole (staged pages are not in its RAM
+# file or any committed record).
+crash-mid-preship mid-preship old whole
+# crash-mid-preship-apply-early: planted on the standby (--plant
+# preship-apply-early): pre-shipped pages are written into the RAM file
+# on arrival instead of staged. The standby activates E-1 (redo of its
+# record included) and the RAM oracle must name at least one address of
+# a page pre-shipped for E. The run ends at the oracle.
+crash-mid-preship-apply-early mid-preship old torn
