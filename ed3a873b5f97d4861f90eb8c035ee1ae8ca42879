@@ -1,0 +1,1 @@
+gate: FAST | 2026-12-14 | exit=0 (implementer-reported) e2e on merge ed3a873: 263 tests, selftest 64, rig ~7.8 min at load 25-50; eval: 12/39 runs failed on 50 ms detector under load 75-111
