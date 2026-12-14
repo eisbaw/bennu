@@ -4,10 +4,12 @@ title: 'filter-bennu: count or bound drops on the release path'
 status: To Do
 assignee: []
 created_date: '2026-12-14T16:56:57Z'
+updated_date: '2026-12-14T22:21:00Z'
 labels:
   - hardening
   - wave-5
 dependencies: []
+priority: low
 ordinal: 123000
 ---
 

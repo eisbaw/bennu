@@ -4,10 +4,12 @@ title: QEMU death under a live supervisor waits out the 200 ms silent bound
 status: To Do
 assignee: []
 created_date: '2026-12-14T21:55:02Z'
+updated_date: '2026-12-14T22:21:06Z'
 labels:
   - wave-4
   - hardening
 dependencies: []
+priority: medium
 ordinal: 131000
 ---
 
@@ -22,3 +24,9 @@ Partition matrix (TASK-0067, partition-qemu-dies): when the primary's QEMU is SI
 - [ ] #1 partition-qemu-dies fault -> detected under 60 ms in 3 runs
 - [ ] #2 A planted supervisor that reports a live QEMU as dead is caught (spurious claim refused or fenced, never two emitters)
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Fable backlog refinement 2026-12-14: medium. TASK-0117 (dying gasp) was the same problem stated as a mechanism and is archived into this one: the supervisor sees QMP EOF, sends a term-tagged 'primary dead' notice, the standby claims at once (still through the witness and the fence). AC 2 here covers TASK-0117's forged-notice check.
+<!-- SECTION:NOTES:END -->

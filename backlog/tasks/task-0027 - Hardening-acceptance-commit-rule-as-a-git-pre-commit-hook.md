@@ -4,12 +4,13 @@ title: 'Hardening: acceptance-commit rule as a git pre-commit hook'
 status: To Do
 assignee: []
 created_date: '2026-12-13T01:03:36Z'
-updated_date: '2026-12-13T17:54:17Z'
+updated_date: '2026-12-14T22:20:44Z'
 labels:
   - hardening
   - wave-1
   - parked
 dependencies: []
+priority: low
 ordinal: 27000
 ---
 

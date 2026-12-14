@@ -4,12 +4,13 @@ title: 'filter-remus: held packets keep a raw sender pointer across NIC unplug'
 status: To Do
 assignee: []
 created_date: '2026-12-13T16:09:13Z'
-updated_date: '2026-12-13T17:54:21Z'
+updated_date: '2026-12-14T22:20:49Z'
 labels:
   - hardening
   - wave-2
   - parked
 dependencies: []
+priority: low
 ordinal: 62000
 ---
 

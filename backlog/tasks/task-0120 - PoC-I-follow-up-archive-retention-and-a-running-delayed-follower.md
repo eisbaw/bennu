@@ -4,10 +4,12 @@ title: 'PoC-I follow-up: archive retention and a running delayed follower'
 status: To Do
 assignee: []
 created_date: '2026-12-14T06:42:11Z'
+updated_date: '2026-12-14T22:21:00Z'
 labels:
   - hardening
   - wave-5
 dependencies: []
+priority: low
 ordinal: 119000
 ---
 

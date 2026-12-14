@@ -5,12 +5,13 @@ status: In Progress
 assignee:
   - '@claude'
 created_date: '2026-12-13T20:09:10Z'
-updated_date: '2026-12-14T01:29:00Z'
+updated_date: '2026-12-14T22:21:08Z'
 labels:
   - poc
   - wave-4
 dependencies:
   - TASK-0087
+priority: low
 ordinal: 77000
 ---
 
@@ -51,4 +52,6 @@ AC4: eval/comparison.md PoC-H section (3 seeds x txn/kv/writer x raw/zlz4/xlz4, 
 AC1 not met as written: the hyp (expected ratios, falsify-if) was committed before any encoder (4341205), but the per-cut measurement is the mean changed bytes per shipped page (chg-bytes, xlz4 runs only: txn 26-35, kv 144-195, writer 3), not a histogram, and not on idle; the histogram is TASK-0087's per-100-ms profile.
 
 Gotchas: generic codec functions monomorphised into the unoptimised rig ran ~20x slower (26 ms per txn cut); the work now sits in non-generic fns compiled at the crate's opt-level 3. The RAM writer flatters both encodings (80x/35x). Filed TASK-0098 (CRC over decoded pages), TASK-0099 (bounded hot-page cache), TASK-0100 (decode before ack).
+
+Fable backlog refinement 2026-12-14: proposed close: AC 1 asked for a measurement before any encoder; the encoders were built and measured instead (xlz4 25-80x fewer bytes), which answers it.
 <!-- SECTION:NOTES:END -->

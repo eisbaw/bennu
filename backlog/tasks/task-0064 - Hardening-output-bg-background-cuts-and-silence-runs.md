@@ -4,12 +4,13 @@ title: 'Hardening: output-bg background cuts and silence runs'
 status: To Do
 assignee: []
 created_date: '2026-12-13T17:45:14Z'
-updated_date: '2026-12-13T17:54:22Z'
+updated_date: '2026-12-14T22:21:10Z'
 labels:
   - hardening
   - wave-2
   - parked
 dependencies: []
+priority: low
 ordinal: 64000
 ---
 
@@ -32,4 +33,6 @@ Parked from TASK-0049 (output-bg became the default cut policy by hyp H-307f6072
 merged from TASK-0044 (TASK-0051 triage): cut-policy residue of TASK-0044: policy::parse still silently ignores --period-ms for sense/output/output-bg and --min-gap-ms for periodic/idle; idle detection is an untuned schedstat heuristic (one vCPU, 20%, 2 ms windows); output min gap 0 never measured against a gap under the writer; measure scenario fixes the 10 ms client think time; supervisor::vcpu_thread takes the first thread-id substring instead of parsing JSON; policy::PERIOD and poc::PERIOD_MS duplicate 50 ms; remus-guest write_pages pages*4096 unchecked. Netlink-driver items (recv without SO_RCVTIMEO, Rtnl::change takes any datagram) only matter if sch_plug runs are kept.
 
 TASK-0051 triage (owner steer: rapid R&D, no hardening): carry to wave 3. Priority medium (absorbs the cut-policy residue of TASK-0044): output-bg is the default, only B=1 s was measured on a loaded host, and a kill during a background batch transfer is not swept. Lab measurements will rerun the background interval anyway; fold the sweep point into TASK-0060.
+
+Fable backlog refinement 2026-12-14: low; partly stale: the idle guest's '0.25 MB/s of device state forever' predates the device-state delta (about 270 bytes per cut since TASK-0080).
 <!-- SECTION:NOTES:END -->

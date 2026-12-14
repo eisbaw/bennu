@@ -4,10 +4,12 @@ title: 'SMP pause above 5 ms: per-vCPU run_on_cpu handoffs at the cut'
 status: To Do
 assignee: []
 created_date: '2026-12-14T19:24:36Z'
+updated_date: '2026-12-14T22:21:06Z'
 labels:
   - perf
   - wave-5
 dependencies: []
+priority: medium
 ordinal: 124000
 ---
 
@@ -22,3 +24,9 @@ From TASK-0082 (eval/comparison.md 'Pause: the monitor's byte-at-a-time read'): 
 - [ ] #1 Pause split at 1 GiB / 4 vCPUs before and after, ~3 runs
 - [ ] #2 SMP fused-kv pause p50 at or below 5 ms, or the floor named with numbers
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Fable backlog refinement 2026-12-14: medium: the only open task on the pause itself; SMP guests are in the MVP (1-4 vCPUs).
+<!-- SECTION:NOTES:END -->

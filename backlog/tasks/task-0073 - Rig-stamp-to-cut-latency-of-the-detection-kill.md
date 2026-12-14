@@ -4,12 +4,13 @@ title: 'Rig: stamp-to-cut latency of the detection kill'
 status: To Do
 assignee: []
 created_date: '2026-12-13T19:23:40Z'
-updated_date: '2026-12-14T13:27:37Z'
+updated_date: '2026-12-14T22:20:51Z'
 labels:
   - hardening
   - wave-3
   - parked
 dependencies: []
+priority: low
 ordinal: 73000
 ---
 

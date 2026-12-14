@@ -4,11 +4,13 @@ title: 'Detection: heartbeats are unauthenticated UDP'
 status: To Do
 assignee: []
 created_date: '2026-12-13T19:23:44Z'
+updated_date: '2026-12-14T22:21:03Z'
 labels:
   - hardening
   - wave-3
   - parked
 dependencies: []
+priority: medium
 ordinal: 74000
 ---
 
@@ -22,3 +24,9 @@ Any datagram 'hb <seq> <t>' to the standby's replication address resets the dete
 <!-- AC:BEGIN -->
 - [ ] #1 The detector ignores heartbeats from another source or with a non-increasing seq, shown by a unit test
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Fable backlog refinement 2026-12-14: medium. With TASK-0141 (tunnel, listeners bound to its address) the source is authenticated; what is left here is the sequence check in AC 1. Note: since TASK-0124 a datagram that does not parse is ignored and does not reset the timeout (the loop recomputes its wait from the last heartbeat), so junk cannot hold off detection; a well-formed 'hb' line still can.
+<!-- SECTION:NOTES:END -->

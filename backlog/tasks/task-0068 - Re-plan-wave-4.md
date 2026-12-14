@@ -4,13 +4,14 @@ title: 'Re-plan: wave 4'
 status: To Do
 assignee: []
 created_date: '2026-12-13T17:56:05Z'
-updated_date: '2026-12-14T02:22:14Z'
+updated_date: '2026-12-14T22:21:07Z'
 labels:
   - replan
   - wave-4
 dependencies:
   - TASK-0067
   - TASK-0081
+priority: low
 ordinal: 68000
 ---
 
@@ -39,4 +40,6 @@ forward-carried from TASK-0081: PoC-J met its target on the rig (fault -> next r
 forward-carried from TASK-0077: PoC-H measured (eval/comparison.md): xlz4 25-80x fewer bytes per cut, no hold gain on the veth rig; the hold gain needs a bandwidth-limited link (lab or a shaped link).
 
 forward-carried from TASK-0076/TASK-0101: on 1 Gbit links xlz4 dominates raw on hold/bytes/txn/s (not on CPU or memory); K=2 dominated with one synchronous client (TASK-0102 for a workload with overlap). eval/comparison.md shaped-link section has the verdict table.
+
+Fable backlog refinement 2026-12-14: this refinement (MVP definition, TASK-0134..0147, priorities) is the re-plan in substance. Close once the owner accepts it and the PRD 'Direction' section names the MVP; waves 4 and 5 labels are history.
 <!-- SECTION:NOTES:END -->

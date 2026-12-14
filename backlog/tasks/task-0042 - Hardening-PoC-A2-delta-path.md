@@ -4,12 +4,13 @@ title: 'Hardening: PoC-A2 delta path'
 status: To Do
 assignee: []
 created_date: '2026-12-13T10:14:48Z'
-updated_date: '2026-12-13T17:54:19Z'
+updated_date: '2026-12-14T22:20:47Z'
 labels:
   - hardening
   - wave-1
   - parked
 dependencies: []
+priority: low
 ordinal: 42000
 ---
 

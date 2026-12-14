@@ -4,12 +4,13 @@ title: 'Failed cut: recovery beyond one in-window retry'
 status: To Do
 assignee: []
 created_date: '2026-12-13T13:47:57Z'
-updated_date: '2026-12-13T17:54:19Z'
+updated_date: '2026-12-14T22:21:09Z'
 labels:
   - hardening
   - wave-2
   - parked
 dependencies: []
+priority: low
 ordinal: 55000
 ---
 
@@ -23,4 +24,6 @@ TASK-0046 recovers a failed x-remus-cut by retrying once with the guest still st
 
 <!-- SECTION:NOTES:BEGIN -->
 TASK-0051 triage (owner steer: rapid R&D, no hardening): carry to wave 3. Priority medium: a persistent cut failure ends protection. TASK-0061 reworks the in-QEMU epoch queue; whether a queue epoch can merge E into E+1 (the 'cont and re-cut with the epoch kept closed' option) should be decided while that code is open, not retrofitted.
+
+Fable backlog refinement 2026-12-14: low: once a supervisor can restart on a live QEMU (TASK-0134, TASK-0139) a persistent cut failure is a restart and a re-seed, not a design problem of its own.
 <!-- SECTION:NOTES:END -->

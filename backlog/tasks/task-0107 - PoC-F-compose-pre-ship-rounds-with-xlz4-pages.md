@@ -4,11 +4,13 @@ title: 'PoC-F: compose pre-ship rounds with xlz4 pages'
 status: To Do
 assignee: []
 created_date: '2026-12-14T04:26:56Z'
+updated_date: '2026-12-14T22:20:58Z'
 labels:
   - hardening
   - wave-4
   - parked
 dependencies: []
+priority: low
 ordinal: 106000
 ---
 

@@ -6,12 +6,14 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-14T05:54:59Z'
-updated_date: '2026-12-14T13:27:38Z'
+updated_date: '2026-12-14T22:21:04Z'
 labels:
   - hardening
   - wave-4
   - parked
+  - mvp
 dependencies: []
+priority: medium
 ordinal: 109000
 ---
 
@@ -21,6 +23,11 @@ ordinal: 109000
 From TASK-0109. At host load ~100 the supervisor's heartbeat thread waits for a CPU (send gaps of 34-39 ms logged; per-second largest receive gap p99 31 ms, max 39 over 285 windows); a stall past the 50 ms timeout is a false detection. With the witness on every path that is a spurious failover (fence, grant, takeover), not two servers. The heartbeat band and the drain cannot help (the heartbeat was not sent). Options for the lab: SCHED_FIFO for the heartbeat thread (needs CAP_SYS_NICE outside the rig's user namespace), a heartbeat source that does not share the guest host's CPUs (BMC, NIC), or a longer timeout at a failover cost. Measure with the 'heartbeat-gaps' receiver lines and the supervisor's late-heartbeat lines.
 <!-- SECTION:DESCRIPTION:END -->
 
+## Acceptance Criteria
+<!-- AC:BEGIN -->
+- [ ] #1 On a host where the scheduling class can be set: false detections at load ~100 over 120 runs, heartbeat thread default against SCHED_FIFO (or CPUSchedulingPolicy in the unit)
+<!-- AC:END -->
+
 ## Implementation Notes
 
 <!-- SECTION:NOTES:BEGIN -->
@@ -29,4 +36,6 @@ forward-carried from TASK-0114: on this shared host, pinning the sender alone to
 forward-carried from TASK-0113: a kernel-answered ICMP confirm step now refuses claims while the primary's kernel answers (0/120 false detections at load ~100 vs 3/120; on the rig only, one kernel for both nodes). The sender's scheduling still matters for a real separate host and for the cap (3 refusals ~ 200 ms).
 
 forward-carried from TASK-0072: the probe's refusal cap is now SILENT_BOUND (200 ms since the last heartbeat); a sender stall past 200 ms on a live kernel is a spurious failover. QEMU's own stalls are judged by schedstat progress (detect::Stall), not by time.
+
+Fable backlog refinement 2026-12-14: medium: a false detection is a spurious failover of a healthy guest. The rig cannot raise priority; on real hosts the systemd unit can (TASK-0139). Measure there.
 <!-- SECTION:NOTES:END -->

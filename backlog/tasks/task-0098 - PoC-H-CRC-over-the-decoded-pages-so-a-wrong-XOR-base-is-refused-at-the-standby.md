@@ -6,12 +6,13 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-14T01:22:30Z'
-updated_date: '2026-12-14T04:29:02Z'
+updated_date: '2026-12-14T22:21:04Z'
 labels:
   - hardening
   - wave-4
   - parked
 dependencies: []
+priority: medium
 ordinal: 97000
 ---
 
@@ -30,4 +31,6 @@ Under --pages xlz4 the batch CRC covers the encoded bytes, so a delta against a 
 
 <!-- SECTION:NOTES:BEGIN -->
 forward-carried from TASK-0075: pre-ship (--preship) is refused with xlz4/zlz4; composing needs pre-shipped pages XORed against the staged version, not the RAM file (TASK-0107).
+
+Fable backlog refinement 2026-12-14: medium only if the MVP link is 1 Gbit or slower (xlz4 on): then a wrong base is silent and sticky. Low on a 10 Gbit link with raw pages.
 <!-- SECTION:NOTES:END -->

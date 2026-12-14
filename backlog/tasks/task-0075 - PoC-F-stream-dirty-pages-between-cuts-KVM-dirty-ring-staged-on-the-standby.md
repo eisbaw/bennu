@@ -5,12 +5,13 @@ status: In Progress
 assignee:
   - '@claude'
 created_date: '2026-12-13T19:35:07Z'
-updated_date: '2026-12-14T04:37:38Z'
+updated_date: '2026-12-14T22:21:08Z'
 labels:
   - poc
   - wave-4
 dependencies:
   - TASK-0080
+priority: low
 ordinal: 75000
 ---
 
@@ -62,4 +63,6 @@ Filed: TASK-0106 (staging off the commit path: 70-100 ms at B=10), TASK-0107 (xl
 
 Gate on merge ed3a873: nix develop -c just e2e exit 0, 263 tests, selftest 64 checks (crash-mid-preship added), 32 replays reproduced; rig run about 7.8 min (05:29-05:37) at load 25-50. Pushed qemu bennu (5c0ba845) then master (ed3a873).
 AC notes: #2 by silence-bg-walk-4s-tau20-checked (cross-check over all RAM, client traffic included: missed 0 in every epoch, ~1400 pre-shipped pages per background epoch) and crash-mid-preship PASS. #4 measured on kv and the RAM writer (owner's steer replaced txn), recommendation in eval/comparison.md. #6 left open: tau 5/10/50/200/2000 and B 1/10 s swept, but no adaptive heuristic was placed on the curve (candidate from the data: tau 50 ms only while silent, i.e. rounds only after the first background interval passes with nothing held).
+
+Fable backlog refinement 2026-12-14: proposed close as parked: pre-ship is a setting, off by default, and not in the MVP. AC 6 (tau/B sweep, adaptive heuristic) only matters if silence-then-burst workloads show up on a real link.
 <!-- SECTION:NOTES:END -->

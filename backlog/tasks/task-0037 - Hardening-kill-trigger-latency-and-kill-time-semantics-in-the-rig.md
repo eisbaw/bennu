@@ -4,11 +4,12 @@ title: 'Hardening: kill trigger latency and kill-time semantics in the rig'
 status: To Do
 assignee: []
 created_date: '2026-12-13T05:31:32Z'
-updated_date: '2026-12-13T17:54:28Z'
+updated_date: '2026-12-14T22:20:47Z'
 labels:
   - hardening
   - wave-1
 dependencies: []
+priority: low
 ordinal: 37000
 ---
 

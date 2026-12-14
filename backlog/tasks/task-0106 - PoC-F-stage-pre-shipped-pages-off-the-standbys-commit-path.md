@@ -4,11 +4,13 @@ title: 'PoC-F: stage pre-shipped pages off the standby''s commit path'
 status: To Do
 assignee: []
 created_date: '2026-12-14T04:26:55Z'
+updated_date: '2026-12-14T22:20:57Z'
 labels:
   - hardening
   - wave-4
   - parked
 dependencies: []
+priority: low
 ordinal: 105000
 ---
 

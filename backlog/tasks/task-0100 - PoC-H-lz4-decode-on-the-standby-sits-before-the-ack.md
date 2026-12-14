@@ -4,11 +4,13 @@ title: 'PoC-H: lz4 decode on the standby sits before the ack'
 status: To Do
 assignee: []
 created_date: '2026-12-14T01:22:32Z'
+updated_date: '2026-12-14T22:20:56Z'
 labels:
   - hardening
   - wave-4
   - parked
 dependencies: []
+priority: low
 ordinal: 99000
 ---
 

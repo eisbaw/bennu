@@ -4,12 +4,13 @@ title: 'Hardening: acceptance checker evidence-consistency gaps after v2 freeze'
 status: To Do
 assignee: []
 created_date: '2026-12-13T04:57:09Z'
-updated_date: '2026-12-13T18:01:33Z'
+updated_date: '2026-12-14T22:20:46Z'
 labels:
   - hardening
   - wave-1
   - parked
 dependencies: []
+priority: low
 ordinal: 35000
 ---
 

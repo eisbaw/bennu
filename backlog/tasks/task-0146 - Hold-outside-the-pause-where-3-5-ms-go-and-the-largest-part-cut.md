@@ -1,0 +1,25 @@
+---
+id: TASK-0146
+title: 'Hold outside the pause: where 3-5 ms go, and the largest part cut'
+status: To Do
+assignee: []
+created_date: '2026-12-14T22:19:51Z'
+labels:
+  - perf
+  - fable-review
+dependencies: []
+priority: medium
+ordinal: 144000
+---
+
+## Description
+
+<!-- SECTION:DESCRIPTION:BEGIN -->
+After TASK-0082 txn pause p50 is 2.6-2.9 ms but hold p50 6.3-7.9 ms (fused and pocj, eval/comparison.md): more than half the hold is outside the pause, and poc-report has no per-frame split of it. Candidates, none measured: (1) trigger latency, first held frame -> X_BENNU_OUTPUT_HELD read -> cut sent; (2) resume -> shipped (read of the cut file, device delta, send); (3) the standby's commit and ack; (4) ack -> x-bennu-release returned; (5) a guess: a frame that arrives just after a cut closed its epoch (a bare TCP ACK triggers the cut, the reply follows) waits out that batch and then its own cut, two cycles. If (5) is common, a short wait after the first held frame (some hundred microseconds, or until the vCPU next idles) before cutting would put the burst in one epoch. Measure first, from stamps that exist where possible; one change on the largest part.
+<!-- SECTION:DESCRIPTION:END -->
+
+## Acceptance Criteria
+<!-- AC:BEGIN -->
+- [ ] #1 Per-frame hold split on fused-txn and fused-kv (3 runs): the five parts above as p50/p99, and the share of frames held across two cuts; table in eval/comparison.md
+- [ ] #2 One change aimed at the largest part, hold p50 before and after on the same host load; kept only if the ranges do not overlap
+<!-- AC:END -->

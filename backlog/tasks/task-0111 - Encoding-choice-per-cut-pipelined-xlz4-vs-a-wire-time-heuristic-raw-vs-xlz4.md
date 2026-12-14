@@ -4,10 +4,12 @@ title: 'Encoding choice per cut: pipelined xlz4 vs a wire-time heuristic (raw vs
 status: To Do
 assignee: []
 created_date: '2026-12-14T06:19:19Z'
+updated_date: '2026-12-14T22:21:09Z'
 labels:
   - poc
   - wave-5
 dependencies: []
+priority: low
 ordinal: 110000
 ---
 
@@ -23,3 +25,9 @@ Owner ask: decide when to use xlz4. The data says the trigger is not 'heavy RAM 
 - [ ] #2 If the heuristic is built: on each link its hold p50 is within the range of the better fixed encoding; a planted always-wrong choice is caught as a hold regression in the eval, shown red then green
 - [ ] #3 Mixed-encoding streams stay correct: the full-state oracle matches after a failover in a run that switches encoding mid-stream
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Fable backlog refinement 2026-12-14: low: for the MVP the encoding is one config setting chosen per link (raw on 10 Gbit, xlz4 at 1 Gbit and below, per eval/comparison.md). A per-cut heuristic waits for a real link.
+<!-- SECTION:NOTES:END -->

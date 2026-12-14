@@ -4,12 +4,13 @@ title: Offer the virtio-net reset fix upstream
 status: To Do
 assignee: []
 created_date: '2026-12-13T13:47:59Z'
-updated_date: '2026-12-13T17:54:20Z'
+updated_date: '2026-12-14T22:20:48Z'
 labels:
   - hardening
   - wave-2
   - parked
 dependencies: []
+priority: low
 ordinal: 57000
 ---
 

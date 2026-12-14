@@ -4,11 +4,13 @@ title: 'PoC-G pipelined path: coverage and latency gaps'
 status: To Do
 assignee: []
 created_date: '2026-12-14T02:21:24Z'
+updated_date: '2026-12-14T22:20:57Z'
 labels:
   - hardening
   - wave-4
   - parked
 dependencies: []
+priority: low
 ordinal: 102000
 ---
 

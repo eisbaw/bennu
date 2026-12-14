@@ -6,7 +6,7 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-13T15:16:58Z'
-updated_date: '2026-12-13T23:05:39Z'
+updated_date: '2026-12-14T22:21:19Z'
 labels:
   - hardening
   - wave-2
@@ -31,4 +31,6 @@ TASK-0051 triage (owner steer: rapid R&D, no hardening): carry to wave 3. Priori
 COMPASS: the cut-retry window moved to TASK-0083; the standby-side kills go to TASK-0067's 'standby killed' case.
 
 TASK-0083: the failed-cut retry path is now covered on the shipping path (poc-c-production: failed fused cut, unfused retry, promotion of that epoch). A kill between the failed cut and its retry is still not swept: TASK-0089 (parked). Standby-side kills stay with TASK-0067.
+
+Fable backlog refinement 2026-12-14: archived. Split up by earlier work: the cut-retry window is TASK-0089, standby-side kills ran in the partition matrix (TASK-0067: fence-standby-killed), and point (3) is a reading note, not work. A kill mid-transfer of a background batch stays listed in TASK-0064.
 <!-- SECTION:NOTES:END -->

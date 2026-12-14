@@ -6,12 +6,13 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-14T06:25:39Z'
-updated_date: '2026-12-14T13:06:02Z'
+updated_date: '2026-12-14T22:21:00Z'
 labels:
   - poc
   - wave-5
   - fable-ideas
 dependencies: []
+priority: low
 ordinal: 118000
 ---
 

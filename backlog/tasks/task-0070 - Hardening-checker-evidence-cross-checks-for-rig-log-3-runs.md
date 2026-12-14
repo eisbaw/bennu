@@ -4,11 +4,13 @@ title: 'Hardening: checker evidence cross-checks for rig log 3 runs'
 status: To Do
 assignee: []
 created_date: '2026-12-13T18:38:24Z'
+updated_date: '2026-12-14T22:20:51Z'
 labels:
   - hardening
   - wave-3
   - parked
 dependencies: []
+priority: low
 ordinal: 70000
 ---
 

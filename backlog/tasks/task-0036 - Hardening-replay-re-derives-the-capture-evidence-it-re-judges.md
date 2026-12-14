@@ -4,12 +4,13 @@ title: 'Hardening: replay re-derives the capture evidence it re-judges'
 status: To Do
 assignee: []
 created_date: '2026-12-13T05:31:28Z'
-updated_date: '2026-12-13T17:54:18Z'
+updated_date: '2026-12-14T22:20:46Z'
 labels:
   - hardening
   - wave-1
   - parked
 dependencies: []
+priority: low
 ordinal: 36000
 ---
 

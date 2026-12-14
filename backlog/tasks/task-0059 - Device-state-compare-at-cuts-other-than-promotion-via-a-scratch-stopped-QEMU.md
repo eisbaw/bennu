@@ -4,12 +4,13 @@ title: Device-state compare at cuts other than promotion via a scratch stopped Q
 status: To Do
 assignee: []
 created_date: '2026-12-13T14:25:24Z'
-updated_date: '2026-12-13T17:54:20Z'
+updated_date: '2026-12-14T22:20:49Z'
 labels:
   - hardening
   - wave-2
   - parked
 dependencies: []
+priority: low
 ordinal: 59000
 ---
 

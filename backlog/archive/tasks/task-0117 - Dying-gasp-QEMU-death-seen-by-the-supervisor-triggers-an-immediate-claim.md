@@ -4,6 +4,7 @@ title: 'Dying gasp: QEMU death seen by the supervisor triggers an immediate clai
 status: To Do
 assignee: []
 created_date: '2026-12-14T06:25:36Z'
+updated_date: '2026-12-14T22:21:18Z'
 labels:
   - poc
   - wave-5
@@ -23,3 +24,9 @@ Source: Fable 5.2 ideas consult 2026-12-14 (unmeasured; check claims about code 
 - [ ] #1 New fault kind: SIGKILL QEMU with links up; kill->reply measured before/after, checker PASS
 - [ ] #2 A forged or stale-term notice does not cause promotion (planted, red then green)
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Fable backlog refinement 2026-12-14: archived. Duplicate of TASK-0133 (QEMU death under a live supervisor waits out the 200 ms silent bound), which carries the measurement and the forged-notice plant; the dying-gasp mechanism is recorded in TASK-0133's notes.
+<!-- SECTION:NOTES:END -->

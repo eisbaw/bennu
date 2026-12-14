@@ -4,11 +4,13 @@ title: Anti-entropy scrub of cold pages, primary vs standby hashes at the same e
 status: To Do
 assignee: []
 created_date: '2026-12-14T06:25:37Z'
+updated_date: '2026-12-14T22:20:59Z'
 labels:
   - poc
   - wave-5
   - fable-ideas
 dependencies: []
+priority: low
 ordinal: 117000
 ---
 
