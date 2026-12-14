@@ -658,6 +658,7 @@ fn run_detector(
     ring: Option<Arc<Mutex<journal::Ring>>>,
 ) -> Result<()> {
     let mut last: Option<detect::Heard> = None;
+    let mut gaps = detect::Gaps::default();
     let mut buf = [0u8; 128];
     let timeout_ms = u64::try_from(d.timeout.as_millis()).map_err(|e| e.to_string())?;
     let heard = loop {
@@ -691,11 +692,15 @@ fn run_detector(
             Ok(n) => {
                 let recv_t = now_ns();
                 let (seq, sent_t) = detect::parse(&buf[..n])?;
-                last = Some(detect::Heard {
+                let h = detect::Heard {
                     seq,
                     sent_t,
                     recv_t,
-                });
+                };
+                if let Some(line) = last.and_then(|p| gaps.add(&p, &h)) {
+                    append(log, &line)?;
+                }
+                last = Some(h);
             }
             Err(e)
                 if matches!(

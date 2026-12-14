@@ -159,6 +159,46 @@ fn field(line: &str, key: &str) -> Result<u64> {
         .ok_or_else(|| format!("receiver.log: no number after '{key}' in '{line}'"))
 }
 
+/// How long a [`Gaps`] window lasts, ns.
+pub const GAPS_WINDOW_NS: u64 = 1_000_000_000;
+
+/// The largest gaps between consecutive heartbeats over a window, as
+/// sent (the sender's stamps) and as received: a send gap is the
+/// sender's thread or host, a receive gap without one the path or the
+/// receiver. Logged once per window, so a false detection can be told
+/// apart from a slow link.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Gaps {
+    start: u64,
+    n: u64,
+    max_sent: u64,
+    max_recv: u64,
+}
+
+impl Gaps {
+    /// Count heartbeat `h` after `prev`. Returns the window's log line
+    /// once it spans [`GAPS_WINDOW_NS`], and starts the next. Pure.
+    pub fn add(&mut self, prev: &Heard, h: &Heard) -> Option<String> {
+        if self.n == 0 {
+            self.start = prev.recv_t;
+        }
+        self.n += 1;
+        self.max_sent = self.max_sent.max(h.sent_t.saturating_sub(prev.sent_t));
+        self.max_recv = self.max_recv.max(h.recv_t.saturating_sub(prev.recv_t));
+        (h.recv_t.saturating_sub(self.start) >= GAPS_WINDOW_NS).then(|| {
+            let line = format!(
+                "heartbeat-gaps n {} max-sent-us {} max-recv-us {} until-seq {}",
+                self.n,
+                self.max_sent / 1000,
+                self.max_recv / 1000,
+                h.seq
+            );
+            *self = Gaps::default();
+            line
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,5 +268,25 @@ mod tests {
         assert_eq!(got.announced, 33);
         assert!(parse_report("bennu-receiver-log 1\n").unwrap().is_none());
         assert!(parse_report("10 detected last-heartbeat 1 sent-t 1 recv-t 1\n").is_err());
+    }
+
+    #[test]
+    fn gaps_report_the_largest_send_and_receive_gap_per_window() {
+        let hb = |seq, sent_t, recv_t| Heard {
+            seq,
+            sent_t,
+            recv_t,
+        };
+        let mut g = Gaps::default();
+        let ms = 1_000_000;
+        assert_eq!(g.add(&hb(1, 0, ms), &hb(2, 10 * ms, 11 * ms)), None);
+        // The sender kept time, the path held one for 60 ms.
+        assert_eq!(g.add(&hb(2, 10 * ms, 11 * ms), &hb(3, 20 * ms, 71 * ms)), None);
+        let line = g.add(&hb(3, 20 * ms, 71 * ms), &hb(4, 30 * ms, 1001 * ms));
+        assert_eq!(
+            line.as_deref(),
+            Some("heartbeat-gaps n 3 max-sent-us 10000 max-recv-us 930000 until-seq 4")
+        );
+        assert_eq!(g, Gaps::default());
     }
 }
