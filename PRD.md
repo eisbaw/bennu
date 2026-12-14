@@ -672,6 +672,16 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
    and 1 went unlogged. Pinning the two sides to separate sockets, or the sender alone
    to one CPU, did not help on this shared host (no CPU can be isolated
    without privileges), so it stays opt-in (`BENNU_PIN_*`).
+   **Confirm step (TASK-0113):** on a timeout the detector first sends
+   one ICMP echo to the primary's replication address (10 ms deadline);
+   an answer refuses the claim and re-arms the timeout, at most 3 times
+   in a row (a stopgap: a hung QEMU on a live kernel is TASK-0072's).
+   On the rig echoes stayed under 2.2 ms while heartbeat gaps reached
+   89 ms; false detections at load ~100 went from 3 of 120 to 0 of 120
+   (not significant alone; 4 claims refused at 50 ms, 4 more in a 25 ms
+   trial that did not shorten kill -> reply), for +11 ms on every true
+   detection. The rig has one kernel for both nodes, so the probe is
+   unproven against a real loaded primary host (lab).
 
 ## Direction after wave 2
 

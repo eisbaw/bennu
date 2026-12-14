@@ -6,6 +6,7 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-13T19:23:37Z'
+updated_date: '2026-12-14T11:57:55Z'
 labels:
   - hardening
   - wave-3
@@ -24,3 +25,9 @@ The detector's heartbeat comes from a supervisor thread (forward-carried from TA
 <!-- AC:BEGIN -->
 - [ ] #1 A journey with the primary QEMU frozen and links up shows the outcome (promotion or a named blind spot) in journey.expected
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+forward-carried from TASK-0113: the detector's ICMP confirm step refuses up to 3 claims in a row while the primary's kernel answers (detect::PROBE_MAX_REFUSALS), so a hung supervisor/QEMU on a live kernel is detected ~200 ms after its last heartbeat instead of 50 ms. A progress check here could replace that cap.
+<!-- SECTION:NOTES:END -->

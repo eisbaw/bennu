@@ -590,6 +590,10 @@ pub struct Detect {
     /// PoC-G: batches the primary keeps in flight (the journal replays
     /// from the ack of the promoted epoch's K-th ancestor).
     pub inflight: u64,
+    /// Confirm a timeout with one ICMP echo to the primary before
+    /// stopping acks: an answer refuses the claim and re-arms the timeout,
+    /// at most [`detect::PROBE_MAX_REFUSALS`] times in a row (`probe.rs`).
+    pub probe: Option<crate::probe::Probe>,
 }
 
 /// The witness a detector must ask before it promotes.
@@ -679,26 +683,59 @@ fn run_detector(
     let mut gaps = detect::Gaps::default();
     let mut buf = [0u8; 128];
     let timeout_ms = u64::try_from(d.timeout.as_millis()).map_err(|e| e.to_string())?;
+    // An answered probe re-arms the timeout from its answer (`armed`) and
+    // counts a refusal; a heard heartbeat clears the count. `last` keeps
+    // the heartbeat itself, so `detected` names the true last one.
+    let (mut armed, mut refusals, mut probe_seq) = (0u64, 0u32, 0u16);
     let heard = loop {
-        let wait = match detect::next(last, now_ns(), timeout_ms * 1_000_000) {
+        let timed = last.map(|h| detect::Heard {
+            recv_t: h.recv_t.max(armed),
+            ..h
+        });
+        let wait = match detect::next(timed, now_ns(), timeout_ms * 1_000_000) {
             detect::Next::WaitFirst => None,
             detect::Next::Wait(ns) => Some(Duration::from_nanos(ns)),
             detect::Next::Expired => {
                 let h = last.expect("expired after a heartbeat");
-                if held.load(Ordering::SeqCst) == 0 {
-                    return Err(format!(
-                        "no heartbeat since {} ({timeout_ms} ms) and no generation held: \
-                         nothing to promote",
-                        h.recv_t
-                    ));
-                }
                 // Heartbeats that arrived while this thread waited for a
                 // CPU are still in the socket: the primary was heard, the
                 // detector was late. Expire only on an empty socket.
                 if let Some(late) = drain_heartbeats(&d.sock, &mut buf)? {
                     append(log, &detect::render_late(&h, &late))?;
                     last = Some(late);
+                    refusals = 0;
                     continue;
+                }
+                // Before acks stop: a refused claim leaves the primary
+                // served exactly as if no timeout had passed.
+                if let Some(p) = &d.probe {
+                    if refusals < detect::PROBE_MAX_REFUSALS {
+                        probe_seq = probe_seq.wrapping_add(1);
+                        let rtt = p.echo(probe_seq, detect::PROBE_DEADLINE)?;
+                        if rtt.is_some() {
+                            refusals += 1;
+                        }
+                        let us = rtt.map(|r| r.as_micros());
+                        append(log, &detect::render_probe(&h, probe_seq, us, refusals))?;
+                        if rtt.is_some() {
+                            armed = now_ns();
+                            continue;
+                        }
+                    } else {
+                        append(
+                            log,
+                            &format!("probe-cap refusals {refusals} after-heartbeat {}", h.seq),
+                        )?;
+                    }
+                }
+                // After the drain and the probe: a sender stall during the
+                // seed is ridden out like any other, not taken for a death.
+                if held.load(Ordering::SeqCst) == 0 {
+                    return Err(format!(
+                        "no heartbeat since {} ({timeout_ms} ms) and no generation held: \
+                         nothing to promote",
+                        h.recv_t
+                    ));
                 }
                 break h;
             }
@@ -719,6 +756,7 @@ fn run_detector(
                     append(log, &line)?;
                 }
                 last = Some(h);
+                refusals = 0;
             }
             Err(e)
                 if matches!(

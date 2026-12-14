@@ -1495,16 +1495,19 @@ fn netem_args(delay_us: u64, rate_mbit: Option<u32>) -> String {
 
 /// The `tc -batch` input that shapes `dev` as `n` says, heartbeats
 /// apart: a two-band prio root whose band 2 (everything) is netem with
-/// the delay and rate, and whose band 1 (UDP to the detector's port) is
-/// netem with the delay alone, dequeued first. A real deployment would
-/// give heartbeats a priority queue or a path of their own. Pure.
+/// the delay and rate, and whose band 1 (UDP to the detector's port, and
+/// ICMP: the detector's liveness probe) is netem with the delay alone,
+/// dequeued first. A real deployment would give heartbeats a priority
+/// queue or a path of their own. Pure.
 pub(crate) fn shape_batch(dev: &str, n: crate::schedule::Netem) -> String {
     format!(
         "qdisc replace dev {dev} root handle 1: prio bands 2 priomap {}\n\
          qdisc add dev {dev} parent 1:1 handle 10: netem {}\n\
          qdisc add dev {dev} parent 1:2 handle 20: netem {}\n\
          filter add dev {dev} parent 1: protocol ip prio 1 u32 match ip protocol 17 0xff \
-         match ip dport {} 0xffff flowid 1:1\n",
+         match ip dport {} 0xffff flowid 1:1\n\
+         filter add dev {dev} parent 1: protocol ip prio 2 u32 match ip protocol 1 0xff \
+         flowid 1:1\n",
         ["1"; 16].join(" "),
         netem_args(n.delay_us, None),
         netem_args(n.delay_us, n.rate_mbit),

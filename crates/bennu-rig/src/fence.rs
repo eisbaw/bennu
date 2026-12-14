@@ -51,8 +51,8 @@ use crate::checkpoint::EpochRecord;
 use crate::poc::{
     DETECT_PROMOTE_TIMEOUT, DETECT_TIMEOUT_MS, POLL, RAM, SUPERVISOR_TIMEOUT, SupArgs,
     arm_receiver, detected_promotion, epoch_records, heartbeat_addr, install_gate, judge_gate,
-    observe_promotion, read, rig_did_not_promote, start_receiver, start_resident, start_supervisor,
-    wait_receiver_line,
+    observe_promotion, probe_addr, read, rig_did_not_promote, start_receiver, start_resident,
+    start_supervisor, wait_receiver_line,
 };
 use crate::rig::{Result, Rig, write_new};
 use crate::scenarios::{
@@ -229,6 +229,7 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     rig.mount_tmpfs("witness-state")?;
     let mut wit = start_witness(&mut rig, out, witness_at, agent, plant, "")?;
     let (hb_at, hb_timeout) = (heartbeat_addr(), DETECT_TIMEOUT_MS.to_string());
+    let probe_to = probe_addr();
     let standby_vm = out
         .join(format!("vm-{STANDBY}"))
         .to_string_lossy()
@@ -248,6 +249,9 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         &term,
         "--node",
         STANDBY,
+        // Confirm a timeout with the primary kernel's answer (TASK-0113).
+        "--probe",
+        &probe_to,
     ];
     if journal {
         // The receiver opens the journal link when it starts.
@@ -1001,8 +1005,12 @@ mod tests {
         let rig = "bennu-rig-log 3\nclock realtime\n10 link-down primary-up\n11 fence primary\n";
         use crate::rig::fence_stamp;
         assert_eq!(fence_stamp(rig, PRIMARY), Some(11));
-        assert_eq!(fence_stamp("bennu-rig-log 3\n12 fence standby\n", PRIMARY), None);
-        let killed = "bennu-rig-log 3\n9 kill primary after-ack 4\n12 note fence-after-kill primary\n";
+        assert_eq!(
+            fence_stamp("bennu-rig-log 3\n12 fence standby\n", PRIMARY),
+            None
+        );
+        let killed =
+            "bennu-rig-log 3\n9 kill primary after-ack 4\n12 note fence-after-kill primary\n";
         assert_eq!(fence_stamp(killed, PRIMARY), Some(12));
     }
 
