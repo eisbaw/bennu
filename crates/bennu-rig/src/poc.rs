@@ -2926,6 +2926,10 @@ pub fn dev_delta_base(out: &Path, scenario: &str, variant: Variant) -> Result<()
         }
         thread::sleep(POLL);
     };
+    // A supervisor that failed closes its socket (receiver EOF) before it
+    // prints why: give it a moment, or `end` kills it with the reason unsaid.
+    // Still running after that is not an error; `end` says "killed".
+    let _still_running = sup.wait_exit(Duration::from_secs(2)).is_err();
     let sup_end = sup.end()?;
     let err = read(out, "receiver.stderr")?;
     let named = format!(
