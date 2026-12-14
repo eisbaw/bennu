@@ -202,9 +202,10 @@ pub fn run_delta(
     if crash_point.is_some_and(|p| p.side() != crashpoint::Side::Receiver) {
         return Err("--crash-point: that point is the supervisor's".into());
     }
-    // Held by the main loop from commit to ack, and by the detector from
-    // the detection to the exit: no ack follows a detection.
-    let apply = Arc::new(Mutex::new(()));
+    // The apply lock, held by the main loop from commit to applied, and
+    // whether acks stopped: set once by the detector ([`stop_acks`]), never
+    // cleared, so no ack follows a detection whatever the lock's holders.
+    let apply = Arc::new(Mutex::new(false));
     // The generation the standby holds (0: none yet).
     let held = Arc::new(AtomicU64::new(0));
     let armed = Arc::new(AtomicBool::new(false));
@@ -292,7 +293,7 @@ fn serve(
     plants: (bool, Option<CrashPoint>, &AtomicBool),
     apply_early: bool,
     reemit: &AtomicBool,
-    apply: &Mutex<()>,
+    apply: &Mutex<bool>,
     held_gen: &AtomicU64,
 ) -> Result<()> {
     let (plant, crash_point, armed) = plants;
@@ -424,8 +425,18 @@ fn serve(
         // Before commit: a committed batch that cannot apply would leave no
         // promotable generation.
         fits(&batch, ram_file)?;
-        // A detector that fired holds this until the process exits.
-        let _applying = apply.lock().map_err(|e| format!("apply lock: {e}"))?;
+        let acks_stopped = apply.lock().map_err(|e| format!("apply lock: {e}"))?;
+        if *acks_stopped {
+            // The detector fired: this standby may be promoted and running
+            // on the RAM file, so the old primary's batch is not applied.
+            log_line!(log, "{} refused {} acks-stopped", now_ns(), h.epoch)
+                .and_then(|()| log.flush())
+                .map_err(|e| format!("receiver log: {e}"))?;
+            return Err(format!(
+                "batch {}: acks stopped by the detector, not committed",
+                h.epoch
+            ));
+        }
         if hold == Some(CrashPoint::AckBeforeCommit) {
             // Planted: the ACK leaves before the redo record exists.
             let acked_t = now_ns();
@@ -577,9 +588,9 @@ pub struct Witness {
 const CLAIM_RETRY: Duration = Duration::from_millis(100);
 
 /// Ask `w` for the next term until it grants it, logging every answer.
-/// Never gives up: a standby without a grant must not promote, and the
-/// apply lock its caller holds keeps it from acking meanwhile (the
-/// primary then holds its output: an outage, not a second server).
+/// Never gives up: a standby without a grant must not promote, and its
+/// caller stopped acks before (the primary then holds its output: an
+/// outage, not a second server).
 fn claim_until_granted(w: &Witness, log: &Path) -> Result<u64> {
     loop {
         let r = crate::witness::claim(w.addr, w.term, &w.node, crate::witness::FENCE_TIMEOUT * 2);
@@ -602,7 +613,7 @@ fn claim_until_granted(w: &Witness, log: &Path) -> Result<u64> {
 /// What the detector shares with the main loop: the apply lock, the held
 /// generation, and the journal's ring (PoC-J).
 type Shared = (
-    Arc<Mutex<()>>,
+    Arc<Mutex<bool>>,
     Arc<AtomicU64>,
     Option<Arc<Mutex<journal::Ring>>>,
 );
@@ -638,7 +649,7 @@ fn start_detector(
 }
 
 /// Wait until heartbeats stop for the timeout while a generation is held,
-/// then, holding the apply lock (no ack from here on), log `detected`,
+/// then stop acks for good ([`stop_acks`]), log `detected`,
 /// promote ([`promote::resident`]), with a journal re-emit and inject
 /// ([`after_promotion`]), and log `self-promoted`.
 fn run_detector(
@@ -647,7 +658,7 @@ fn run_detector(
     dir: &Path,
     ram: &Path,
     log: &Path,
-    (apply, held, early): (&Mutex<()>, &AtomicU64, &AtomicBool),
+    (apply, held, early): (&Mutex<bool>, &AtomicU64, &AtomicBool),
     ring: Option<Arc<Mutex<journal::Ring>>>,
 ) -> Result<()> {
     let mut last: Option<detect::Heard> = None;
@@ -694,9 +705,9 @@ fn run_detector(
             Err(e) => return Err(format!("heartbeat socket: {e}")),
         }
     };
-    let _no_more_acks = stop_acks(apply)?;
+    stop_acks(apply)?;
     let detected_t = append(log, &detect::render_detected(&heard, timeout_ms))?;
-    // Acks stopped (the lock) before the claim: nothing this standby
+    // Acks stopped before the claim: nothing this standby
     // acks from here on can let the old primary release.
     if let Some(w) = &d.witness {
         claim_until_granted(w, log)?;
@@ -717,10 +728,13 @@ fn run_detector(
     append(log, &detect::render_self_promoted(&p)).map(drop)
 }
 
-/// Stop acks for good: from the return on, the main loop commits,
-/// applies and acks no batch.
-fn stop_acks(apply: &Mutex<()>) -> Result<std::sync::MutexGuard<'_, ()>> {
-    apply.lock().map_err(|e| format!("apply lock: {e}"))
+/// Stop acks for good: waits for a commit or apply in progress (the
+/// lock), then sets the flag the main loop checks under it. From the
+/// return on, no batch is committed, applied or acked, however long the
+/// caller lives.
+fn stop_acks(apply: &Mutex<bool>) -> Result<()> {
+    *apply.lock().map_err(|e| format!("apply lock: {e}"))? = true;
+    Ok(())
 }
 
 /// PoC-J, once granted and promoted (the guest runs): re-emit the held
@@ -1239,10 +1253,8 @@ mod tests {
             let mut first = String::new();
             acks.read_line(&mut first).unwrap();
             assert_eq!(first, delta::ack(1));
-            {
-                // The detector: stops acks, promotes, returns.
-                let _detector = stop_acks(&apply).unwrap();
-            }
+            // The detector: stops acks, promotes, returns.
+            stop_acks(&apply).unwrap();
             up.write_all(&batch(2)).unwrap();
             up.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             let mut next = String::new();
