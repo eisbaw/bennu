@@ -145,6 +145,14 @@ Since TASK-0082 (the QMP monitor parses whole reads; virtio saves queue
 state only up to the last used queue, a stream-format change) the
 128 MiB, 1-vCPU pause is 2.7-7.0 ms p50 (was 6.8-15.5 at a similar host load);
 at 4 vCPUs 4.4-7.5 ms, held up by the per-vCPU `run_on_cpu` handoffs.
+The seed no longer has to stop the guest (TASK-0127, `--live-seed N`):
+passes over RAM while it runs (`x-bennu-seed-pass` clears the dirty
+bitmap; the supervisor reads the pages, skipping the RAM file's holes,
+and the standby writes them straight into its file, which holds no
+generation yet), then the first cut ships what the last pass left. At
+8 GiB the first protected cut pauses 3.8-16.4 ms instead of 7.9-10.5 s,
+and the whole seed takes about 1 s instead of 8.6-11.4. A setting, not
+the default.
 
 ### Stage 2 protocol (one protected standby)
 

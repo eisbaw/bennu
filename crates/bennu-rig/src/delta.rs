@@ -46,6 +46,13 @@
 //! discards them, so a pre-shipped page never reaches the RAM file
 //! before the commit of its epoch.
 //!
+//! Live seed (TASK-0127): before the first batch, passes over RAM taken
+//! while the guest runs, in the same layout, as many messages per pass
+//! as it takes (`seed <pass> <pages> <crc32c>`). The standby writes them
+//! straight into its RAM file, which holds no generation yet, and refuses
+//! one once it committed a batch. The first batch then carries what the
+//! last pass left dirty, without skipping zero pages.
+//!
 //! The CRC-32C covers everything after the header line; `<dev-crc32c>`
 //! covers the whole device state (rebuilt from a delta). The receiver
 //! refuses a batch whose parent is not the generation it holds. A
@@ -565,10 +572,33 @@ pub fn decode_pages(
     Ok((h, out))
 }
 
-/// PoC-F: the header of a pre-ship message.
+/// A message of loose pages, outside any batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Loose {
+    /// PoC-F: pages of the filling epoch, staged until its batch commits.
+    Preship,
+    /// Live seed (TASK-0127): a pass before the first batch, written
+    /// straight into the standby's RAM file, which holds no generation
+    /// yet.
+    Seed,
+}
+
+impl Loose {
+    pub fn word(self) -> &'static str {
+        match self {
+            Loose::Preship => "preship",
+            Loose::Seed => "seed",
+        }
+    }
+}
+
+/// The header of a loose-pages message: PoC-F's pre-ship or a live seed
+/// pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Preship {
-    /// The filling epoch: the batch these pages are folded into.
+    pub kind: Loose,
+    /// Pre-ship: the filling epoch, the batch these pages are folded
+    /// into. Seed: the pass, from 1.
     pub epoch: u64,
     pub pages: u64,
     pub crc: u32,
@@ -576,19 +606,35 @@ pub struct Preship {
 
 impl Preship {
     pub fn line(&self) -> String {
-        format!("preship {} {} {:08x}\n", self.epoch, self.pages, self.crc)
+        format!(
+            "{} {} {} {:08x}\n",
+            self.kind.word(),
+            self.epoch,
+            self.pages,
+            self.crc
+        )
     }
 
-    /// `None` for a line that is not a pre-ship header (a batch's).
+    /// `None` for a line that is not a loose-pages header (a batch's).
     pub fn parse(line: &str) -> Option<Result<Preship, String>> {
-        let rest = line.strip_prefix("preship ")?;
-        let bad = || format!("preship header: want 'preship <epoch> <pages> <crc32c>', got '{}'", line.trim_end());
+        let (kind, rest) = [Loose::Preship, Loose::Seed]
+            .into_iter()
+            .find_map(|k| Some((k, line.strip_prefix(k.word())?.strip_prefix(' ')?)))?;
+        let bad = || {
+            format!(
+                "{} header: want '{} <n> <pages> <crc32c>', got '{}'",
+                kind.word(),
+                kind.word(),
+                line.trim_end()
+            )
+        };
         let w: Vec<&str> = rest.trim_end_matches('\n').split(' ').collect();
         let [e, n, c] = w[..] else {
             return Some(Err(bad()));
         };
         Some((|| {
             Ok(Preship {
+                kind,
                 epoch: e.parse().map_err(|_| bad())?,
                 pages: n.parse().map_err(|_| bad())?,
                 crc: u32::from_str_radix(c, 16).map_err(|_| bad())?,
@@ -607,6 +653,12 @@ impl Preship {
 /// PoC-F, sender: a pre-ship message of `pages` (ascending) of the
 /// filling `epoch`, read from `ram`. Pure.
 pub fn encode_preship(epoch: u64, pages: &[u64], ram: &[u8]) -> (Preship, Vec<u8>) {
+    encode_loose(Loose::Preship, epoch, pages, ram)
+}
+
+/// Sender: a loose-pages message of `pages` (ascending), read from `ram`.
+/// Pure.
+pub fn encode_loose(kind: Loose, epoch: u64, pages: &[u64], ram: &[u8]) -> (Preship, Vec<u8>) {
     let mut payload = Vec::with_capacity(pages.len() * (8 + PAGE));
     for p in pages {
         payload.extend_from_slice(&p.to_le_bytes());
@@ -616,6 +668,7 @@ pub fn encode_preship(epoch: u64, pages: &[u64], ram: &[u8]) -> (Preship, Vec<u8
         payload.extend_from_slice(&ram[o..o + PAGE]);
     }
     let h = Preship {
+        kind,
         epoch,
         pages: pages.len() as u64,
         crc: crc32c(&payload),
@@ -1035,6 +1088,11 @@ mod tests {
         assert_eq!(Preship::parse(&line), Some(Ok(ph)));
         assert_eq!(Preship::parse("batch 1 0 0 0 0 0 raw 0 0\n"), None);
         assert!(Preship::parse("preship 1 x 0\n").unwrap().is_err());
+        let (sh, sp) = encode_loose(Loose::Seed, 2, &[1, 3], &ram);
+        assert_eq!(sh.line(), format!("seed 2 2 {:08x}\n", sh.crc));
+        assert_eq!(Preship::parse(&sh.line()), Some(Ok(sh)));
+        assert_eq!(sp, pp);
+        assert_eq!(Preship::parse("seeds 1 0 0\n"), None);
         let got = decode_preship(&ph, &pp).unwrap();
         assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), vec![1, 3]);
         let mut bad = pp.clone();

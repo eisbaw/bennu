@@ -1168,3 +1168,69 @@ Reading notes.
   run against the 10 min budget.
 - Host shared and loaded (1-min load 55-83). Three runs per cell;
   ranges, not distributions.
+
+## Live seed: RAM copied while the guest runs (TASK-0127)
+
+Run with `just guest-smp` and `BENNU_GUEST=$PWD/result-guest-smp just
+eval-table 3 1 "fused-kv-m8192 fused-kv-m8192-ls2"` (before: the first
+cut reads all RAM with the guest stopped; after: `ls2`, two live seed
+passes, `--live-seed 2`), 8 GiB, 1 vCPU, SMP guest. The seed columns are
+read from `supervisor.log` (`seed-pass` lines and the epoch 1 record):
+first-cut pause = epoch 1 stop sent .. cont returned (as `pause` in the
+table); seed total = first pass started (before: the first cut's
+trigger) .. epoch 1 released; bytes = seed messages plus the first
+batch. Before: rig 6987e35 + this change, qemu with `x-bennu-seed-pass`
+added (the cut path unchanged), host load 55.01 54.96 59.94 -> 36.92
+50.64 57.93. After: final code (qemu reads no page in a pass; the
+supervisor skips the RAM file's holes), host load about 40-50, 48 CPUs.
+Seeds 1..3, 0 runs failed.
+
+| cell | first-cut pause ms | seed total s | seed MB (passes + first batch) | pass 1 s (of it: QEMU, BQL held) | pass 2 ms |
+|---|---|---|---|---|---|
+| before, 8 GiB | 7943, 8362, 10538 | 8.62, 8.99, 11.37 | 162.5-162.9 (one batch) | - | - |
+| ls2, 8 GiB | 3.8, 7.2, 16.4 | 0.73, 0.95, 1.11 | 165.6-167.7 + 0.84-1.11 | 0.69-1.05 (0.065-0.131) | 10-36 |
+
+The steady-state rows of the same runs (`pause p50`, `hold p50`, after
+the seed) are unchanged: before 3.5-8.3 / 7.5-14.6 ms, ls2 4.3-8.5 /
+8.7-16.6 ms, overlapping.
+
+Full-state oracle (`poc-c-live-seed-oracle`: two passes while the walking
+writer runs, the RAM compare at the first cut, before a later batch
+could repair a miss; cross-check at that cut): 128 MiB equal on seeds
+1..3, 8 GiB (`poc-c-live-seed-oracle-m8192`, SMP guest) equal, cross-check
+silent. Planted (`poc-c-live-seed-skip-pass`, the last pass cleared in
+QEMU and never sent): names-skipped-pass on seeds 1..3 (49-83 pages
+differ, every one in the skipped pass; the cross-check names one too).
+Failover right after a live seed: each `ls2` eval run above is a
+failover the checker judged PASS, and `eval-pocj-kv-m8192-ls2` (the
+fence path, 3 seeds) also PASS, kill -> next reply 63-77 ms.
+
+Reading notes.
+
+- **The first protected cut pauses for the last pass only:** 3.8-16.4 ms
+  at 8 GiB against 7.9-10.5 s; it carries 0.8-1.1 MB (the pages
+  dirtied during pass 2), the before seed 163 MB. The 16.4 ms run is the
+  host (its steady-state pauses ranged to 8.5 ms).
+- **Two corrections on the way, both visible in the numbers.** First
+  version: QEMU skipped zero pages itself, reading all 8 GiB under the
+  BQL (7.4-9.0 s per first pass): vCPUs ran, but everything that needs
+  the main loop stalled (the guest's console printed nothing for 10 s,
+  guest work/s fell from about 1500 to 335-525 over the run). QEMU now
+  only clears the bitmap and writes the index (65-161 ms for 2M pages);
+  the supervisor reads. Second: the supervisor read all 8 GiB through
+  its mapping, which also allocates every hole of the tmpfs RAM file
+  (8.0-8.6 s per first pass). It now asks the file for its data ranges
+  (`SEEK_DATA`/`SEEK_HOLE`) and reads only those: 0.69-1.05 s, and the
+  primary's RAM file stays sparse. A write that races either step marks
+  its page dirty again (the clear came first), so a later pass or the
+  first cut carries it.
+- **What the seed still costs:** the guest runs throughout, but its
+  output is held until the first cut is acknowledged (no generation
+  before that), so a client waits for the seed total, now about 1 s at
+  8 GiB for a guest that wrote 160 MB; it grows with the RAM the guest
+  wrote, not with its size.
+- **Not the default.** `--live-seed N` is a setting (eval `ls<N>`); the
+  gate's journeys still seed with the stopped first cut, except the two
+  live-seed oracle journeys.
+- Host shared, load 40-60. Three runs per cell; ranges, not
+  distributions.

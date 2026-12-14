@@ -193,6 +193,7 @@ fn cmd_scenario(args: &[String]) -> Result<(), String> {
         && bennu_rig::poc::parse_silence(name).is_err()
         && bennu_rig::poc::parse_eval(name).is_err()
         && bennu_rig::poc::parse_scale_oracle(name).is_err()
+        && !name.starts_with("poc-c-live-seed-oracle-m")
         && bennu_rig::profile::parse(name).is_err()
     {
         return Err(format!(
@@ -358,6 +359,7 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
             "pages",
             "inflight",
             "preship",
+            "live-seed",
         ],
     )?;
     let ms = |k: &str| -> Result<Option<Duration>, String> {
@@ -395,11 +397,12 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
         Some("xor-base") => bennu_rig::supervisor::Plant::XorBase,
         Some("release-next") => bennu_rig::supervisor::Plant::ReleaseNext,
         Some("drop-vq") => bennu_rig::supervisor::Plant::DropVq,
+        Some("skip-seed-pass") => bennu_rig::supervisor::Plant::SkipSeedPass,
         Some(p) => {
             return Err(format!(
                 "--plant {p}: known: early-release, drop-page, stall-mid-ship, clear-dirty-bit, \
                  blind-trigger, fail-after-clear, dev-field, release-ahead, dev-delta-base, \
-                 fail-fused, xor-base, release-next, drop-vq"
+                 fail-fused, xor-base, release-next, drop-vq, skip-seed-pass"
             ));
         }
     };
@@ -460,6 +463,9 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
                 ))
             })
             .transpose()?,
+        live_seed: o.get("live-seed").map_or(Ok(0), |s| {
+            s.parse().map_err(|e| format!("--live-seed {s}: {e}"))
+        })?,
     });
     match run {
         // Every monitor the supervisor holds is the primary's QEMU: one
