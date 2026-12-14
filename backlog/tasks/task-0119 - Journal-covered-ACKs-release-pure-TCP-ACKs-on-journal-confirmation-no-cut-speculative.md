@@ -6,6 +6,7 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-14T06:25:39Z'
+updated_date: '2026-12-14T13:06:02Z'
 labels:
   - poc
   - wave-5
@@ -25,3 +26,9 @@ Source: Fable 5.2 ideas consult 2026-12-14 (unmeasured; check claims about code 
 - [ ] #1 Falsifier first: count pure ACKs among held frames in an upload workload; if near zero on the eval workloads, park
 - [ ] #2 Only with owner OK: design note on the invariant change before code
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Owner context 2026-12-14: guests will likely run WireGuard, so the host sees only encrypted UDP and cannot tell a pure TCP ACK from data. Journal-covered ACKs cannot work for that deployment; parked.
+<!-- SECTION:NOTES:END -->
