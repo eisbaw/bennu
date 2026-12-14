@@ -157,6 +157,14 @@ pub struct EpochRecord {
     pub pre_rounds: Option<u64>,
     pub pre_pages: Option<u64>,
     pub pre_bytes: Option<u64>,
+    /// Fused cut: QEMU's own stamps (CLOCK_REALTIME ns) of the command's
+    /// entry, the vCPUs paused, the resume notifiers done and the vCPUs
+    /// told to run; and of save-us, the vCPU register read, microseconds.
+    pub entry_t: Option<u64>,
+    pub paused_t: Option<u64>,
+    pub notified_t: Option<u64>,
+    pub started_t: Option<u64>,
+    pub cpusync_us: Option<u64>,
 }
 
 impl EpochRecord {
@@ -171,7 +179,7 @@ impl EpochRecord {
              acked-t {} released-t {} compare-t {} compared-t {} pages {} encoded-t {} dirty {} save-us {} \
              sync-us {} copy-us {} changed {} missed {} trigger {} trigger-t {} held {} release-us {} \
              dev-bytes {} enc-us {} enc-same {} chg-bytes {} cpu-us {} pre-rounds {} pre-pages {} \
-             pre-bytes {}",
+             pre-bytes {} entry-t {} paused-t {} notified-t {} started-t {} cpusync-us {}",
             self.epoch,
             self.skipped,
             self.stop_t,
@@ -208,7 +216,12 @@ impl EpochRecord {
             opt(self.cpu_us),
             opt(self.pre_rounds),
             opt(self.pre_pages),
-            opt(self.pre_bytes)
+            opt(self.pre_bytes),
+            opt(self.entry_t),
+            opt(self.paused_t),
+            opt(self.notified_t),
+            opt(self.started_t),
+            opt(self.cpusync_us)
         );
         s
     }
@@ -282,6 +295,11 @@ impl EpochRecord {
             pre_rounds: new("pre-rounds")?,
             pre_pages: new("pre-pages")?,
             pre_bytes: new("pre-bytes")?,
+            entry_t: new("entry-t")?,
+            paused_t: new("paused-t")?,
+            notified_t: new("notified-t")?,
+            started_t: new("started-t")?,
+            cpusync_us: new("cpusync-us")?,
         })
     }
 
@@ -376,6 +394,11 @@ mod tests {
             pre_rounds: Some(4),
             pre_pages: Some(12),
             pre_bytes: Some(49_200),
+            entry_t: Some(105),
+            paused_t: Some(107),
+            notified_t: Some(185),
+            started_t: Some(186),
+            cpusync_us: Some(1300),
         };
         assert_eq!(EpochRecord::parse(r.line().trim_end()), Ok(r.clone()));
         assert_eq!((r.pause_ns(), r.pause_min_ns()), (90, 71));

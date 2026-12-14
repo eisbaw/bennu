@@ -391,6 +391,28 @@ taildrop seed="1": qemu-bin guest
     echo "runs in $dir; $bad not as expected"
     [ "$bad" -eq 0 ]
 
+# Outside the e2e budget (about 30 s: the client waits out its reply timeout): the
+# planted virtio save that leaves out the TX queue on (x-bennu-cut plant-drop-vq) must fail the
+# journey (reply-timeout, query-failed) and the device compare must name virtio-net (the clean
+# round trip is every e2e journey's device compare)
+virtio-save seed="1": qemu-bin guest
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build --workspace --locked
+    dir="target/virtio-save/$(date +%Y%m%dT%H%M%S)-$$"
+    mkdir -p "$dir"
+    bad=0
+    for s in poc-c-drop-vq; do
+        if target/debug/bennu-rig scenario "$s" --out "$dir/$s" --seed {{ seed }} >"$dir/$s.log" 2>&1; then
+            echo "$s: as expected: $(grep -E '(checker says|device-state compare names)' "$dir/$s.log" | tr '\n' ' ')"
+        else
+            bad=$((bad + 1))
+            echo "$s: not as expected, see $dir/$s.log" >&2
+        fi
+    done
+    echo "runs in $dir; $bad not as expected"
+    [ "$bad" -eq 0 ]
+
 # TASK-0072 and TASK-0112, outside the e2e budget (e2e runs fence-freeze-qemu only): a hung
 # QEMU and a hung supervisor on a live primary (SIGSTOP on ack K, links up), each failing over
 # through the witness; and a supervisor stall whose claims the probe refuses, then the PoC-J
