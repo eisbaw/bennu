@@ -1,0 +1,4 @@
+gate: LIGHT (implementer run) | 2026-12-14 | exit=0 (implementer-reported), 405 s
+ran: nix develop -c just e2e on task-0096 branch
+skipped: lint (advisory); orchestrator did not re-run
+eval (load 4-9, seeds 1-3): save-back 7-13 ms -> 0; pocj-kv fault->re-emitted 108-120 -> 74-90 ms
