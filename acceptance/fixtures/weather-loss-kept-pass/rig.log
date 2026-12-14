@@ -1,0 +1,3 @@
+bennu-rig-log 3
+clock realtime
+1349 weather primary-repl loss-5pct after-ack 3

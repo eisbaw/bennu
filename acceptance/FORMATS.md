@@ -251,6 +251,12 @@ clock realtime
                                      with its links up: the fault of a
                                      fence run, triggered by that client
                                      ack
+<t> weather <link> <label>[ after-ack <seq>]
+                                     (version 3) the link's netem changed
+                                     to the weather step <label> (the
+                                     run's `weather` schedule says what it
+                                     is); after-ack: the step is the fault
+                                     of a fence or kept run (TASK-0128)
 <t> promoted <node>                  the rig promoted the node to serve the
                                      guest
 <t> promoted <node> rarp|query-status <seen-t>
@@ -291,8 +297,9 @@ event names are rejected.
 has. A run with a `kill` is a kill run, one with a `fence` a fence run.
 The fault that starts the run is the line carrying `after-ack`: the kill
 itself in a kill run; in a fence run a `link-down` (the partition the
-system reacts to, which leads to the fence) or a `freeze` (a hung
-process on a primary whose links stay up, TASK-0072).
+system reacts to, which leads to the fence), a `freeze` (a hung
+process on a primary whose links stay up, TASK-0072) or a `weather`
+step (TASK-0128).
 
 A **kept run** is one in which the primary keeps authority: the log has
 no `kill` or `fence` of the primary and the manifest declares `expect
@@ -475,7 +482,7 @@ INVALID (a precondition failed; the run proves nothing):
 | `client-log-incomplete` | no `end` line |
 | `client-connect-failed` | client ended `connect-failed` |
 | `no-kill` | no `kill <primary>` and no `fence <primary>`, and not a kept run (no `expect promoted none`, or no line carrying `after-ack`); the detail names the missing kill whichever applies |
-| `kill-trigger-mismatch` | the fault (kill run: the kill; fence run: the `link-down` or `freeze` carrying `after-ack`, at or before the fence; kept run: the line carrying `after-ack`, which is the kill) has no `after-ack <seq>`; or `<seq>` is not K (the rig acts on the K-th ack, and seqs start at 1, so that ack is seq K); or the client log has no `ack <seq>` at or before the fault |
+| `kill-trigger-mismatch` | the fault (kill run: the kill; fence run: the `link-down`, `freeze` or `weather` carrying `after-ack`, at or before the fence; kept run: the line carrying `after-ack`, which is the kill) has no `after-ack <seq>`; or `<seq>` is not K (the rig acts on the K-th ack, and seqs start at 1, so that ack is seq K); or the client log has no `ack <seq>` at or before the fault |
 | `kill-incomplete` | kill run: no `dead <primary>`; or one of the primary's links does not end the log down. A fence run has no such precondition: whether the fence held is judged on delivered frames |
 | `too-few-acks-before-kill` | fewer than K acks at or before the kill |
 | `client-idle-after-kill` | client ended `done` with no ack after the kill |
@@ -528,8 +535,10 @@ the kill that were not delivered (`info undelivered-after-kill <node>
   `expect emitters none`, but an ack already on its way when the fault
   struck may still release one epoch just after it: the checker then
   sees the primary emit, a false FAIL `outcome-mismatch`, never a false
-  PASS. The rig cuts a killed node's links before it stamps the kill,
-  which keeps that window to the primary's release latency.
+  PASS. The rig closes that window: in its outage cases the client
+  holds after ack K and is released only once the fault took effect, so
+  no reply is in flight at it (seen once in a gate before the hold: an
+  ack that crossed 0.8 ms before the cut released a reply 1 ms after it).
 - A kept run needs `expect promoted none`. A fault the system should
   ride out but that has no declared outcome is still INVALID `no-kill`.
 - Delivered frames trust the rig log's cut windows: a rig that logs a cut

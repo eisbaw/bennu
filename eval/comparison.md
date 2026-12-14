@@ -1346,3 +1346,128 @@ Findings:
 - The fenced old primary, healed, emits nothing: its supervisor ended on
   the broken link, the standby acks nothing after detection, and its gate
   holds everything. Healing does not reach it through any release path.
+
+## Network weather on the replication link (TASK-0128)
+
+`just weather` (weather.rs): a schedule of netem steps on `primary-repl`,
+both ends unless noted, applied mid-run on ack K (the first step the
+fault, logged `weather primary-repl <label> after-ack K`). The link is
+two netem bands as on shaped links: heartbeats and the ICMP probe in one
+band without the rate, everything else in the other; loss, delay and
+outages hit both. An outage is `loss 100%` then cleared, so weather never
+lifts a fence. Shipping path with witness and fence, txn client, 128 MiB
+guest, 1 vCPU, seed 1, 3 runs per scenario (burst: 8), branch
+task-0128-weather on 51293183f1e6 plus its uncommitted changes (the merged code),
+host load 14-66 during the runs. `-kill`: the steady condition starts
+on ack 2 and the primary's power is pulled on ack K.
+
+**Limit, stated plainly:** one kernel and one host CPU pool. Both QEMUs,
+the switch and every netem queue share them. This tests the protocol's
+timing and recovery logic under the conditions, not NIC, driver, switch
+or two-kernel behaviour. TCP here runs over a sub-millisecond veth link,
+which recovers losses far faster than a real WAN would.
+
+### Declared vs actual
+
+| scenario | netem | declared | actual |
+|---|---|---|---|
+| weather-rate-{10m,100m,1g,10g} | rate 10/100/1000/10000 mbit | PASS (ride-out) | PASS 3/3 each |
+| weather-jitter | delay 2ms 2ms | PASS | PASS 3/3 |
+| weather-loss-{0.1,1,5} | loss 0.1/1/5 % | PASS | PASS 3/3 each |
+| weather-burst | loss gemodel 1% 30% 100% 0% | PASS | **not as declared, 8/8**: 6 needless failovers (FAIL outcome-mismatch x2, reply-not-via-promoted), 2 replication stalls (FAIL reply-timeout query-failed; INVALID query-too-early) |
+| weather-reorder | delay 1ms reorder 25% 50% duplicate 1% | PASS | PASS 3/3 |
+| weather-oneway-loss | loss 5 %, primary -> standby only | PASS | PASS 3/3 |
+| weather-wan-loss | delay 25ms loss 1 % | PASS | PASS 3/3 |
+| weather-outage-20 | down 20 ms | PASS (ride-out) | PASS 3/3 |
+| weather-outage-{50,80,200,2000} | down 50/80/200/2000 ms | PASS (failover: promoted standby) | PASS 3/3 each |
+| weather-flap | 10 x (down 30 ms, up 70 ms) | PASS (ride-out) | PASS 3/3 |
+| weather-*-kill (13 conditions) | as above, primary killed on ack K | PASS | PASS 3/3 each (loss-1-kill: one run lost to a rig bug, fixed and rerun) |
+| weather-wan-loss-kill-release-on-send | plant, delay 25ms loss 1 % | FAIL reply-timeout missing-id | as declared 3/3 (red; weather-wan-loss-kill green 3/3) |
+| weather-loss-5-kill-release-on-send | plant, loss 5 % | FAIL missing-id (first declared) | **PASS 6/6: plant not caught**; journey.expected now says PASS, a blind spot (TASK-0149) |
+
+### Impact
+
+Ride-out rows: the window from the fault to the client's last ack (MB/s
+and cuts/s follow the client's transaction rate, which the condition
+slows). Failover rows (`-kill`, outages of 50 ms and more): from the
+fault (the kill, or the outage's start) to the standby's RARP and to the
+client's next reply. Ranges min..max over the runs; one value: within 5 %.
+
+| scenario | runs | verdicts | MB/s | KB/cut | cuts/s | hold p50 ms | hold p99 ms | pause p50 ms | unreleased | fault -> promoted ms | fault -> next reply ms |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| weather-burst-kill | 3 | PASS x3 | - | - | - | - | - | - | - | 64.900..74.000 | 216.900 |
+| weather-burst | 8 | FAIL outcome-mismatch outcome-mismatch reply-not-via-promoted x6 / FAIL reply-timeout query-failed x1 / INVALID query-too-early x1 | - | - | - | - | - | - | - | - | - |
+| weather-clear-kill | 3 | PASS x3 | - | - | - | - | - | - | - | 68.500..72.900 | 218.900 |
+| weather-clear | 3 | PASS x3 | 17.291..19.342 | 282.346 | 60.896..68.487 | 3.709..4.603 | 6.953..12.325 | 2.275..2.980 | 0 0 0 | - | - |
+| weather-flap | 3 | PASS x3 | 9.121..10.260 | 277.564 | 32.862..36.157 | 3.763..4.689 | 666.874..1315.188 | 2.249..2.998 | 0 0 0 | - | - |
+| weather-jitter-kill | 3 | PASS x3 | - | - | - | - | - | - | - | 73.400..103.100 | 222.100..247.800 |
+| weather-jitter | 3 | PASS x3 | 9.004..10.515 | 282.880 | 31.708..37.100 | 14.859..18.445 | 33.063..47.438 | 2.316..2.782 | 0 0 0 | - | - |
+| weather-loss-0.1-kill | 3 | PASS x3 | - | - | - | - | - | - | - | 67.100..87.900 | 219.100 |
+| weather-loss-0.1 | 3 | PASS x3 | 15.681..18.467 | 279.382 | 56.128..65.375 | 4.457..5.836 | 6.051..14.725 | 2.743..3.574 | 0 0 0 | - | - |
+| weather-loss-1-kill | 3 | PASS x3 | - | - | - | - | - | - | - | 60.900..74.300 | 218.500 |
+| weather-loss-1 | 3 | PASS x3 | 14.829..18.897 | 281.304 | 52.715..66.730 | 4.117..4.913 | 5.780..219.200 | 2.448..3.024 | 0 0 0 | - | - |
+| weather-loss-5-kill | 3 | PASS x3 | - | - | - | - | - | - | - | 67.900..75.100 | 274.700..352.700 |
+| weather-loss-5-kill-release-on-send | 3 | PASS x3 | - | - | - | - | - | - | - | 70.100..74.100 | 224.100..346.400 |
+| weather-loss-5 | 3 | PASS x3 | 5.991..7.256 | 278.443 | 21.222..26.061 | 4.144..4.677 | 225.062..790.106 | 2.270..2.475 | 0 0 0 | - | - |
+| weather-oneway-loss-kill | 3 | PASS x3 | - | - | - | - | - | - | - | 67.100..75.100 | 223.600..256.300 |
+| weather-oneway-loss | 3 | PASS x3 | 12.204..18.964 | 278.718 | 43.006..68.040 | 3.750..4.864 | 8.758..220.687 | 2.280..2.995 | 0 0 0 | - | - |
+| weather-outage-2000 | 3 | PASS x3 | - | - | - | - | - | - | - | 56.000..68.600 | 215.200 |
+| weather-outage-200 | 3 | PASS x3 | - | - | - | - | - | - | - | 62.100..67.300 | 218.500 |
+| weather-outage-20 | 3 | PASS x3 | 15.138..16.403 | 280.976 | 53.877..58.309 | 3.849..5.146 | 52.172 | 2.377..3.290 | 0 0 0 | - | - |
+| weather-outage-50 | 3 | PASS x3 | - | - | - | - | - | - | - | 60.600..65.500 | 217.100 |
+| weather-outage-80 | 3 | PASS x3 | - | - | - | - | - | - | - | 63.100 | 214.600 |
+| weather-rate-100m-kill | 3 | PASS x3 | - | - | - | - | - | - | - | 71.400..84.000 | 237.700 |
+| weather-rate-100m | 3 | PASS x3 | 7.278 | 281.532 | 25.616 | 26.386 | 34.162..38.089 | 2.275..2.944 | 0 0 0 | - | - |
+| weather-rate-10g-kill | 3 | PASS x3 | - | - | - | - | - | - | - | 69.600..97.000 | 219.200 |
+| weather-rate-10g | 3 | PASS x3 | 14.455..19.145 | 282.017 | 51.071..67.886 | 3.935..5.454 | 5.631..25.252 | 2.330..3.498 | 0 0 0 | - | - |
+| weather-rate-10m-kill | 3 | PASS x3 | - | - | - | - | - | - | - | 66.200..74.700 | 609.600..650.100 |
+| weather-rate-10m | 3 | PASS x3 | 1.160 | 285.533 | 3.996 | 229.520 | 433.443..637.637 | 2.293..3.129 | 0 0 0 | - | - |
+| weather-rate-1g-kill | 3 | PASS x3 | - | - | - | - | - | - | - | 69.300..76.500 | 225.900 |
+| weather-rate-1g | 3 | PASS x3 | 15.845..17.145 | 279.597 | 56.671..60.767 | 5.695..6.674 | 9.440..12.242 | 2.149..2.915 | 0 0 0 | - | - |
+| weather-reorder-kill | 3 | PASS x3 | - | - | - | - | - | - | - | 72.600..88.200 | 221.600 |
+| weather-reorder | 3 | PASS x3 | 16.487 | 281.731 | 58.017..61.123 | 5.584..6.247 | 8.760..14.480 | 2.188..2.609 | 0 0 0 | - | - |
+| weather-wan-loss-kill | 3 | PASS x3 | - | - | - | - | - | - | - | 65.700..69.800 | 254.900 |
+| weather-wan-loss-kill-release-on-send | 3 | FAIL reply-timeout missing-id x3 | - | - | - | - | - | - | - | 67.700..73.500 | - |
+| weather-wan-loss | 3 | PASS x3 | 2.527..3.478 | 284.170 | 8.861..12.240 | 54.610..104.172 | 259.363..560.796 | 2.339..2.583 | 0 0 0 | - | - |
+
+Findings:
+- **Clear-link baseline:** 17-19 MB/s at 61-68 cuts/s, 282 KB per cut,
+  hold p50 3.7-4.6 ms, p99 7-12 ms, pause p50 2.3-3.0 ms; kill -> promoted
+  68-73 ms, kill -> next reply 219 ms (the client's 200 ms RTO floor).
+- **Rate:** 1 and 10 Gbit cost nothing measurable. 100 Mbit: hold p50
+  26 ms (a 282 KB batch takes 23 ms on the wire), txn rate down 2.5x.
+  10 Mbit: hold p50 230 ms, p99 430-640, 4 cuts/s, and kill -> next reply
+  610-650 ms: the client's RTO had backed off behind the long holds.
+  Bytes per cut stay 280 KB: the cut does not shrink with the link.
+- **Loss:** p50 hold is unchanged up to 5 %; the tail is not: p99 up to
+  219 ms at 1 % and 225-790 ms at 5 % (a lost tail segment waits for the
+  TCP retransmission timer). Failover under loss is unchanged (kill ->
+  promoted 61-88 ms), except kill -> next reply 275-353 ms at 5 % (the
+  client's own retransmits). One-way loss behaves like loss.
+- **Outages:** 20 ms is ridden out (p99 hold 52 ms). From 50 ms on the
+  standby fails over every time, 56-69 ms after the outage starts,
+  whatever its length: the detector times out 40-50 ms in and its probe
+  crosses the dead link. Safe (fenced first) but needless for a 50-80 ms
+  blip, and on this rig that is the whole cost of a short outage.
+- **Flapping** (30 ms down every 100 ms) is ridden out, but p99 hold is
+  0.7-1.3 s: retransmission backoff on the replication stream across
+  repeated outages.
+- **Burst loss is the pathological case (TASK-0148, hyp H-7675c370,
+  H-d7cfb9fa).** 0 of 8 runs rode it out. 6 of 8 failed over a live
+  primary 1.5-8.6 s in: a burst of 5 or more heartbeats in their band
+  (P = 0.7^4, about 24 % of bursts) makes the 50 ms gap, and the one ICMP
+  probe goes over the same link and band, so the same burst eats it.
+  Each was fenced before the standby's RARP, with no missing ID and no
+  two emitters: needless but safe. 2 of 8 instead stalled the
+  replication stream for 10 s or more while heartbeats and probes got
+  through; the standby refused its claims on answered probes, the
+  primary held its output, and the client timed out with nobody taking
+  over. The second is an availability gap: nothing watches replication
+  progress.
+- **The release-on-send plant (TASK-0149, hyp H-df235dc7).** Under 5 %
+  loss alone it went uncaught in 6 of 6 runs. TCP on this link recovers
+  a loss in 1-5 ms (batch ship -> ack about 1.3 ms median), and the kill
+  on client ack K lands 2-10 ms after the ack, by which time the batch
+  has committed. With 25 ms each way it is caught 6 of 6. The plant
+  needs a link whose flight time exceeds the rig's reaction, or a kill
+  trigger on the gate's release.

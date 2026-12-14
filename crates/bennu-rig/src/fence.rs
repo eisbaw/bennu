@@ -106,6 +106,12 @@ pub enum Case {
     /// As `Partition`; once the standby promoted, every link of the
     /// fenced old primary is restored while the client runs on.
     OldPrimaryReturns,
+    /// Network weather on the replication link (TASK-0128, `weather.rs`):
+    /// the scenario's schedule starts on ack K (its first step the
+    /// fault); `failover` is what its case declares.
+    Weather {
+        failover: bool,
+    },
     /// A hung process on a live primary: one of its processes is frozen
     /// (SIGSTOP) on ack K, its links stay up and its kernel answers the
     /// probe. Detect by progress (`detect.rs`), fence, grant, promote.
@@ -129,7 +135,9 @@ impl Case {
             Case::StandbyKilled { .. } | Case::WitnessUnreachable | Case::ClientCut => {
                 Outcome::Outage
             }
-            Case::WitnessKilled | Case::PrimaryWitnessCut => Outcome::PrimaryServes,
+            Case::WitnessKilled
+            | Case::PrimaryWitnessCut
+            | Case::Weather { failover: false } => Outcome::PrimaryServes,
             _ => Outcome::Promoted,
         }
     }
@@ -271,6 +279,13 @@ const OUTAGE_REPLY_TIMEOUT_MS: u64 = 2000;
 /// release in that window is the last acked epoch, not output without an
 /// ack.
 const OUTAGE_GRACE: Duration = Duration::from_millis(50);
+/// Transactions after ack K in a `weather-*` ride-out run: the client
+/// keeps the link busy for the whole schedule (about 2 s on a clear link,
+/// longer under a low rate).
+const WEATHER_TRANSACTIONS: u64 = 100;
+/// The ack a `weather-*-kill` run starts its steady condition on, so it
+/// holds for the acks before the kill on ack K.
+const WEATHER_EARLY_ACK: u64 = 2;
 /// Transactions after ack K in `partition-old-primary-returns`: at the
 /// journey client's pace, about a second of traffic after the heal.
 const RETURN_TRANSACTIONS: u64 = 60;
@@ -292,12 +307,33 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         POSITIVE_REPLY_TIMEOUT_MS
     };
     let delayed = matches!(case, Case::DelayedAck { .. });
-    let hold = if delayed {
+    // An outage case declares that the primary emits nothing after the
+    // fault, so no reply may be in flight at it: the client holds after
+    // ack K and is released once the fault took effect (otherwise an ack
+    // that crossed just before the cut releases one more epoch after it).
+    let hold = if delayed || outage {
         HoldAt::KillAck
     } else {
         HoldAt::None
     };
+    // `weather-*`: the case, and whether the primary is killed during it
+    // (the steady condition then starts on ack WEATHER_EARLY_ACK and the
+    // kill on ack K is the fault) with the release-on-send plant.
+    let weather = match scenario.strip_prefix("weather-") {
+        Some(_) => {
+            let (name, kill, plant) = crate::weather::parse_scenario(scenario)?;
+            Some((name, crate::weather::case(name)?, kill, plant))
+        }
+        None => None,
+    };
     let sched = journey_setup_with(out, seed, scenario, reply_timeout_ms, hold, |s| {
+        if let Some((_, _, kill, _)) = &weather {
+            // The schedule shapes the link from clear: no drawn delay.
+            s.repl_netem = crate::schedule::Netem::default();
+            if !kill {
+                s.transactions = s.kill_after_ack + WEATHER_TRANSACTIONS;
+            }
+        }
         if delayed {
             // The transaction after K is the one whose ack is delayed, and
             // the last: nothing the client sends later can meet the
@@ -332,7 +368,10 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     let (install_t, emitter) = install_gate(&mut rig, gate_kind, false)?;
     rig.gate_hand_over()?;
     let manifest = fence_manifest(out, &harness, &sched, case)?;
-    if sched.repl_netem.rate_mbit.is_some() {
+    if weather.is_some() {
+        // Both bands installed, clear, for the steps to change.
+        rig.shape(crate::weather::LINK, sched.repl_netem)?;
+    } else if sched.repl_netem.rate_mbit.is_some() {
         rig.shape("primary-repl", sched.repl_netem)?;
     } else if sched.repl_netem.delay_us > 0 {
         rig.netem("primary-repl", sched.repl_netem.delay_us)?;
@@ -407,7 +446,13 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     let sup_args = SupArgs {
         ram: Some(&primary_file),
         capture: Some("cut"),
-        plant: (case == Case::StandbyKilled { unprotected: true }).then_some("early-release"),
+        plant: if case == (Case::StandbyKilled { unprotected: true }) {
+            Some("early-release")
+        } else if weather.as_ref().is_some_and(|w| w.3) {
+            Some("release-on-send")
+        } else {
+            None
+        },
         // The delayed ack needs the one cut the reply triggers, and no
         // background cut whose ack would be the one delayed instead.
         policy: delayed.then_some("output"),
@@ -490,6 +535,27 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     } else {
         None
     };
+    if let Some((name, c, true, _)) = &weather {
+        // The condition holds before the kill and during it.
+        let mut pre = sched.clone();
+        pre.kill_after_ack = WEATHER_EARLY_ACK;
+        if let Err(e) = wait_kill_ack(&mut rig, &mut client, out, &pre) {
+            return Err(sup.explain(e));
+        }
+        rest.faults.retain(|f| f.after_ack > pre.kill_after_ack);
+        if c.steps.iter().any(|s| s.at_ms != 0) {
+            return Err(format!(
+                "{scenario}: weather '{name}' is not steady: no -kill variant"
+            ));
+        }
+        for st in &c.steps {
+            rig.weather(crate::weather::LINK, st, None)?;
+        }
+        write_new(
+            &out.join("weather"),
+            &crate::weather::render(name, c, WEATHER_EARLY_ACK, true),
+        )?;
+    }
     let trigger = match wait_kill_ack(&mut rig, &mut client, out, &rest) {
         Ok(a) => a,
         Err(e) => return Err(sup.explain(e)),
@@ -502,6 +568,16 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         | Case::PromoteBeforeGrant
         | Case::OldPrimaryReturns => rig.cut_on_ack("primary-repl", trigger.seq)?,
         Case::PrimaryKilled => rig.kill_node_frozen(PRIMARY, Some(trigger.seq))?,
+        Case::Weather { .. } => {
+            let (name, c, _, _) = weather
+                .as_ref()
+                .ok_or("Case::Weather needs a weather-* scenario")?;
+            write_new(
+                &out.join("weather"),
+                &crate::weather::render(name, c, trigger.seq, false),
+            )?;
+            apply_weather(&mut rig, &c.steps, trigger.seq)?
+        }
         Case::QemuDies => rig.kill_qemu_only(PRIMARY, trigger.seq)?,
         Case::ClientCut => rig.cut_on_ack("primary-up", trigger.seq)?,
         Case::PrimaryWitnessCut => rig.cut_on_ack("primary-wit", trigger.seq)?,
@@ -557,6 +633,9 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         "{scenario}: fault on ack {} at {fault_t}",
         trigger.seq
     ));
+    if outage {
+        write_new(&release, "released\n")?;
+    }
     let promotes = case.outcome() == Outcome::Promoted;
     let promotion = if promotes {
         Some(detected_promotion(out, &mut recv, &standby_ram, false)?)
@@ -622,6 +701,7 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         | Case::OldPrimaryReturns
         | Case::QemuDies
         | Case::PrimaryKilled
+        | Case::Weather { failover: true }
         | Case::DelayedAck { fence: true }
         | Case::Freeze(_) => {
             rig_did_not_promote(out)?;
@@ -744,6 +824,13 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
                 &sched.repl_netem.label(),
             )?;
         }
+    }
+    // The condition's cost is measured where the primary rides it out; a
+    // failover case's numbers are its fence-timing.
+    if let Some((_, c, false, _)) = &weather
+        && c.expect == crate::weather::Expect::RideOut
+    {
+        weather_measure(out, fault_t)?;
     }
     if case == Case::Partition {
         witness_restart(&mut rig, out, &mut wit, witness_at, agent)?;
@@ -1144,6 +1231,38 @@ fn isolate_checks(
 
 /// `measure` for `bennu-rig eval-report`: the client's acks up to the
 /// fault's trigger ack (`window_end`).
+/// Apply a weather schedule from now: the first step carries the trigger
+/// (the run's fault), each later one waits for its offset. Returns the
+/// first step's stamp.
+fn apply_weather(rig: &mut Rig, steps: &[crate::weather::Step], k: u64) -> Result<u64> {
+    let start = Instant::now();
+    let mut first = None;
+    for st in steps {
+        let due = Duration::from_millis(st.at_ms);
+        thread::sleep(due.saturating_sub(start.elapsed()));
+        let t = rig.weather(crate::weather::LINK, st, first.is_none().then_some(k))?;
+        first.get_or_insert(t);
+    }
+    first.ok_or_else(|| "weather: an empty schedule".into())
+}
+
+/// `measure` of a weather ride-out run, read by `bennu-rig
+/// weather-report` through [`crate::poc_report::policy_run`]: the window
+/// is the condition, from the fault to the client's last ack.
+fn weather_measure(out: &Path, fault_t: u64) -> Result<()> {
+    let acks = crate::trigger::scan(&read(out, "client.log")?).acks;
+    let end = acks.last().map_or(fault_t, |a| a.t);
+    let n = acks.iter().filter(|a| a.t > fault_t).count();
+    write_new(
+        &out.join("measure"),
+        &format!(
+            "bennu-measure 1\npolicy {}\nworkload txn\ngate queue\nwindow-start-t {fault_t}\n\
+             window-end-t {end}\nacks {n}\n",
+            crate::policy::DEFAULT
+        ),
+    )
+}
+
 fn write_measure(
     out: &Path,
     window_end: u64,

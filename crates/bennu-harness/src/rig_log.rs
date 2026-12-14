@@ -72,6 +72,15 @@ pub enum RigEvent {
         process: String,
         after_ack: Option<u64>,
     },
+    /// The link's netem changed to the weather step `label` (version 3;
+    /// the run's `weather` schedule says what it is). `after_ack`: this
+    /// step is the run's fault, triggered by that client ack.
+    Weather {
+        t: u64,
+        link: String,
+        label: String,
+        after_ack: Option<u64>,
+    },
     /// The node serves the guest. `seen: None`: the rig promoted it at `t`.
     /// `Some((how, seen_t))`: the node promoted itself at or before
     /// `seen_t`, as the rig observed.
@@ -110,6 +119,7 @@ impl RigEvent {
             | RigEvent::LinkDown { t, .. }
             | RigEvent::LinkUp { t, .. }
             | RigEvent::Freeze { t, .. }
+            | RigEvent::Weather { t, .. }
             | RigEvent::Promoted { t, .. }
             | RigEvent::EmittedAfterKill { t, .. }
             | RigEvent::FirstReplyAfterKill { t, .. }
@@ -122,7 +132,8 @@ impl RigEvent {
         match self {
             RigEvent::Kill { after_ack, .. }
             | RigEvent::LinkDown { after_ack, .. }
-            | RigEvent::Freeze { after_ack, .. } => *after_ack,
+            | RigEvent::Freeze { after_ack, .. }
+            | RigEvent::Weather { after_ack, .. } => *after_ack,
             _ => None,
         }
     }
@@ -145,6 +156,12 @@ impl RigEvent {
                 process,
                 after_ack,
             } => format!("{t} freeze {process}{}\n", trigger(after_ack)),
+            RigEvent::Weather {
+                t,
+                link,
+                label,
+                after_ack,
+            } => format!("{t} weather {link} {label}{}\n", trigger(after_ack)),
             RigEvent::Promoted {
                 t,
                 node,
@@ -177,6 +194,7 @@ impl RigEvent {
             RigEvent::LinkDown { .. }
             | RigEvent::LinkUp { .. }
             | RigEvent::Freeze { .. }
+            | RigEvent::Weather { .. }
             | RigEvent::Note { .. } => None,
         }
     }
@@ -271,8 +289,8 @@ impl RigLog {
         })
     }
 
-    /// The fault of a fence run: the first `link-down` or `freeze` carrying
-    /// a trigger, (its time, the triggering seq).
+    /// The fault of a fence run: the first `link-down`, `freeze` or
+    /// `weather` carrying a trigger, (its time, the triggering seq).
     pub fn triggered_fault(&self) -> Option<(u64, u64)> {
         self.events.iter().find_map(|e| match e {
             RigEvent::LinkDown {
@@ -281,6 +299,11 @@ impl RigLog {
                 ..
             }
             | RigEvent::Freeze {
+                t,
+                after_ack: Some(seq),
+                ..
+            }
+            | RigEvent::Weather {
                 t,
                 after_ack: Some(seq),
                 ..
@@ -487,6 +510,25 @@ fn parse_event(line: &str, version: u32) -> Result<RigEvent, String> {
                 )),
             }
         }
+        "weather" => {
+            only(3)?;
+            let toks: Vec<&str> = args.split(' ').collect();
+            let (link, label, after_ack) = match toks[..] {
+                [l, b] => (l, b, None),
+                [l, b, "after-ack", s] => (l, b, Some(text::parse_u64(s)?)),
+                _ => {
+                    return Err(format!(
+                        "'weather' takes <link> <label> [after-ack <seq>], found '{args}'"
+                    ));
+                }
+            };
+            Ok(RigEvent::Weather {
+                t,
+                link: text::parse_name(link)?,
+                label: text::parse_name(label)?,
+                after_ack,
+            })
+        }
         "promoted" => match text::tokens(args, 3, false) {
             Some(p) => {
                 only(3)?;
@@ -636,6 +678,18 @@ mod tests {
                 process: "primary-qemu".into(),
                 after_ack: Some(3),
             },
+            RigEvent::Weather {
+                t: 11,
+                link: "primary-repl".into(),
+                label: "loss-1pct".into(),
+                after_ack: Some(3),
+            },
+            RigEvent::Weather {
+                t: 12,
+                link: "primary-repl".into(),
+                label: "clear".into(),
+                after_ack: None,
+            },
         ]);
         for l in [log(2, v2), log(VERSION, v3)] {
             assert_eq!(RigLog::parse(&l.render(), "r").unwrap(), l);
@@ -656,6 +710,9 @@ mod tests {
         assert!(e(3, "1 kill\n").msg.contains("takes <node>"));
         assert!(e(3, "1 kill a b\n").msg.contains("takes <node>"));
         assert!(e(3, "1 kill a after-ack x\n").msg.contains("unsigned"));
+        assert!(e(3, "1 weather primary-repl\n").msg.contains("takes <link> <label>"));
+        assert!(e(3, "1 weather primary-repl loss 1%\n").msg.contains("takes <link> <label>"));
+        assert!(e(2, "1 weather primary-repl clear\n").msg.contains("rig log 3 event"));
         assert!(
             e(3, "1 link-down a after-ack\n")
                 .msg

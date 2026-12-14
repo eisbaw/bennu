@@ -106,6 +106,11 @@
 //!   against it, the device state is encoded so, a base the standby does not
 //!   hold (`planted-dev-delta-base <E>`); the standby must refuse the
 //!   batch by the whole state's CRC.
+//! - `--plant release-on-send` (cut, one batch in flight): every epoch is
+//!   released as its batch goes to the socket, before the ack
+//!   (`planted-release-on-send <E>`); caught when the kill lands while the
+//!   batch is still in flight (TASK-0128: on a lossy WAN, not under loss
+//!   alone on the rig's sub-millisecond link).
 //! - `--plant xor-base` (cut, `--pages xlz4`): the first batch after the
 //!   seed with a page whose previous shipped version differs from the
 //!   one before encodes that page against the older one
@@ -322,6 +327,13 @@ pub enum Plant {
     /// save that stopped too early would. The standby promotes with
     /// virtio-net's TX queue unset, so the journey must fail.
     DropVq,
+    /// PoC-C, one batch in flight: every epoch is released as its batch is
+    /// handed to the socket, before the standby's ack (`--plant
+    /// release-on-send`). A reply can then leave while its batch is still
+    /// in flight; a link that loses or delays the batch widens the window
+    /// a kill must land in for the standby to lack the reply's state.
+    /// From the start, not armed.
+    ReleaseOnSend,
     /// Live seed (`--live-seed N`): the last pass clears its dirty bits in
     /// QEMU but is never sent (`planted-skip-seed-pass <N> pages <n>`; its
     /// page indices in `<file>.skipped`), so the standby lacks every page
@@ -361,6 +373,7 @@ impl Plant {
             | Plant::DevDeltaBase
             | Plant::XorBase
             | Plant::ReleaseNext
+            | Plant::ReleaseOnSend
             | Plant::DropVq
             | Plant::SkipSeedPass => None,
         }
@@ -1074,6 +1087,12 @@ pub fn run(cfg: &Config) -> Result<()> {
                 (None, Some(f), Some(b)) => {
                     r.bytes = (b.header.line().len() + b.payload.len()) as u64;
                     r.encoded_t = Some(now_ns());
+                    if cfg.plant == Plant::ReleaseOnSend {
+                        // Planted: out before the ack; the ack still marks.
+                        r.released_t = now_ns();
+                        gate.release(r.epoch)?;
+                        say(&format!("planted-release-on-send {}", r.epoch))?;
+                    }
                     send_batch(
                         &mut link, &mut acks, &b.header, &b.payload, &mut r, stall, hold,
                     )?;
@@ -1092,9 +1111,11 @@ pub fn run(cfg: &Config) -> Result<()> {
                 say(&format!("release-ahead-wait {}", r.epoch))?;
                 wait_held_filling(&mut gate, PLANT_WAIT)?;
             }
-            r.released_t = now_ns();
-            gate.release_planted(r.epoch, ahead)?;
-            r.release_us = Some((now_ns() - r.released_t) / 1000);
+            if cfg.plant != Plant::ReleaseOnSend {
+                r.released_t = now_ns();
+                gate.release_planted(r.epoch, ahead)?;
+                r.release_us = Some((now_ns() - r.released_t) / 1000);
+            }
             last_release = Instant::now();
             if ahead {
                 released_ahead = true;
@@ -2115,6 +2136,10 @@ fn check_config(cfg: &Config) -> Result<()> {
             Err("--plant dev-delta-base needs --capture cut or cut-checked".into())
         }
         Plant::DropVq if !fork => Err("--plant drop-vq needs --capture cut or cut-checked".into()),
+        Plant::ReleaseOnSend if !fork || cfg.inflight > 1 => Err(
+            "--plant release-on-send needs --capture cut or cut-checked and one batch in flight"
+                .into(),
+        ),
         Plant::XorBase if !fork || cfg.pages != delta::Encoding::Xlz4 => {
             Err("--plant xor-base needs --capture cut or cut-checked and --pages xlz4".into())
         }

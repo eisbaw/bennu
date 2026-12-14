@@ -302,6 +302,18 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
         "partition-old-primary-returns" => {
             crate::fence::run(out, seed, name, Fence::OldPrimaryReturns)
         }
+        n if n.starts_with("weather-") => {
+            let (w, kill, _) = crate::weather::parse_scenario(n)?;
+            let case = if kill {
+                Fence::PrimaryKilled
+            } else {
+                Fence::Weather {
+                    failover: crate::weather::case(w)?.expect
+                        == crate::weather::Expect::Failover,
+                }
+            };
+            crate::fence::run(out, seed, n, case)
+        }
         "fence-freeze-supervisor" => {
             crate::fence::run(out, seed, name, Fence::Freeze(Frozen::Supervisor))
         }
@@ -1004,7 +1016,10 @@ pub(crate) fn wait_kill_ack(
         };
         let p = trigger::scan(&text);
         let acks = p.acks.len() as u64;
-        while let Some(f) = pending.next_if(|f| f.after_ack <= acks) {
+        // Only faults up to this wait's ack: a caller that waits in stages
+        // (an early ack, then K) keeps the later ones, which must not fire
+        // twice when the client ran ahead of the poll.
+        while let Some(f) = pending.next_if(|f| f.after_ack <= acks.min(sched.kill_after_ack)) {
             match &f.action {
                 Action::Cut(l) => rig.cut(l).map(drop)?,
                 Action::Restore(l) => rig.restore(l).map(drop)?,

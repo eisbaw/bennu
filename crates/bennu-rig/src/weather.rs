@@ -1,0 +1,364 @@
+//! Network weather on the replication link (TASK-0128): a schedule of
+//! netem conditions the rig applies mid-run, and the named cases of the
+//! `weather-*` scenarios. Pure; the rig applies a step
+//! ([`crate::rig::Rig::weather`]) and the fence journey times the steps.
+//!
+//! Every step is a netem change, outages included (`down` is 100 % loss,
+//! `up` clears it): the fence's switch-port cut stays a separate filter,
+//! so weather that clears can never lift a fence.
+//!
+//! Limit: one kernel and one host CPU pool. This exercises the protocol's
+//! timing and recovery under loss, delay and outages, not a NIC, a real
+//! switch or two kernels.
+
+use crate::rig::Result;
+
+/// The link every case shapes.
+pub const LINK: &str = "primary-repl";
+
+/// Which ends of the link a step changes (netem shapes egress only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ends {
+    /// Both: the condition holds each way.
+    Both,
+    /// The node-side end only: what the primary sends toward the standby.
+    FromNode,
+}
+
+/// One change of the link's netem, `at_ms` after the schedule starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Step {
+    pub at_ms: u64,
+    /// A name for the rig log (`weather <link> <label>`).
+    pub label: String,
+    /// netem arguments, e.g. `loss 1%`; empty clears the condition.
+    pub netem: String,
+    pub ends: Ends,
+}
+
+/// What a case's manifest declares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Expect {
+    /// The primary rides it out and keeps serving.
+    RideOut,
+    /// The standby detects, claims, the witness fences, the standby
+    /// serves (a spurious but safe failover).
+    Failover,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Case {
+    pub steps: Vec<Step>,
+    pub expect: Expect,
+}
+
+/// netem's own arguments for an outage step.
+const DOWN: &str = "loss 100%";
+
+fn step(at_ms: u64, label: &str, netem: &str, ends: Ends) -> Step {
+    Step {
+        at_ms,
+        label: label.into(),
+        netem: netem.into(),
+        ends,
+    }
+}
+
+fn steady(label: &str, netem: &str, ends: Ends) -> Case {
+    Case {
+        steps: vec![step(0, label, netem, ends)],
+        expect: Expect::RideOut,
+    }
+}
+
+/// Down at 0, up after `ms`.
+fn outage(ms: u64, expect: Expect) -> Case {
+    Case {
+        steps: vec![
+            step(0, "down", DOWN, Ends::Both),
+            step(ms, "up", "", Ends::Both),
+        ],
+        expect,
+    }
+}
+
+/// The detection timeout is 50 ms from the last heartbeat (sent every
+/// 10 ms), and the probe that could refuse the claim travels the same
+/// link: an outage of 50 ms or more is expected to end in a failover,
+/// one of 20 ms or a flap of 30 ms to be ridden out.
+pub const FLAP_DOWN_MS: u64 = 30;
+pub const FLAP_PERIOD_MS: u64 = 100;
+pub const FLAPS: u64 = 10;
+
+/// The case of a `weather-<name>` scenario. Pure.
+pub fn case(name: &str) -> Result<Case> {
+    let both = Ends::Both;
+    Ok(match name {
+        "clear" => steady("clear", "", both),
+        "rate-10m" => steady("rate-10m", "rate 10mbit", both),
+        "rate-100m" => steady("rate-100m", "rate 100mbit", both),
+        "rate-1g" => steady("rate-1g", "rate 1000mbit", both),
+        "rate-10g" => steady("rate-10g", "rate 10000mbit", both),
+        "jitter" => steady("jitter", "delay 2ms 2ms", both),
+        "loss-0.1" => steady("loss-0-1pct", "loss 0.1%", both),
+        "loss-1" => steady("loss-1pct", "loss 1%", both),
+        "loss-5" => steady("loss-5pct", "loss 5%", both),
+        // Gilbert-Elliott: 1 % chance to enter the bad state, 30 % to
+        // leave it (bursts of about 3 packets), everything lost in it.
+        "burst" => steady("burst", "loss gemodel 1% 30% 100% 0%", both),
+        "reorder" => steady("reorder", "delay 1ms reorder 25% 50% duplicate 1%", both),
+        "oneway-loss" => steady("oneway-loss-5pct", "loss 5%", Ends::FromNode),
+        // A lossy WAN: 25 ms each way and 1 % loss.
+        "wan-loss" => steady("wan-loss", "delay 25ms loss 1%", both),
+        "outage-20" => outage(20, Expect::RideOut),
+        "outage-50" => outage(50, Expect::Failover),
+        "outage-80" => outage(80, Expect::Failover),
+        "outage-200" => outage(200, Expect::Failover),
+        "outage-2000" => outage(2000, Expect::Failover),
+        "flap" => Case {
+            steps: (0..FLAPS)
+                .flat_map(|i| {
+                    let t = i * FLAP_PERIOD_MS;
+                    [
+                        step(t, "down", DOWN, both),
+                        step(t + FLAP_DOWN_MS, "up", "", both),
+                    ]
+                })
+                .collect(),
+            expect: Expect::RideOut,
+        },
+        _ => return Err(format!("unknown weather '{name}'")),
+    })
+}
+
+/// `weather-<name>[-kill[-release-on-send]]`: the case name, whether the
+/// primary is killed during the condition, and whether the supervisor
+/// carries the release-on-send plant. Pure.
+pub fn parse_scenario(scenario: &str) -> Result<(&str, bool, bool)> {
+    let rest = scenario
+        .strip_prefix("weather-")
+        .ok_or_else(|| format!("{scenario}: not a weather scenario"))?;
+    let (rest, plant) = match rest.strip_suffix("-release-on-send") {
+        Some(r) => (r, true),
+        None => (rest, false),
+    };
+    let (name, kill) = match rest.strip_suffix("-kill") {
+        Some(r) => (r, true),
+        None => (rest, false),
+    };
+    if plant && !kill {
+        return Err(format!("{scenario}: the release-on-send plant needs -kill"));
+    }
+    case(name)?;
+    Ok((name, kill, plant))
+}
+
+/// The netem arguments of the heartbeat band (heartbeats and the probe):
+/// the step's without a rate, so they never queue behind a batch, as on
+/// the shaped links (TASK-0104). Loss, delay and outages hit them too.
+/// Pure.
+pub fn heartbeat_band(netem: &str) -> String {
+    let mut out = Vec::new();
+    let mut it = netem.split_whitespace();
+    while let Some(w) = it.next() {
+        if w == "rate" {
+            it.next();
+        } else {
+            out.push(w);
+        }
+    }
+    out.join(" ")
+}
+
+/// The `weather` artifact: the schedule as run. Pure.
+pub fn render(name: &str, c: &Case, trigger_ack: u64, kill: bool) -> String {
+    let mut s = format!(
+        "bennu-weather 1\ncase {name}\nlink {LINK}\nstart-after-ack {trigger_ack}\nkill {kill}\n\
+         expect {}\n",
+        match c.expect {
+            Expect::RideOut => "ride-out",
+            Expect::Failover => "failover",
+        }
+    );
+    for st in &c.steps {
+        let ends = match st.ends {
+            Ends::Both => "both",
+            Ends::FromNode => "from-node",
+        };
+        let netem = if st.netem.is_empty() {
+            "clear"
+        } else {
+            &st.netem
+        };
+        s.push_str(&format!(
+            "step {} {} {ends} {netem}\n",
+            st.at_ms, st.label
+        ));
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_case_parses_and_labels_are_names() {
+        for n in [
+            "clear",
+            "rate-10m",
+            "rate-100m",
+            "rate-1g",
+            "rate-10g",
+            "jitter",
+            "loss-0.1",
+            "loss-1",
+            "loss-5",
+            "burst",
+            "reorder",
+            "oneway-loss",
+            "wan-loss",
+            "outage-20",
+            "outage-50",
+            "outage-80",
+            "outage-200",
+            "outage-2000",
+            "flap",
+        ] {
+            let c = case(n).unwrap();
+            assert!(!c.steps.is_empty(), "{n}");
+            for s in &c.steps {
+                bennu_harness::text::parse_name(&s.label).unwrap();
+            }
+            // Steps are in time order.
+            assert!(c.steps.windows(2).all(|w| w[0].at_ms <= w[1].at_ms), "{n}");
+        }
+        assert!(case("hail").is_err());
+    }
+
+    #[test]
+    fn outages_end_up_and_flaps_stay_under_detection() {
+        let c = case("outage-80").unwrap();
+        assert_eq!(c.steps.last().unwrap().netem, "");
+        assert_eq!(c.steps.last().unwrap().at_ms, 80);
+        let f = case("flap").unwrap();
+        assert_eq!(f.steps.len() as u64, 2 * FLAPS);
+        assert!(FLAP_DOWN_MS + 10 < 50, "a flap plus one heartbeat period stays under 50 ms");
+    }
+
+    #[test]
+    fn scenario_names_split() {
+        assert_eq!(parse_scenario("weather-loss-5").unwrap(), ("loss-5", false, false));
+        assert_eq!(parse_scenario("weather-loss-5-kill").unwrap(), ("loss-5", true, false));
+        assert_eq!(
+            parse_scenario("weather-loss-5-kill-release-on-send").unwrap(),
+            ("loss-5", true, true)
+        );
+        assert!(parse_scenario("weather-loss-5-release-on-send").is_err());
+        assert!(parse_scenario("weather-snow").is_err());
+    }
+
+    #[test]
+    fn heartbeat_band_drops_only_the_rate() {
+        assert_eq!(heartbeat_band("rate 10mbit"), "");
+        assert_eq!(heartbeat_band("delay 2ms rate 1000mbit loss 1%"), "delay 2ms loss 1%");
+        assert_eq!(heartbeat_band("loss gemodel 1% 30% 100% 0%"), "loss gemodel 1% 30% 100% 0%");
+    }
+}
+
+/// One `weather-*` run as the report reads it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Run {
+    pub scenario: String,
+    /// `PASS`, or the verdict and its reason codes.
+    pub verdict: String,
+    /// Ride-out runs: the condition's window (fault to the last ack).
+    pub window: Option<crate::poc_report::PolicyRun>,
+    /// From `fence-timing`, ms: the fault (the kill, or the first step of
+    /// a failover case) to the standby's RARP and to the next reply.
+    pub to_promoted_ms: Option<f64>,
+    pub to_reply_ms: Option<f64>,
+}
+
+/// The verdict line and reason codes of a `verdict` file. Pure.
+pub fn verdict_codes(verdict: &str) -> String {
+    let mut out: Vec<&str> = verdict
+        .lines()
+        .filter_map(|l| l.strip_prefix("verdict "))
+        .collect();
+    out.extend(verdict.lines().filter_map(|l| {
+        l.strip_prefix("reason ")
+            .and_then(|r| r.split(' ').next())
+    }));
+    out.join(" ")
+}
+
+/// A `fence-timing` field, ms (`none` and absent are `None`). Pure.
+pub fn timing_ms(fence_timing: &str, key: &str) -> Option<f64> {
+    fence_timing
+        .lines()
+        .find_map(|l| l.strip_prefix(key)?.strip_prefix(' '))
+        .and_then(|v| v.parse().ok())
+}
+
+/// The impact table, one row per scenario, ranges over its runs. Pure.
+pub fn table(runs: &[Run]) -> String {
+    use crate::poc_report::range;
+    let mut names: Vec<&str> = Vec::new();
+    for r in runs {
+        if !names.contains(&r.scenario.as_str()) {
+            names.push(&r.scenario);
+        }
+    }
+    let mut out = String::from(
+        "| scenario | runs | verdicts | MB/s | KB/cut | cuts/s | hold p50 ms | hold p99 ms | pause p50 ms \
+         | unreleased | fault -> promoted ms | fault -> next reply ms |\n\
+         |---|---|---|---|---|---|---|---|---|---|---|---|\n",
+    );
+    for n in names {
+        let rs: Vec<&Run> = runs.iter().filter(|r| r.scenario == n).collect();
+        let w: Vec<&crate::poc_report::PolicyRun> =
+            rs.iter().filter_map(|r| r.window.as_ref()).collect();
+        // Each distinct verdict with how many runs gave it.
+        let mut counts: std::collections::BTreeMap<&str, usize> = Default::default();
+        for r in &rs {
+            *counts.entry(r.verdict.as_str()).or_default() += 1;
+        }
+        let verdicts: Vec<String> = counts.iter().map(|(v, k)| format!("{v} x{k}")).collect();
+        out.push_str(&format!(
+            "| {n} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+            rs.len(),
+            verdicts.join(" / "),
+            range(w.iter().map(|p| p.bytes_per_s() / 1e6)),
+            range(w.iter().filter_map(|p| p.bytes_per_ckpt()).map(|b| b / 1e3)),
+            range(w.iter().map(|p| p.ckpts_per_s())),
+            range(w.iter().filter_map(|p| p.hold_p50_ms)),
+            range(w.iter().filter_map(|p| p.hold_p99_ms)),
+            range(w.iter().filter(|p| p.ckpts > 0).map(|p| p.pause_p50_ms)),
+            if w.is_empty() {
+                "-".into()
+            } else {
+                w.iter().map(|p| p.unreleased.to_string()).collect::<Vec<_>>().join(" ")
+            },
+            range(rs.iter().filter_map(|r| r.to_promoted_ms)),
+            range(rs.iter().filter_map(|r| r.to_reply_ms)),
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::*;
+
+    #[test]
+    fn verdicts_and_timings_parse() {
+        let v = "bennu-verdict 2\nverdict FAIL\nreason reply-timeout seq 13: x\nreason missing-id a:12\nacks 12\n";
+        assert_eq!(verdict_codes(v), "FAIL reply-timeout missing-id");
+        assert_eq!(verdict_codes("bennu-verdict 2\nverdict PASS\nacks 3\n"), "PASS");
+        let t = "fault-to-promoted-rarp-ms 66.3\nfault-to-next-reply-ms 228.5\nfault-to-reemitted-ms none\n";
+        assert_eq!(timing_ms(t, "fault-to-promoted-rarp-ms"), Some(66.3));
+        assert_eq!(timing_ms(t, "fault-to-reemitted-ms"), None);
+        assert_eq!(timing_ms(t, "fault-to-promoted"), None);
+    }
+}

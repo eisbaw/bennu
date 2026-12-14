@@ -735,6 +735,15 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
    Measured (eval/comparison.md): QEMU frozen, detected 202-225 ms after
    the freeze; supervisor frozen, 200-219 ms (load ~100); no false
    detection in 30 stress runs at load ~105.
+   **Under network weather (TASK-0128, eval/comparison.md):** loss up to
+   5 %, jitter, reordering, rate caps and outages under 50 ms are ridden
+   out; every replication outage of 50 ms or more fails over (the probe
+   crosses the dead link), safely. Burst loss on the replication link
+   (gemodel, bursts of about 3 packets) failed over a live primary in 6
+   of 8 runs, since one burst eats the heartbeats and the probe alike, and
+   stalled the replication stream for 10 s or more in the other 2 with
+   heartbeats alive and nobody taking over (TASK-0148: a probe over a
+   second path, and detecting replication progress, are the candidates).
 
 ## Direction after wave 2
 

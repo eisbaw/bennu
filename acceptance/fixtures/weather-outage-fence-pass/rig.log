@@ -1,0 +1,8 @@
+bennu-rig-log 3
+clock realtime
+1349 weather primary-repl down after-ack 3
+1429 weather primary-repl up
+1500 link-down primary-up
+1500 link-down primary-repl
+1501 fence primary
+3100 promoted standby rarp 1610
