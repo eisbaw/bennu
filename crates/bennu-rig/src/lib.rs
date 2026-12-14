@@ -39,6 +39,7 @@ pub mod promote;
 pub mod qemu;
 pub mod qmp;
 pub mod receiver;
+pub mod rejoin;
 pub mod rig;
 pub mod scenarios;
 pub mod schedule;

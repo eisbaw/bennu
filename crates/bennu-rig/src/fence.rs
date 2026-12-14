@@ -180,6 +180,9 @@ pub struct Opts {
     pub stall_first: bool,
     /// `--live-seed N` (TASK-0127; `None`: the first cut reads all RAM).
     pub live_seed: Option<u8>,
+    /// TASK-0116: after the journey, the old primary rejoins
+    /// (`rejoin.rs`); the standby keeps its promoted generation for that.
+    pub rejoin: Option<crate::rejoin::Mode>,
 }
 
 /// The supervisor stall of [`Opts::stall_first`]: past the 50 ms
@@ -329,6 +332,11 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     }
     if case == Case::PromoteBeforeGrant {
         receiver_args.extend(["--plant", "promote-before-grant"]);
+    }
+    let generation = standby_ram.join(crate::rejoin::GENERATION);
+    let generation_arg = generation.to_string_lossy().into_owned();
+    if opts.rejoin.is_some() {
+        receiver_args.extend(["--keep-generation", &generation_arg]);
     }
     let mut recv = start_receiver(
         &mut rig,
@@ -637,6 +645,14 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     }
     if case == Case::Partition {
         witness_restart(&mut rig, out, &mut wit, witness_at, agent)?;
+    }
+    if opts.rejoin.is_some() {
+        let old = crate::rejoin::OldPrimary {
+            ram_dir: &primary_ram,
+            ram_file: &primary_file,
+            ram_size: knobs.machine.ram_bytes(),
+        };
+        crate::rejoin::falsify(&mut rig, out, &old, &generation)?;
     }
     Ok(())
 }

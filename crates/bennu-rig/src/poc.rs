@@ -1646,6 +1646,7 @@ pub fn eval(out: &Path, seed: u64, scenario: &str) -> Result<()> {
             inflight: ship.inflight,
             stall_first: false,
             live_seed: ship.live_seed,
+            rejoin: None,
         };
         return crate::fence::run_with(out, seed, scenario, crate::fence::Case::Isolate, opts);
     }
@@ -2780,7 +2781,11 @@ fn oracle_with(
         .filter_map(|r| r.pages)
         .sum();
     let ram = match &skipped_line {
-        Some(_) => skipped_outcome(&ram_diff, &read_index(&primary_ram.join("cut.skipped"))?),
+        Some(_) => skipped_outcome(
+            &ram_diff,
+            &read_index(&primary_ram.join("cut.skipped"))?,
+            knobs.machine.ram_bytes(),
+        ),
         None => ram_outcome(&ram_diff, dropped.as_deref()),
     };
     let outcome = match (ram, &roms) {
@@ -3409,11 +3414,11 @@ fn later_fork_cut(rig: &mut Rig, cut: &Path, dev: &Path) -> Result<()> {
 
 /// The RAM verdict in the words of `acceptance/oracle.expected`. Pure.
 /// `--plant skip-seed-pass`: `names-skipped-pass` when pages differ and
-/// every one is a page of the skipped pass (page indices `skipped`). Pure.
-fn skipped_outcome(d: &[oracle::PageDiff], skipped: &[u64]) -> String {
-    let all_skipped = d
-        .iter()
-        .all(|p| skipped.binary_search(&(p.gpa / crate::delta::PAGE as u64)).is_ok());
+/// every one is a page of the skipped pass (page indices `skipped` of a
+/// `ram_size` RAM block). Pure.
+fn skipped_outcome(d: &[oracle::PageDiff], skipped: &[u64], ram_size: u64) -> String {
+    let page = |g| oracle::offset(g, ram_size) / crate::delta::PAGE as u64;
+    let all_skipped = d.iter().all(|p| skipped.binary_search(&page(p.gpa)).is_ok());
     match d {
         [] => "equal".into(),
         _ if all_skipped => "names-skipped-pass".into(),
@@ -3422,7 +3427,7 @@ fn skipped_outcome(d: &[oracle::PageDiff], skipped: &[u64]) -> String {
 }
 
 /// A file of u64 LE page indices, as QEMU writes them.
-fn read_index(p: &Path) -> Result<Vec<u64>> {
+pub(crate) fn read_index(p: &Path) -> Result<Vec<u64>> {
     let raw = fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
     Ok(raw
         .as_chunks::<8>()
@@ -5015,14 +5020,24 @@ mod tests {
     fn a_skipped_seed_pass_is_named_only_by_its_own_pages() {
         let page = |gpa| oracle::PageDiff { gpa, first_byte: 0 };
         let skipped = [1, 0x153, 0x2a0];
-        assert_eq!(skipped_outcome(&[], &skipped), "equal");
+        let mib128 = 128 << 20;
+        assert_eq!(skipped_outcome(&[], &skipped, mib128), "equal");
         assert_eq!(
-            skipped_outcome(&[page(0x153000), page(0x2a0000)], &skipped),
+            skipped_outcome(&[page(0x153000), page(0x2a0000)], &skipped, mib128),
             "names-skipped-pass"
         );
         assert_eq!(
-            skipped_outcome(&[page(0x153000), page(0x2000)], &skipped),
+            skipped_outcome(&[page(0x153000), page(0x2000)], &skipped, mib128),
             "differs-2-pages"
+        );
+        // Above 2 GiB of an 8 GiB guest, page index and address part.
+        let gib8 = 8 << 30;
+        let high = oracle::gpa(0x8000_0000 + 0x153000, gib8).unwrap();
+        assert_eq!(high, 0x1_0015_3000);
+        let skipped_high = [(0x8000_0000 + 0x153000) / 4096];
+        assert_eq!(
+            skipped_outcome(&[page(high)], &skipped_high, gib8),
+            "names-skipped-pass"
         );
     }
 

@@ -28,7 +28,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 81] = [
+pub const NAMES: [&str; 82] = [
     "gate-kernel",
     "gate",
     "gate-early-release",
@@ -108,6 +108,7 @@ pub const NAMES: [&str; 81] = [
     "pocj-isolate-rto5",
     "pocj-refused-isolate",
     "pocj-early-reemit",
+    "rejoin-falsify",
     "pocg-inflight",
     "pocg-release-next",
 ];
@@ -285,6 +286,18 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
         "fence-freeze-supervisor" => {
             crate::fence::run(out, seed, name, Fence::Freeze(Frozen::Supervisor))
         }
+        "rejoin-falsify" => crate::fence::run_with(
+            out,
+            seed,
+            name,
+            Fence::Isolate,
+            crate::fence::Opts {
+                journal: crate::fence::Journal::On,
+                case: Some("pocj-isolate"),
+                rejoin: Some(crate::rejoin::Mode::Falsify),
+                ..Default::default()
+            },
+        ),
         n if n.starts_with("pocj-") || n.starts_with("fence-isolate") => {
             let opts = crate::fence::parse_pocj(n)?;
             crate::fence::run_with(out, seed, n, Fence::Isolate, opts)

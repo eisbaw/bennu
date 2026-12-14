@@ -627,6 +627,12 @@ pub struct Detect {
     /// Save the loaded device state back at promotion
     /// ([`promote::RESAVE`]): only where a device-state compare follows.
     pub resave: bool,
+    /// TASK-0116, test only: a copy of the promoted generation (the RAM
+    /// file after the redo, before the load), for the rejoin falsifier.
+    pub keep_generation: Option<PathBuf>,
+    /// TASK-0116: start dirty tracking at promotion, before the load, so
+    /// a delta rejoin knows what changed since the generation.
+    pub track: bool,
 }
 
 /// The witness a detector must ask before it promotes.
@@ -806,6 +812,7 @@ fn run_detector(
     let commits = stop_acks(apply)?;
     let detected_t = append(log, &detect::render_detected(&heard, timeout_ms, cause))?;
     let (inflight, resave) = (d.inflight, d.resave);
+    let (keep, track) = (d.keep_generation.as_deref(), d.track);
     let start = ("split-detect-ms", detected_t);
     let p = std::thread::scope(|s| {
         // PoC-J: the re-emit is read and parsed while the claim and the
@@ -814,7 +821,7 @@ fn run_detector(
             .is_some()
             .then(|| s.spawn(move || prepare_reemit(dir, &commits, inflight)));
         let loaded = if d.plant_promote_first {
-            promote::prepare_resident(&mut qmp, dir, ram, log, true, None, resave, start)?
+            promote::prepare_resident(&mut qmp, dir, ram, log, true, keep, track, resave, start)?
         } else {
             // Acks stopped, so the newest committed batch is final: redo,
             // ROM blocks and the device-state load run while the claim is
@@ -822,7 +829,9 @@ fn run_detector(
             // waits for the grant. Nothing of this ran before the probe
             // confirmed: a refused claim leaves the standby applying.
             let prep = s.spawn(move || {
-                let r = promote::prepare_resident(&mut qmp, dir, ram, log, true, None, resave, start);
+                let r = promote::prepare_resident(
+                    &mut qmp, dir, ram, log, true, keep, track, resave, start,
+                );
                 (qmp, r)
             });
             // Acks stopped before the claim: nothing this standby acks

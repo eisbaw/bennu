@@ -1,9 +1,11 @@
 ---
 id: TASK-0116
 title: Delta rejoin of the fenced old primary; time to re-protection as a metric
-status: To Do
-assignee: []
+status: In Progress
+assignee:
+  - '@claude'
 created_date: '2026-12-14T06:25:34Z'
+updated_date: '2026-12-14T20:46:25Z'
 labels:
   - poc
   - wave-5
@@ -20,6 +22,18 @@ Source: Fable 5.2 ideas consult 2026-12-14 (unmeasured; check claims about code 
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 Falsifier first: after a pocj-isolate run, diff the old primary's RAM file against the promoted generation; the differing pages must be a subset of the old dirty bitmap plus the in-flight batch, else record unsound and stop
+- [x] #1 Falsifier first: after a pocj-isolate run, diff the old primary's RAM file against the promoted generation; the differing pages must be a subset of the old dirty bitmap plus the in-flight batch, else record unsound and stop
 - [ ] #2 Otherwise: time to re-protection measured vs a full seed; the rejoined standby passes the full-state oracle and a second failover
 <!-- AC:END -->
+
+## Implementation Plan
+
+<!-- SECTION:PLAN:BEGIN -->
+1. Falsifier: fork keeps the last cut's page set and x-bennu-dirty (stopped VM: dirty since the last cut plus what it carried); the promoted standby keeps a copy of generation G; after pocj-isolate, diff(old RAM, G) must be a subset. Stop if not. 2. Rejoin: track dirty pages on the promoted QEMU from promotion (before the load); stop and kill the old QEMU, keep its RAM file; start a fresh standby on it plus a receiver; the new primary's supervisor live-seeds with pass 1 = (its dirty since promotion) + (old dirty set), no zero skipping; then the normal first cut. Measure time to re-protection against a full live seed into a fresh file. 3. Rejoined standby: RAM oracle at the first cut; second failover (rig-driven, own recipe if long).
+<!-- SECTION:PLAN:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Falsifier (AC 1) holds: rejoin-falsify (pocj-isolate, then stop the old QEMU, x-bennu-dirty, diff its RAM file against the generation the standby promoted, kept by --keep-generation), seeds 1..3: 49 pages differ, all in the 56 named (dirty since the last cut 33, plus the last cut, which the standby never committed); outside 0. Control: the dirty bitmap alone leaves 22 of the 49 outside, so the in-flight batch is needed and the check can fail. Earlier runs on the first build: 49, 49, 90 differing, outside 0.
+<!-- SECTION:NOTES:END -->

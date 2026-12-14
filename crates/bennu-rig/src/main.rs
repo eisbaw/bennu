@@ -500,6 +500,8 @@ fn cmd_receive(args: &[String]) -> Result<(), String> {
             "archive",
             "probe",
             "resave",
+            "keep-generation",
+            "track",
         ],
     )?;
     let witness = match (o.get("witness"), o.get("term"), o.get("node")) {
@@ -589,12 +591,24 @@ fn cmd_receive(args: &[String]) -> Result<(), String> {
                     Some("yes") => true,
                     Some(v) => return Err(format!("--resave {v}: want yes or no")),
                 },
+                keep_generation: o.get("keep-generation").map(|p| absolute(p)).transpose()?,
+                track: match o.get("track").map(String::as_str) {
+                    None | Some("no") => false,
+                    Some("yes") => true,
+                    Some(v) => return Err(format!("--track {v}: want yes or no")),
+                },
             })
         }
         _ => return Err("--heartbeat, --heartbeat-timeout-ms and --vm-dir go together".into()),
     };
-    if detect.is_none() && ["witness", "probe", "resave"].iter().any(|k| o.contains_key(*k)) {
-        return Err("--witness, --probe and --resave need --heartbeat: only the detector uses them".into());
+    if detect.is_none()
+        && ["witness", "probe", "resave", "keep-generation", "track"]
+            .iter()
+            .any(|k| o.contains_key(*k))
+    {
+        return Err("--witness, --probe, --resave, --keep-generation and --track need \
+                    --heartbeat: only the detector uses them"
+            .into());
     }
     match o.get("ram") {
         None if plant
