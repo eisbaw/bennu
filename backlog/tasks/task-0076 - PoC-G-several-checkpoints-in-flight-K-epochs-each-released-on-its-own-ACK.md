@@ -1,11 +1,11 @@
 ---
 id: TASK-0076
 title: 'PoC-G: several checkpoints in flight (K epochs), each released on its own ACK'
-status: In Progress
+status: Done
 assignee:
   - '@claude'
 created_date: '2026-12-13T20:09:08Z'
-updated_date: '2026-12-14T02:22:07Z'
+updated_date: '2026-12-14T03:13:38Z'
 labels:
   - poc
   - wave-5
@@ -43,4 +43,12 @@ AC2: red pocg-release-next: FAIL reply-timeout missing-id <nonce>:8 (ID K), gate
 AC3: narrowed by the owner to K=1,2 on the shaped links: 1g and 1g5 txn/kv, 1g20 kv, 3 seeds; no K=4, no writer K=2. No cut overlapped in any K=2 run: one synchronous client never has output while a batch is in flight. Hold equal or slightly worse; staging same order (kv 1g5 810-944 KB vs 792-1999). K=2 dominated on these workloads (hyp H-4ec8580d supported 0.85). sup CPU for K>1 stops at the send (not comparable).
 Filed: TASK-0102 (workload with overlap), TASK-0103 (pipelined-path gaps), TASK-0104 (heartbeat FIFO, unshaped journal), hardening,wave-4,parked.
 Gotchas: perl s||| with '||' in the pattern matches empty at offset 0 (used Edit instead). netem default limit 1000 packets would drop a burst. A 1.2 s RTT would make the 22 MB seed slow; 450 ms is fine.
+
+Correction: the journeys now use 1 s periodic cuts, a 1.2 s one-way delay and kill on ack 6 (commit 7ae9005), as journey.expected describes. At 300/450 ms an e2e at load 116 cut the link 460 ms after the client's ack and E+1 was committed: plant void, caught by the run's own precondition. The planted window is one cut period. 4/4 as expected at load 90-113. Merged 27fba23 (the first merge 3a6eedc was unpushed and replaced); nix develop -c just e2e exit 0, 262 tests, selftest 63 checks, 31 replays reproduced, rig run 590 s of the 600 s budget at load ~100 (TASK-0105). Pushed master.
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+PoC-G built: --inflight K (shipping path), acks handled by a reader thread, releases in order, no cut while K are in flight (squash-on-queue via the filling epoch). The gate log declares inflight K. K=1 reproduces today's rows. Planted release of E+1 on the ack of E gives FAIL missing-id (pocg-release-next), and pocg-inflight PASSes with two in flight at the kill. Swept K=1,2 on 1 Gbit RTT 0/5/20 ms: no cut overlapped with one synchronous client, so K=2 is dominated on these workloads (TASK-0102 for a workload with overlap).
+<!-- SECTION:FINAL_SUMMARY:END -->
