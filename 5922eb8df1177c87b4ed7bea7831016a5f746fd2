@@ -1,0 +1,1 @@
+gate: LIGHT (implementer run) | 2026-12-15 | exit=0, 494 s; flake H-0a374009 fixed (plant fires only when the delta encodes), 8/8 refused-dev-state standalone; not re-run by orchestrator
