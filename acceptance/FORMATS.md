@@ -245,6 +245,12 @@ clock realtime
                                      the cut is the fault of a fence run,
                                      triggered by that client ack
 <t> link-up <link>
+<t> freeze <process> after-ack <seq> (version 3) a process of a node,
+                                     named <node>-<name>, is frozen
+                                     (SIGSTOP, every thread seen stopped)
+                                     with its links up: the fault of a
+                                     fence run, triggered by that client
+                                     ack
 <t> promoted <node>                  the rig promoted the node to serve the
                                      guest
 <t> promoted <node> rarp|query-status <seen-t>
@@ -285,7 +291,8 @@ event names are rejected.
 has. A run with a `kill` is a kill run, one with a `fence` a fence run.
 The fault that starts the run is the line carrying `after-ack`: the kill
 itself in a kill run; in a fence run a `link-down` (the partition the
-system reacts to, which leads to the fence).
+system reacts to, which leads to the fence) or a `freeze` (a hung
+process on a primary whose links stay up, TASK-0072).
 
 `seen-t` of an observed `promoted` bounds the promotion from above: the
 node was promoted at or before it. The rig never takes a node's own report
@@ -319,8 +326,8 @@ How the rig produces the evidence:
   change (`one-authority-change`). The checker therefore does not judge
   a promotion between the kill and that fence (a killed primary cannot
   emit); the rig checks in the run that the note precedes the RARP.
-- A fence run's fault is a `link-down` with `after-ack` stamped after
-  the K-th client ack; steps the rig takes between that ack and the cut
+- A fence run's fault is a `link-down` (or a `freeze`) with `after-ack`
+  stamped after the K-th client ack; steps the rig takes between that ack and the cut
   (holding the client, a delay on a link, waiting for the standby to
   commit an epoch) are `note` lines, and the checker ignores a delay: it
   judges delivered frames by cut windows only.
@@ -457,7 +464,7 @@ INVALID (a precondition failed; the run proves nothing):
 | `client-log-incomplete` | no `end` line |
 | `client-connect-failed` | client ended `connect-failed` |
 | `no-kill` | no `kill <primary>` and no `fence <primary>` |
-| `kill-trigger-mismatch` | the fault (kill run: the kill; fence run: the `link-down` carrying `after-ack`, at or before the fence) has no `after-ack <seq>`; or `<seq>` is not K (the rig acts on the K-th ack, and seqs start at 1, so that ack is seq K); or the client log has no `ack <seq>` at or before the fault |
+| `kill-trigger-mismatch` | the fault (kill run: the kill; fence run: the `link-down` or `freeze` carrying `after-ack`, at or before the fence) has no `after-ack <seq>`; or `<seq>` is not K (the rig acts on the K-th ack, and seqs start at 1, so that ack is seq K); or the client log has no `ack <seq>` at or before the fault |
 | `kill-incomplete` | kill run: no `dead <primary>`; or one of the primary's links does not end the log down. A fence run has no such precondition: whether the fence held is judged on delivered frames |
 | `too-few-acks-before-kill` | fewer than K acks at or before the kill |
 | `client-idle-after-kill` | client ended `done` with no ack after the kill |
