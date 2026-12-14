@@ -375,7 +375,7 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     ));
     let promotes = !outage;
     let promotion = if promotes {
-        Some(detected_promotion(out, &mut recv, &standby_ram)?)
+        Some(detected_promotion(out, &mut recv, &standby_ram, false)?)
     } else {
         None
     };
