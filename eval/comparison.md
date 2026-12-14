@@ -605,6 +605,86 @@ saved there. At load ~100 the resave took about 40 ms and announced ->
 re-emitted 11-170 ms (TASK-0113's stress runs), so the gain there should
 be larger; not measured.
 
+## Progress, not only a live thread: hung QEMU and hung supervisor (TASK-0072)
+
+A heartbeat used to prove only that the supervisor's heartbeat thread
+ran: a QEMU frozen under a live supervisor kept heartbeats going for
+ever, and a frozen supervisor on a live kernel was claimed only after
+the probe's cap of 3 refusals. Now:
+
+- A fourth QMP monitor (`liveness.sock`). A supervisor thread asks
+  `query-status` on it every heartbeat period. QEMU's main loop answers
+  whether the guest is busy or idle, so an idle guest (no cut for 1 s)
+  is not taken for a hung one.
+- Each heartbeat carries `qemu-stall-us` (`detect::Stall`): how long a
+  query has been outstanding, counted only over heartbeat samples at
+  which no progress showed in schedstat: QEMU's main thread neither ran
+  nor waited for a CPU, its vCPU thread did not wait for a CPU (the main
+  loop may wait on the lock a starved vCPU holds) and the liveness
+  thread did not wait for one (a reply not read yet). SIGSTOP and a
+  deadlocked main loop accrue nothing and count; busy or starved does
+  not.
+- The standby detects at once, without the probe, on a stall of
+  `QEMU_STALL` (200 ms) while it holds a generation (cause
+  `qemu-stalled`). Not before: the seed's cut holds QEMU's main loop up
+  to about 540 ms at load ~100.
+- The probe's refusal cap is now a time bound, `SILENT_BOUND` (200 ms
+  since the last heartbeat): an answered probe refuses only within it
+  (cause `silent-bound` after it). A hung supervisor and a heartbeat
+  thread waiting for a CPU look the same from the standby (no
+  heartbeat, a kernel that answers), so here only time can tell them
+  apart; 200 ms is above the longest sender stall measured (130 ms,
+  TASK-0114) and keeps the old cap's effective bound.
+
+**Two time bounds failed first (hyp H-5287c305, H-72784326, both
+falsified).** Unanswered time alone, method of TASK-0113 (load steered
+to ~100, cells `fused-writer-1g`, `fused-writer-1g-tau10`,
+`pocj-kv-1g-xlz4`, seeds 1-10):
+
+| stall counted as | bound | runs | false detections | largest stall while a generation was held, before the fault |
+|---|---|---|---|---|
+| unanswered time | 150 ms | 30 | 1 (`qemu-stalled` at 157 ms, load 114-121) | 117 ms in the other 29 |
+| unanswered time | 300 ms | 30 | 1 (`qemu-stalled` at 311 ms, load 74-93) | 134 ms in the other 29 |
+| without progress | 200 ms | 30 | 0 (2 true `qemu-stalled` after the fault: the fused cells freeze QEMU before the rig's late cut, TASK-0073) | 0 in every run |
+
+In the 300 ms case the whole primary was starved: the heartbeat thread
+had an 83 ms gap (73 ms of it run-queue wait), no cut came for 487 ms,
+and the standby's detector read that heartbeat 187 ms late. QEMU was
+alive and waiting for a CPU; only the scheduler can tell.
+
+Journeys (rig log `freeze <node>-<process> after-ack K`, the fault of
+a fence run): `fence-freeze-qemu` (in `just e2e`) and
+`fence-freeze-supervisor` (`just freeze` runs both). SIGSTOP on ack K,
+links up; each checks the cause and fault -> detected against its
+stated bound plus 150 ms slack. Stated bounds: QEMU frozen,
+`QEMU_STALL` + 3 heartbeat periods = 230 ms (a period until a query is
+outstanding, one to the first sample without progress, one to the
+heartbeat that reports it); supervisor frozen, `SILENT_BOUND` + the
+50 ms timeout + the 10 ms probe deadline = 260 ms. Final mechanism,
+seeds 1-5 run during the stress (load 93-114), debug build, ms:
+
+| frozen | n | cause | fault -> detected | fault -> promoted (RARP) | fault -> next reply | verdict |
+|---|---|---|---|---|---|---|
+| QEMU | 5 | qemu-stalled 5/5 | 202..225 | 251..371 | 292..513 | PASS 5/5 |
+| supervisor | 5 | silent-bound 5/5 | 200..219 | 278..516 | 453..967 | PASS 5/5 |
+
+Detection stays within its bound under load; what follows it (claim,
+fence, grant, redo, device load, `cont`, the RARP) is what grows with
+load (in one 300 ms-bound run at load ~120 the fence agent's cut took
+1.06 s and the device load 1.09 s). These journeys have no PoC-J
+journal, so the reply waits for the client's retransmit.
+
+Limits: the discriminator reads `/proc` of QEMU's threads, so the
+supervisor must share QEMU's host and PID namespace (it does). A hung
+main loop under a guest whose vCPU keeps waiting for a CPU on a
+saturated host is counted as starved, not hung, for as long as that
+lasts. Liveness of the vCPU itself (a guest that does not run) is not
+judged: a stuck guest is replicated, not failed over.
+
+Final stress: load at run start p50 105 (86-141), 30 runs, verdict PASS
+30/30, no claim refused on an answered probe before a fault. Runs and
+summaries in the session scratchpad (not in git); hyp H-c39dd66f.
+
 ## PoC-I: the checkpoint stream as a log (TASK-0078)
 
 The receiver's `--archive DIR` hard-links each committed redo record

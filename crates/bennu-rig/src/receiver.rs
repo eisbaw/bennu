@@ -591,8 +591,8 @@ pub struct Detect {
     /// from the ack of the promoted epoch's K-th ancestor).
     pub inflight: u64,
     /// Confirm a timeout with one ICMP echo to the primary before
-    /// stopping acks: an answer refuses the claim and re-arms the timeout,
-    /// at most [`detect::PROBE_MAX_REFUSALS`] times in a row (`probe.rs`).
+    /// stopping acks: an answer refuses the claim and re-arms the timeout
+    /// while the primary was heard within [`detect::SILENT_BOUND`] (`probe.rs`).
     pub probe: Option<crate::probe::Probe>,
     /// Save the loaded device state back at promotion
     /// ([`promote::RESAVE`]): only where a device-state compare follows.
@@ -669,10 +669,12 @@ fn start_detector(
     }))
 }
 
-/// Wait until heartbeats stop for the timeout while a generation is held,
-/// then stop acks for good ([`stop_acks`]), log `detected`,
-/// promote ([`promote::resident`]), with a journal re-emit and inject
-/// ([`after_promotion`]), and log `self-promoted`.
+/// Wait until the primary stops making progress while a generation is
+/// held (`detect.rs`: heartbeats stop and the probe or the silent bound
+/// says so, or a heartbeat reports QEMU hung), then stop acks for good
+/// ([`stop_acks`]), log `detected`, promote ([`promote::resident`]), with
+/// a journal re-emit and inject ([`after_promotion`]), and log
+/// `self-promoted`.
 fn run_detector(
     d: &Detect,
     mut qmp: Qmp,
@@ -688,9 +690,18 @@ fn run_detector(
     let timeout_ms = u64::try_from(d.timeout.as_millis()).map_err(|e| e.to_string())?;
     // An answered probe re-arms the timeout from its answer (`armed`) and
     // counts a refusal; a heard heartbeat clears the count. `last` keeps
-    // the heartbeat itself, so `detected` names the true last one.
+    // the heartbeat itself, so `detected` names the true last one and the
+    // silent bound runs from it.
     let (mut armed, mut refusals, mut probe_seq) = (0u64, 0u32, 0u16);
-    let heard = loop {
+    let (heard, cause) = loop {
+        // A hung QEMU under a live supervisor. Judged only once a
+        // generation is held: the seed's cut holds QEMU's main loop for
+        // as long as it copies all of RAM.
+        if let Some(h) = last.filter(|h| detect::qemu_stalled(h))
+            && held.load(Ordering::SeqCst) > 0
+        {
+            break (h, detect::Cause::QemuStalled);
+        }
         let timed = last.map(|h| detect::Heard {
             recv_t: h.recv_t.max(armed),
             ..h
@@ -711,8 +722,9 @@ fn run_detector(
                 }
                 // Before acks stop: a refused claim leaves the primary
                 // served exactly as if no timeout had passed.
+                let mut cause = detect::Cause::Silent;
                 if let Some(p) = &d.probe {
-                    if refusals < detect::PROBE_MAX_REFUSALS {
+                    if detect::may_refuse(&h, now_ns()) {
                         probe_seq = probe_seq.wrapping_add(1);
                         let rtt = p.echo(probe_seq, detect::PROBE_DEADLINE)?;
                         if rtt.is_some() {
@@ -725,10 +737,7 @@ fn run_detector(
                             continue;
                         }
                     } else {
-                        append(
-                            log,
-                            &format!("probe-cap refusals {refusals} after-heartbeat {}", h.seq),
-                        )?;
+                        cause = detect::Cause::SilentBound;
                     }
                 }
                 // After the drain and the probe: a sender stall during the
@@ -740,7 +749,7 @@ fn run_detector(
                         h.recv_t
                     ));
                 }
-                break h;
+                break (h, cause);
             }
         };
         d.sock
@@ -748,13 +757,7 @@ fn run_detector(
             .map_err(|e| format!("heartbeat socket: {e}"))?;
         match d.sock.recv(&mut buf) {
             Ok(n) => {
-                let recv_t = now_ns();
-                let (seq, sent_t) = detect::parse(&buf[..n])?;
-                let h = detect::Heard {
-                    seq,
-                    sent_t,
-                    recv_t,
-                };
+                let h = detect::Heard::new(detect::parse(&buf[..n])?, now_ns());
                 if let Some(line) = last.and_then(|p| gaps.add(&p, &h)) {
                     append(log, &line)?;
                 }
@@ -770,7 +773,7 @@ fn run_detector(
         }
     };
     stop_acks(apply)?;
-    let detected_t = append(log, &detect::render_detected(&heard, timeout_ms))?;
+    let detected_t = append(log, &detect::render_detected(&heard, timeout_ms, cause))?;
     let inflight = d.inflight;
     let p = std::thread::scope(|s| {
         // PoC-J: the re-emit is read and parsed while the claim and the
@@ -817,13 +820,7 @@ fn drain_heartbeats(sock: &UdpSocket, buf: &mut [u8]) -> Result<Option<detect::H
     let r = loop {
         match sock.recv(buf) {
             Ok(n) => match detect::parse(&buf[..n]) {
-                Ok((seq, sent_t)) => {
-                    newest = Some(detect::Heard {
-                        seq,
-                        sent_t,
-                        recv_t: now_ns(),
-                    })
-                }
+                Ok(beat) => newest = Some(detect::Heard::new(beat, now_ns())),
                 Err(e) => break Err(e),
             },
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => break Ok(newest),
@@ -902,7 +899,10 @@ fn after_promotion(r: Reemit, epoch: u64, log: &Path, ring: &Mutex<journal::Ring
     for f in &r.frames {
         r.up.send(f)?;
     }
-    append(log, &format!("re-emitted {epoch} frames {}", r.frames.len()))?;
+    append(
+        log,
+        &format!("re-emitted {epoch} frames {}", r.frames.len()),
+    )?;
     let (mut frames, overflowed) = {
         let g = ring.lock().map_err(|e| format!("journal: {e}"))?;
         (g.since(r.bound), g.overflowed)

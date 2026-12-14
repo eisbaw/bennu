@@ -652,9 +652,9 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
    rig's promotion path and acks nothing more. No false promotion in
    the runs so far; last heartbeat to detection 50-51 ms; kill to
    promoted (standby's RARP) 110-226 ms on a heavily loaded host, under
-   the asserted 250 ms bound. Blind spot: the heartbeat comes from the
-   supervisor, not the guest, so a hung QEMU with a live supervisor is
-   never detected.
+   the asserted 250 ms bound. The heartbeat came from the supervisor,
+   not the guest, so a hung QEMU with a live supervisor was never
+   detected (closed by TASK-0072, below).
    **Under host load (TASK-0109, eval/comparison.md):** at load ~100 the
    50 ms detector false-promoted in 3 of 48 runs before and 2 of 66
    after giving heartbeats their own band on shaped links and expiring
@@ -674,14 +674,29 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
    without privileges), so it stays opt-in (`BENNU_PIN_*`).
    **Confirm step (TASK-0113):** on a timeout the detector first sends
    one ICMP echo to the primary's replication address (10 ms deadline);
-   an answer refuses the claim and re-arms the timeout, at most 3 times
-   in a row (a stopgap: a hung QEMU on a live kernel is TASK-0072's).
+   an answer refuses the claim and re-arms the timeout (until TASK-0072
+   at most 3 times in a row; now within the silent bound, below).
    On the rig echoes stayed under 2.2 ms while heartbeat gaps reached
    89 ms; false detections at load ~100 went from 3 of 120 to 0 of 120
    (not significant alone; 4 claims refused at 50 ms, 4 more in a 25 ms
    trial that did not shorten kill -> reply), for +11 ms on every true
    detection. The rig has one kernel for both nodes, so the probe is
    unproven against a real loaded primary host (lab).
+   **Progress (TASK-0072):** each heartbeat carries how long QEMU has
+   left a `query-status` on a monitor of its own unanswered without
+   making progress: time counts only while QEMU's main thread neither
+   ran nor waited for a CPU (and its vCPU and the asking thread did not
+   wait for one), so SIGSTOP or a deadlocked main loop counts and a busy
+   or CPU-starved QEMU does not; an idle guest still answers QMP. 200 ms
+   of that while the standby holds a generation is a hung QEMU, detected
+   without the probe. Unanswered time alone failed over a live, starved
+   primary at load ~100 with 150 ms and again with 300 ms (1 in 30 runs
+   each). The probe's cap became a time bound: an answered probe refuses
+   only within 200 ms of the last heartbeat, since a hung supervisor and
+   a starved heartbeat thread look the same from the standby.
+   Measured (eval/comparison.md): QEMU frozen, detected 202-225 ms after
+   the freeze; supervisor frozen, 200-219 ms (load ~100); no false
+   detection in 30 stress runs at load ~105.
 
 ## Direction after wave 2
 

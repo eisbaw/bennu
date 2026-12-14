@@ -363,3 +363,25 @@ pocg seed="1": qemu-bin guest
     done
     echo "runs in $dir; $bad not as expected"
     [ "$bad" -eq 0 ]
+
+# TASK-0072, outside the e2e budget (e2e runs fence-freeze-qemu only): a hung QEMU and a hung
+# supervisor on a live primary (SIGSTOP on ack K, links up), each failing over through the
+# witness, each run asserting its expected verdict, then re-judged from its directory alone
+freeze seed="1": qemu-bin guest
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build --workspace --locked
+    dir="target/freeze/$(date +%Y%m%dT%H%M%S)-$$"
+    mkdir -p "$dir"
+    bad=0
+    for s in fence-freeze-qemu fence-freeze-supervisor; do
+        if target/debug/bennu-rig scenario "$s" --out "$dir/$s" --seed {{ seed }} >"$dir/$s.log" 2>&1 \
+            && target/debug/bennu-harness replay --run "$dir/$s" | grep -q '^replay reproduced '; then
+            echo "$s: as expected, replay reproduced; $(tr '\n' ' ' <"$dir/$s/freeze-timing")"
+        else
+            bad=$((bad + 1))
+            echo "$s: not as expected, see $dir/$s.log" >&2
+        fi
+    done
+    echo "runs in $dir; $bad not as expected"
+    [ "$bad" -eq 0 ]

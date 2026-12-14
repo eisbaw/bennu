@@ -64,6 +64,14 @@ pub enum RigEvent {
         t: u64,
         link: String,
     },
+    /// A process of a node is frozen (SIGSTOP, every thread seen stopped)
+    /// while its links stay up: the fault of a fence run (version 3),
+    /// triggered by that client ack. `process` is `<node>-<name>`.
+    Freeze {
+        t: u64,
+        process: String,
+        after_ack: Option<u64>,
+    },
     /// The node serves the guest. `seen: None`: the rig promoted it at `t`.
     /// `Some((how, seen_t))`: the node promoted itself at or before
     /// `seen_t`, as the rig observed.
@@ -101,6 +109,7 @@ impl RigEvent {
             | RigEvent::Fence { t, .. }
             | RigEvent::LinkDown { t, .. }
             | RigEvent::LinkUp { t, .. }
+            | RigEvent::Freeze { t, .. }
             | RigEvent::Promoted { t, .. }
             | RigEvent::EmittedAfterKill { t, .. }
             | RigEvent::FirstReplyAfterKill { t, .. }
@@ -111,7 +120,9 @@ impl RigEvent {
     /// The trigger this event carries, if any (`after-ack <seq>`).
     pub fn after_ack(&self) -> Option<u64> {
         match self {
-            RigEvent::Kill { after_ack, .. } | RigEvent::LinkDown { after_ack, .. } => *after_ack,
+            RigEvent::Kill { after_ack, .. }
+            | RigEvent::LinkDown { after_ack, .. }
+            | RigEvent::Freeze { after_ack, .. } => *after_ack,
             _ => None,
         }
     }
@@ -129,6 +140,11 @@ impl RigEvent {
                 format!("{t} link-down {link}{}\n", trigger(after_ack))
             }
             RigEvent::LinkUp { t, link } => format!("{t} link-up {link}\n"),
+            RigEvent::Freeze {
+                t,
+                process,
+                after_ack,
+            } => format!("{t} freeze {process}{}\n", trigger(after_ack)),
             RigEvent::Promoted {
                 t,
                 node,
@@ -158,7 +174,10 @@ impl RigEvent {
             RigEvent::Promoted { node, .. } => Some(("promoted", node)),
             RigEvent::EmittedAfterKill { node, .. } => Some(("emitted-after-kill", node)),
             RigEvent::FirstReplyAfterKill { .. } => Some(("first-reply-after-kill", "")),
-            RigEvent::LinkDown { .. } | RigEvent::LinkUp { .. } | RigEvent::Note { .. } => None,
+            RigEvent::LinkDown { .. }
+            | RigEvent::LinkUp { .. }
+            | RigEvent::Freeze { .. }
+            | RigEvent::Note { .. } => None,
         }
     }
 }
@@ -246,11 +265,16 @@ impl RigLog {
         })
     }
 
-    /// The fault of a fence run: the first `link-down` carrying a trigger,
-    /// (its time, the triggering seq).
-    pub fn triggered_cut(&self) -> Option<(u64, u64)> {
+    /// The fault of a fence run: the first `link-down` or `freeze` carrying
+    /// a trigger, (its time, the triggering seq).
+    pub fn triggered_fault(&self) -> Option<(u64, u64)> {
         self.events.iter().find_map(|e| match e {
             RigEvent::LinkDown {
+                t,
+                after_ack: Some(seq),
+                ..
+            }
+            | RigEvent::Freeze {
                 t,
                 after_ack: Some(seq),
                 ..
@@ -436,6 +460,19 @@ fn parse_event(line: &str, version: u32) -> Result<RigEvent, String> {
             t,
             link: one_name()?,
         }),
+        "freeze" => {
+            only(3)?;
+            match triggered("<process> after-ack <seq>")? {
+                (process, Some(seq)) => Ok(RigEvent::Freeze {
+                    t,
+                    process,
+                    after_ack: Some(seq),
+                }),
+                (_, None) => Err(format!(
+                    "'freeze' takes <process> after-ack <seq>, found '{args}'"
+                )),
+            }
+        }
         "promoted" => match text::tokens(args, 3, false) {
             Some(p) => {
                 only(3)?;
@@ -580,6 +617,11 @@ mod tests {
                 node: "standby3".into(),
                 seen: Some((Seen::QueryStatus, 9)),
             },
+            RigEvent::Freeze {
+                t: 10,
+                process: "primary-qemu".into(),
+                after_ack: Some(3),
+            },
         ]);
         for l in [log(2, v2), log(VERSION, v3)] {
             assert_eq!(RigLog::parse(&l.render(), "r").unwrap(), l);
@@ -605,6 +647,12 @@ mod tests {
                 .msg
                 .contains("takes <link>")
         );
+        // A freeze is only ever a fault: it carries its trigger.
+        assert!(
+            e(3, "1 freeze primary-qemu\n")
+                .msg
+                .contains("takes <process> after-ack <seq>")
+        );
         assert!(e(3, "1 promoted s ping 4\n").msg.contains("not rarp"));
         assert!(e(3, "1 promoted s rarp\n").msg.contains("takes <node>"));
         assert!(
@@ -625,6 +673,7 @@ mod tests {
             (2, "1 fence primary\n"),
             (2, "1 link-down primary-up after-ack 3\n"),
             (2, "1 promoted s rarp 1\n"),
+            (2, "1 freeze primary-qemu after-ack 3\n"),
         ] {
             assert!(e(v, line).msg.contains("is a rig log"), "{v} {line}");
         }
@@ -731,7 +780,7 @@ mod tests {
         );
         assert_eq!(l.authority_change("standby"), None);
         assert_eq!(l.kill_of("primary"), None);
-        assert_eq!(l.triggered_cut(), Some((10, 3)));
+        assert_eq!(l.triggered_fault(), Some((10, 3)));
         // A frame at the link-down stamp is cut; one at the link-up is not.
         let cut: Vec<bool> = [19, 20, 29, 30, 39, 40, 99]
             .iter()
@@ -740,5 +789,14 @@ mod tests {
         assert_eq!(cut, [false, true, true, false, false, true, true]);
         assert!(!l.cut_at("standby-up", 50));
         assert!(l.cut_at("primary-repl", 10));
+        // A frozen process with its links up is a fence run's fault too.
+        let frozen = RigEvent::Freeze {
+            t: 12,
+            process: "primary-supervisor".into(),
+            after_ack: Some(4),
+        };
+        let l = log(3, vec![frozen, down(20, "primary-up", None), fence(21)]);
+        assert_eq!(l.triggered_fault(), Some((12, 4)));
+        assert!(!l.cut_at("primary-up", 12));
     }
 }

@@ -85,7 +85,57 @@ pub enum Case {
     /// is cut in one batch on ack K (its QEMU keeps running, cut off).
     /// Detect, fence (the agent cuts the links again), grant, promote.
     Isolate,
+    /// A hung process on a live primary: one of its processes is frozen
+    /// (SIGSTOP) on ack K, its links stay up and its kernel answers the
+    /// probe. Detect by progress (`detect.rs`), fence, grant, promote.
+    Freeze(Frozen),
 }
+
+/// The primary's process a freeze journey stops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Frozen {
+    /// QEMU: the supervisor keeps sending heartbeats, which report QEMU's
+    /// QEMU stalled on its liveness query (`detect::Cause::QemuStalled`).
+    Qemu,
+    /// The supervisor: heartbeats stop while the kernel answers the probe
+    /// (`detect::Cause::SilentBound`).
+    Supervisor,
+}
+
+impl Frozen {
+    fn word(self) -> &'static str {
+        match self {
+            Frozen::Qemu => "qemu",
+            Frozen::Supervisor => "supervisor",
+        }
+    }
+
+    /// The detection cause the standby must log, and the bound on fault
+    /// -> detected it is stated with: the stall or silence bound plus
+    /// what the detector adds on top (QEMU: a period until a liveness
+    /// query is outstanding, one until the first sample without progress,
+    /// one until the heartbeat that reports the stall; supervisor: the
+    /// timeout's granularity and the probe's deadline).
+    fn expected(self) -> (crate::detect::Cause, Duration) {
+        let period = Duration::from_millis(crate::poc::HEARTBEAT_MS);
+        match self {
+            Frozen::Qemu => (
+                crate::detect::Cause::QemuStalled,
+                crate::detect::QEMU_STALL + period * 3,
+            ),
+            Frozen::Supervisor => (
+                crate::detect::Cause::SilentBound,
+                crate::detect::SILENT_BOUND
+                    + Duration::from_millis(DETECT_TIMEOUT_MS)
+                    + crate::detect::PROBE_DEADLINE,
+            ),
+        }
+    }
+}
+
+/// What a loaded host may add to a freeze's stated detection bound before
+/// the journey fails: it is a check of the mechanism, not a latency gate.
+const FREEZE_SLACK: Duration = Duration::from_millis(150);
 
 /// PoC-J (`journal.rs`) in a fence journey.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -345,6 +395,13 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
             rig.cut_on_ack("primary-repl", trigger.seq)?
         }
         Case::Isolate => rig.cut_all_on_ack(&topo::links_of(PRIMARY), trigger.seq)?,
+        Case::Freeze(what) => {
+            let pid = match what {
+                Frozen::Qemu => rig.qemu_pid(PRIMARY)?,
+                Frozen::Supervisor => sup.pid(),
+            };
+            rig.freeze_on_ack(&format!("{PRIMARY}-{}", what.word()), pid, trigger.seq)?
+        }
         Case::WitnessUnreachable => {
             rig.cut("standby-wit")?;
             rig.cut_on_ack("primary-repl", trigger.seq)?
@@ -419,7 +476,7 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     })?;
     let fence_t = crate::rig::fence_stamp(&read(out, "rig.log")?, PRIMARY);
     match case {
-        Case::Partition | Case::DelayedAck { fence: true } => {
+        Case::Partition | Case::DelayedAck { fence: true } | Case::Freeze(_) => {
             rig_did_not_promote(out)?;
             let f = fence_t.ok_or("no 'fence primary' in rig.log")?;
             let r = rarp.expect("promoted");
@@ -492,6 +549,9 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         }
         _ => {}
     }
+    if let Case::Freeze(what) = case {
+        freeze_check(out, scenario, what, fault_t)?;
+    }
     // The standby's first guest frame after the fault: its RARP, or a
     // frame PoC-J re-emitted or the guest sent before the RARP.
     let first_standby = standby_frames_after(&seen, fault_t).first().copied();
@@ -539,6 +599,50 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         witness_restart(&mut rig, out, &mut wit, witness_at, agent)?;
     }
     Ok(())
+}
+
+/// A freeze journey: the standby detected for the right cause, within the
+/// stated bound ([`Frozen::expected`]) plus [`FREEZE_SLACK`]. Writes
+/// `freeze-timing` (fault -> detected, and the cause).
+fn freeze_check(out: &Path, scenario: &str, what: Frozen, fault_t: u64) -> Result<()> {
+    let (want, bound) = what.expected();
+    let log = read(out, "receiver.log")?;
+    let det = log
+        .lines()
+        .find(|l| l.contains(" detected "))
+        .ok_or("receiver.log: no detected line")?;
+    let detected_t: u64 = det
+        .split(' ')
+        .next()
+        .and_then(|t| t.parse().ok())
+        .ok_or_else(|| format!("receiver.log: no stamp in '{det}'"))?;
+    let cause = det.rsplit(' ').next().unwrap_or_default();
+    let ms = detected_t.saturating_sub(fault_t) / 1_000_000;
+    let text = format!(
+        "frozen {}\ncause {cause}\nfault-to-detected-ms {ms}\nbound-ms {}\n",
+        what.word(),
+        bound.as_millis()
+    );
+    write_new(&out.join("freeze-timing"), &text)?;
+    say(&format!("{scenario}: {}", text.replace('\n', "; ")));
+    ensure(cause == want.word(), || {
+        format!(
+            "{} frozen: detected for cause '{cause}', want '{}': {det}",
+            what.word(),
+            want.word()
+        )
+    })?;
+    ensure(
+        detected_t >= fault_t && u128::from(ms) <= (bound + FREEZE_SLACK).as_millis(),
+        || {
+            format!(
+                "{} frozen at {fault_t}: detected at {detected_t} ({ms} ms), bound {} ms + {} ms slack",
+                what.word(),
+                bound.as_millis(),
+                FREEZE_SLACK.as_millis()
+            )
+        },
+    )
 }
 
 /// The manifest, with the case's outcome declared before the run. The

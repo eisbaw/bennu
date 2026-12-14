@@ -997,7 +997,8 @@ fn promoted_dev_check(
     standby: Option<&Path>,
     plant: bool,
 ) -> Result<()> {
-    let standby = standby.ok_or("device-state compare: the promotion saved no device state back")?;
+    let standby =
+        standby.ok_or("device-state compare: the promotion saved no device state back")?;
     let ignore = oracle::parse_ignore_list(DEVSTATE_IGNORE)?;
     let (a, b) = (oracle::dev_state(primary)?, oracle::dev_state(standby)?);
     write_new(&out.join("dev-primary.json"), &a)?;
@@ -3197,6 +3198,11 @@ impl Supervisor {
             .map_err(|e| format!("supervisor stdin: {e}"))?;
         let line = self.wait_line("armed", SUPERVISOR_TIMEOUT)?;
         stamp(&line)
+    }
+
+    /// The supervisor's process id (the rig execs it, see `Rig::command`).
+    pub(crate) fn pid(&self) -> u32 {
+        self.child.id()
     }
 
     /// Every stdout line received so far, without waiting.

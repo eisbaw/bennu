@@ -166,8 +166,8 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -448,8 +448,8 @@ impl Preship {
         let n = qmp::field_u64(&reply, "pages")?;
         let mut bytes = 0;
         if n > 0 {
-            let raw = std::fs::read(&self.file)
-                .map_err(|e| format!("{}: {e}", self.file.display()))?;
+            let raw =
+                std::fs::read(&self.file).map_err(|e| format!("{}: {e}", self.file.display()))?;
             if raw.len() as u64 != n * 8 {
                 return Err(format!(
                     "x-bennu-preship: {n} pages, the index file has {} bytes",
@@ -696,7 +696,7 @@ pub fn run(cfg: &Config) -> Result<()> {
     };
     let mut link = connect_receiver(cfg.standby)?;
     let _heartbeat = match cfg.heartbeat {
-        Some((to, period)) => Some(start_heartbeat(to, period)?),
+        Some((to, period)) => Some(start_heartbeat(to, period, &cfg.vm_dir)?),
         None => None,
     };
     let mut acks = BufReader::new(link.try_clone().map_err(|e| e.to_string())?);
@@ -2083,17 +2083,20 @@ impl Drop for HeartbeatGuard {
 
 /// Heartbeat to the standby's detector (`detect.rs`): one UDP datagram
 /// every `period`, from its own thread and socket, so it never queues
-/// behind a batch on the replication stream. It ends with the process,
-/// not with the guest: a QEMU that hangs while the supervisor lives keeps
-/// the heartbeats going (a known blind spot of this detector).
+/// behind a batch on the replication stream. It ends with the process.
+/// Each heartbeat carries how long QEMU has been stalled on a liveness
+/// query ([`start_liveness`], [`crate::detect::Stall`]), so a QEMU that
+/// hangs while the supervisor lives is seen by the standby
+/// (`detect::QEMU_STALL`).
 ///
 /// `BENNU_PIN_HEARTBEAT=<cpu>` pins this thread alone to that CPU (a rig
 /// experiment: a sender on a core of its own). A send more than three
 /// periods after the previous one is logged with what the thread did in
 /// between ([`describe_gap`]); the returned guard logs the silence since
 /// the last send when [`run`] returns.
-fn start_heartbeat(to: SocketAddr, period: Duration) -> Result<HeartbeatGuard> {
+fn start_heartbeat(to: SocketAddr, period: Duration, vm_dir: &Path) -> Result<HeartbeatGuard> {
     let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("heartbeat socket: {e}"))?;
+    let live = start_liveness(vm_dir, period)?;
     let pin = match std::env::var("BENNU_PIN_HEARTBEAT") {
         Ok(v) if !v.is_empty() => Some(
             v.parse::<usize>()
@@ -2119,17 +2122,24 @@ fn start_heartbeat(to: SocketAddr, period: Duration) -> Result<HeartbeatGuard> {
         let mut seq = 0u64;
         let mut prev = now_ns();
         let mut prev_stat = thread_stat(&task);
+        let mut stall = crate::detect::Stall::default();
         loop {
             seq += 1;
             let t = now_ns();
-            if let Err(e) = sock.send_to(crate::detect::render(seq, t).as_bytes(), to) {
+            let outstanding = live.pending.load(Ordering::SeqCst) != 0;
+            let qemu_stall_us = stall.step(t, outstanding, live.sample());
+            let beat = crate::detect::render(seq, t, qemu_stall_us);
+            if let Err(e) = sock.send_to(beat.as_bytes(), to) {
                 eprintln!("bennu-rig supervise: heartbeat {seq} to {to}: {e}");
             }
             // Stamped before the send: a send that blocks delays this
             // heartbeat without showing in its gap, only in the next one.
             let send = Duration::from_nanos(now_ns().saturating_sub(t));
             if send > period {
-                eprintln!("bennu-rig supervise: heartbeat {seq} send-us {}", send.as_micros());
+                eprintln!(
+                    "bennu-rig supervise: heartbeat {seq} send-us {}",
+                    send.as_micros()
+                );
             }
             let stat = thread_stat(&task);
             let gap = Duration::from_nanos(t.saturating_sub(prev));
@@ -2148,6 +2158,79 @@ fn start_heartbeat(to: SocketAddr, period: Duration) -> Result<HeartbeatGuard> {
         }
     });
     Ok(HeartbeatGuard(last))
+}
+
+/// What the heartbeat thread reads to report QEMU's stall
+/// ([`crate::detect::Stall`]): when the outstanding liveness query was
+/// sent (ns, 0 while none is), and the schedstat files of QEMU's main
+/// thread, its vCPU thread and the liveness thread.
+struct Liveness {
+    pending: Arc<AtomicU64>,
+    qemu_main: PathBuf,
+    vcpu: PathBuf,
+    thread: Arc<OnceLock<PathBuf>>,
+}
+
+impl Liveness {
+    /// The counters now; a file that cannot be read (its thread gone)
+    /// reads as 0, which never counts as progress.
+    fn sample(&self) -> crate::detect::Progress {
+        let read = |p: &Path, parse: fn(&str) -> Option<u64>| {
+            std::fs::read_to_string(p).ok().and_then(|t| parse(&t)).unwrap_or(0)
+        };
+        let wait = crate::policy::parse_schedstat_wait;
+        crate::detect::Progress {
+            qemu_busy_ns: read(&self.qemu_main, crate::policy::parse_schedstat_busy),
+            vcpu_wait_ns: read(&self.vcpu, wait),
+            liveness_wait_ns: self
+                .thread
+                .get()
+                .map_or(0, |t| read(&t.join("schedstat"), wait)),
+        }
+    }
+}
+
+/// Ask QEMU `query-status` on its liveness monitor every `period`, from a
+/// thread of its own; first find QEMU's main and vCPU threads
+/// (`query-cpus-fast`, the vCPU's thread group). On an error (QEMU gone,
+/// or no reply within the QMP timeout) the thread logs it and ends with
+/// the query left outstanding.
+fn start_liveness(vm_dir: &Path, period: Duration) -> Result<Liveness> {
+    let mut q = Qmp::connect(
+        vm_dir,
+        qmp::LIVENESS_SOCKET,
+        Path::new("/dev/null"),
+        "QEMU liveness",
+    )?;
+    let vcpu = vcpu_thread(&q.execute(r#"{"execute": "query-cpus-fast"}"#)?)?;
+    let status = format!("/proc/{vcpu}/status");
+    let pid = std::fs::read_to_string(&status)
+        .ok()
+        .and_then(|t| crate::policy::parse_status_tgid(&t))
+        .ok_or_else(|| format!("{status}: no Tgid"))?;
+    let task = |tid: u64| PathBuf::from(format!("/proc/{pid}/task/{tid}/schedstat"));
+    let live = Liveness {
+        pending: Arc::new(AtomicU64::new(0)),
+        qemu_main: task(pid),
+        vcpu: task(vcpu),
+        thread: Arc::new(OnceLock::new()),
+    };
+    let (sent, me) = (Arc::clone(&live.pending), Arc::clone(&live.thread));
+    thread::spawn(move || {
+        if let Ok(p) = std::fs::read_link("/proc/thread-self") {
+            let _ = me.set(Path::new("/proc").join(p));
+        }
+        loop {
+            sent.store(now_ns(), Ordering::SeqCst);
+            if let Err(e) = q.execute(r#"{"execute": "query-status"}"#) {
+                eprintln!("bennu-rig supervise: liveness query: {e}");
+                return;
+            }
+            sent.store(0, Ordering::SeqCst);
+            thread::sleep(period);
+        }
+    });
+    Ok(live)
 }
 
 unsafe extern "C" {
@@ -2285,8 +2368,14 @@ mod tests {
         assert_eq!(parse_stat_majflt("7 (x) S 1"), None);
         // This kernel has both files, else every gap line says "unknown".
         assert!(thread_stat(Path::new("/proc/thread-self")).is_some());
-        let a = ThreadStat { wait_ns: 1_000_000, majflt: 3 };
-        let b = ThreadStat { wait_ns: 46_000_000, majflt: 5 };
+        let a = ThreadStat {
+            wait_ns: 1_000_000,
+            majflt: 3,
+        };
+        let b = ThreadStat {
+            wait_ns: 46_000_000,
+            majflt: 5,
+        };
         assert_eq!(
             describe_gap(Some(a), Some(b)),
             "run-queue-wait-us 45000 major-faults 2"

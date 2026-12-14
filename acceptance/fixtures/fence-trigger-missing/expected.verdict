@@ -1,6 +1,6 @@
 bennu-verdict 2
 verdict INVALID
-reason kill-trigger-mismatch 'fence primary' has no link-down with an after-ack trigger at or before it
+reason kill-trigger-mismatch 'fence primary' has no link-down or freeze with an after-ack trigger at or before it
 acks 5
 acks-before-kill 3
 failover-latency-ns 399

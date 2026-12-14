@@ -225,6 +225,9 @@ pub fn guest_args(
         // The output gate's monitor (filter-bennu), driven by the supervisor.
         "-qmp",
         &format!("unix:{},server=on,wait=off", crate::qmp::GATE_SOCKET),
+        // The heartbeat's liveness query (`supervisor.rs`).
+        "-qmp",
+        &format!("unix:{},server=on,wait=off", crate::qmp::LIVENESS_SOCKET),
     ]));
     if start == Start::Incoming {
         a.extend(strings(&["-S", "-incoming", "defer"]));
@@ -349,7 +352,8 @@ mod tests {
             [
                 "unix:qmp.sock,server=on,wait=off",
                 "unix:supervisor.sock,server=on,wait=off",
-                "unix:gate.sock,server=on,wait=off"
+                "unix:gate.sock,server=on,wait=off",
+                "unix:liveness.sock,server=on,wait=off"
             ]
         );
         assert_eq!(value_of(&a, "-chardev"), "file,id=console,path=console.log");

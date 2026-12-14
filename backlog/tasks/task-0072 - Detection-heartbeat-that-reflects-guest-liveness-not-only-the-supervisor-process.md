@@ -3,10 +3,11 @@ id: TASK-0072
 title: >-
   Detection: heartbeat that reflects guest liveness, not only the supervisor
   process
-status: To Do
-assignee: []
+status: In Progress
+assignee:
+  - '@claude'
 created_date: '2026-12-13T19:23:37Z'
-updated_date: '2026-12-14T11:57:55Z'
+updated_date: '2026-12-14T13:27:37Z'
 labels:
   - hardening
   - wave-3
@@ -23,11 +24,23 @@ The detector's heartbeat comes from a supervisor thread (forward-carried from TA
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 A journey with the primary QEMU frozen and links up shows the outcome (promotion or a named blind spot) in journey.expected
+- [x] #1 A journey with the primary QEMU frozen and links up shows the outcome (promotion or a named blind spot) in journey.expected
 <!-- AC:END -->
+
+## Implementation Plan
+
+<!-- SECTION:PLAN:BEGIN -->
+Heartbeat carries QEMU's liveness age: a supervisor thread does query-status on a 4th monitor (liveness.sock) every period; each heartbeat carries qemu-age-us (sender clock). Standby: a heartbeat with age over a bound = QEMU stalled -> detect (no probe). Probe refusal cap -> time bound on silence (hung supervisor and starved sender are indistinguishable from the standby). Rig: freeze fault (SIGSTOP of QEMU or supervisor on ack K, links up), rig log 'freeze' trigger in the checker; journeys fence-freeze-qemu / fence-freeze-supervisor. Measure bounds and stress at load ~100.
+<!-- SECTION:PLAN:END -->
 
 ## Implementation Notes
 
 <!-- SECTION:NOTES:BEGIN -->
 forward-carried from TASK-0113: the detector's ICMP confirm step refuses up to 3 claims in a row while the primary's kernel answers (detect::PROBE_MAX_REFUSALS), so a hung supervisor/QEMU on a live kernel is detected ~200 ms after its last heartbeat instead of 50 ms. A progress check here could replace that cap.
+
+Built: 4th QMP monitor liveness.sock; supervisor thread asks query-status every heartbeat period; heartbeat carries qemu-stall-us = outstanding time counted only over samples with no progress in schedstat (QEMU main thread on/waiting for a CPU, vCPU or liveness thread waiting for one; detect::Stall). Standby: stall >= QEMU_STALL (200 ms) while a generation is held -> detected, cause qemu-stalled, no probe (not during the seed: its cut holds QEMU up to ~540 ms at load ~100). Cap removed: PROBE_MAX_REFUSALS -> SILENT_BOUND 200 ms since last heartbeat (cause silent-bound); rationale: hung supervisor and starved sender are indistinguishable from the standby, so only time separates them; 200 ms > 130 ms largest sender stall (TASK-0114) and equals the old cap's effective bound.
+Rejected: unanswered time alone. 150 ms: 1 false qemu-stalled in 30 stress runs (157 ms, load 114-121; hyp H-5287c305 falsified). 300 ms: 1 in 30 again (311 ms, load 74-93, whole primary CPU-starved; H-72784326 falsified). Final: 0 in 30 (load p50 105, 86-141), largest stall while held 0 in every run (H-c39dd66f supported 0.7, n modest).
+Journeys: fence-freeze-qemu (in e2e), fence-freeze-supervisor (just freeze); rig log 'freeze <node>-<process> after-ack K' accepted by the checker as a fence run's fault. Bounds stated: QEMU frozen 230 ms (QEMU_STALL + 3 periods), measured 202-225 at load 93-114; supervisor frozen 260 ms (SILENT_BOUND + timeout + probe deadline), measured 200-219. Promotion after detection still grows with load (fence cut 1.06 s and device load 1.09 s in one run at load ~120).
+Gotchas: the seed guard (held > 0) is load-bearing; heartbeat-gaps' first window includes the seed; perl s||| with escaped | in the pattern becomes alternation (mangled files twice); cargo fmt reformats unrelated files (reverted).
+Limits: discriminator needs /proc of QEMU's threads (supervisor on QEMU's host and PID namespace); a hung main loop whose vCPU keeps waiting for a CPU counts as starved while that lasts; a stuck guest (vCPU) is replicated, not failed over.
 <!-- SECTION:NOTES:END -->

@@ -4,7 +4,7 @@ title: 'Rig: stamp-to-cut latency of the detection kill'
 status: To Do
 assignee: []
 created_date: '2026-12-13T19:23:40Z'
-updated_date: '2026-12-14T05:59:17Z'
+updated_date: '2026-12-14T13:27:37Z'
 labels:
   - hardening
   - wave-3
@@ -28,4 +28,6 @@ kill_node_frozen stamps the kill, then cuts the links with a spawned tc batch in
 
 <!-- SECTION:NOTES:BEGIN -->
 forward-carried from TASK-0109: at load ~100 a fence run's 'link-down after-ack' was stamped 125 ms after ack K, after the standby had detected and the fence agent had logged its own fence: INVALID kill-trigger-mismatch (eval-pocj-kv-1g-xlz4 seed 3, target/eval/stress-20261214T061145/after). In one kill run the cut came 650 ms after the kill stamp at load 155, failing the 250 ms liveness bound.
+
+forward-carried from TASK-0072: in fused eval cells the rig freezes QEMU before its late link cut; with the progress check the standby can now detect the frozen QEMU (cause qemu-stalled, ~200 ms) before the cut lands, which is a true detection but makes kill -> detected depend on which comes first.
 <!-- SECTION:NOTES:END -->
