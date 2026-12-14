@@ -194,6 +194,7 @@ fn cmd_scenario(args: &[String]) -> Result<(), String> {
         && bennu_rig::poc::parse_eval(name).is_err()
         && bennu_rig::poc::parse_scale_oracle(name).is_err()
         && !name.starts_with("poc-c-live-seed-oracle-m")
+        && bennu_rig::rejoin::parse(name).is_err()
         && bennu_rig::profile::parse(name).is_err()
     {
         return Err(format!(
@@ -360,6 +361,7 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
             "inflight",
             "preship",
             "live-seed",
+            "seed-base",
         ],
     )?;
     let ms = |k: &str| -> Result<Option<Duration>, String> {
@@ -466,6 +468,7 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
         live_seed: o.get("live-seed").map_or(Ok(0), |s| {
             s.parse().map_err(|e| format!("--live-seed {s}: {e}"))
         })?,
+        seed_base: o.get("seed-base").map(|p| absolute(p)).transpose()?,
     });
     match run {
         // Every monitor the supervisor holds is the primary's QEMU: one
@@ -500,6 +503,8 @@ fn cmd_receive(args: &[String]) -> Result<(), String> {
             "archive",
             "probe",
             "resave",
+            "keep-generation",
+            "track",
         ],
     )?;
     let witness = match (o.get("witness"), o.get("term"), o.get("node")) {
@@ -589,12 +594,24 @@ fn cmd_receive(args: &[String]) -> Result<(), String> {
                     Some("yes") => true,
                     Some(v) => return Err(format!("--resave {v}: want yes or no")),
                 },
+                keep_generation: o.get("keep-generation").map(|p| absolute(p)).transpose()?,
+                track: match o.get("track").map(String::as_str) {
+                    None | Some("no") => false,
+                    Some("yes") => true,
+                    Some(v) => return Err(format!("--track {v}: want yes or no")),
+                },
             })
         }
         _ => return Err("--heartbeat, --heartbeat-timeout-ms and --vm-dir go together".into()),
     };
-    if detect.is_none() && ["witness", "probe", "resave"].iter().any(|k| o.contains_key(*k)) {
-        return Err("--witness, --probe and --resave need --heartbeat: only the detector uses them".into());
+    if detect.is_none()
+        && ["witness", "probe", "resave", "keep-generation", "track"]
+            .iter()
+            .any(|k| o.contains_key(*k))
+    {
+        return Err("--witness, --probe, --resave, --keep-generation and --track need \
+                    --heartbeat: only the detector uses them"
+            .into());
     }
     match o.get("ram") {
         None if plant

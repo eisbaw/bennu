@@ -97,7 +97,7 @@ pub fn resident<M: Monitor>(
     start: (&'static str, u64),
     mark: impl FnOnce(&mut M) -> Result<u64>,
 ) -> Result<Promotion> {
-    let l = prepare_resident(m, store, ram, log, blocks, snapshot, resave, start)?;
+    let l = prepare_resident(m, store, ram, log, blocks, snapshot, false, resave, start)?;
     cont(m, l, mark)
 }
 
@@ -107,7 +107,10 @@ pub fn resident<M: Monitor>(
 /// generation goes to the receiver's `log`), with `blocks` load the
 /// non-shared RAM blocks the seed shipped, then [`load`] its device state.
 /// With `snapshot`, the RAM file right after the redo is copied there (a
-/// test step with its own split). With `resave`, the loaded device state
+/// test step with its own split). With `track` (TASK-0116), dirty
+/// tracking starts right after the redo, before anything loads, so the
+/// promoted QEMU's bitmap holds every page that changes from the
+/// generation on: what a delta rejoin ships back. With `resave`, the loaded device state
 /// is saved back to [`RESAVE`] in `store` for a device-state compare.
 /// The device-state load works once per QEMU process, so a standby that
 /// did this can promote only this generation.
@@ -119,6 +122,7 @@ pub fn prepare_resident<M: Monitor>(
     log: &Path,
     blocks: bool,
     snapshot: Option<&Path>,
+    track: bool,
     resave: bool,
     start: (&'static str, u64),
 ) -> Result<Loaded> {
@@ -130,6 +134,15 @@ pub fn prepare_resident<M: Monitor>(
         // Before the device-state load, which writes the kvmclock page.
         std::fs::copy(ram, s).map_err(|e| format!("snapshot {}: {e}", s.display()))?;
         prepare.push(("split-ram-snapshot-ms", now_ns()));
+    }
+    if track {
+        // A first seed pass clears every bit (the index it writes is not
+        // needed); from here on the bitmap is what changed.
+        m.execute(&format!(
+            r#"{{"execute": "x-bennu-seed-pass", "arguments": {{"filename": "{}"}}}}"#,
+            store.join("tracked-from-promotion").display()
+        ))?;
+        prepare.push(("split-track-ms", now_ns()));
     }
     if blocks {
         load_blocks(m, &store.join(receiver::BLOCKS))?;

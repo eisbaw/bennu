@@ -153,6 +153,14 @@ generation yet), then the first cut ships what the last pass left. At
 8 GiB the first protected cut pauses 3.8-16.4 ms instead of 7.9-10.5 s,
 and the whole seed takes about 1 s instead of 8.6-11.4. A setting, not
 the default.
+A fenced old primary can rejoin as the new primary's standby by delta
+(TASK-0116): its RAM differs from the promoted generation only in the
+pages it dirtied since its last cut plus what that cut carried
+(falsifier held in every run); the new primary tracks from promotion on
+and ships the union. At 8 GiB re-protection takes 1.4-1.6 s against
+2.0-2.3 s with a full live seed, most of it starting the standby QEMU;
+the rejoined standby passed the RAM oracle and a second failover. One
+batch in flight only; not after pre-ship rounds.
 
 ### Stage 2 protocol (one protected standby)
 

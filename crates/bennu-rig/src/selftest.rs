@@ -583,6 +583,10 @@ pub fn selftest(out: &Path, seed: u64) -> Result<()> {
             Box::new(|| scenario(out, "pocj-early-reemit", seed)),
         ),
         (
+            "rejoin: the fenced old primary's RAM differs from the promoted generation only in its dirty set; it rejoins by delta, equal at the first cut",
+            Box::new(|| scenario(out, "rejoin-delta", seed)),
+        ),
+        (
             "journeys re-judged from their directories alone",
             Box::new(|| replay_journeys(out)),
         ),

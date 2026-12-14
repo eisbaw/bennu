@@ -114,7 +114,7 @@ const ORACLE_EPOCHS: u64 = 4;
 /// The shared RAM file on each node's tmpfs, and the device-state file.
 pub(crate) const RAM: &str = "guest.ram";
 const DEVSTATE: &str = "devstate";
-const ANNOUNCE_OFF: &str =
+pub(crate) const ANNOUNCE_OFF: &str =
     r#"{"execute": "migrate-set-parameters", "arguments": {"announce-rounds": 0}}"#;
 /// Bounds the promoted QEMU's load of the checkpoint.
 const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
@@ -588,6 +588,8 @@ fn run_with(
         period_ms: ship.pipelined.map(|_| POCG_PERIOD_MS),
         preship: preship.as_deref(),
         live_seed: ship.live_seed,
+        swapped: None,
+        seed_base: None,
         background_ms: ship.background_ms,
     };
     let mut sup = start_supervisor(&mut rig, out, &primary_ram, &sup_args)?;
@@ -1646,6 +1648,7 @@ pub fn eval(out: &Path, seed: u64, scenario: &str) -> Result<()> {
             inflight: ship.inflight,
             stall_first: false,
             live_seed: ship.live_seed,
+            rejoin: None,
         };
         return crate::fence::run_with(out, seed, scenario, crate::fence::Case::Isolate, opts);
     }
@@ -2251,6 +2254,8 @@ fn measure_run(out: &Path, seed: u64, scenario: &str, spec: &Spec) -> Result<()>
             period_ms: None,
             preship: preship.as_deref(),
             live_seed: None,
+            swapped: None,
+            seed_base: None,
             background_ms: spec.background_ms,
         },
     )?;
@@ -2683,6 +2688,8 @@ fn oracle_with(
             period_ms: None,
             preship: None,
             live_seed,
+            swapped: None,
+            seed_base: None,
             background_ms: None,
         },
     )?;
@@ -2780,7 +2787,11 @@ fn oracle_with(
         .filter_map(|r| r.pages)
         .sum();
     let ram = match &skipped_line {
-        Some(_) => skipped_outcome(&ram_diff, &read_index(&primary_ram.join("cut.skipped"))?),
+        Some(_) => skipped_outcome(
+            &ram_diff,
+            &read_index(&primary_ram.join("cut.skipped"))?,
+            knobs.machine.ram_bytes(),
+        ),
         None => ram_outcome(&ram_diff, dropped.as_deref()),
     };
     let outcome = match (ram, &roms) {
@@ -2891,6 +2902,8 @@ pub fn dev_delta_base(out: &Path, scenario: &str, variant: Variant) -> Result<()
             period_ms: None,
             preship: None,
             live_seed: None,
+            swapped: None,
+            seed_base: None,
             background_ms: None,
         },
     )?;
@@ -3031,6 +3044,8 @@ pub fn tracking(out: &Path, scenario: &str, case: Tracking) -> Result<()> {
             period_ms: None,
             preship: None,
             live_seed: None,
+            swapped: None,
+            seed_base: None,
             background_ms: None,
         },
     )?;
@@ -3409,11 +3424,11 @@ fn later_fork_cut(rig: &mut Rig, cut: &Path, dev: &Path) -> Result<()> {
 
 /// The RAM verdict in the words of `acceptance/oracle.expected`. Pure.
 /// `--plant skip-seed-pass`: `names-skipped-pass` when pages differ and
-/// every one is a page of the skipped pass (page indices `skipped`). Pure.
-fn skipped_outcome(d: &[oracle::PageDiff], skipped: &[u64]) -> String {
-    let all_skipped = d
-        .iter()
-        .all(|p| skipped.binary_search(&(p.gpa / crate::delta::PAGE as u64)).is_ok());
+/// every one is a page of the skipped pass (page indices `skipped` of a
+/// `ram_size` RAM block). Pure.
+fn skipped_outcome(d: &[oracle::PageDiff], skipped: &[u64], ram_size: u64) -> String {
+    let page = |g| oracle::offset(g, ram_size) / crate::delta::PAGE as u64;
+    let all_skipped = d.iter().all(|p| skipped.binary_search(&page(p.gpa)).is_ok());
     match d {
         [] => "equal".into(),
         _ if all_skipped => "names-skipped-pass".into(),
@@ -3422,7 +3437,7 @@ fn skipped_outcome(d: &[oracle::PageDiff], skipped: &[u64]) -> String {
 }
 
 /// A file of u64 LE page indices, as QEMU writes them.
-fn read_index(p: &Path) -> Result<Vec<u64>> {
+pub(crate) fn read_index(p: &Path) -> Result<Vec<u64>> {
     let raw = fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
     Ok(raw
         .as_chunks::<8>()
@@ -3471,8 +3486,21 @@ pub(crate) fn start_receiver(
     ram: Option<&Path>,
     armed: &[&str],
 ) -> Result<Child> {
+    start_receiver_on(rig, out, store, ram, armed, STANDBY)
+}
+
+/// [`start_receiver`] on `node` (TASK-0116: the old primary's, rejoining),
+/// its log and stderr in `out`.
+pub(crate) fn start_receiver_on(
+    rig: &mut Rig,
+    out: &Path,
+    store: &Path,
+    ram: Option<&Path>,
+    armed: &[&str],
+    node: &str,
+) -> Result<Child> {
     let exe = rig.exe().to_string_lossy().into_owned();
-    let listen = format!("{}:{RECEIVER_PORT}", repl_addr());
+    let listen = format!("{}:{RECEIVER_PORT}", repl_addr_of(node));
     let (dir, log) = (
         store.to_string_lossy().into_owned(),
         out.join("receiver.log").to_string_lossy().into_owned(),
@@ -3494,9 +3522,9 @@ pub(crate) fn start_receiver(
     argv.extend(armed);
     let stderr = out.join("receiver.stderr");
     let mut c = if !armed.is_empty() {
-        rig.spawn_piped(STANDBY, &argv, &stderr)?
+        rig.spawn_piped(node, &argv, &stderr)?
     } else {
-        rig.spawn_logged(STANDBY, &argv, &stderr)?
+        rig.spawn_logged(node, &argv, &stderr)?
     };
     let mut first = String::new();
     BufReader::new(c.stdout.take().expect("piped"))
@@ -3590,7 +3618,11 @@ pub(crate) fn heartbeat_addr() -> String {
 }
 
 fn repl_addr() -> std::net::Ipv4Addr {
-    topo::addr(STANDBY, topo::Segment::Repl).expect("standby has a replication address")
+    repl_addr_of(STANDBY)
+}
+
+fn repl_addr_of(node: &str) -> std::net::Ipv4Addr {
+    topo::addr(node, topo::Segment::Repl).expect("a data node has a replication address")
 }
 
 /// The running supervisor: its process, its stdin (the plant trigger) and
@@ -3643,6 +3675,13 @@ pub(crate) struct SupArgs<'a> {
     pub(crate) background_ms: Option<u64>,
     /// `--live-seed N` (TASK-0127; `None`: the first cut reads all RAM).
     pub(crate) live_seed: Option<u8>,
+    /// TASK-0116: roles swapped after a failover: the supervisor runs on
+    /// the standby node (the new primary) and ships to a receiver on the
+    /// primary node; its logs go to this directory.
+    pub(crate) swapped: Option<&'a Path>,
+    /// `--seed-base FILE` (TASK-0116): page indices the first live seed
+    /// pass adds to QEMU's dirty set (the old primary's).
+    pub(crate) seed_base: Option<&'a Path>,
 }
 
 pub(crate) fn start_supervisor(
@@ -3653,6 +3692,10 @@ pub(crate) fn start_supervisor(
 ) -> Result<Supervisor> {
     let exe = rig.exe().to_string_lossy().into_owned();
     let s = |p: PathBuf| p.to_string_lossy().into_owned();
+    let (node, peer, logs) = match a.swapped {
+        Some(dir) => (STANDBY, PRIMARY, dir),
+        None => (PRIMARY, STANDBY, out),
+    };
     let file = if a.capture.is_some_and(|c| c.starts_with("cut")) {
         store.join("cut")
     } else if a.ram.is_some() {
@@ -3661,12 +3704,12 @@ pub(crate) fn start_supervisor(
         store.join("checkpoint")
     };
     let (vm_dir, gate_log, file, log) = (
-        s(out.join(format!("vm-{PRIMARY}"))),
+        s(out.join(format!("vm-{node}"))),
         s(rig.gate_log_path()),
         s(file),
-        s(out.join("supervisor.log")),
+        s(logs.join("supervisor.log")),
     );
-    let standby = format!("{}:{RECEIVER_PORT}", repl_addr());
+    let standby = format!("{}:{RECEIVER_PORT}", repl_addr_of(peer));
     let period = a.period_ms.unwrap_or(PERIOD_MS).to_string();
     let ram = a.ram.map(|r| r.to_string_lossy().into_owned());
     let epochs = a.epochs.map(|n| n.to_string());
@@ -3751,8 +3794,12 @@ pub(crate) fn start_supervisor(
     if let Some(n) = &live_seed {
         argv.extend(["--live-seed", n]);
     }
-    let stderr = out.join("supervisor.stderr");
-    let mut child = rig.spawn_piped(PRIMARY, &argv, &stderr)?;
+    let seed_base = a.seed_base.map(|p| p.to_string_lossy().into_owned());
+    if let Some(p) = &seed_base {
+        argv.extend(["--seed-base", p]);
+    }
+    let stderr = logs.join("supervisor.stderr");
+    let mut child = rig.spawn_piped(node, &argv, &stderr)?;
     let stdout = child.stdout.take().expect("piped");
     let (tx, lines) = mpsc::channel();
     thread::spawn(move || {
@@ -4120,7 +4167,7 @@ pub(crate) fn wait_receiver_line(out: &Path, word: &str, timeout: Duration) -> R
 }
 
 /// Wait until `receiver.log` says `applied <epoch>`.
-fn wait_applied(out: &Path, epoch: u64) -> Result<()> {
+pub(crate) fn wait_applied(out: &Path, epoch: u64) -> Result<()> {
     let want = format!(" applied {epoch}");
     let deadline = Instant::now() + SUPERVISOR_TIMEOUT;
     loop {
@@ -4485,6 +4532,8 @@ pub fn crash_point(
         period_ms: None,
         preship: preship_arg.as_deref(),
         live_seed: None,
+        swapped: None,
+        seed_base: None,
         background_ms: None,
     };
     let mut sup = start_supervisor(&mut rig, out, &primary_ram, &sup_args)?;
@@ -5015,14 +5064,24 @@ mod tests {
     fn a_skipped_seed_pass_is_named_only_by_its_own_pages() {
         let page = |gpa| oracle::PageDiff { gpa, first_byte: 0 };
         let skipped = [1, 0x153, 0x2a0];
-        assert_eq!(skipped_outcome(&[], &skipped), "equal");
+        let mib128 = 128 << 20;
+        assert_eq!(skipped_outcome(&[], &skipped, mib128), "equal");
         assert_eq!(
-            skipped_outcome(&[page(0x153000), page(0x2a0000)], &skipped),
+            skipped_outcome(&[page(0x153000), page(0x2a0000)], &skipped, mib128),
             "names-skipped-pass"
         );
         assert_eq!(
-            skipped_outcome(&[page(0x153000), page(0x2000)], &skipped),
+            skipped_outcome(&[page(0x153000), page(0x2000)], &skipped, mib128),
             "differs-2-pages"
+        );
+        // Above 2 GiB of an 8 GiB guest, page index and address part.
+        let gib8 = 8 << 30;
+        let high = oracle::gpa(0x8000_0000 + 0x153000, gib8).unwrap();
+        assert_eq!(high, 0x1_0015_3000);
+        let skipped_high = [(0x8000_0000 + 0x153000) / 4096];
+        assert_eq!(
+            skipped_outcome(&[page(high)], &skipped_high, gib8),
+            "names-skipped-pass"
         );
     }
 

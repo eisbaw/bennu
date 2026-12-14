@@ -440,6 +440,11 @@ pub struct Config {
     /// guest runs before the first cut ([`live_seed`]); 0: the first cut
     /// reads all of RAM with the guest stopped.
     pub live_seed: u8,
+    /// `--seed-base FILE` (TASK-0116, rejoin): page indices (u64 LE) the
+    /// first live seed pass ships besides QEMU's dirty set: where the
+    /// standby's RAM file (the old primary's) may differ from this
+    /// guest's. Its file is not all zero, so no page is skipped as zero.
+    pub seed_base: Option<PathBuf>,
 }
 
 /// PoC-F: the pre-ship rounds of the filling epoch (see `--preship`).
@@ -526,6 +531,14 @@ impl Preship {
     }
 }
 
+/// The union of two ascending page lists, ascending, each page once. Pure.
+fn union_sorted(a: &[u64], b: &[u64]) -> Vec<u64> {
+    let mut v: Vec<u64> = a.iter().chain(b).copied().collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
 /// The shadow takes the pages of a loose-pages `payload` of `idx`.
 fn shadow_take(sh: &mut [u8], idx: &[u64], payload: &[u8]) {
     let data = &payload[idx.len() * 8..];
@@ -555,6 +568,7 @@ fn live_seed(
     qmp: &mut Qmp,
     link: &mut TcpStream,
     ram: &File,
+    base: Option<Vec<u64>>,
     f: &mut Fork,
     file: &Path,
     passes: u8,
@@ -583,7 +597,10 @@ fn live_seed(
             .iter()
             .map(|b| u64::from_le_bytes(*b))
             .collect();
-        if pass == 1 {
+        if let (1, Some(b)) = (pass, &base) {
+            // A rejoin: the standby's file is the old primary's RAM.
+            idx = union_sorted(&idx, b);
+        } else if pass == 1 {
             // The standby's file starts all zero: leave out the holes of
             // the RAM file (never written; reading them would allocate
             // them) and pages that read zero. A write after QEMU's clear
@@ -874,10 +891,16 @@ pub fn run(cfg: &Config) -> Result<()> {
         && cfg.live_seed > 0
     {
         let ram = File::open(ram).map_err(|e| format!("{}: {e}", ram.display()))?;
+        let base = cfg
+            .seed_base
+            .as_deref()
+            .map(crate::poc::read_index)
+            .transpose()?;
         live_seed(
             &mut qmp,
             &mut link,
             &ram,
+            base,
             f,
             &cfg.file,
             cfg.live_seed,
@@ -2057,6 +2080,10 @@ fn check_config(cfg: &Config) -> Result<()> {
     if cfg.live_seed > 0 && !fork {
         return Err("--live-seed N needs --capture cut or cut-checked".into());
     }
+    if cfg.seed_base.is_some() && (cfg.live_seed == 0 || checked) {
+        // The cross-check's shadow starts all zero, not as the old RAM.
+        return Err("--seed-base needs --live-seed N and --capture cut".into());
+    }
     match cfg.plant {
         Plant::SkipSeedPass if cfg.live_seed == 0 => {
             Err("--plant skip-seed-pass needs --live-seed N".into())
@@ -2598,6 +2625,12 @@ mod tests {
     /// `stop`, a guest panic, an I/O-error pause) is retried unfused, and
     /// the VM is left stopped; a fused cut that failed after stopping the
     /// VM itself is retried and resumed.
+    #[test]
+    fn a_rejoin_seed_ships_each_page_once() {
+        assert_eq!(union_sorted(&[1, 4, 9], &[2, 4, 10]), [1, 2, 4, 9, 10]);
+        assert_eq!(union_sorted(&[], &[3]), [3]);
+    }
+
     #[test]
     fn a_retried_cut_resumes_only_a_vm_it_stopped() {
         let refused = r#"{"error": {"class": "GenericError", "desc": "x-bennu-cut: the VM must be running (resume)"}}"#;

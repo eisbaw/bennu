@@ -51,6 +51,16 @@ pub fn gpa(offset: u64, ram_size: u64) -> Result<u64, String> {
     Ok(offset)
 }
 
+/// The RAM-file offset of guest address `gpa` ([`gpa`]'s inverse), for a
+/// page index as QEMU counts them. Pure.
+pub fn offset(gpa: u64, ram_size: u64) -> u64 {
+    if ram_size >= Q35_LOWMEM && gpa >= FOUR_GIB {
+        gpa - FOUR_GIB + Q35_SPLIT_LOWMEM
+    } else {
+        gpa
+    }
+}
+
 /// [`ram_diff`] of two RAM files of equal length, read in chunks with
 /// `read`: a hole in a tmpfs file reads as zeros without allocating, and
 /// neither file is held whole in memory (the scale sweep's 8 GiB guests).
