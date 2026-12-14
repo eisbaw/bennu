@@ -1,0 +1,4 @@
+gate: LIGHT (implementer run) | 2026-12-14 | e2e exit=0 secs=370
+ran: nix develop -c just e2e on task-0113-probe (log e2e-0113b.log, read by orchestrator)
+skipped: lint (advisory); orchestrator did not re-run
+eval: false detections 3/120 -> 0/120 with probe (4 claims refused); probe adds ~11 ms to a true detection; 25 ms timeout not adopted
