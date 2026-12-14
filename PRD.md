@@ -569,7 +569,7 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
     side, and the device state ships as an XOR delta against the parent's
     with a CRC of the whole state.
     This shipping path (fused cut, no vmdesc, delta, output-bg, detector
-    promotion) is locked in by `poc-c-production` (TASK-0083), which
+    promotion through the witness's grant, TASK-0109) is locked in by `poc-c-production` (TASK-0083), which
     also fails one fused cut after the bitmap was cleared and retries it
     unfused in the same stopped window. A standby loading a stream
     without vmdesc logs QEMU's "Expected vmdescription section, but got
@@ -615,10 +615,16 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
    refusal (fail closed). The lease is written whole before the grant is
    answered, so a restarted witness refuses a second `T+1` (shown; on a
    rig tmpfs, so it survives the witness process, not a host power
-   loss). The standby's detector takes its apply lock (no more acks),
-   then claims, and promotes only on the grant; without one it retries
-   and never promotes (an outage). There is no unprotected mode: the
-   primary releases epoch E only on the standby's ack of E, so a primary
+   loss). The standby's detector stops acking for good (a flag set under
+   the apply lock; until TASK-0109 only the lock's guard, which the
+   detector dropped on return, so the old primary's next batch could be
+   acked after a self-promotion: hyp H-174fae63), then claims, and
+   promotes only on the grant, on every detection path (TASK-0109: no
+   promotion on detection alone; in a kill run the fence of the dead
+   primary is logged as a note, the kill staying the authority
+   change); without one it retries and never promotes (an outage).
+   There is no unprotected mode: the primary releases epoch E only on
+   the standby's ack of E, so a primary
    that lost its standby holds its output (Remus-style degrade is parked
    for wave 4). The delayed-ack plant shows what the fence is for: an ack
    already queued toward the primary when the partition starts reaches it
@@ -649,6 +655,18 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
    the asserted 250 ms bound. Blind spot: the heartbeat comes from the
    supervisor, not the guest, so a hung QEMU with a live supervisor is
    never detected.
+   **Under host load (TASK-0109, eval/comparison.md):** at load ~100 the
+   50 ms detector false-promoted in 3 of 48 runs before and 2 of 66
+   after giving heartbeats their own band on shaped links and expiring
+   only on an empty socket (not significant). The large gaps logged
+   are sender stalls: the supervisor's heartbeat thread waits for a
+   CPU (34-39 ms seen; a stall past 50 ms would be a detection; the
+   false detections themselves were not caught with that log on). Kept at 10 ms / 50 ms: N
+   misses is the same timeout, and a jitter-tied timeout does not see an
+   isolated stall coming. Since the grant is on every path a false
+   detection is a spurious failover (the live primary is fenced), not
+   a second server; the sender's scheduling is a lab question
+   (TASK-0110).
 
 ## Direction after wave 2
 

@@ -324,3 +324,78 @@ first reply after a silence of a writing guest. It stays a setting, off
 by default; B=10 with pre-ship does not beat B=1 with pre-ship on the
 first hold, so the default B stays 1 s. Next for it: staging off the
 commit path (TASK-0106) and composition with xlz4 (TASK-0107).
+
+## Promotion under host load: witness on every path, heartbeat band (TASK-0109)
+
+Stress runs at a 1-minute host load steered to about 100 (before each
+run the number of busy loops `sh -c 'while :; do :; done'` moves by
+(100 - load)/2; 48 CPUs; the host's other jobs come on top). Cells
+`fused-writer-1g` (4.5 MB batches on a 1 Gbit FIFO: 36 ms each),
+`fused-writer-1g-tau10` (PoC-F pre-ship rounds fill the FIFO too) and
+`pocj-kv-1g-xlz4` (the configuration we keep). Before: commit 14f29cf
+(detection alone on the fused path, heartbeats in the batches' FIFO).
+After: cf1d529 (every detector promotes through the witness's grant, the
+shaped link carries heartbeats in a band of their own, the detector
+expires only on an empty socket). The two arms ran interleaved per seed
+and cell (seeds 1..10, runs in target/eval/stress-20261214T061145; gap
+logging runs in target/eval/gaps-20261214T063420 and gaps2-20261214T064403,
+not in git).
+
+A false promotion here: the detector's last heard heartbeat precedes the
+client ack that triggers the fault, so the heartbeat gap began while the
+primary was untouched. (A fence run's fault stamp is unusable for this:
+the rig stamps its cut after `tc` returns, 100+ ms late at this load,
+TASK-0073.)
+
+| arm | runs | false promotions | outcome of each | load at start (p50, max) |
+|---|---|---|---|---|
+| before, interleaved | 30 | 2 (both tau10) | FAIL promoted-before-kill: the standby served while the primary lived | 99.9, 125.5 |
+| before, an earlier batch (60 fixed loops) | 18 | 1 (fused-writer-1g) | FAIL promoted-before-kill | 130-195 |
+| after, interleaved | 30 | 1 (tau10) | the witness fenced the live primary first; the standby promoted and refused the primary's next batch (`refused 140 acks-stopped`); INVALID only because the eval rig still kills on ack 150 | 99.9, 125.5 |
+| after + gap logging, tau10 only | 16 + 20 | 1 + 0 | as above | about 100, peaks 155 |
+
+So 3 of 48 runs before, 2 of 66 after (tau10 alone: 2 of 16 before, 2 of
+46 after). With counts this small the rate change is not significant;
+what changed for certain is the outcome. Before, a false detection made
+the standby serve next to a live primary; after, it costs a spurious
+failover (fence, grant, takeover), never a second server.
+
+Kill -> next reply (ms, PASS runs, sorted p50 and range) and kill ->
+promoted (fused cells, the standby's RARP):
+
+| cell | before p50 (range) | after p50 (range) |
+|---|---|---|
+| fused-writer-1g | 282 (273..574) | 287 (273..598) |
+| fused-writer-1g-tau10 | 288 (279..1331) | 279 (261..313) |
+| pocj-kv-1g-xlz4 | 166 (142..248) | 131 (96..197) |
+| kill -> promoted, fused cells | 175 (82..1007) | 189 (100..305) |
+
+The grant on the fused path costs about 14 ms of promotion (claim, the
+fence agent's `tc` cut, grant); the client's retransmit hides it in kill
+-> next reply. pocj's gain is within this host's noise; the heartbeat band
+is the one change that could plausibly cause it (detection no longer
+waits behind a batch).
+
+What remains, from the gap logging (receiver: largest heartbeat gap per
+second as sent and as received; supervisor: every send more than 3
+periods late):
+- Per-second largest receive gap over 285 windows at load ~100: p50 15
+  ms, p99 31, max 39. In each large window the send gap matches the
+  receive gap: the heartbeat thread waited for a CPU, the path did not
+  hold it. Sender stalls of 34-39 ms showed in 20 runs.
+- So the remaining false detections are most likely single sender stalls
+  past 50 ms (unconfirmed: the two after the change ran before the
+  supervisor logged its stalls, and none of the 20 runs with that log
+  had a false detection). The band and the drain cannot help there: the
+  heartbeat was not sent.
+  N consecutive misses with a 10 ms period is the same as the 50 ms
+  timeout. A timeout tied to recent jitter would not see an isolated
+  stall coming (windows before it sit at 15-30 ms). Not adopted: the
+  witness bounds the cost of a false detection to a failover, and the
+  lever left is the sender's scheduling (a real-time heartbeat thread,
+  or heartbeats from a component that does not share the guest host's
+  CPUs), a lab question (TASK-0110).
+- Liveness bound (last heartbeat -> RARP at most 250 ms): failed once
+  after in the interleaved runs (282 ms), twice before in the earlier
+  batch at load 130-195 (251, 264 ms), and once after at load 155
+  (407 ms; the rig's cut came 650 ms after its kill stamp, TASK-0073).

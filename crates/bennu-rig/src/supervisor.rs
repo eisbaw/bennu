@@ -2031,11 +2031,19 @@ fn start_heartbeat(to: SocketAddr, period: Duration) -> Result<()> {
     thread::spawn(move || {
         let start = Instant::now();
         let mut seq = 0u64;
+        let mut prev = now_ns();
         loop {
             seq += 1;
-            if let Err(e) = sock.send_to(crate::detect::render(seq, now_ns()).as_bytes(), to) {
+            let t = now_ns();
+            if let Err(e) = sock.send_to(crate::detect::render(seq, t).as_bytes(), to) {
                 eprintln!("bennu-rig supervise: heartbeat {seq} to {to}: {e}");
             }
+            // A sender that waited for a CPU is a gap the detector sees.
+            let gap = Duration::from_nanos(t.saturating_sub(prev));
+            if gap > period * 3 {
+                eprintln!("bennu-rig supervise: heartbeat {seq} sent {gap:?} after the previous one");
+            }
+            prev = t;
             let due = start + period * u32::try_from(seq).unwrap_or(u32::MAX);
             thread::sleep(due.saturating_duration_since(Instant::now()));
         }
