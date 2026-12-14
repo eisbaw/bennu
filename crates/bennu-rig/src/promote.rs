@@ -3,7 +3,10 @@
 //! device state, save it back where a device-state compare follows, `cont`,
 //! `announce-self`. One path, driven either by the rig (`poc.rs`, through
 //! its own QMP connection) or by the receiver's detector (`receiver.rs`,
-//! through the standby's spare QMP socket), behind [`Monitor`].
+//! through the standby's spare QMP socket), behind [`Monitor`]. It comes
+//! in two halves, [`prepare_resident`] (nothing leaves the host) and
+//! [`cont`] (the guest runs and emits), so the detector can prepare while
+//! it waits for the witness's grant.
 
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -64,14 +67,24 @@ pub struct Promotion {
     pub announced: u64,
 }
 
-/// Promote the resident standby whose receiver no longer runs: redo the
-/// newest committed batch in `store` into the RAM file `ram` (finishing an
-/// apply a kill interrupted; idempotent; the activated generation goes to
-/// the receiver's `log`), with `blocks` load the non-shared RAM blocks the
-/// seed shipped, then [`load_and_cont`]. With `snapshot`, the RAM file
-/// right after the redo is copied there (a test step with its own split).
-/// With `resave`, the loaded device state is saved back to [`RESAVE`] in
-/// `store` for a device-state compare.
+/// A standby made ready for `cont`: the stamps of [`Promotion`] up to
+/// `resaved`. Nothing it did is visible outside the host: the vCPUs are
+/// stopped and the NIC silent until [`cont`].
+#[derive(Debug, Clone)]
+pub struct Loaded {
+    pub epoch: u64,
+    pub bytes: u64,
+    pub start: u64,
+    pub prepare: Vec<(&'static str, u64)>,
+    pub incoming: u64,
+    pub loaded: u64,
+    pub loaded_file: PathBuf,
+    pub resave: Option<PathBuf>,
+    pub resaved: u64,
+}
+
+/// Promote the resident standby whose receiver no longer runs:
+/// [`prepare_resident`], then [`cont`].
 #[allow(clippy::too_many_arguments)]
 pub fn resident<M: Monitor>(
     m: &mut M,
@@ -84,6 +97,31 @@ pub fn resident<M: Monitor>(
     start: (&'static str, u64),
     mark: impl FnOnce(&mut M) -> Result<u64>,
 ) -> Result<Promotion> {
+    let l = prepare_resident(m, store, ram, log, blocks, snapshot, resave, start)?;
+    cont(m, l, mark)
+}
+
+/// Make the resident standby ready for `cont`, once nothing commits to
+/// `store` any more: redo the newest committed batch into the RAM file
+/// `ram` (finishing an apply a kill interrupted; idempotent; the activated
+/// generation goes to the receiver's `log`), with `blocks` load the
+/// non-shared RAM blocks the seed shipped, then [`load`] its device state.
+/// With `snapshot`, the RAM file right after the redo is copied there (a
+/// test step with its own split). With `resave`, the loaded device state
+/// is saved back to [`RESAVE`] in `store` for a device-state compare.
+/// The device-state load works once per QEMU process, so a standby that
+/// did this can promote only this generation.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_resident<M: Monitor>(
+    m: &mut M,
+    store: &Path,
+    ram: &Path,
+    log: &Path,
+    blocks: bool,
+    snapshot: Option<&Path>,
+    resave: bool,
+    start: (&'static str, u64),
+) -> Result<Loaded> {
     let (epoch, dev) = receiver::activate(store, ram, log, true)?;
     let redone = now_ns();
     let bytes = file_len(&store.join(crate::delta::batch_name(epoch)))?;
@@ -97,7 +135,7 @@ pub fn resident<M: Monitor>(
         load_blocks(m, &store.join(receiver::BLOCKS))?;
         prepare.push(("split-blocks-ms", now_ns()));
     }
-    load_and_cont(
+    load(
         m,
         epoch,
         bytes,
@@ -105,7 +143,6 @@ pub fn resident<M: Monitor>(
         start.1,
         prepare,
         resave.then(|| store.join(RESAVE)).as_deref(),
-        mark,
     )
 }
 
@@ -183,12 +220,7 @@ pub fn device_save(m: &mut impl Monitor, file: &Path) -> Result<()> {
     }
 }
 
-/// Load `file` into the paused standby, with `resave` save its device
-/// state there (TESTING.md full-state oracle: `migrate-incoming` works
-/// once per process, so the state the standby loaded is read back here,
-/// before the guest runs), `cont`, `mark` the promotion, announce. The
-/// save is a test step with its own split (`split-dev-resave-ms`, 0
-/// without it); the shipping path, which compares nothing, skips it.
+/// [`load`], then [`cont`].
 #[allow(clippy::too_many_arguments)]
 pub fn load_and_cont<M: Monitor>(
     m: &mut M,
@@ -200,18 +232,32 @@ pub fn load_and_cont<M: Monitor>(
     resave: Option<&Path>,
     mark: impl FnOnce(&mut M) -> Result<u64>,
 ) -> Result<Promotion> {
+    let l = load(m, epoch, bytes, file, start, prepare, resave)?;
+    cont(m, l, mark)
+}
+
+/// Load `file` into the paused standby and, with `resave`, save its device
+/// state there (TESTING.md full-state oracle: `migrate-incoming` works
+/// once per process, so the state the standby loaded is read back here,
+/// before the guest runs). The save is a test step with its own split
+/// (`split-dev-resave-ms`, 0 without it); the shipping path, which
+/// compares nothing, skips it.
+pub fn load(
+    m: &mut impl Monitor,
+    epoch: u64,
+    bytes: u64,
+    file: &Path,
+    start: u64,
+    prepare: Vec<(&'static str, u64)>,
+    resave: Option<&Path>,
+) -> Result<Loaded> {
     let incoming = now_ns();
     let loaded = load_device_state(m, epoch, file)?;
     if let Some(r) = resave {
         device_save(m, r)?;
     }
     let resaved = if resave.is_some() { now_ns() } else { loaded };
-    let cont = now_ns();
-    m.execute(r#"{"execute": "cont"}"#)?;
-    let promoted = mark(m)?;
-    m.execute(ANNOUNCE_SELF)?;
-    let announced = now_ns();
-    Ok(Promotion {
+    Ok(Loaded {
         epoch,
         bytes,
         start,
@@ -221,6 +267,32 @@ pub fn load_and_cont<M: Monitor>(
         loaded_file: file.to_path_buf(),
         resave: resave.map(Path::to_path_buf),
         resaved,
+    })
+}
+
+/// Run the loaded standby: `cont`, `mark` the promotion, announce. From
+/// here on the standby emits, so a caller holding authority only by a
+/// grant calls this after it.
+pub fn cont<M: Monitor>(
+    m: &mut M,
+    l: Loaded,
+    mark: impl FnOnce(&mut M) -> Result<u64>,
+) -> Result<Promotion> {
+    let cont = now_ns();
+    m.execute(r#"{"execute": "cont"}"#)?;
+    let promoted = mark(m)?;
+    m.execute(ANNOUNCE_SELF)?;
+    let announced = now_ns();
+    Ok(Promotion {
+        epoch: l.epoch,
+        bytes: l.bytes,
+        start: l.start,
+        prepare: l.prepare,
+        incoming: l.incoming,
+        loaded: l.loaded,
+        loaded_file: l.loaded_file,
+        resave: l.resave,
+        resaved: l.resaved,
         cont,
         promoted,
         announced,

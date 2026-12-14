@@ -28,7 +28,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 75] = [
+pub const NAMES: [&str; 76] = [
     "gate-kernel",
     "gate",
     "gate-early-release",
@@ -101,6 +101,7 @@ pub const NAMES: [&str; 75] = [
     "fence-isolate-rto5",
     "pocj-isolate",
     "pocj-isolate-rto5",
+    "pocj-refused-isolate",
     "pocj-early-reemit",
     "pocg-inflight",
     "pocg-release-next",

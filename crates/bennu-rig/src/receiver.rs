@@ -672,7 +672,8 @@ fn start_detector(
 /// Wait until the primary stops making progress while a generation is
 /// held (`detect.rs`: heartbeats stop and the probe or the silent bound
 /// says so, or a heartbeat reports QEMU hung), then stop acks for good
-/// ([`stop_acks`]), log `detected`, promote ([`promote::resident`]), with
+/// ([`stop_acks`]), log `detected`, prepare the promotion while claiming
+/// ([`promote::prepare_resident`]), `cont` once granted, with
 /// a journal re-emit and inject ([`after_promotion`]), and log
 /// `self-promoted`.
 fn run_detector(
@@ -774,29 +775,35 @@ fn run_detector(
     };
     stop_acks(apply)?;
     let detected_t = append(log, &detect::render_detected(&heard, timeout_ms, cause))?;
-    let inflight = d.inflight;
+    let (inflight, resave) = (d.inflight, d.resave);
+    let start = ("split-detect-ms", detected_t);
     let p = std::thread::scope(|s| {
         // PoC-J: the re-emit is read and parsed while the claim and the
         // promotion run, off the path to the first frame.
         let reemit = ring
             .is_some()
             .then(|| s.spawn(move || prepare_reemit(dir, log, inflight)));
-        // Acks stopped before the claim: nothing this standby acks from
-        // here on can let the old primary release.
-        if !d.plant_promote_first {
-            claim_until_granted(&d.witness, log)?;
-        }
-        let p = promote::resident(
-            &mut qmp,
-            dir,
-            ram,
-            log,
-            true,
-            None,
-            d.resave,
-            ("split-detect-ms", detected_t),
-            |_| Ok(now_ns()),
-        )?;
+        let loaded = if d.plant_promote_first {
+            promote::prepare_resident(&mut qmp, dir, ram, log, true, None, resave, start)?
+        } else {
+            // Acks stopped, so the newest committed batch is final: redo,
+            // ROM blocks and the device-state load run while the claim is
+            // out, and only `cont`, the first step anyone outside sees,
+            // waits for the grant. Nothing of this ran before the probe
+            // confirmed: a refused claim leaves the standby applying.
+            let prep = s.spawn(move || {
+                let r = promote::prepare_resident(&mut qmp, dir, ram, log, true, None, resave, start);
+                (qmp, r)
+            });
+            // Acks stopped before the claim: nothing this standby acks
+            // from here on can let the old primary release.
+            let granted = claim_until_granted(&d.witness, log);
+            let (q, loaded) = prep.join().map_err(|_| "promotion preparation panicked")?;
+            qmp = q;
+            granted?;
+            loaded?
+        };
+        let p = promote::cont(&mut qmp, loaded, |_| Ok(now_ns()))?;
         if let (Some(ring), Some(r)) = (&ring, reemit) {
             let r = r.join().map_err(|_| "re-emit preparation panicked")??;
             after_promotion(r, p.epoch, log, ring)?;

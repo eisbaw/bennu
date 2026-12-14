@@ -1285,6 +1285,7 @@ pub fn eval(out: &Path, seed: u64, scenario: &str) -> Result<()> {
             pages: ship.pages,
             link: ship.link,
             inflight: ship.inflight,
+            stall_first: false,
         };
         return crate::fence::run_with(out, seed, scenario, crate::fence::Case::Isolate, opts);
     }
