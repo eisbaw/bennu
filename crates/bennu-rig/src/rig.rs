@@ -915,7 +915,8 @@ impl Rig {
         let t0 = self.start_vm(node, ip, mac, knobs, Start::Boot, ram, false)?;
         let d = self.wait_listening(node, ip, t0)?;
         let console = self.vm_dir(node).join(qemu::CONSOLE);
-        let text = fs::read_to_string(&console).map_err(|e| format!("{}: {e}", console.display()))?;
+        let text =
+            fs::read_to_string(&console).map_err(|e| format!("{}: {e}", console.display()))?;
         let want = knobs.machine.vcpus;
         match guest_cpus(&text) {
             Some(n) if n == want => Ok(d),
@@ -957,7 +958,8 @@ impl Rig {
     ) -> Result<()> {
         let dir = self.vm_dir(node);
         let old = self.out.join(format!("vm-{node}-old"));
-        fs::rename(&dir, &old).map_err(|e| format!("{} -> {}: {e}", dir.display(), old.display()))?;
+        fs::rename(&dir, &old)
+            .map_err(|e| format!("{} -> {}: {e}", dir.display(), old.display()))?;
         self.start_vm(node, ip, mac, knobs, Start::Incoming, Some(ram), true)?;
         self.qmp(node, r#"{"execute": "query-status"}"#).map(drop)
     }
@@ -1061,7 +1063,9 @@ impl Rig {
         let mut argv = vec![bin.to_string_lossy().into_owned()];
         let backing = match ram {
             Some(file) if again && file.exists() => {
-                let len = fs::metadata(file).map_err(|e| format!("{}: {e}", file.display()))?.len();
+                let len = fs::metadata(file)
+                    .map_err(|e| format!("{}: {e}", file.display()))?
+                    .len();
                 if len != knobs.machine.ram_bytes() {
                     return Err(format!(
                         "{}: {len} bytes, the guest has {}",
@@ -1207,6 +1211,25 @@ impl Rig {
             after_ack,
         })?;
         self.cut_all(&topo::links_of(node))?;
+        self.reap_guest(node)?;
+        self.event(|t| RigEvent::Dead {
+            t,
+            node: node.to_string(),
+        })?;
+        Ok(kill_t)
+    }
+
+    /// QEMU of `node` dies while the rest of the node lives (its
+    /// supervisor, its kernel, its links): frozen first so it emits nothing
+    /// after the `kill` stamp, then SIGKILLed and reaped (`dead`). The
+    /// links stay up; only a fence cuts them. Returns the kill's stamp.
+    pub fn kill_qemu_only(&mut self, node: &str, after_ack: u64) -> Result<u64> {
+        freeze(self.qemu_pid(node)?)?;
+        let kill_t = self.event(|t| RigEvent::Kill {
+            t,
+            node: node.to_string(),
+            after_ack: Some(after_ack),
+        })?;
         self.reap_guest(node)?;
         self.event(|t| RigEvent::Dead {
             t,
@@ -1665,9 +1688,12 @@ fn open_rig_log(path: &Path) -> Result<File> {
 /// The CPU count the guest init prints at start (`bennu-guest: cpus N`).
 /// Pure.
 fn guest_cpus(console: &str) -> Option<u32> {
-    console
-        .lines()
-        .find_map(|l| l.trim_end().strip_prefix("bennu-guest: cpus ")?.parse().ok())
+    console.lines().find_map(|l| {
+        l.trim_end()
+            .strip_prefix("bennu-guest: cpus ")?
+            .parse()
+            .ok()
+    })
 }
 
 fn guest_ip(addr_show: &str) -> Result<String> {

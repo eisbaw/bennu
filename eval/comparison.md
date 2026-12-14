@@ -1309,3 +1309,40 @@ Reading notes.
   judged on the client log and the query, not by the checker.
 - Host shared, load 30-60. Three runs per cell; ranges, not
   distributions.
+
+## Partition matrix (TASK-0067)
+
+Shipping path with witness and fence, txn client, 128 MiB guest, 1 vCPU,
+seed 1, 3 runs per case, branch task-0067-partition on 5922eb8df117 plus its
+uncommitted changes (the same code as the merge), shared dev host. Each
+case declared its outcome in the manifest before the run. Cases where
+the primary keeps authority are kept runs (FORMATS.md): the checker
+judges them from the fault instead of INVALID no-kill. Times are from
+the fault (fence-timing), ms, min..max over the runs.
+
+| case | fault | declared (promoted / emitters / serving) | expected verdict | actual (3 runs) | fault -> detected | fault -> promoted (RARP) | fault -> next reply |
+|---|---|---|---|---|---|---|---|
+| partition-primary-killed | primary power pulled | standby / standby / standby | PASS | PASS x3 | 57-67 (silent) | 66-123 | 226-229 |
+| partition-qemu-dies | primary QEMU SIGKILL, supervisor and links up | standby / standby / standby | PASS | PASS x3 | 204-233 (silent-bound) | 214-244 | 224-454 |
+| fence-partition | replication link cut | standby / standby / standby | PASS | PASS x2 here, plus every gate | 60-61 | 70-77 | 222-228 |
+| partition-client-cut | primary client link cut | none / none / none | FAIL reply-timeout | FAIL reply-timeout x3 | no detection | - | outage |
+| fence-standby-killed | standby power pulled | none / none / none | FAIL reply-timeout | FAIL reply-timeout x3 | - | - | outage |
+| fence-standby-killed-unprotected (plant) | as above, primary releases unshipped | none / none / none | FAIL outcome-mismatch | FAIL outcome-mismatch (emitters expected none observed primary) x3 | - | - | served, unprotected |
+| fence-witness-unreachable | standby witness link, then replication link | none / none / none | FAIL reply-timeout | FAIL reply-timeout x3 | claim fails | - | outage |
+| partition-witness-killed | witness process killed | none / primary / primary | PASS | PASS x3 | - | - | primary serves on |
+| partition-primary-witness-cut | primary witness link cut | none / primary / primary | PASS | PASS x3 | - | - | primary serves on |
+| partition-old-primary-returns | replication cut, then every old-primary link restored after the RARP | standby / standby / standby | PASS | PASS x3 (72 acks, about 60 after the heal) | 56-61 | 67-72 | 220-224 |
+
+Findings:
+- QEMU dying under a live supervisor is detected by the silent bound, not
+  by the liveness query: the supervisor exits when its QMP socket breaks,
+  heartbeats stop, the primary's kernel answers the probe, and the claim
+  waits out the 200 ms bound. About 150 ms slower than a power pull. The
+  "heartbeats go on" variant does not arise with today's supervisor
+  (TASK-0133).
+- A primary cut from its clients is an outage with no takeover: nothing
+  watches the client path (heartbeats, acks and the probe all use the
+  replication link). By design so far; TASK-0132.
+- The fenced old primary, healed, emits nothing: its supervisor ended on
+  the broken link, the standby acks nothing after detection, and its gate
+  holds everything. Healing does not reach it through any release path.

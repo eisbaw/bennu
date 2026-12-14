@@ -126,8 +126,7 @@ fn delivered_frames<'a>(
 /// delivered: what a fenced or cut node tried to send. Information only,
 /// never part of the verdict; empty without guest frames or a kill.
 pub fn undelivered_after_kill(ev: &Evidence) -> Vec<(String, u64)> {
-    let (Some(frames), Some(auth)) = (ev.frames, ev.rig.authority_change(&ev.manifest.primary))
-    else {
+    let (Some(frames), Some(auth)) = (ev.frames, reference(ev)) else {
         return vec![];
     };
     let c = Capture::from_frames(frames, ev.rig, auth.t);
@@ -141,7 +140,7 @@ pub fn undelivered_after_kill(ev: &Evidence) -> Vec<(String, u64)> {
 pub fn check(ev: &Evidence) -> Verdict {
     let primary = ev.manifest.primary.as_str();
     let acks: Vec<Ack> = ev.client.acks().collect();
-    let authority = ev.rig.authority_change(primary);
+    let authority = reference(ev);
     let kill_t = authority.map(|a| a.t);
     let acks_before_kill = kill_t.map_or(0, |k| acks.iter().filter(|a| a.0 <= k).count() as u64);
     // Time of the first ack after the kill (the reply the failover owes).
@@ -200,6 +199,27 @@ pub fn check(ev: &Evidence) -> Verdict {
     let authority = authority.expect("preconditions guarantee a kill");
     let capture = capture.expect("preconditions guarantee a kill");
     verdict(rules(ev, authority, &acks, &promoted, &capture))
+}
+
+/// "The kill": the kill or fence of the primary; in a kept run (no such
+/// line, and the manifest declares `expect promoted none`) the triggered
+/// fault, the instant the run is judged from while the primary keeps
+/// authority.
+fn reference(ev: &Evidence) -> Option<Authority> {
+    let declared_none = ev
+        .manifest
+        .expect
+        .as_ref()
+        .is_some_and(|e| e.promoted.is_none());
+    ev.rig.authority_change(&ev.manifest.primary).or_else(|| {
+        ev.rig
+            .trigger()
+            .filter(|_| declared_none)
+            .map(|(t, _)| Authority {
+                t,
+                kind: AuthorityKind::Kept,
+            })
+    })
 }
 
 /// The node whose records are judged and that must carry the first reply
@@ -418,6 +438,11 @@ fn trigger_mismatch(ev: &Evidence, auth: Authority, acks: &[Ack]) -> Option<Reas
         AuthorityKind::Kill => match ev.rig.kill_of(primary) {
             Some((t, Some(seq))) => (t, seq, "kill", "kills", "kill"),
             _ => return mismatch(format!("'kill {primary}' has no after-ack trigger")),
+        },
+        // A kept run is judged from its trigger, so it has one.
+        AuthorityKind::Kept => match ev.rig.trigger() {
+            Some((t, seq)) => (t, seq, "fault", "acts", "fault"),
+            None => return mismatch("a kept run without an after-ack trigger".into()),
         },
         AuthorityKind::Fence => match ev.rig.triggered_fault().filter(|c| c.0 <= auth.t) {
             Some((t, seq)) => (t, seq, "fault", "acts", "fault"),
