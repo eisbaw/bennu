@@ -28,7 +28,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 71] = [
+pub const NAMES: [&str; 73] = [
     "gate-kernel",
     "gate",
     "gate-early-release",
@@ -67,6 +67,8 @@ pub const NAMES: [&str; 71] = [
     "poch-oracle",
     "poch-xor-base",
     "poch-production",
+    "poci-pitr",
+    "poci-pitr-wrong-squash",
     "poc-d-periodic",
     "poc-d-sense",
     "poc-d-idle",
@@ -150,6 +152,8 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
             crate::poc::oracle(out, name, C_CHECKED, OraclePlant::XorBase, Some("xlz4"))
         }
         "poch-production" => crate::poc::poch_production(out, seed, name),
+        "poci-pitr" => crate::poci::pitr(out, name, false),
+        "poci-pitr-wrong-squash" => crate::poci::pitr(out, name, true),
         "pocg-inflight" | "pocg-release-next" => crate::poc::pocg(out, seed, name),
         "poc-d-periodic" => crate::poc::run(
             out,
@@ -921,7 +925,9 @@ pub(crate) fn wait_kill_ack(
     sched: &schedule::Schedule,
 ) -> Result<trigger::Ack> {
     let client_log = out.join("client.log");
-    let deadline = Instant::now() + KILL_TRIGGER_TIMEOUT;
+    // Long eval runs (PoC-I's a<N>) get 200 ms per ack beyond the bound.
+    let bound = KILL_TRIGGER_TIMEOUT.max(Duration::from_millis(200) * sched.kill_after_ack as u32);
+    let deadline = Instant::now() + bound;
     let mut pending = sched.faults.iter().peekable();
     loop {
         // The client creates its log once connected; until then, no acks.
@@ -950,9 +956,7 @@ pub(crate) fn wait_kill_ack(
         }
         if Instant::now() > deadline {
             let _ = client.kill();
-            return Err(format!(
-                "no kill trigger within {KILL_TRIGGER_TIMEOUT:?} ({acks} acks)"
-            ));
+            return Err(format!("no kill trigger within {bound:?} ({acks} acks)"));
         }
         thread::sleep(Duration::from_millis(2));
     }

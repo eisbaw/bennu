@@ -70,6 +70,7 @@ internal (run by the rig inside its namespaces):
       x-bennu-cut; cut-checked: plus the page compare as a cross-check),
       else PoC-A full checkpoints
   bennu-rig receive --listen ADDR --dir DIR --log FILE [--ram FILE]
+      [--archive DIR]
       [--plant ack-before-publication|promote-before-grant|early-reemit|preship-apply-early]
       [--crash-point after-commit|mid-apply|mid-preship]
       [--heartbeat ADDR --heartbeat-timeout-ms N --vm-dir DIR
@@ -77,7 +78,8 @@ internal (run by the rig inside its namespaces):
       checkpoint receiver, in the standby's namespace; --ram: PoC-A2, apply
       delta batches to that shared RAM file; --heartbeat: promote only once
       the witness granted term T+1; --journal: PoC-J, after the grant and
-      promotion re-emit the promoted epoch's frames and inject the journaled ones
+      promotion re-emit the promoted epoch's frames and inject the journaled ones;
+      --archive: PoC-I, hard-link each committed record into DIR after its ACK
   bennu-rig witness --listen ADDR --state FILE --log FILE --fence-agent ADDR
       --init-holder NODE [--fence-timeout-ms N] [--plant grant-before-fence]
       the witness, in the witness namespace (witness.rs)
@@ -484,6 +486,7 @@ fn cmd_receive(args: &[String]) -> Result<(), String> {
             "node",
             "journal",
             "inflight",
+            "archive",
         ],
     )?;
     let witness = match (o.get("witness"), o.get("term"), o.get("node")) {
@@ -568,22 +571,29 @@ fn cmd_receive(args: &[String]) -> Result<(), String> {
         return Err("--witness needs --heartbeat: only the detector asks it".into());
     }
     match o.get("ram") {
-        None if plant || apply_early || hook.is_some() || detect.is_some() => {
-            Err("--plant, --crash-point and --heartbeat need --ram".into())
+        None if plant
+            || apply_early
+            || hook.is_some()
+            || detect.is_some()
+            || o.contains_key("archive") =>
+        {
+            Err("--plant, --crash-point, --heartbeat and --archive need --ram".into())
         }
         None => bennu_rig::receiver::run(listen, &dir, &log),
-        Some(r) => {
-            bennu_rig::receiver::run_delta(
-                listen,
-                &dir,
-                &absolute(r)?,
-                &log,
-                plant,
-                hook,
-                detect,
-                apply_early,
-            )
-        }
+        Some(r) => bennu_rig::receiver::run_delta(
+            listen,
+            &dir,
+            &absolute(r)?,
+            &log,
+            plant,
+            hook,
+            detect,
+            apply_early,
+            o.get("archive")
+                .map(|a| absolute(a))
+                .transpose()?
+                .as_deref(),
+        ),
     }
 }
 

@@ -139,7 +139,7 @@ pub enum Variant {
 
 impl Variant {
     /// The supervisor's `--capture` (`None`: full checkpoints).
-    fn capture(self) -> Option<&'static str> {
+    pub(crate) fn capture(self) -> Option<&'static str> {
         match self {
             Variant::A => None,
             Variant::A2 => Some("delta"),
@@ -157,7 +157,7 @@ impl Variant {
     }
 
     /// The output gate: the supervisor's default for the capture mode.
-    fn gate(self) -> GateKind {
+    pub(crate) fn gate(self) -> GateKind {
         match self {
             Variant::D { plug: true, .. } => GateKind::Netlink,
             _ => default_gate(self.capture()),
@@ -322,6 +322,9 @@ pub struct Ship {
     pub tau_ms: Option<u64>,
     /// output-bg's background interval, ms (`None`: the default).
     pub background_ms: Option<u64>,
+    /// PoC-I: the receiver hard-links each committed record into an
+    /// archive log (`archive.rs`); the run then measures the log.
+    pub archive: bool,
 }
 
 /// Clean rounds before a pre-shipped page is due: the 2-bit counter's
@@ -435,7 +438,12 @@ fn run_with(
     }
     let harness = harness(&rig)?;
     let primary_ram = rig.mount_tmpfs("primary-ram")?;
-    let standby_ram = rig.mount_tmpfs("standby-ram")?;
+    // PoC-I: the log keeps every record, many times RAM under the writer.
+    let standby_ram = if ship.archive {
+        rig.mount_tmpfs_sized("standby-ram", crate::poci::ARCHIVE_TMPFS)?
+    } else {
+        rig.mount_tmpfs("standby-ram")?
+    };
     let (primary_file, standby_file) = (primary_ram.join(RAM), standby_ram.join(RAM));
     let shared = variant != Variant::A;
     let (primary_shared, standby_shared) = (
@@ -481,7 +489,9 @@ fn run_with(
     } else {
         None
     };
-    let receiver_args: Vec<&str> = match (mode, &witness_args) {
+    let archive_dir = standby_ram.join(crate::poci::ARCHIVE_DIR);
+    let archive_arg = archive_dir.to_string_lossy().into_owned();
+    let mut receiver_args: Vec<&str> = match (mode, &witness_args) {
         (Mode::AckBeforePublication, _) => vec!["--plant", "ack-before-publication"],
         (_, Some((_, w))) => detect_args
             .iter()
@@ -490,6 +500,12 @@ fn run_with(
             .collect(),
         _ => vec![],
     };
+    if ship.archive {
+        if variant == Variant::A {
+            return Err(format!("{scenario}: the log needs delta batches"));
+        }
+        receiver_args.extend(["--archive", archive_arg.as_str()]);
+    }
     let mut recv = start_receiver(&mut rig, out, &standby_ram, standby_shared, &receiver_args)?;
     // The primary's side of the device-state compare at promotion.
     let keep_dir = primary_ram.join("dev");
@@ -854,6 +870,9 @@ fn run_with(
                 sched.repl_netem.label(),
             ),
         )?;
+        if ship.archive {
+            crate::poci::measure_log(out, &archive_dir, p.epoch)?;
+        }
     }
     say(&format!(
         "{scenario}: failover split\n{}",
@@ -954,7 +973,7 @@ fn run_with(
 
 /// Fields that may differ between the primary's device state at a cut and
 /// the standby's after loading it (`acceptance/devstate.ignore`).
-const DEVSTATE_IGNORE: &str = include_str!("../../../acceptance/devstate.ignore");
+pub(crate) const DEVSTATE_IGNORE: &str = include_str!("../../../acceptance/devstate.ignore");
 
 /// Device-state equality at promotion (TASK-0047): the primary's device
 /// state at the promoted cut against the standby's, saved after its load
@@ -1239,7 +1258,9 @@ pub fn pocg(out: &Path, seed: u64, scenario: &str) -> Result<()> {
 /// replication link `1g`, `1g5`, `1g20` (1 Gbit with RTT 0, 5, 20 ms;
 /// [`shaped_link`]), `k<N>` (PoC-G: N batches in flight), `tau<ms>`
 /// (PoC-F: pre-ship rounds with that retention) and `b<s>` (output-bg's
-/// background interval in seconds).
+/// background interval in seconds), `log` (PoC-I: the
+/// receiver archives each record; the run measures the log, [`crate::poci`])
+/// and `a<N>` (kill on ack N instead).
 pub fn eval(out: &Path, seed: u64, scenario: &str) -> Result<()> {
     let ship = parse_eval(scenario)?;
     if let Some(journal) = ship.isolate {
@@ -1285,7 +1306,7 @@ pub fn parse_eval(scenario: &str) -> Result<Ship> {
     let want = || {
         format!(
             "{scenario}: want eval-<fused|unfused|periodic|pocj|fenced|zlz4|xlz4>-<txn|writer|kv>\
-             [-rto5][-zlz4|-xlz4][-1g|-1g5|-1g20][-k<N>][-tau<ms>][-b<s>]"
+             [-rto5][-zlz4|-xlz4][-1g|-1g5|-1g20][-k<N>][-tau<ms>][-b<s>][-log][-a<N>]"
         )
     };
     let rest = scenario.strip_prefix("eval-").ok_or_else(want)?;
@@ -1301,6 +1322,7 @@ pub fn parse_eval(scenario: &str) -> Result<Ship> {
         c => (c, None),
     };
     let (mut rto, mut link, mut inflight) = (None, None, None);
+    let (mut archive, mut kill_ack) = (false, None);
     let (mut tau_ms, mut background_ms) = (None, None);
     for m in words {
         if let Some((t, b)) = tau_or_background(m) {
@@ -1313,6 +1335,14 @@ pub fn parse_eval(scenario: &str) -> Result<Ship> {
         }
         match m {
             "rto5" if rto.is_none() => rto = Some(crate::fence::RTO_MIN_CONTROL_MS),
+            "log" if !archive => archive = true,
+            _ if kill_ack.is_none() && m.starts_with('a') => {
+                let k: u64 = m[1..].parse().map_err(|_| want())?;
+                if k == 0 {
+                    return Err(want());
+                }
+                kill_ack = Some(k);
+            }
             "zlz4" | "xlz4" if pages.is_none() => {
                 pages = Some(if m == "zlz4" { "zlz4" } else { "xlz4" });
             }
@@ -1392,11 +1422,19 @@ pub fn parse_eval(scenario: &str) -> Result<Ship> {
     if let Some(b) = background_ms {
         named.push_str(&format!(" b{}", b / 1000));
     }
+    if archive {
+        named.push_str(" log");
+    }
+    if archive && isolate.is_some() {
+        return Err(format!(
+            "{scenario}: log runs on the shipping path only, not pocj or fenced"
+        ));
+    }
     Ok(Ship {
         knobs,
         unfused,
         policy,
-        kill_after_ack: Some(EVAL_KILL_ACK),
+        kill_after_ack: Some(kill_ack.unwrap_or(EVAL_KILL_ACK)),
         // One process per run: the leak is its one label.
         eval: Some((named.leak(), workload)),
         client_rto_min_ms: rto,
@@ -1407,6 +1445,7 @@ pub fn parse_eval(scenario: &str) -> Result<Ship> {
         pipelined: None,
         tau_ms,
         background_ms,
+        archive,
     })
 }
 
@@ -1467,7 +1506,11 @@ impl Silence {
         if self.checked {
             v.push("checked".into());
         }
-        if v.is_empty() { "-".into() } else { v.join(",") }
+        if v.is_empty() {
+            "-".into()
+        } else {
+            v.join(",")
+        }
     }
 }
 
@@ -2000,7 +2043,7 @@ fn keep_silent(
 }
 
 /// Expected outcome of each oracle scenario, `<scenario> <outcome>` lines.
-const ORACLE_EXPECTED: &str = include_str!("../../../acceptance/oracle.expected");
+pub(crate) const ORACLE_EXPECTED: &str = include_str!("../../../acceptance/oracle.expected");
 /// `poc-c-dev-delta-base`: epochs the supervisor may cut before it stops,
 /// enough for one whose grandparent's device state differs from the
 /// parent's, which the plant needs.
@@ -2776,7 +2819,7 @@ fn ram_outcome(d: &[oracle::PageDiff], dropped: Option<&str>) -> String {
 }
 
 /// The expected outcome of `scenario`: exactly one line names it.
-fn oracle_case(text: &str, scenario: &str) -> Result<String> {
+pub(crate) fn oracle_case(text: &str, scenario: &str) -> Result<String> {
     let found: Vec<&str> = text
         .lines()
         .filter(|l| !l.starts_with('#'))
@@ -3181,9 +3224,9 @@ impl Supervisor {
 
 /// The rig's own QMP connection to `node`'s QEMU, as a promotion
 /// [`Monitor`]; its commands go to `commands.log`.
-struct OnNode<'a> {
-    rig: &'a mut Rig,
-    node: &'a str,
+pub(crate) struct OnNode<'a> {
+    pub(crate) rig: &'a mut Rig,
+    pub(crate) node: &'a str,
 }
 
 impl Monitor for OnNode<'_> {
@@ -3301,7 +3344,11 @@ pub(crate) fn detected_promotion(
 /// by the rig's, the fence of the primary (its `fence` or the
 /// `fence-after-kill` note) precedes the RARP at `rarp`. Returns a
 /// summary. Pure.
-pub(crate) fn granted_before_promoted(receiver_log: &str, rig_log: &str, rarp: u64) -> Result<String> {
+pub(crate) fn granted_before_promoted(
+    receiver_log: &str,
+    rig_log: &str,
+    rarp: u64,
+) -> Result<String> {
     let stamp_of = |word: &str| {
         receiver_log.lines().find_map(|l| {
             let mut w = l.split(' ');
@@ -3697,11 +3744,12 @@ pub fn crash_point(
     })?;
     // A torn guest, or a planted wrong generation, has no deterministic
     // verdict: those runs end at the oracle or the generation check.
-    let want = if matches!(mode, CrashMode::NoRedo | CrashMode::PreshipApplyEarly) || point.planted() {
-        None
-    } else {
-        Some(journey_case(JOURNEY_EXPECTED, scenario)?)
-    };
+    let want =
+        if matches!(mode, CrashMode::NoRedo | CrashMode::PreshipApplyEarly) || point.planted() {
+            None
+        } else {
+            Some(journey_case(JOURNEY_EXPECTED, scenario)?)
+        };
     let reply_timeout_ms = POSITIVE_REPLY_TIMEOUT_MS;
     let hold = HoldAt::KillAck;
     let sched = journey_setup(out, seed, scenario, reply_timeout_ms, hold)?;
@@ -4475,7 +4523,8 @@ mod tests {
 
     #[test]
     fn a_detection_promotes_through_the_grant_and_commits_nothing_after() {
-        let rig = "bennu-rig-log 3\n10 kill primary after-ack 5\n30 note fence-after-kill primary\n";
+        let rig =
+            "bennu-rig-log 3\n10 kill primary after-ack 5\n30 note fence-after-kill primary\n";
         let good = "5 committed 3 pages 1\n20 detected last-heartbeat 9\n31 granted 2 by w\n\
                     40 self-promoted 3 bytes 1\n";
         assert!(granted_before_promoted(good, rig, 45).is_ok());

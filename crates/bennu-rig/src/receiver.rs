@@ -189,6 +189,7 @@ pub fn current(dir: &Path) -> Result<(u64, PathBuf)> {
 /// committed, applied or acknowledged: the old primary releases nothing
 /// more. After promoting, the process exits 0; a closed connection does
 /// not end it before that.
+#[allow(clippy::too_many_arguments)]
 pub fn run_delta(
     listen: SocketAddr,
     dir: &Path,
@@ -198,6 +199,7 @@ pub fn run_delta(
     crash_point: Option<CrashPoint>,
     detect: Option<Detect>,
     preship_apply_early: bool,
+    archive: Option<&Path>,
 ) -> Result<()> {
     if crash_point.is_some_and(|p| p.side() != crashpoint::Side::Receiver) {
         return Err("--crash-point: that point is the supervisor's".into());
@@ -229,6 +231,10 @@ pub fn run_delta(
         Some(d) if d.journal => Some(journal::start(crate::topology::GUEST_MAC)?),
         _ => None,
     };
+    if let Some(a) = archive {
+        // A hard link per record: the log must share the store's file system.
+        fs::create_dir_all(a).map_err(|e| format!("{}: {e}", a.display()))?;
+    }
     let listener = TcpListener::bind(listen).map_err(|e| format!("bind {listen}: {e}"))?;
     let log_path = log;
     let mut log = OpenOptions::new()
@@ -265,6 +271,7 @@ pub fn run_delta(
         &reemit,
         &apply,
         &held,
+        archive,
     );
     let Some(detector) = detector else {
         return served;
@@ -295,6 +302,7 @@ fn serve(
     reemit: &AtomicBool,
     apply: &Mutex<bool>,
     held_gen: &AtomicU64,
+    archive: Option<&Path>,
 ) -> Result<()> {
     let (plant, crash_point, armed) = plants;
     let (stream, peer) = listener.accept().map_err(|e| format!("accept: {e}"))?;
@@ -455,7 +463,7 @@ fn serve(
             // Shipped once (the seed); kept for promotion, never dropped.
             write_whole(dir, BLOCKS, &[batch.blocks])?;
         }
-        commit(dir, &h, &payload, prefix, &dev)?;
+        let record = commit(dir, &h, &payload, prefix, &dev)?;
         let committed_t = now_ns();
         held = h.epoch;
         held_gen.store(held, Ordering::SeqCst);
@@ -500,6 +508,16 @@ fn serve(
         )
         .and_then(|()| log.flush())
         .map_err(|e| format!("receiver log: {e}"))?;
+        if let Some(a) = archive {
+            // PoC-I: after the ACK, so the output commit waits on nothing
+            // the log does (`archive.rs`).
+            let t0 = now_ns();
+            let name = a.join(delta::batch_name(h.epoch));
+            fs::hard_link(&record, &name).map_err(|e| format!("{}: {e}", name.display()))?;
+            let t1 = now_ns();
+            log_line!(log, "{t1} archived {} ns {}", h.epoch, t1 - t0)
+                .map_err(|e| format!("receiver log: {e}"))?;
+        }
         if hold == Some(CrashPoint::MidApply) {
             let n = batch.pages.len();
             apply_writes(&batch, ram_file, n / 2)?;
@@ -1282,6 +1300,7 @@ mod tests {
                     &off,
                     &apply,
                     &held,
+                    None,
                 )
             });
             let mut up = TcpStream::connect(at).unwrap();
