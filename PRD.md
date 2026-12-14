@@ -646,6 +646,25 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
     a bound in one place), not speed; the cost is to be remeasured on a
     quiet host. Bounded by tail drop (TASK-0061).
 
+15. **The witness is a second detector; the primary serves on unprotected
+    by default when its partner is lost** (owner, 2026-12-15, after the
+    weather matrix and an MPED review). The primary's heartbeat also
+    reaches the witness; a standby asks the witness before it stops acks
+    and claims, and the witness grants a non-holder only when it has
+    itself not heard the holder (two observers on two paths), fencing
+    first as before. When the primary's oldest unacked epoch exceeds
+    `--unprotected-after` (default 1000 ms; `never` keeps holding), it
+    asks the witness for the next term; on the grant it releases without
+    waiting for acks and the standby, now behind released output, is
+    refused and must resync. Invariant 1 becomes: no standby whose
+    generation predates released output is ever promoted. Loud by
+    design: a log line, a status field and the term change. The witness
+    pushes no decisions and keeps no link statistics; it must sit in a
+    third failure domain (deployment requirement, untestable on the rig).
+    Planned switchover is an operator tool, not MVP. MVP storage is
+    RAM-only; a read-only boot disk is later work. Tasks: TASK-0150,
+    TASK-0136, TASK-0151, TASK-0144.
+
 ## Open decisions
 
 1. *(Closed by decision 14.)*

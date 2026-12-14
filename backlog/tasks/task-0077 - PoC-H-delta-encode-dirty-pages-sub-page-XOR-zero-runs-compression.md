@@ -1,11 +1,11 @@
 ---
 id: TASK-0077
 title: 'PoC-H: delta-encode dirty pages (sub-page XOR, zero runs, compression)'
-status: In Progress
+status: Done
 assignee:
   - '@claude'
 created_date: '2026-12-13T20:09:10Z'
-updated_date: '2026-12-14T22:21:08Z'
+updated_date: '2026-12-14T23:29:53Z'
 labels:
   - poc
   - wave-4
@@ -54,4 +54,6 @@ AC1 not met as written: the hyp (expected ratios, falsify-if) was committed befo
 Gotchas: generic codec functions monomorphised into the unoptimised rig ran ~20x slower (26 ms per txn cut); the work now sits in non-generic fns compiled at the crate's opt-level 3. The RAM writer flatters both encodings (80x/35x). Filed TASK-0098 (CRC over decoded pages), TASK-0099 (bounded hot-page cache), TASK-0100 (decode before ack).
 
 Fable backlog refinement 2026-12-14: proposed close: AC 1 asked for a measurement before any encoder; the encoders were built and measured instead (xlz4 25-80x fewer bytes), which answers it.
+
+Closed 2026-12-15 as done to the extent measured (owner decision). Unmet parts are superseded: pause target met for txn by TASK-0082 (2.4-3.0 ms), encodings by TASK-0111/0146, pre-ship heuristics stay opt-in per pruning round 5. Open remainders, if needed, get their own small tasks.
 <!-- SECTION:NOTES:END -->

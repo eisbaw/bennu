@@ -6,8 +6,8 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-14T23:03:10Z'
+updated_date: '2026-12-14T23:29:51Z'
 labels:
-  - mvp
   - availability
 dependencies: []
 priority: medium
@@ -24,4 +24,13 @@ Cooperative role swap for maintenance and for the witness's 'primary's connectiv
 <!-- AC:BEGIN -->
 - [ ] #1 Operator- or witness-triggered switchover on a running kv/txn workload: no acknowledged transaction lost, one emitter at a time (checker PASS), client gap measured (~3 runs)
 - [ ] #2 Switchover then switch back (old primary rejoined as standby) works twice in a row
+- [ ] #3 Standby does not ack the final cut within a stated bound: the primary resumes, term unchanged, nothing lost
+- [ ] #4 Primary killed or frozen after the final cut, before confirming step-down: the standby takes the ordinary fenced claim, PASS
+- [ ] #5 Planted 'old primary releases the final epoch after handover': two-emitters, red then green
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Owner decision 2026-12-15: operator-triggered only, not MVP, not a witness decision. 'No fence needed' holds only once the primary has confirmed its gate is closed and QEMU stopped.
+<!-- SECTION:NOTES:END -->

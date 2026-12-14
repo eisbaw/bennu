@@ -1,10 +1,10 @@
 ---
 id: TASK-0068
 title: 'Re-plan: wave 4'
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-13T17:56:05Z'
-updated_date: '2026-12-14T22:21:07Z'
+updated_date: '2026-12-14T23:29:53Z'
 labels:
   - replan
   - wave-4
@@ -42,4 +42,6 @@ forward-carried from TASK-0077: PoC-H measured (eval/comparison.md): xlz4 25-80x
 forward-carried from TASK-0076/TASK-0101: on 1 Gbit links xlz4 dominates raw on hold/bytes/txn/s (not on CPU or memory); K=2 dominated with one synchronous client (TASK-0102 for a workload with overlap). eval/comparison.md shaped-link section has the verdict table.
 
 Fable backlog refinement 2026-12-14: this refinement (MVP definition, TASK-0134..0147, priorities) is the re-plan in substance. Close once the owner accepts it and the PRD 'Direction' section names the MVP; waves 4 and 5 labels are history.
+
+Closed 2026-12-15 (owner decision): waves 3-5 were planned and run through the backlog loop and two Fable refinement passes (5129318, 8b69d3b); no separate re-plan pending.
 <!-- SECTION:NOTES:END -->

@@ -1,11 +1,11 @@
 ---
 id: TASK-0080
 title: 'Speed: pipeline hygiene, fused cut, device-state delta (one cycle)'
-status: In Progress
+status: Done
 assignee:
   - '@claude'
 created_date: '2026-12-13T20:42:25Z'
-updated_date: '2026-12-14T22:21:07Z'
+updated_date: '2026-12-14T23:29:53Z'
 labels:
   - poc
   - wave-4
@@ -54,4 +54,6 @@ Third gate on merge aeaf41a: 47 ok, 1 FAIL: poc-c-dev-delta-base 'not-refused-3'
 Final: master a71060e (merge of origin/master, backlog only, over bf26987) passes nix develop -c just e2e, exit 0, 48 checks, clean tree (fork b7909e1b22d on qemu-bennu). AC1 left open: measured before/after as asked, but both registered targets were missed (ship+ack of the 4.5 MB batch 9-12 ms vs < 10; txn pause p50 4.3-9.5 ms vs <= 5, one run of six under); follow-ups TASK-0082 (device save floor), TASK-0085 (standby commit). AC2: both plants red under their mutants (m1: CRC check removed -> not-refused-3; m2: commit before the planted ACK -> outcome whole), green on the branch (crash sweep 3/3, dev-delta-base 5/5). AC3: crash sweep 24/24 as expected; e2e 48/48.
 
 Fable backlog refinement 2026-12-14: proposed close. AC 1's targets: txn pause p50 at most 5 ms is met since TASK-0082 (2.6-2.9 ms, eval/comparison.md); ship+ack of the writer batch went to TASK-0085 (Done). Not verified by a fresh run here; whoever closes it checks the writer row.
+
+Closed 2026-12-15 as done to the extent measured (owner decision). Unmet parts are superseded: pause target met for txn by TASK-0082 (2.4-3.0 ms), encodings by TASK-0111/0146, pre-ship heuristics stay opt-in per pruning round 5. Open remainders, if needed, get their own small tasks.
 <!-- SECTION:NOTES:END -->

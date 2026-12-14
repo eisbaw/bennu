@@ -3,9 +3,10 @@ id: TASK-0144
 title: >-
   Storage scope for the MVP: RAM-only guest, or a read-only boot disk identical
   on both hosts
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-14T22:19:47Z'
+updated_date: '2026-12-14T23:29:52Z'
 labels:
   - mvp
   - needs-human
@@ -25,3 +26,9 @@ PRD non-goals keep disks out of the PoCs and say disk replication returns later;
 - [ ] #1 Decision recorded in the PRD non-goals
 - [ ] #2 If (b): a journey with a read-only virtio-blk root and a guest reading it during the workload passes the checker and the device-state compare, and a planted cut that skips the drain (or a writable open) is caught or refused
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Owner decision 2026-12-15: MVP is RAM-only. A read-only boot disk identical on both hosts is later work (file when needed).
+<!-- SECTION:NOTES:END -->
