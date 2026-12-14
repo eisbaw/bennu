@@ -5,7 +5,7 @@ status: Done
 assignee:
   - '@claude'
 created_date: '2026-12-13T22:05:03Z'
-updated_date: '2026-12-14T03:14:19Z'
+updated_date: '2026-12-14T04:38:11Z'
 labels:
   - infra
   - wave-4
@@ -41,6 +41,8 @@ Orchestrator pruning round 2 (2026-12-14): PoC-J (packet journal) dominates fuse
 Orchestrator pruning round 3 (2026-12-14), PoC-H: zlz4 is dominated by xlz4 on bytes (all workloads) at similar CPU, except that it needs no 128 MiB shadow. Dropped unless shadow memory matters. xlz4 vs raw: neither dominates on the veth rig (25-80x fewer bytes, but 1-3 ms more CPU and a slightly longer hold). It must be judged on a bandwidth-limited link, done in the shaped-link round together with PoC-G.
 
 Orchestrator pruning round 4 (2026-12-14), shaped links: on 1 Gbit links xlz4 beats raw on hold, bytes and txn/s (not strictly, since raw keeps the CPU and memory advantage). Decision: xlz4 is the default for any non-local replication link, raw on veth. PoC-G (K=2) is dominated on every tested link, because with synchronous clients batches never overlap. Parked; revisit only with a multi-client or chatty workload (TASK-0102). Remaining candidates to evaluate: PoC-F (pre-ship rounds, TASK-0075) and PoC-I (log, TASK-0078).
+
+Orchestrator pruning round 5 (2026-12-14), PoC-F: not dominated. It is the only candidate that lowers the first reply after a silence while the guest writes (walk B=10: 367-393 -> 86-164 ms; kv B=1: 52-95 -> 30-58 ms), and it is neutral for a steady client and the RAM writer. Kept as an opt-in setting, B stays 1 s. Remaining candidate: PoC-I (log). New priority from this round: the 50 ms detector false-promotes under host load (12/39 eval runs), and suspected bug H-174fae63: after a false self-promotion the standby still committed and acked the old primary's batch.
 <!-- SECTION:NOTES:END -->
 
 ## Final Summary
