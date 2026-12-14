@@ -3,11 +3,11 @@ id: TASK-0072
 title: >-
   Detection: heartbeat that reflects guest liveness, not only the supervisor
   process
-status: In Progress
+status: Done
 assignee:
   - '@claude'
 created_date: '2026-12-13T19:23:37Z'
-updated_date: '2026-12-14T13:27:37Z'
+updated_date: '2026-12-14T13:39:18Z'
 labels:
   - hardening
   - wave-3
@@ -44,3 +44,9 @@ Journeys: fence-freeze-qemu (in e2e), fence-freeze-supervisor (just freeze); rig
 Gotchas: the seed guard (held > 0) is load-bearing; heartbeat-gaps' first window includes the seed; perl s||| with escaped | in the pattern becomes alternation (mangled files twice); cargo fmt reformats unrelated files (reverted).
 Limits: discriminator needs /proc of QEMU's threads (supervisor on QEMU's host and PID namespace); a hung main loop whose vCPU keeps waiting for a CPU counts as starved while that lasts; a stuck guest (vCPU) is replicated, not failed over.
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Heartbeats carry qemu-stall-us (liveness query on a 4th QMP monitor, stall counted only over schedstat samples without progress); standby detects a hung QEMU at 200 ms without the probe; the probe's 3-refusal cap became SILENT_BOUND 200 ms. fence-freeze-qemu (e2e) and fence-freeze-supervisor (just freeze) PASS: detected 202-225 ms (bound 230) and 200-219 ms (bound 260) at load 93-114. Stress at load ~105: 0 false detections in 30 runs (unanswered-time bounds of 150 and 300 ms each had 1 in 30). Merged 64b7164; gate just e2e exit 0 (570 s wall, rig steps 396 s).
+<!-- SECTION:FINAL_SUMMARY:END -->

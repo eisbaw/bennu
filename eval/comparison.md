@@ -685,6 +685,65 @@ Final stress: load at run start p50 105 (86-141), 30 runs, verdict PASS
 30/30, no claim refused on an answered probe before a fault. Runs and
 summaries in the session scratchpad (not in git); hyp H-c39dd66f.
 
+## Promotion prepared while the claim is out (TASK-0112)
+
+**Falsifier first.** The detector's promotion read serially: detect,
+stop acks, claim, grant, redo, ROM blocks, device-state load, `cont`.
+Stamped from `receiver.log` (`granted`, and the `self-promoted` line's
+redo, blocks, `loaded-t`, `cont-t`) on master after TASK-0096 and
+TASK-0072: grant -> `cont` was 10.5-37.6 ms in the six pocj runs below
+(redo 1-4, blocks 2-5, device load 6-30), far above the ~2 ms that
+would have ended the task.
+
+**Change.** `promote::resident` is now `prepare_resident` (redo, ROM
+blocks, device-state load, the test-only resave; nothing leaves the
+host) and `cont` (`cont`, announce). Once the detector stopped acks, it
+runs `prepare_resident` on a thread while it claims, and calls `cont`
+(and so the PoC-J re-emit) only after the grant. It does not start
+earlier: `migrate-incoming` works once per QEMU process, and a redo
+racing the main loop's apply could tear the RAM file, so before the
+probe confirmed and acks stopped the standby has touched nothing, and
+a refused claim leaves it applying as before. A standby whose claim
+is never granted stays loaded and paused (it promoted nothing; acks
+stopped for good anyway).
+
+Before: master 64b7164; after: the branch. Cells `pocj-kv` and
+`pocj-kv-1g-xlz4`, seeds 1-3, arms interleaved per seed and cell, no
+busy loops (host load 52-81 from other jobs), debug build, ms, median
+(range):
+
+| cell | arm | detected -> granted | grant -> `cont` | fault -> `cont` | fault -> next reply | kill -> next reply (verdict) |
+|---|---|---|---|---|---|---|
+| pocj-kv | before | 6.3 (5.5..11.9) | 10.8 (10.5..17.6) | 66.9 (63.3..78.4) | 73.8 (70.9..81.9) | 15 (14..29) |
+| pocj-kv | after | 7.0 (5.6..24.1) | 8.9 (5.4..13.5) | 74.0 (68.5..93.8) | 79.3 (74.0..113.4) | 14 (11..35) |
+| pocj-kv-1g-xlz4 | before | 5.6 (5.5..10.7) | 13.0 (12.0..37.6) | 76.0 (74.0..108.0) | 79.6 (77.6..124.3) | 17 (16..54) |
+| pocj-kv-1g-xlz4 | after | 7.3 (5.8..7.6) | 5.4 (4.7..9.9) | 69.0 (68.1..74.8) | 72.9 (71.6..78.7) | 10 (8..14) |
+
+Reading:
+- grant -> `cont` falls by about the claim's own length (detected ->
+  granted, 5.5-7.6 ms): the preparation (7-26 ms) now overlaps the
+  claim, and the device load, which outlasts the claim, is what is
+  left after the grant. Expected from the order of steps, not a free
+  lunch: the saving is bounded by the claim.
+- End to end the change is inside this host's noise: fault ->
+  detected varied 34-62 ms between runs, more than the 2-8 ms saved.
+  One after run (pocj-kv seed 1, load 76) had a slow claim (24 ms) and
+  load (26 ms), possibly the two competing for a CPU; one sample.
+- kill -> next reply is timed from the rig's late fence stamp
+  (TASK-0073): relative only.
+
+**A refused claim, then a real failover** (`pocj-refused-isolate`, in
+`just freeze`): PoC-J isolate, but on ack ceil(K/2) the primary's
+supervisor is stopped 100 ms (past the 50 ms timeout, inside the 200 ms
+silent bound). Checked in the run: at least one claim refused on an
+answered probe after the stall, a batch committed after the last
+refusal, and the promoted batch that one or newer; judged by the
+`pocj-isolate` line. Seeds 1-3 plus one functional run: PASS 4/4,
+1-2 claims refused each, promoted batch = the newest committed after
+the refusal (15, 24, 15, 15). The oracle here is the checker (every
+acknowledged ID on the promoted node) and the gate oracle; the shipping
+path has no vmdesc, so no full-state compare.
+
 ## PoC-I: the checkpoint stream as a log (TASK-0078)
 
 The receiver's `--archive DIR` hard-links each committed redo record
