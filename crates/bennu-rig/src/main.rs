@@ -194,6 +194,7 @@ fn cmd_scenario(args: &[String]) -> Result<(), String> {
         && bennu_rig::poc::parse_eval(name).is_err()
         && bennu_rig::poc::parse_scale_oracle(name).is_err()
         && !name.starts_with("poc-c-live-seed-oracle-m")
+        && bennu_rig::rejoin::parse(name).is_err()
         && bennu_rig::profile::parse(name).is_err()
     {
         return Err(format!(
@@ -360,6 +361,7 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
             "inflight",
             "preship",
             "live-seed",
+            "seed-base",
         ],
     )?;
     let ms = |k: &str| -> Result<Option<Duration>, String> {
@@ -466,6 +468,7 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
         live_seed: o.get("live-seed").map_or(Ok(0), |s| {
             s.parse().map_err(|e| format!("--live-seed {s}: {e}"))
         })?,
+        seed_base: o.get("seed-base").map(|p| absolute(p)).transpose()?,
     });
     match run {
         // Every monitor the supervisor holds is the primary's QEMU: one

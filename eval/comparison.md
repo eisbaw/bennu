@@ -1234,3 +1234,78 @@ Reading notes.
   live-seed oracle journeys.
 - Host shared, load 40-60. Three runs per cell; ranges, not
   distributions.
+
+## Rejoin of the fenced old primary: delta against a full live seed (TASK-0116)
+
+Run with `bennu-rig scenario rejoin-<delta|full>[-m8192] --seed 1..3`
+(8 GiB on the SMP guest; `just rejoin` runs the 128 MiB set plus the
+second failover). Each run is a `pocj-isolate` journey (judged PASS as
+it), then: the old primary's QEMU is stopped and asked for its dirty set
+(`x-bennu-dirty`: dirty since its last cut, plus what that cut carried);
+the falsifier diffs its RAM file against the generation the standby
+promoted (kept at promotion, `--keep-generation`); the old QEMU is
+killed, its replication link (only) unfenced, a fresh standby QEMU and a
+receiver start on its node, and the new primary's supervisor live-seeds
+it (2 passes). Delta: the old RAM file is kept, the new primary tracks
+its dirty pages from the redo on (`--track`), and pass 1 ships that set
+plus the old primary's (`--seed-base`). Full: a fresh file, pass 1 every
+non-zero page (TASK-0127's live seed). Re-protected = old dirty set read
++ kill .. first cut acknowledged by the rejoined standby. Rig 3463974 plus
+the rejoin step (branch task-0116-rejoin, then uncommitted), qemu c27ba91954b; host load 44.28 51.58 59.60
+before, 31.18 41.97 53.84 after, 48 CPUs; 12 of 12 runs passed.
+
+| cell | re-protected ms | of it: start the standby QEMU | seed + first cut | seed MB |
+|---|---|---|---|---|
+| delta, 128 MiB | 1166, 1172, 1296 | 736-966 | 308-421 | 4.0-4.1 |
+| full, 128 MiB | 1129, 1152, 1213 | 728-793 | 373-410 | 22.2 |
+| delta, 8 GiB | 1371, 1433, 1650 | 1267-1546 | 87-102 | 4.2-4.5 |
+| full, 8 GiB | 1989, 2070, 2308 | 1231-1507 | 681-826 | 159.3 |
+
+The old primary's dirty set is read in 2-11 ms. At 128 MiB the seed +
+first cut includes the reference copy of RAM the compare needs (test
+only, not taken at 8 GiB).
+
+Falsifier (AC 1), all 15 runs above and the 3 `rejoin-falsify` runs:
+49-101 pages differ between the old primary's RAM and the promoted
+generation, none outside its named set (56-147 pages). Control: the
+dirty bitmap alone leaves 17-59 of them outside, the old primary's last
+cut, which the standby never committed; so the in-flight batch is
+needed, and the check can fail.
+
+Full-state oracle (AC 2): the rejoined standby's RAM equals the new
+primary's at the first cut after the rejoin, delta and full, 128 MiB,
+3 runs each. Second failover (`rejoin-delta-failover`, seeds 1..3): the
+new primary is killed on the fresh client's ack K (12, 21, 12), the rig
+promotes the rejoined old primary; the client ends `done` on its one
+connection (123-138 acks), no acknowledged ID is missing on the
+promoted node, next reply 215-219 ms after the kill.
+
+Reading notes.
+
+- **Delta saves the seed, not the restart.** At 8 GiB the seed and
+  first cut fall from 0.68-0.83 s to 0.09-0.10 s and the bytes from
+  159 MB to 4.3 MB, but starting the standby QEMU (plus the link
+  restore) takes 1.2-1.5 s of the 1.4-1.6 s; at 128 MiB both variants
+  are the QEMU start. Against the stopped seed before TASK-0127 (8-11 s
+  at 8 GiB) both are far ahead. Next step if re-protection time
+  matters: start the new standby QEMU before killing the stopped old
+  one (both only map the RAM file), which would take the start off the
+  path; not tried.
+- **The old primary's set added nothing on this rig** (`base-added-pages`
+  0 in every delta run): the guest is deterministic, and the new
+  primary, restarted from the same generation and running longer than
+  the old one did after it, rewrote a superset of the same pages. A
+  planted delta without that set was equal too, so it was dropped as a
+  void plant; the set is the safety net for guests whose two copies
+  diverge (anything driven by its own clock or by input the old primary
+  alone received), which this rig does not produce. The falsifier is
+  what shows the set is complete.
+- **Known gaps:** one batch in flight only (`--inflight` above 1 would
+  need every uncommitted cut's set); refused after pre-ship rounds
+  (their handed-out pages are not recorded); a crashed old host has no
+  dirty set (full seed then); no lineage or term check on the rejoined
+  standby (a new receiver starts at generation 0); the second failover is
+  the rig's own promotion (no detector, witness or journal) and is
+  judged on the client log and the query, not by the checker.
+- Host shared, load 30-60. Three runs per cell; ranges, not
+  distributions.

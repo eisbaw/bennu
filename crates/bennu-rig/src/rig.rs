@@ -102,6 +102,9 @@ pub struct Rig {
     capture_stop: Option<(u64, Vec<String>)>,
     /// The output gate, once installed (`gate_install`).
     gate: Option<Gate>,
+    /// Its log; a second gate (the rejoin's, on the new primary) gets its
+    /// own ([`Rig::set_gate_log`]).
+    gate_log: PathBuf,
 }
 
 impl Rig {
@@ -124,6 +127,7 @@ impl Rig {
             captured: BTreeMap::new(),
             capture_stop: None,
             gate: None,
+            gate_log: out.join("gate.log"),
         };
         for ns in topo::NAMESPACES {
             rig.add_namespace(ns)?;
@@ -908,7 +912,7 @@ impl Rig {
         knobs: qemu::Knobs,
         ram: Option<&Path>,
     ) -> Result<Duration> {
-        let t0 = self.start_vm(node, ip, mac, knobs, Start::Boot, ram)?;
+        let t0 = self.start_vm(node, ip, mac, knobs, Start::Boot, ram, false)?;
         let d = self.wait_listening(node, ip, t0)?;
         let console = self.vm_dir(node).join(qemu::CONSOLE);
         let text = fs::read_to_string(&console).map_err(|e| format!("{}: {e}", console.display()))?;
@@ -935,7 +939,26 @@ impl Rig {
         knobs: qemu::Knobs,
         ram: Option<&Path>,
     ) -> Result<()> {
-        self.start_vm(node, ip, mac, knobs, Start::Incoming, ram)?;
+        self.start_vm(node, ip, mac, knobs, Start::Incoming, ram, false)?;
+        self.qmp(node, r#"{"execute": "query-status"}"#).map(drop)
+    }
+
+    /// A second QEMU on `node`, whose first one is gone ([`Rig::remove_guest`]):
+    /// a migration target as [`Rig::start_incoming`] on the shared RAM file
+    /// `ram`, which is kept as it is if it exists (a rejoin keeps the old
+    /// primary's RAM). The first QEMU's directory moves to `vm-<node>-old`.
+    pub fn restart_incoming(
+        &mut self,
+        node: &str,
+        ip: Ipv4Addr,
+        mac: [u8; 6],
+        knobs: qemu::Knobs,
+        ram: &Path,
+    ) -> Result<()> {
+        let dir = self.vm_dir(node);
+        let old = self.out.join(format!("vm-{node}-old"));
+        fs::rename(&dir, &old).map_err(|e| format!("{} -> {}: {e}", dir.display(), old.display()))?;
+        self.start_vm(node, ip, mac, knobs, Start::Incoming, Some(ram), true)?;
         self.qmp(node, r#"{"execute": "query-status"}"#).map(drop)
     }
 
@@ -1003,6 +1026,7 @@ impl Rig {
         knobs: qemu::Knobs,
         start: Start,
         ram: Option<&Path>,
+        again: bool,
     ) -> Result<Instant> {
         if self.guests.contains_key(node) {
             return Err(format!("{node} already runs a guest"));
@@ -1036,6 +1060,19 @@ impl Rig {
         let bin = fs::canonicalize(&bin).map_err(|e| format!("{}: {e}", bin.display()))?;
         let mut argv = vec![bin.to_string_lossy().into_owned()];
         let backing = match ram {
+            Some(file) if again && file.exists() => {
+                let len = fs::metadata(file).map_err(|e| format!("{}: {e}", file.display()))?.len();
+                if len != knobs.machine.ram_bytes() {
+                    return Err(format!(
+                        "{}: {len} bytes, the guest has {}",
+                        file.display(),
+                        knobs.machine.ram_bytes()
+                    ));
+                }
+                std::os::unix::fs::symlink(file, dir.join(qemu::RAM_FILE))
+                    .map_err(|e| format!("{}: {e}", dir.display()))?;
+                qemu::Ram::SharedFile
+            }
             Some(file) => {
                 OpenOptions::new()
                     .write(true)
@@ -1057,7 +1094,10 @@ impl Rig {
             backing,
         )?);
         write_new(&dir.join("qemu.cmdline"), &qemu::render(&argv))?;
-        self.add_tap(node)?;
+        if !again {
+            // The tap outlives its QEMU: a second one reuses it.
+            self.add_tap(node)?;
+        }
 
         let log = dir.join("qemu.stderr");
         let f = File::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
@@ -1346,7 +1386,12 @@ impl Rig {
 
     /// `gate.log` of this run.
     pub fn gate_log_path(&self) -> PathBuf {
-        self.out.join("gate.log")
+        self.gate_log.clone()
+    }
+
+    /// The log of the next gate installed.
+    pub fn set_gate_log(&mut self, log: &Path) {
+        self.gate_log = log.to_path_buf();
     }
 
     /// Hand the installed gate to another process (the checkpoint

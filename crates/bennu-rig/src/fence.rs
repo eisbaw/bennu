@@ -338,6 +338,10 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     if opts.rejoin.is_some() {
         receiver_args.extend(["--keep-generation", &generation_arg]);
     }
+    if matches!(opts.rejoin, Some(crate::rejoin::Mode::Rejoin { delta: true, .. })) {
+        // What changes on the promoted standby, from the generation on.
+        receiver_args.extend(["--track", "yes"]);
+    }
     let mut recv = start_receiver(
         &mut rig,
         out,
@@ -367,6 +371,8 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         period_ms: None,
         preship: None,
         live_seed: opts.live_seed,
+        swapped: None,
+        seed_base: None,
         background_ms: None,
     };
     let mut sup = start_supervisor(&mut rig, out, &primary_ram, &sup_args)?;
@@ -652,7 +658,19 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
             ram_file: &primary_file,
             ram_size: knobs.machine.ram_bytes(),
         };
-        crate::rejoin::falsify(&mut rig, out, &old, &generation)?;
+        let named = crate::rejoin::falsify(&mut rig, out, &old, &generation)?;
+        if let Some(mode @ crate::rejoin::Mode::Rejoin { .. }) = opts.rejoin {
+            let new = crate::rejoin::NewPrimary {
+                ram_dir: &standby_ram,
+                ram_file: &standby_file,
+                knobs,
+            };
+            let journey = crate::rejoin::Journey {
+                harness: &harness,
+                sched: &sched,
+            };
+            crate::rejoin::rejoin(&mut rig, out, &old, &new, mode, &journey, named)?;
+        }
     }
     Ok(())
 }

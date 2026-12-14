@@ -5,7 +5,7 @@ status: In Progress
 assignee:
   - '@claude'
 created_date: '2026-12-14T06:25:34Z'
-updated_date: '2026-12-14T20:46:25Z'
+updated_date: '2026-12-14T21:12:37Z'
 labels:
   - poc
   - wave-5
@@ -23,7 +23,7 @@ Source: Fable 5.2 ideas consult 2026-12-14 (unmeasured; check claims about code 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
 - [x] #1 Falsifier first: after a pocj-isolate run, diff the old primary's RAM file against the promoted generation; the differing pages must be a subset of the old dirty bitmap plus the in-flight batch, else record unsound and stop
-- [ ] #2 Otherwise: time to re-protection measured vs a full seed; the rejoined standby passes the full-state oracle and a second failover
+- [x] #2 Otherwise: time to re-protection measured vs a full seed; the rejoined standby passes the full-state oracle and a second failover
 <!-- AC:END -->
 
 ## Implementation Plan
@@ -36,4 +36,6 @@ Source: Fable 5.2 ideas consult 2026-12-14 (unmeasured; check claims about code 
 
 <!-- SECTION:NOTES:BEGIN -->
 Falsifier (AC 1) holds: rejoin-falsify (pocj-isolate, then stop the old QEMU, x-bennu-dirty, diff its RAM file against the generation the standby promoted, kept by --keep-generation), seeds 1..3: 49 pages differ, all in the 56 named (dirty since the last cut 33, plus the last cut, which the standby never committed); outside 0. Control: the dirty bitmap alone leaves 22 of the 49 outside, so the in-flight batch is needed and the check can fail. Earlier runs on the first build: 49, 49, 90 differing, outside 0.
+
+Rejoin built (rejoin.rs; rejoin-delta in e2e, just rejoin for full + second failover). 8 GiB re-protection delta 1.37-1.65 s vs full live seed 1.99-2.31 s; standby QEMU start is 1.2-1.5 s of it (128 MiB: no difference, QEMU start dominates). Oracle equal at the first cut (delta and full, 128 MiB x3); second failover 3/3 (client done, 0 missing, next reply 215-219 ms). Gotchas: the old primary's set added 0 pages in every run (deterministic guest: the new primary rewrites a superset), so a planted delta without it did not bite and was dropped; the falsifier shows the set is complete. Gaps: inflight 1 only; refused after preship; no lineage/term check on the rejoined receiver; second failover is the rig's promotion, judged on client log + query, not the checker. Follow-up idea (not filed): start the new standby QEMU before killing the stopped old one to take ~1 s off.
 <!-- SECTION:NOTES:END -->

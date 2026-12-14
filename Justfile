@@ -436,3 +436,25 @@ freeze seed="1": qemu-bin guest
     done
     echo "runs in $dir; $bad not as expected"
     [ "$bad" -eq 0 ]
+
+# TASK-0116, outside the e2e budget (e2e runs rejoin-delta): after a PoC-J isolate, the fenced
+# old primary rejoins as the new primary's standby, by delta and by a full live seed, then a
+# second failover onto the rejoined old primary (client resumes, no acknowledged ID missing).
+# Each run also checks the falsifier (old RAM vs the promoted generation within the dirty set)
+rejoin seed="1": qemu-bin guest
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build --workspace --locked
+    dir="target/rejoin/$(date +%Y%m%dT%H%M%S)-$$"
+    mkdir -p "$dir"
+    bad=0
+    for s in rejoin-delta rejoin-full rejoin-delta-failover; do
+        if target/debug/bennu-rig scenario "$s" --out "$dir/$s" --seed {{ seed }} >"$dir/$s.log" 2>&1; then
+            echo "$s: ok: $(grep -hE '^(reprotected-ms|seed-bytes|missing|kill-to-next)' "$dir/$s/rejoin/result" "$dir/$s/rejoin/second-failover" 2>/dev/null | tr '\n' ' ')"
+        else
+            bad=$((bad + 1))
+            echo "$s: failed, see $dir/$s.log" >&2
+        fi
+    done
+    echo "runs in $dir; $bad failed"
+    [ "$bad" -eq 0 ]
