@@ -400,6 +400,102 @@ periods late):
   batch at load 130-195 (251, 264 ms), and once after at load 155
   (407 ms; the rig's cut came 650 ms after its kill stamp, TASK-0073).
 
+## Socket split and a sender core under host load (TASK-0114)
+
+The host has two sockets (Xeon E5-2697 v2, 12 cores and 24 CPUs per
+socket; node 0 = CPUs 0-11,24-35). The rig pins with `taskset` only:
+cgroup v2 delegates `cpu` but not `cpuset`, so no CPU can be kept free
+of the host's other jobs. `BENNU_PIN_PRIMARY` / `BENNU_PIN_STANDBY` wrap
+every command in that node's namespace (QEMU, supervisor, receiver, tc)
+in `taskset -c`; memory follows by local allocation (the primary QEMU's
+pages were all on node 0). `BENNU_PIN_HEARTBEAT=<cpu>` pins the
+supervisor's heartbeat thread alone. Arms:
+
+- unpinned: everything floats, the busy loops too;
+- split: primary 0-4,24-28 (socket 0), standby 12-16,36-40 (socket 1),
+  busy loops on the remaining CPUs except core 5 (CPUs 5 and 29);
+- split-hb: split, with the heartbeat thread alone on CPU 5.
+
+Method of TASK-0109: 1-minute load steered to ~100 with busy loops,
+cells `fused-writer-1g`, `fused-writer-1g-tau10`, `pocj-kv-1g-xlz4`,
+arms interleaved per seed and cell, 30 runs per arm per batch. Batch 1
+(seeds 1-10) kept the loops in the rig's cgroup; batch 2 (seeds 11-20)
+moved them to a user scope of their own, and the supervisor logged major
+faults and its silence at exit too. A first batch whose loops were never
+re-pinned (they floated in every arm) is left out of the table; its two
+false detections are counted in the hyp evidence. Load at run start p50
+98-102 per arm (min 72, max 140). Runs in `target/eval/pin-20261214T083958`
+and `target/eval/pin-cg-*` (not in git); the per-run summary is hyp data
+D-095ff8ed.
+
+The supervisor logs every heartbeat sent more than 3 periods (30 ms)
+after the previous one, with the run-queue wait the thread accrued in
+between (`/proc/<tid>/schedstat`) and its major faults. A gap is *cpu*
+when run-queue wait covers at least half its excess over one period,
+*fault* with major faults, else *other* (asleep or blocked). A false
+detection: its last heard heartbeat precedes the fault-triggering ack
+by more than 1.5 periods (TASK-0109 used "precedes"; a heartbeat heard
+1 ms before the ack flagged a true detection; the TASK-0109 counts do
+not change under the new rule).
+
+| arm | runs | false detections | sender gaps > 30 ms (cpu / other) | of them > 50 ms | largest | kill -> next reply p50, ms (fused-writer-1g / tau10 / pocj-kv-1g-xlz4) |
+|---|---|---|---|---|---|---|
+| unpinned | 60 | 2 | 19 (17 / 2) | 1 (other, 130 ms) | 130 | 282 / 298 / 145 |
+| split | 60 | 0 | 12 (12 / 0) | 2 (cpu, 52 and 87 ms) | 87 | 283 / 292 / 142 |
+| split-hb | 60 | 3 | 17 (17 / 0) | 2 (cpu, 56 and 59 ms) | 59 | 297 / 287 / 131 |
+
+No gap had major faults (batch 2). Each false detection, by the sender's
+gap after the last heard heartbeat:
+- split-hb, twice: 56 and 59 ms, 46 and 59 ms of it run-queue wait, with
+  the heartbeat thread alone on CPU 5 and no rig thread or loop there.
+- unpinned: 130 ms with 0 run-queue wait: the thread was not runnable.
+- unpinned: heartbeat H+1 stamped on time and not heard within 50 ms;
+  the next gap 46 ms with 0 run-queue wait and no faults: blocked, most
+  likely in `send_to` (H+1 is stamped before its send). The supervisor
+  now logs a send that takes longer than one period (`send-us`).
+- split-hb: unclassified, the supervisor exited after the promotion
+  before its next send (the at-exit line came after that run).
+
+Two sender stalls past 50 ms caused no false detection: one (52 ms)
+overlapped the kill itself, and at 87 ms the standby's detector thread
+was late as well (receive gap 133 ms) and found the heartbeat queued;
+the detector expires only on an empty socket.
+
+Reading:
+- 0 of 60 with the split against 2 of 60 unpinned is not significant,
+  and the split's sender stalls past 50 ms (two) match unpinned (one).
+  Kill -> next reply is the same in every arm.
+- A sender pinned to one CPU is no better: it cannot move away from
+  whatever else lands there, and the host's other jobs do. Moving the
+  busy loops out of the rig's cgroup did not remove the 46-59 ms waits
+  (hyp H-1cedc1c5 falsified).
+- H-4ed38c0c ("single CPU stalls of the sender past 50 ms, not the path
+  or the receiver") is falsified as too narrow: most false detections are
+  that, but one had no sender gap past 50 ms and two had the sender not
+  runnable rather than waiting. Successor H-28268fb8: the sender does
+  not send for 50 ms, by CPU wait or by blocking.
+- Pinning stays opt-in (the env variables); it is not the rig default.
+  The lever remains TASK-0110 (a real-time sender, or one off the guest
+  host's CPUs), and on this host an isolated CPU needs privileges the rig
+  does not have.
+
+Pause/hold baseline with the split, no busy loops (host load from its
+own jobs fell 100 -> 37 during these runs), seeds 1-3 interleaved, from
+`bennu-rig eval-report` (`target/eval/pin-base-*`):
+
+| cell | arm | pause p50 ms | hold p50 ms | kill -> next reply ms |
+|---|---|---|---|---|
+| fused-kv (veth) | unpinned | 6.6..7.8 | 13.3..15.0 | 222 |
+| fused-kv (veth) | split | 7.6..8.1 | 14.1..15.4 | 224 |
+| pocj-kv (veth) | unpinned | 6.4..7.8 | 13.0..14.2 | 112..134 |
+| pocj-kv (veth) | split | 7.1 | 13.6..14.9 | 90..122 |
+| pocj-kv-1g-xlz4 | unpinned | 6.5..7.7 | 12.3..13.9 | 105..185 |
+| pocj-kv-1g-xlz4 | split | 7.2..8.0 | 13.3..14.6 | 100..140 |
+
+The split is not a quieter baseline: pause and hold overlap, pinned at
+most about 1 ms higher (ten CPUs per side, SMT siblings included, against
+48 to float over).
+
 ## PoC-I: the checkpoint stream as a log (TASK-0078)
 
 The receiver's `--archive DIR` hard-links each committed redo record

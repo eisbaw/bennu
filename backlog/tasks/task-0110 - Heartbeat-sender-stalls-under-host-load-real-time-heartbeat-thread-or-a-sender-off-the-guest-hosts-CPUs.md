@@ -6,6 +6,7 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-14T05:54:59Z'
+updated_date: '2026-12-14T09:08:13Z'
 labels:
   - hardening
   - wave-4
@@ -19,3 +20,9 @@ ordinal: 109000
 <!-- SECTION:DESCRIPTION:BEGIN -->
 From TASK-0109. At host load ~100 the supervisor's heartbeat thread waits for a CPU (send gaps of 34-39 ms logged; per-second largest receive gap p99 31 ms, max 39 over 285 windows); a stall past the 50 ms timeout is a false detection. With the witness on every path that is a spurious failover (fence, grant, takeover), not two servers. The heartbeat band and the drain cannot help (the heartbeat was not sent). Options for the lab: SCHED_FIFO for the heartbeat thread (needs CAP_SYS_NICE outside the rig's user namespace), a heartbeat source that does not share the guest host's CPUs (BMC, NIC), or a longer timeout at a failover cost. Measure with the 'heartbeat-gaps' receiver lines and the supervisor's late-heartbeat lines.
 <!-- SECTION:DESCRIPTION:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+forward-carried from TASK-0114: on this shared host, pinning the sender alone to one CPU did not help (46-59 ms run-queue waits from other jobs on that CPU; no cpuset delegated). Some false detections had the sender blocked rather than runnable (0 run-queue wait; one most likely in send_to), so SCHED_FIFO alone would not cover every case. The supervisor now logs send-us for a slow send: check it first. Successor hypothesis H-28268fb8.
+<!-- SECTION:NOTES:END -->

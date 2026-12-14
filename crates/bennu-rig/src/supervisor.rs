@@ -166,7 +166,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -695,9 +695,10 @@ pub fn run(cfg: &Config) -> Result<()> {
         _ => None,
     };
     let mut link = connect_receiver(cfg.standby)?;
-    if let Some((to, period)) = cfg.heartbeat {
-        start_heartbeat(to, period)?;
-    }
+    let _heartbeat = match cfg.heartbeat {
+        Some((to, period)) => Some(start_heartbeat(to, period)?),
+        None => None,
+    };
     let mut acks = BufReader::new(link.try_clone().map_err(|e| e.to_string())?);
     let mut log = OpenOptions::new()
         .append(true)
@@ -2021,6 +2022,65 @@ fn connect_qmp(vm_dir: &Path) -> Result<Qmp> {
     }
 }
 
+/// What the scheduler says about one thread: cumulative run-queue wait (ns,
+/// `schedstat`) and major page faults (`stat`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ThreadStat {
+    wait_ns: u64,
+    majflt: u64,
+}
+
+/// [`ThreadStat`] of the task directory `/proc/<pid>/task/<tid>`; None if
+/// the kernel lacks either file.
+fn thread_stat(task: &Path) -> Option<ThreadStat> {
+    let read = |f: &str| std::fs::read_to_string(task.join(f)).ok();
+    Some(ThreadStat {
+        wait_ns: crate::policy::parse_schedstat_wait(&read("schedstat")?)?,
+        majflt: crate::policy::parse_stat_majflt(&read("stat")?)?,
+    })
+}
+
+/// What a thread did between two samples, for a gap log line: time spent
+/// runnable but waiting for a CPU, and major faults (blocked on a page
+/// read). A gap with neither slept or blocked elsewhere. Pure.
+fn describe_gap(from: Option<ThreadStat>, to: Option<ThreadStat>) -> String {
+    match (from, to) {
+        (Some(a), Some(b)) => format!(
+            "run-queue-wait-us {} major-faults {}",
+            b.wait_ns.saturating_sub(a.wait_ns) / 1000,
+            b.majflt.saturating_sub(a.majflt)
+        ),
+        _ => "run-queue-wait-us unknown major-faults unknown".to_string(),
+    }
+}
+
+/// The heartbeat thread's last send, read when the supervisor returns: a
+/// stall that ends in the process's exit is never followed by a late send,
+/// so without this it would go unlogged.
+#[derive(Default)]
+struct HeartbeatLast {
+    /// Sequence number, send time (ns) and the thread's stat at that send.
+    sent: Mutex<Option<(u64, u64, Option<ThreadStat>)>>,
+    task: OnceLock<PathBuf>,
+}
+
+/// Logs the heartbeat thread's silence since its last send when dropped,
+/// i.e. when [`run`] returns.
+struct HeartbeatGuard(Arc<HeartbeatLast>);
+
+impl Drop for HeartbeatGuard {
+    fn drop(&mut self) {
+        let sent = *self.0.sent.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((seq, t, at)) = sent else { return };
+        let now = self.0.task.get().and_then(|p| thread_stat(p));
+        eprintln!(
+            "bennu-rig supervise: heartbeat {seq} last-sent silent-us {} {} at-exit",
+            now_ns().saturating_sub(t) / 1000,
+            describe_gap(at, now)
+        );
+    }
+}
+
 /// Heartbeat to the standby's detector (`detect.rs`): one UDP datagram
 /// every `period`, from its own thread and socket, so it never queues
 /// behind a batch on the replication stream. It ends with the process,
@@ -2029,9 +2089,10 @@ fn connect_qmp(vm_dir: &Path) -> Result<Qmp> {
 ///
 /// `BENNU_PIN_HEARTBEAT=<cpu>` pins this thread alone to that CPU (a rig
 /// experiment: a sender on a core of its own). A send more than three
-/// periods after the previous one is logged with the run-queue wait the
-/// thread accrued in between, so a gap reads as "waited for a CPU" or not.
-fn start_heartbeat(to: SocketAddr, period: Duration) -> Result<()> {
+/// periods after the previous one is logged with what the thread did in
+/// between ([`describe_gap`]); the returned guard logs the silence since
+/// the last send when [`run`] returns.
+fn start_heartbeat(to: SocketAddr, period: Duration) -> Result<HeartbeatGuard> {
     let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("heartbeat socket: {e}"))?;
     let pin = match std::env::var("BENNU_PIN_HEARTBEAT") {
         Ok(v) if !v.is_empty() => Some(
@@ -2040,7 +2101,14 @@ fn start_heartbeat(to: SocketAddr, period: Duration) -> Result<()> {
         ),
         _ => None,
     };
+    let last = Arc::new(HeartbeatLast::default());
+    let shared = Arc::clone(&last);
     thread::spawn(move || {
+        // "/proc/thread-self" links to "<pid>/task/<tid>".
+        let task = std::fs::read_link("/proc/thread-self")
+            .map(|p| Path::new("/proc").join(p))
+            .unwrap_or_else(|_| PathBuf::from("/proc/thread-self"));
+        let _ = shared.task.set(task.clone());
         if let Some(cpu) = pin {
             match pin_thread(cpu) {
                 Ok(()) => eprintln!("bennu-rig supervise: heartbeat thread pinned to CPU {cpu}"),
@@ -2050,40 +2118,36 @@ fn start_heartbeat(to: SocketAddr, period: Duration) -> Result<()> {
         let start = Instant::now();
         let mut seq = 0u64;
         let mut prev = now_ns();
-        let mut prev_wait = run_queue_wait_ns();
+        let mut prev_stat = thread_stat(&task);
         loop {
             seq += 1;
             let t = now_ns();
             if let Err(e) = sock.send_to(crate::detect::render(seq, t).as_bytes(), to) {
                 eprintln!("bennu-rig supervise: heartbeat {seq} to {to}: {e}");
             }
-            let wait = run_queue_wait_ns();
+            // Stamped before the send: a send that blocks delays this
+            // heartbeat without showing in its gap, only in the next one.
+            let send = Duration::from_nanos(now_ns().saturating_sub(t));
+            if send > period {
+                eprintln!("bennu-rig supervise: heartbeat {seq} send-us {}", send.as_micros());
+            }
+            let stat = thread_stat(&task);
             let gap = Duration::from_nanos(t.saturating_sub(prev));
             if gap > period * 3 {
-                let waited = match (prev_wait, wait) {
-                    (Some(a), Some(b)) => (b.saturating_sub(a) / 1000).to_string(),
-                    _ => "unknown".to_string(),
-                };
                 eprintln!(
-                    "bennu-rig supervise: heartbeat {seq} sent-gap-us {} run-queue-wait-us {waited}",
-                    gap.as_micros()
+                    "bennu-rig supervise: heartbeat {seq} sent-gap-us {} {}",
+                    gap.as_micros(),
+                    describe_gap(prev_stat, stat)
                 );
             }
             prev = t;
-            prev_wait = wait;
+            prev_stat = stat;
+            *shared.sent.lock().unwrap_or_else(|e| e.into_inner()) = Some((seq, t, stat));
             let due = start + period * u32::try_from(seq).unwrap_or(u32::MAX);
             thread::sleep(due.saturating_duration_since(Instant::now()));
         }
     });
-    Ok(())
-}
-
-/// This thread's cumulative run-queue wait (ns), or None if the kernel has
-/// no schedstat.
-fn run_queue_wait_ns() -> Option<u64> {
-    crate::policy::parse_schedstat_wait(
-        &std::fs::read_to_string("/proc/thread-self/schedstat").ok()?,
-    )
+    Ok(HeartbeatGuard(last))
 }
 
 unsafe extern "C" {
@@ -2212,12 +2276,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn schedstat_wait_is_the_second_field() {
-        use crate::policy::parse_schedstat_wait;
+    fn thread_stat_fields_and_gap_line() {
+        use crate::policy::{parse_schedstat_wait, parse_stat_majflt};
         assert_eq!(parse_schedstat_wait("123 4567 8\n"), Some(4567));
         assert_eq!(parse_schedstat_wait("123"), None);
-        // This kernel has schedstat, else the gap log says "unknown".
-        assert!(run_queue_wait_ns().is_some());
+        let stat = "7 (a) b) S 1 7 7 0 -1 4194560 100 0 42 0 5 6";
+        assert_eq!(parse_stat_majflt(stat), Some(42));
+        assert_eq!(parse_stat_majflt("7 (x) S 1"), None);
+        // This kernel has both files, else every gap line says "unknown".
+        assert!(thread_stat(Path::new("/proc/thread-self")).is_some());
+        let a = ThreadStat { wait_ns: 1_000_000, majflt: 3 };
+        let b = ThreadStat { wait_ns: 46_000_000, majflt: 5 };
+        assert_eq!(
+            describe_gap(Some(a), Some(b)),
+            "run-queue-wait-us 45000 major-faults 2"
+        );
+        assert!(describe_gap(None, Some(b)).contains("unknown"));
     }
 
     #[test]
