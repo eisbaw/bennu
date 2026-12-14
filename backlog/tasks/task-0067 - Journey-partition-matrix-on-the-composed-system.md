@@ -1,11 +1,11 @@
 ---
 id: TASK-0067
 title: 'Journey: partition matrix on the composed system'
-status: In Progress
+status: Done
 assignee:
   - '@claude'
 created_date: '2026-12-13T17:56:04Z'
-updated_date: '2026-12-14T21:57:41Z'
+updated_date: '2026-12-14T22:08:06Z'
 labels:
   - journey
   - wave-3
@@ -40,3 +40,9 @@ forward-carried from TASK-0066: (1) crate::fence (fence.rs) has the witness+fenc
 
 Implemented (branch task-0067-partition). Checker: kept runs (FORMATS.md): no kill/fence of the primary + 'expect promoted none' -> the kill is the after-ack line (kill of another node, link-down, freeze); kill-incomplete and primary-emitted-after-kill skipped; fixtures kept-pass, kept-outage, kept-output-without-ack, kept-standby-promoted, kept-no-trigger. Rig: fence.rs Case::{PrimaryKilled, QemuDies, ClientCut, WitnessKilled, PrimaryWitnessCut, OldPrimaryReturns}, Case::outcome() declares the manifest's expect lines for every fence case (outage cases now none/none/none); Rig::kill_qemu_only; the standby's RARP is logged as promoted whenever seen. Matrix, seed 1, 3 runs each, all as declared (table in eval/comparison.md 'Partition matrix'): primary killed PASS, QEMU dies PASS (silent-bound, 204-233 ms), repl cut PASS, client cut FAIL reply-timeout (outage, TASK-0132), standby killed FAIL reply-timeout, its unprotected plant FAIL outcome-mismatch, witness unreachable FAIL reply-timeout, witness killed PASS (primary serves), primary-witness cut PASS, old primary returns PASS (72 acks, ~60 after the heal, nothing from the old primary). QEMU-dies: the supervisor exits with QMP, so heartbeats stop; no 'heartbeats continue' case exists today (TASK-0133). e2e: fence-standby-killed + its plant (now checker-judged) and partition-old-primary-returns added. Known gap: a kept outage judges emitters from the fault, so an ack in flight at the fault could release one epoch after it (false FAIL, never false PASS); not seen in 9 outage runs plus gates.
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Kept runs in the checker (FORMATS.md, 5 fixtures); partition-* cases plus the fence journeys declare outcomes; matrix 3 runs per case all as declared (eval/comparison.md 'Partition matrix'); partition-old-primary-returns and the checker-judged fence-standby-killed + unprotected plant in e2e. Merged eec9069, gate exit 0 in 593 s. Findings: TASK-0132, TASK-0133.
+<!-- SECTION:FINAL_SUMMARY:END -->
