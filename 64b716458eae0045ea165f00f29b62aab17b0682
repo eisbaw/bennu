@@ -1,0 +1,4 @@
+gate: LIGHT (implementer run) | 2026-12-14 | exit=0 (implementer-reported), 570 s wall, rig 396/600 s
+ran: nix develop -c just e2e on merge; just freeze journeys
+skipped: lint (advisory); orchestrator did not re-run
+eval: frozen QEMU detected 202-225 ms (n=5), frozen supervisor 200-219 ms (n=5); stress 0/30 false failovers at load 86-141
