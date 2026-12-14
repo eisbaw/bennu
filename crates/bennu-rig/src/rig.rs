@@ -273,11 +273,17 @@ impl Rig {
     /// It lives in the holder's mount namespace, so it vanishes with the
     /// rig and its contents are never left behind.
     pub fn mount_tmpfs(&mut self, name: &str) -> Result<PathBuf> {
-        const SIZE: &str = "size=512m,mode=0700";
+        self.mount_tmpfs_sized(name, "512m")
+    }
+
+    /// [`Rig::mount_tmpfs`] with a size limit of `size` (tmpfs syntax, e.g.
+    /// `8g`); pages are used only as written.
+    pub fn mount_tmpfs_sized(&mut self, name: &str, size: &str) -> Result<PathBuf> {
+        let opts = format!("size={size},mode=0700");
         let dir = self.out.join(name);
         fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let d = dir.to_string_lossy().into_owned();
-        let argv = ["mount", "-t", "tmpfs", "-o", SIZE, "tmpfs", &d];
+        let argv = ["mount", "-t", "tmpfs", "-o", &opts, "tmpfs", &d];
         self.log_command("rig", &argv);
         let out = Command::new(argv[0])
             .args(&argv[1..])

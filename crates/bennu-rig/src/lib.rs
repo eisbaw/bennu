@@ -11,6 +11,7 @@
 //! drives the rest); the witness and fence agent [`witness`] (pure
 //! lease decision, thin IO).
 
+pub mod archive;
 pub mod artifacts;
 pub mod capture;
 pub mod checkpoint;
@@ -30,6 +31,7 @@ pub mod oracle;
 pub mod pcap;
 pub mod poc;
 pub mod poc_report;
+pub mod poci;
 pub mod policy;
 pub mod profile;
 pub mod promote;

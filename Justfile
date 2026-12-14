@@ -321,3 +321,23 @@ eval-table n="3" first="1" cells="fused-txn fused-kv pocj-txn pocj-kv": qemu-bin
     } | tee "$dir/table.md"
     echo "runs in $dir; $bad failed"
     [ "$bad" -eq 0 ]
+
+# PoC-I (TASK-0078), outside the e2e budget: point-in-time restore from the archive log
+# (poci-pitr) and its planted wrong squash order, which the oracle must name by guest address
+poci: qemu-bin guest
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build --workspace --locked
+    dir="target/poci/$(date +%Y%m%dT%H%M%S)-$$"
+    mkdir -p "$dir"
+    bad=0
+    for s in poci-pitr poci-pitr-wrong-squash; do
+        if target/debug/bennu-rig scenario "$s" --out "$dir/$s" >"$dir/$s.log" 2>&1; then
+            echo "$s: $(sed -n 's/^outcome //p' "$dir/$s/pitr"), as expected"
+        else
+            bad=$((bad + 1))
+            echo "$s: not as expected, see $dir/$s.log" >&2
+        fi
+    done
+    echo "runs in $dir; $bad not as expected"
+    [ "$bad" -eq 0 ]
