@@ -1,0 +1,1 @@
+gate: FAST | 2026-12-14 | exit=0 (implementer-reported) e2e on branch tip (tree == merge a232d4d): 246 unit, selftest 56 checks incl 7 fence journeys
