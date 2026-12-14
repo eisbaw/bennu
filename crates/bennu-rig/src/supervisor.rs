@@ -1545,7 +1545,7 @@ fn cut_fork(
             (false, true, false) => r#", "resume": true"#,
             (false, false, _) => "",
         };
-        let first = qmp.execute(&cut_cmd(extra));
+        let first = qmp.execute_unbounded(&cut_cmd(extra));
         let completed_t = now_ns();
         let compared = match concurrent {
             Some(h) => Some(h.join().map_err(|_| "page compare panicked".to_string())?),
@@ -1555,6 +1555,9 @@ fn cut_fork(
     })?;
     // Whether the VM runs again: a fused cut that succeeded resumed it.
     let mut resumed = false;
+    // Whether this cut sends `cont` (it stopped the VM, or a retry found
+    // it stopped by its own failed fused cut).
+    let mut cont = true;
     let (reply, completed_t) = match first {
         Ok(r) if !fail && !plants.fail_fused => {
             resumed = fused;
@@ -1573,10 +1576,8 @@ fn cut_fork(
             if plants.fail_fused {
                 say(&format!("planted-fail-fused {epoch}"))?;
             }
-            eprintln!("bennu-rig supervise: epoch {epoch}: x-bennu-cut failed, retrying once: {e}");
-            let r = qmp
-                .execute(&cut_cmd(""))
-                .map_err(|e2| format!("epoch {epoch}: x-bennu-cut failed twice: {e}; then {e2}"))?;
+            let (r, c) = retry_cut(qmp, epoch, &cut_cmd(""), &e)?;
+            cont = c;
             (r, now_ns())
         }
     };
@@ -1594,10 +1595,14 @@ fn cut_fork(
     let (cont_t, resumed_t) = if resumed {
         gate.mark(Mark::Cont, epoch)?;
         (qmp::field_u64(&reply, "cont-t")?, completed_t)
-    } else {
+    } else if cont {
         let cont_t = gate.mark(Mark::Cont, epoch)?;
         qmp.execute(r#"{"execute": "cont"}"#)?;
         (cont_t, now_ns())
+    } else {
+        // The cut window ends; the VM stays as its owner left it.
+        let t = gate.mark(Mark::Cont, epoch)?;
+        (t, t)
     };
     if let Some(p) = plant_page {
         if qmp::field(&reply, "plant-cleared")? != "true" {
@@ -2223,17 +2228,41 @@ fn start_liveness(vm_dir: &Path, period: Duration) -> Result<Liveness> {
         if let Ok(p) = std::fs::read_link("/proc/thread-self") {
             let _ = me.set(Path::new("/proc").join(p));
         }
-        loop {
-            sent.store(now_ns(), Ordering::SeqCst);
-            if let Err(e) = q.execute(r#"{"execute": "query-status"}"#) {
-                eprintln!("bennu-rig supervise: liveness query: {e}");
-                return;
-            }
-            sent.store(0, Ordering::SeqCst);
-            thread::sleep(period);
-        }
+        let e = ask_liveness(&mut q, &sent, period);
+        eprintln!("bennu-rig supervise: liveness query: {e}");
     });
     Ok(live)
+}
+
+/// Retry a failed `x-bennu-cut` (error `first`) once with `cmd`, unfused,
+/// in the same stopped window. Returns the reply and whether the caller
+/// then sends `cont`: not when the fused cut was refused because the VM
+/// was not running, since then someone else stopped it (an operator, a
+/// guest panic, an I/O-error pause) and it stays stopped.
+fn retry_cut(qmp: &mut Qmp, epoch: u64, cmd: &str, first: &str) -> Result<(String, bool)> {
+    eprintln!("bennu-rig supervise: epoch {epoch}: x-bennu-cut failed, retrying once: {first}");
+    let r = qmp
+        .execute_unbounded(cmd)
+        .map_err(|e2| format!("epoch {epoch}: x-bennu-cut failed twice: {first}; then {e2}"))?;
+    // The fork's refusal of `resume` on a VM that is not running.
+    let stopped_elsewhere = first.contains("the VM must be running (resume)");
+    if stopped_elsewhere {
+        eprintln!("bennu-rig supervise: epoch {epoch}: the VM was stopped by someone else; cut, not resumed");
+    }
+    Ok((r, !stopped_elsewhere))
+}
+
+/// Ask `query-status` every `period`; `sent` holds the stamp of the
+/// question while it is unanswered, else 0. Returns the monitor's error.
+fn ask_liveness(q: &mut Qmp, sent: &AtomicU64, period: Duration) -> String {
+    loop {
+        sent.store(now_ns(), Ordering::SeqCst);
+        if let Err(e) = q.execute_unbounded(r#"{"execute": "query-status"}"#) {
+            return e;
+        }
+        sent.store(0, Ordering::SeqCst);
+        thread::sleep(period);
+    }
 }
 
 unsafe extern "C" {
@@ -2378,6 +2407,45 @@ fn page_of(ram: &[u8], p: u64) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A query-status answered after the reply timeout (QEMU's main loop
+    /// held by a long cut) must not end the liveness questions with one
+    /// left pending: its stamp would then count as a QEMU stall forever.
+    /// A fused cut refused because the VM was not running (an operator's
+    /// `stop`, a guest panic, an I/O-error pause) is retried unfused, and
+    /// the VM is left stopped; a fused cut that failed after stopping the
+    /// VM itself is retried and resumed.
+    #[test]
+    fn a_retried_cut_resumes_only_a_vm_it_stopped() {
+        let refused = r#"{"error": {"class": "GenericError", "desc": "x-bennu-cut: the VM must be running (resume)"}}"#;
+        let failed = r#"{"error": {"class": "GenericError", "desc": "x-bennu-cut: planted failure after the dirty bitmap was cleared"}}"#;
+        for (first, want_cont) in [(refused, false), (failed, true)] {
+            let (mut q, _) = qmp::fake(
+                Duration::from_secs(5),
+                vec![
+                    (Duration::ZERO, first),
+                    (Duration::ZERO, r#"{"return": {"pages": 1}}"#),
+                ],
+            );
+            let e = q.execute(r#"{"execute": "x-bennu-cut", "arguments": {"resume": true}}"#).unwrap_err();
+            let (_, cont) = retry_cut(&mut q, 3, r#"{"execute": "x-bennu-cut"}"#, &e).unwrap();
+            assert_eq!(cont, want_cont, "{first}");
+        }
+    }
+
+    #[test]
+    fn a_slow_liveness_answer_keeps_the_questions_going() {
+        let (mut q, asked) = qmp::fake(
+            Duration::from_millis(50),
+            vec![(Duration::from_millis(300), r#"{"return": {"status": "running"}}"#)],
+        );
+        let sent = Arc::new(AtomicU64::new(0));
+        let s = Arc::clone(&sent);
+        thread::spawn(move || ask_liveness(&mut q, &s, Duration::from_millis(10)));
+        thread::sleep(Duration::from_millis(700));
+        let n = asked.try_iter().count();
+        assert!(n >= 3, "{n} question(s) asked, then the liveness thread gave up");
+    }
 
     #[test]
     fn thread_stat_fields_and_gap_line() {
