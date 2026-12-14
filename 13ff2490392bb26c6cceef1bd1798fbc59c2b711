@@ -1,0 +1,5 @@
+gate: LIGHT (implementer run) | 2026-12-14 | exit=0 (implementer-reported)
+ran: nix develop -c just e2e on merge 13ff249: 266 tests pass/0 fail, selftest 63 checks, journey replays reproduce
+skipped: lint (advisory), soak; orchestrator did not re-run
+note: poc-detect journey removed from e2e (covered by poc-c-production); new plant fence-promote-without-grant FAILs as expected
+eval: false promotions 3/48 -> 2/66 at load ~100 (n.s.); all post-fix false detections fenced+refused
