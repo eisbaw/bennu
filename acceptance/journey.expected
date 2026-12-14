@@ -171,6 +171,7 @@ crash-after-commit PASS
 crash-after-ack PASS
 crash-mid-apply PASS
 crash-unreached INVALID crash-point-not-reached
+crash-mid-preship PASS
 #
 # PoC-E (TASK-0050): the PoC-C journeys above, the PoC-D ones and the
 # crash points are gated by QEMU's epoch-tagged queue (filter-bennu),
