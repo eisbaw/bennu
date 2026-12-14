@@ -5,7 +5,7 @@ status: Done
 assignee:
   - '@claude'
 created_date: '2026-12-13T22:05:03Z'
-updated_date: '2026-12-14T00:53:01Z'
+updated_date: '2026-12-14T01:36:34Z'
 labels:
   - infra
   - wave-4
@@ -37,6 +37,8 @@ Orchestrator pruning (2026-12-14), read from eval/comparison.md:
 (4) The realistic kv writer changes ~136 B per dirty page (p50 57, p90 233) out of 4096, so a sub-page delta could cut kv bandwidth by roughly 10-30x (estimate). PoC-H is promising for the one cost nothing else reduces, the busy guest's hot set. Pulled back from wave 5 to wave 4.
 
 Orchestrator pruning round 2 (2026-12-14): PoC-J (packet journal) dominates fused/fenced. It is equal on pause, hold and bandwidth, and failover drops from ~220 ms to 77-91 ms (p50 ~83). It joins the default path. Next failover lever: the detection timeout (~47 ms) and the test-only device-state save-back (TASK-0096).
+
+Orchestrator pruning round 3 (2026-12-14), PoC-H: zlz4 is dominated by xlz4 on bytes (all workloads) at similar CPU, except that it needs no 128 MiB shadow. Dropped unless shadow memory matters. xlz4 vs raw: neither dominates on the veth rig (25-80x fewer bytes, but 1-3 ms more CPU and a slightly longer hold). It must be judged on a bandwidth-limited link, done in the shaped-link round together with PoC-G.
 <!-- SECTION:NOTES:END -->
 
 ## Final Summary
