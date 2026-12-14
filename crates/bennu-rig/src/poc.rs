@@ -318,7 +318,36 @@ pub struct Ship {
     pub isolate: Option<crate::fence::Journal>,
     /// PoC-H: `--pages` (`None`: raw).
     pub pages: Option<&'static str>,
+    /// A shaped replication link (rate and delay), replacing the seed's
+    /// drawn delay; recorded in the run's `schedule`.
+    pub link: Option<crate::schedule::Netem>,
+    /// PoC-G: `--inflight` (`None`: one batch in flight).
+    pub inflight: Option<u64>,
+    /// PoC-G journeys: two batches in flight made deterministic, and the
+    /// planted release of E+1 on the ack of E.
+    pub pipelined: Option<Pipelined>,
 }
+
+/// PoC-G journeys (`pocg-*`): cut periodic every [`POCG_PERIOD_MS`], the
+/// primary's replication egress delayed [`POCG_DELAY_US`] one way (netem
+/// in its namespace, so a batch still queued there meets the kill's cut),
+/// K = 2. E+1 is cut a period after E, so at the ack of E it is in the
+/// primary's queue and arrives one period later: the window in which the
+/// kill must cut the link. The rig's client ack to link cut is a few ms
+/// on a quiet host; about 460 ms was seen at load 116 (with a 300 ms
+/// period, the plant then went void), hence a whole second.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pipelined {
+    /// `--plant release-next`.
+    pub release_next: bool,
+}
+
+const POCG_PERIOD_MS: u64 = 1000;
+const POCG_DELAY_US: u64 = 1_200_000;
+/// The kill ack of the PoC-G journeys: early, as each transaction waits
+/// about one delay and part of a period.
+const POCG_KILL_ACK: u64 = 6;
+const _: () = assert!(POCG_DELAY_US > POCG_PERIOD_MS * 1000);
 
 /// The standby QEMU's word that the stream it loaded had no vmdesc.
 const NO_VMDESC: &str = "Expected vmdescription section";
@@ -384,6 +413,16 @@ fn run_with(
             s.transactions = k + (s.transactions - s.kill_after_ack);
             s.kill_after_ack = k;
         }
+        if let Some(l) = ship.link {
+            s.repl_netem = l;
+        }
+        if ship.pipelined.is_some() {
+            // Its own one-way delay instead (below).
+            s.repl_netem = crate::schedule::Netem {
+                delay_us: 0,
+                rate_mbit: None,
+            };
+        }
     })?;
     let mut rig = Rig::build(out)?;
     if let Some(ms) = ship.client_rto_min_ms {
@@ -403,7 +442,13 @@ fn run_with(
     let (install_t, emitter) = install_gate(&mut rig, gate_kind, false)?;
     rig.gate_hand_over()?;
     let manifest = journey_manifest(out, &harness, &sched, &[STANDBY], None)?;
-    if sched.repl_netem.delay_us > 0 {
+    if ship.pipelined.is_some() {
+        // Before the supervisor connects: heartbeats share the link, and a
+        // delay that starts mid-stream is a gap the detector would see.
+        rig.delay_from_node("primary-repl", POCG_DELAY_US)?;
+    } else if sched.repl_netem.rate_mbit.is_some() {
+        rig.shape("primary-repl", sched.repl_netem)?;
+    } else if sched.repl_netem.delay_us > 0 {
         rig.netem("primary-repl", sched.repl_netem.delay_us)?;
     }
     let resident_t = match variant {
@@ -443,8 +488,11 @@ fn run_with(
             | Mode::Reboot
             | Mode::BackgroundQuiet
             | Mode::Detect
-            | Mode::EarlyDetector
-            | Mode::Production { fail_fused: false } => None,
+            | Mode::EarlyDetector => None,
+            Mode::Production { fail_fused: false } => ship
+                .pipelined
+                .is_some_and(|p| p.release_next)
+                .then_some("release-next"),
             Mode::Production { fail_fused: true } => Some("fail-fused"),
             Mode::EarlyRelease => Some("early-release"),
             Mode::KillMidShip => Some("stall-mid-ship"),
@@ -471,6 +519,8 @@ fn run_with(
         fuse: !ship.unfused,
         frames: false,
         pages: ship.pages,
+        inflight: ship.inflight,
+        period_ms: ship.pipelined.map(|_| POCG_PERIOD_MS),
     };
     let mut sup = start_supervisor(&mut rig, out, &primary_ram, &sup_args)?;
     let first = sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
@@ -484,7 +534,7 @@ fn run_with(
             sup_args.policy.map_or_else(
                 || format!("{} (default)", crate::policy::DEFAULT),
                 |p| if p == "periodic" {
-                    format!("periodic {PERIOD_MS} ms")
+                    format!("periodic {} ms", sup_args.period_ms.unwrap_or(PERIOD_MS))
                 } else {
                     p.to_string()
                 }
@@ -565,6 +615,8 @@ fn run_with(
     if let Some(st) = client.try_wait().map_err(|e| format!("client: {e}"))? {
         return Err(format!("client ended ({st}) before the kill"));
     }
+    // PoC-G: what the supervisor shipped and released before the kill.
+    let pipelined_lines = ship.pipelined.map(|_| sup.drain_lines());
     if mode == Mode::EarlyDetector {
         // The receiver's own word that it promoted only sequences the
         // plant (the kill follows it); the verdict reads the RARP.
@@ -741,6 +793,29 @@ fn run_with(
             )
         })?;
     }
+    if let (Some(pl), Some(lines)) = (ship.pipelined, &pipelined_lines) {
+        let seen = pipelined_seen(lines)?;
+        say(&format!(
+            "{scenario}: before the kill: newest shipped {}, at most {} in flight, planted \
+             releases {}; promoted {}",
+            seen.newest_sent, seen.max_inflight, seen.planted, p.epoch
+        ));
+        // The precondition: two in flight did happen, and the kill caught
+        // a batch shipped and not committed.
+        ensure(seen.max_inflight >= 2 && seen.newest_sent > p.epoch, || {
+            format!(
+                "never two batches in flight before the kill, or none in flight at it: \
+                 newest shipped {}, at most {} in flight, promoted {}",
+                seen.newest_sent, seen.max_inflight, p.epoch
+            )
+        })?;
+        ensure(pl.release_next == (seen.planted > 0), || {
+            format!(
+                "plant release-next {}, but {} planted release(s) before the kill",
+                pl.release_next, seen.planted
+            )
+        })?;
+    }
     if let Some(t) = resident_t {
         // AC: the promoted QEMU process was started before the kill.
         ensure(t < kill_t, || {
@@ -787,10 +862,11 @@ fn run_with(
             &out.join("measure"),
             &format!(
                 "bennu-measure 1\npolicy {}\nworkload {workload}\ngate {}\nwindow-start-t {start}\n\
-                 window-end-t {}\nacks {n}\ncandidate {candidate}\n",
+                 window-end-t {}\nacks {n}\ncandidate {candidate}\nlink {}\n",
                 sup_args.policy.unwrap_or(crate::policy::DEFAULT),
                 gate_kind.word(),
                 trigger.t,
+                sched.repl_netem.label(),
             ),
         )?;
     }
@@ -874,7 +950,7 @@ fn run_with(
             || format!("verdict does not name the standby's early RARP:\n{verdict}"),
         )?;
     }
-    if planted {
+    if planted || ship.pipelined.is_some_and(|p| p.release_next) {
         // The plant must be caught for the right reason: the ID whose
         // reply the early release let out is the one reported missing.
         let id = format!(
@@ -1141,14 +1217,45 @@ pub fn poch_production(out: &Path, seed: u64, scenario: &str) -> Result<()> {
     )
 }
 
-/// `eval-<candidate>-<workload>` (TASK-0088): a production-path failover
-/// ([`Mode::Production`] without the plant, judged as `poc-c-production`)
-/// under a candidate setting and a guest workload, killed on
-/// [`EVAL_KILL_ACK`]; writes `measure` for `bennu-rig eval-report`.
-/// Candidates: `fused` (the shipping path: fused cut, no vmdesc,
-/// device-state delta, output-bg), `unfused` (the same with stop, cut and
-/// cont as three commands), `periodic` (fused, cut every [`PERIOD_MS`]).
-/// Workloads: `txn` (the client only), `writer` ([`WRITER`]), `kv` ([`KV`]).
+/// `pocg-inflight` and `pocg-release-next` (PoC-G, TASK-0076): the
+/// shipping path with two batches in flight ([`Pipelined`]), killed on
+/// ack [`POCG_KILL_ACK`], judged by their own `journey.expected` lines.
+pub fn pocg(out: &Path, seed: u64, scenario: &str) -> Result<()> {
+    let release_next = match scenario {
+        "pocg-inflight" => false,
+        "pocg-release-next" => true,
+        _ => return Err(format!("{scenario}: not a PoC-G journey")),
+    };
+    run_with(
+        out,
+        seed,
+        scenario,
+        scenario,
+        Mode::Production { fail_fused: false },
+        Variant::C { cross_check: false },
+        Ship {
+            policy: Some("periodic"),
+            kill_after_ack: Some(POCG_KILL_ACK),
+            inflight: Some(2),
+            pipelined: Some(Pipelined { release_next }),
+            ..Ship::default()
+        },
+    )
+}
+
+/// `eval-<candidate>-<workload>[-<mod>]...` (TASK-0088): a production-path
+/// failover ([`Mode::Production`] without the plant, judged as
+/// `poc-c-production`; `pocj` and `fenced` as `pocj-isolate`) under a
+/// candidate setting and a guest workload, killed on [`EVAL_KILL_ACK`];
+/// writes `measure` for `bennu-rig eval-report`. Candidates: `fused` (the
+/// shipping path: fused cut, no vmdesc, device-state delta, output-bg),
+/// `unfused` (the same with stop, cut and cont as three commands),
+/// `periodic` (fused, cut every [`PERIOD_MS`]), `pocj`, `fenced`, and
+/// `zlz4`/`xlz4` (fused with those pages). Workloads: `txn` (the client
+/// only), `writer` ([`WRITER`]), `kv` ([`KV`]). Modifiers: `rto5` (the
+/// client's rto_min control), `zlz4`/`xlz4` (pages), a shaped
+/// replication link `1g`, `1g5`, `1g20` (1 Gbit with RTT 0, 5, 20 ms;
+/// [`shaped_link`]), and `k<N>` (PoC-G: N batches in flight).
 pub fn eval(out: &Path, seed: u64, scenario: &str) -> Result<()> {
     let ship = parse_eval(scenario)?;
     if let Some(journal) = ship.isolate {
@@ -1159,6 +1266,9 @@ pub fn eval(out: &Path, seed: u64, scenario: &str) -> Result<()> {
             kill_after_ack: ship.kill_after_ack,
             eval: ship.eval,
             client_rto_min_ms: ship.client_rto_min_ms,
+            pages: ship.pages,
+            link: ship.link,
+            inflight: ship.inflight,
         };
         return crate::fence::run_with(out, seed, scenario, crate::fence::Case::Isolate, opts);
     }
@@ -1173,25 +1283,57 @@ pub fn eval(out: &Path, seed: u64, scenario: &str) -> Result<()> {
     )
 }
 
-/// The [`Ship`] of an `eval-<candidate>-<workload>` name. Pure.
+/// The eval modifier `1g<rtt ms>` (`1g`: RTT 0): netem rate 1 Gbit each
+/// way and half the round trip of delay each way. Pure.
+pub fn shaped_link(m: &str) -> Option<crate::schedule::Netem> {
+    let rtt_ms: u64 = match m.strip_prefix("1g")? {
+        "" => 0,
+        n => n.parse().ok()?,
+    };
+    Some(crate::schedule::Netem {
+        delay_us: rtt_ms * 1000 / 2,
+        rate_mbit: Some(1000),
+    })
+}
+
+/// The [`Ship`] of an eval name (see [`eval`]). Pure.
 pub fn parse_eval(scenario: &str) -> Result<Ship> {
     let want = || {
         format!(
-            "{scenario}: want eval-<fused|unfused|periodic|pocj|fenced|zlz4|xlz4>-<txn|writer|kv>[-rto5]"
+            "{scenario}: want eval-<fused|unfused|periodic|pocj|fenced|zlz4|xlz4>-<txn|writer|kv>\
+             [-rto5][-zlz4|-xlz4][-1g|-1g5|-1g20][-k<N>]"
         )
     };
     let rest = scenario.strip_prefix("eval-").ok_or_else(want)?;
-    let (rest, rto) = match rest.strip_suffix("-rto5") {
-        Some(r) => (r, Some(crate::fence::RTO_MIN_CONTROL_MS)),
-        None => (rest, None),
-    };
-    let (candidate, workload) = rest.split_once('-').ok_or_else(want)?;
+    let mut words = rest.split('-');
+    let (candidate, workload) = (
+        words.next().ok_or_else(want)?,
+        words.next().ok_or_else(want)?,
+    );
     // PoC-H: the shipping path (fused) with its pages encoded.
-    let (candidate, pages) = match candidate {
+    let (candidate, mut pages) = match candidate {
         "zlz4" => ("fused", Some("zlz4")),
         "xlz4" => ("fused", Some("xlz4")),
         c => (c, None),
     };
+    let (mut rto, mut link, mut inflight) = (None, None, None);
+    for m in words {
+        match m {
+            "rto5" if rto.is_none() => rto = Some(crate::fence::RTO_MIN_CONTROL_MS),
+            "zlz4" | "xlz4" if pages.is_none() => {
+                pages = Some(if m == "zlz4" { "zlz4" } else { "xlz4" });
+            }
+            _ if link.is_none() && shaped_link(m).is_some() => link = shaped_link(m),
+            _ if inflight.is_none() && m.starts_with('k') => {
+                let k: u64 = m[1..].parse().map_err(|_| want())?;
+                if k == 0 {
+                    return Err(want());
+                }
+                inflight = Some(k);
+            }
+            _ => return Err(want()),
+        }
+    }
     // (label, label under the rto_min control, unfused, policy, isolate)
     type Candidate = (
         &'static str,
@@ -1238,23 +1380,32 @@ pub fn parse_eval(scenario: &str) -> Result<Ship> {
         ),
         _ => return Err(want()),
     };
+    // The candidate column: the fused path with pages is named by its
+    // pages alone (as PoC-H's table did); PoC-G adds its K.
+    let base = match (pages, rto) {
+        (Some(_), Some(_)) => return Err(want()),
+        (Some(p), None) if label == "fused" => p.to_string(),
+        (Some(p), None) => format!("{label} {p}"),
+        (None, Some(_)) => label_rto.to_string(),
+        (None, None) => label.to_string(),
+    };
+    let named = match inflight {
+        Some(k) => format!("{base} k{k}"),
+        None => base,
+    };
     Ok(Ship {
         knobs,
         unfused,
         policy,
         kill_after_ack: Some(EVAL_KILL_ACK),
-        eval: Some((
-            match (pages, rto) {
-                (Some(_), Some(_)) => return Err(want()),
-                (Some(p), None) => p,
-                (None, Some(_)) => label_rto,
-                (None, None) => label,
-            },
-            workload,
-        )),
+        // One process per run: the leak is its one label.
+        eval: Some((named.leak(), workload)),
         client_rto_min_ms: rto,
         isolate,
         pages,
+        link,
+        inflight,
+        pipelined: None,
     })
 }
 
@@ -1531,6 +1682,8 @@ fn measure_run(out: &Path, seed: u64, scenario: &str, spec: &Spec) -> Result<()>
             fuse: true,
             frames: false,
             pages: None,
+            inflight: None,
+            period_ms: None,
         },
     )?;
     sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
@@ -1827,6 +1980,8 @@ pub fn oracle(
             fuse: true,
             frames: false,
             pages,
+            inflight: None,
+            period_ms: None,
         },
     )?;
     let dropped = if planted || xor_base {
@@ -1996,6 +2151,8 @@ pub fn dev_delta_base(out: &Path, scenario: &str, variant: Variant) -> Result<()
             fuse: true,
             frames: false,
             pages: None,
+            inflight: None,
+            period_ms: None,
         },
     )?;
     let planted = sup.wait_line("planted-dev-delta-base", SUPERVISOR_TIMEOUT)?;
@@ -2131,6 +2288,8 @@ pub fn tracking(out: &Path, scenario: &str, case: Tracking) -> Result<()> {
             fuse: true,
             frames: false,
             pages: None,
+            inflight: None,
+            period_ms: None,
         },
     )?;
     sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
@@ -2692,6 +2851,10 @@ pub(crate) struct SupArgs<'a> {
     pub(crate) frames: bool,
     /// `--pages` (PoC-H; `None`: raw).
     pub(crate) pages: Option<&'a str>,
+    /// `--inflight` (PoC-G; `None`: one batch in flight).
+    pub(crate) inflight: Option<u64>,
+    /// `--period-ms` (`None`: [`PERIOD_MS`]).
+    pub(crate) period_ms: Option<u64>,
 }
 
 pub(crate) fn start_supervisor(
@@ -2716,7 +2879,7 @@ pub(crate) fn start_supervisor(
         s(out.join("supervisor.log")),
     );
     let standby = format!("{}:{RECEIVER_PORT}", repl_addr());
-    let period = PERIOD_MS.to_string();
+    let period = a.period_ms.unwrap_or(PERIOD_MS).to_string();
     let ram = a.ram.map(|r| r.to_string_lossy().into_owned());
     let epochs = a.epochs.map(|n| n.to_string());
     let reference = a.reference.map(|r| r.to_string_lossy().into_owned());
@@ -2785,6 +2948,10 @@ pub(crate) fn start_supervisor(
     if let Some(p) = a.pages {
         argv.extend(["--pages", p]);
     }
+    let inflight = a.inflight.map(|k| k.to_string());
+    if let Some(k) = &inflight {
+        argv.extend(["--inflight", k]);
+    }
     let stderr = out.join("supervisor.stderr");
     let mut child = rig.spawn_piped(PRIMARY, &argv, &stderr)?;
     let stdout = child.stdout.take().expect("piped");
@@ -2808,6 +2975,11 @@ impl Supervisor {
     /// The next stdout line starting with `word`; lines of other kinds
     /// are skipped. Fails if the supervisor exits or is silent for
     /// `timeout`.
+    /// The stdout lines already there (none skipped by a `wait_line` since).
+    pub(crate) fn drain_lines(&mut self) -> Vec<String> {
+        self.lines.try_iter().collect()
+    }
+
     pub(crate) fn wait_line(&mut self, word: &str, timeout: Duration) -> Result<String> {
         let deadline = Instant::now() + timeout;
         loop {
@@ -3249,6 +3421,35 @@ fn first_early_release(gate_log: &Path) -> Result<Option<u64>> {
         .and_then(|e| e.release))
 }
 
+/// What the supervisor's PoC-G lines said (`sent <E> inflight <n>`,
+/// `planted-release-next <E>`).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct PipelinedSeen {
+    newest_sent: u64,
+    max_inflight: u64,
+    planted: usize,
+}
+
+/// Pure.
+fn pipelined_seen(lines: &[String]) -> Result<PipelinedSeen> {
+    let mut s = PipelinedSeen::default();
+    for l in lines {
+        match l.split(' ').collect::<Vec<_>>()[..] {
+            ["sent", e, "inflight", n] => {
+                let num = |v: &str| {
+                    v.parse::<u64>()
+                        .map_err(|e| format!("supervisor: '{l}': {e}"))
+                };
+                s.newest_sent = s.newest_sent.max(num(e)?);
+                s.max_inflight = s.max_inflight.max(num(n)?);
+            }
+            ["planted-release-next", _] => s.planted += 1,
+            _ => {}
+        }
+    }
+    Ok(s)
+}
+
 /// The epoch of a `stalled <epoch> <sent> <of>` line.
 fn stalled_epoch(line: &str) -> Result<u64> {
     line.split(' ')
@@ -3386,6 +3587,8 @@ pub fn crash_point(
         fuse: true,
         frames: false,
         pages: None,
+        inflight: None,
+        period_ms: None,
     };
     let mut sup = start_supervisor(&mut rig, out, &primary_ram, &sup_args)?;
     let first = sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
@@ -3962,12 +4165,32 @@ mod tests {
         );
         assert_eq!(parse_eval("eval-fused-kv").unwrap().pages, None);
         assert!(parse_eval("eval-zlz4-kv-rto5").is_err());
+        // Shaped links, pages on the PoC-J path, K in flight.
+        let s = parse_eval("eval-pocj-kv-xlz4-1g5-k2").unwrap();
+        assert_eq!(s.eval, Some(("pocj xlz4 k2", "kv")));
+        assert_eq!((s.pages, s.inflight), (Some("xlz4"), Some(2)));
+        let l = s.link.unwrap();
+        assert_eq!((l.delay_us, l.rate_mbit), (2500, Some(1000)));
+        assert_eq!(l.label(), "1000mbit rtt 5ms");
+        let s = parse_eval("eval-pocj-txn-1g").unwrap();
+        assert_eq!(s.eval, Some(("pocj", "txn")));
+        assert_eq!(s.link.unwrap().delay_us, 0);
+        assert_eq!(
+            parse_eval("eval-fused-kv-xlz4").unwrap().eval,
+            Some(("xlz4", "kv"))
+        );
+        assert_eq!(parse_eval("eval-pocj-kv").unwrap().link, None);
         for bad in [
             "eval-fused",
             "eval-often-txn",
             "eval-fused-busy",
             "poc-c",
             "eval-pocj-txn-rto6",
+            "eval-pocj-txn-1g5-1g20",
+            "eval-pocj-txn-k0",
+            "eval-pocj-txn-kx",
+            "eval-xlz4-txn-xlz4",
+            "eval-pocj-txn-2g",
         ] {
             assert!(parse_eval(bad).is_err(), "{bad}");
         }
@@ -4008,6 +4231,28 @@ mod tests {
             assert!(parse_silence(bad).is_err(), "{bad}");
         }
         assert!(parse_silence("silence-plain-walk-59s").is_ok());
+    }
+
+    #[test]
+    fn pipelined_lines_parse() {
+        let l = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let s = pipelined_seen(&l(&[
+            "sent 5 inflight 1",
+            "victim-shipped 5",
+            "sent 6 inflight 2",
+            "planted-release-next 6",
+            "sent 7 inflight 1",
+        ]))
+        .unwrap();
+        assert_eq!(
+            s,
+            PipelinedSeen {
+                newest_sent: 7,
+                max_inflight: 2,
+                planted: 1
+            }
+        );
+        assert!(pipelined_seen(&l(&["sent x inflight 1"])).is_err());
     }
 
     #[test]

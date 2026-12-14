@@ -28,7 +28,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 67] = [
+pub const NAMES: [&str; 69] = [
     "gate-kernel",
     "gate",
     "gate-early-release",
@@ -96,6 +96,8 @@ pub const NAMES: [&str; 67] = [
     "pocj-isolate",
     "pocj-isolate-rto5",
     "pocj-early-reemit",
+    "pocg-inflight",
+    "pocg-release-next",
 ];
 
 /// PoC-C with the page compare as a cross-check on every cut.
@@ -149,6 +151,7 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
             crate::poc::oracle(out, name, C_CHECKED, OraclePlant::XorBase, Some("xlz4"))
         }
         "poch-production" => crate::poc::poch_production(out, seed, name),
+        "pocg-inflight" | "pocg-release-next" => crate::poc::pocg(out, seed, name),
         "poc-d-periodic" => crate::poc::run(
             out,
             seed,

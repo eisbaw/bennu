@@ -111,3 +111,10 @@ silence-bg-none-4s-early-release FAIL release-before-ack early-frame
 # ack E, release E; only the switch capture shows the reply leaving
 # before its own epoch's ack.
 silence-bg-none-2s-release-ahead FAIL early-frame
+# pocg-inflight (TASK-0076): two epochs in flight, declared by the
+# supervisor's `inflight 2` line; each released after its own ack.
+pocg-inflight PASS
+# pocg-release-next: planted, see journey.expected. The log says release
+# E+1 right after ack E (release-before-ack), and the switch sees E+1's
+# frames before the standby acked E+1 (early-frame).
+pocg-release-next FAIL release-before-ack early-frame

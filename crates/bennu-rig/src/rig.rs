@@ -57,6 +57,9 @@ const EMIT_DUMP: &str = "emit.pcap";
 /// Kernel capture buffer per link, KiB: room for a burst of checkpoint
 /// stream while a loaded host keeps tcpdump off the CPU.
 const CAPTURE_BUFFER_KIB: u32 = 32768;
+/// Netem queue limit, packets, on shaped links: far above a 4.5 MB batch
+/// at MTU 9000 (about 500 frames; GSO frames count once each).
+const NETEM_LIMIT_PKTS: u32 = 100_000;
 /// From QEMU start to the guest server listening. A boot takes about a
 /// second; this only bounds a hung one.
 const BOOT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -672,6 +675,58 @@ impl Rig {
             }
         }
         Ok(())
+    }
+
+    /// Shape both directions of `link` as `n` says (netem on both veth
+    /// ends: delay each way, and a rate cap), logged as a rig note. The
+    /// queue limit leaves room for a whole batch: netem's default of 1000
+    /// packets would drop (not delay) a burst. A frame queued on the
+    /// switch-side end is past that port's cut filter; one queued on the
+    /// node-side end meets the cut when it leaves.
+    pub fn shape(&mut self, link: &str, n: crate::schedule::Netem) -> Result<()> {
+        let l = topo::link(link).ok_or_else(|| format!("shape: unknown link '{link}'"))?;
+        let mut args = vec!["delay".to_string(), format!("{}us", n.delay_us)];
+        if let Some(r) = n.rate_mbit {
+            args.extend(["rate".to_string(), format!("{r}mbit")]);
+        }
+        args.extend(["limit".to_string(), NETEM_LIMIT_PKTS.to_string()]);
+        for (ns, dev) in [
+            (topo::SWITCH, link.to_string()),
+            (l.node, l.segment.name().to_string()),
+        ] {
+            let mut argv = vec!["tc", "qdisc", "replace", "dev", &dev, "root", "netem"];
+            argv.extend(args.iter().map(String::as_str));
+            self.run(ns, &argv)?;
+        }
+        let text = format!("shape {link}: netem {} on both ends", args.join(" "));
+        self.event(|t| RigEvent::Note { t, text }).map(drop)
+    }
+
+    /// Delay only what `link` carries away from its node: netem on the
+    /// node-side end, so a frame still queued there when the link is cut
+    /// meets the cut at the switch port and is dropped (in flight from a
+    /// node that dies with it). Logged as a rig note.
+    pub fn delay_from_node(&mut self, link: &str, delay_us: u64) -> Result<()> {
+        let l = topo::link(link).ok_or_else(|| format!("delay: unknown link '{link}'"))?;
+        let (d, limit) = (format!("{delay_us}us"), NETEM_LIMIT_PKTS.to_string());
+        self.run(
+            l.node,
+            &[
+                "tc",
+                "qdisc",
+                "replace",
+                "dev",
+                l.segment.name(),
+                "root",
+                "netem",
+                "delay",
+                &d,
+                "limit",
+                &limit,
+            ],
+        )?;
+        let text = format!("delay {link} from {} {delay_us} us", l.node);
+        self.event(|t| RigEvent::Note { t, text }).map(drop)
     }
 
     /// Delay only what `link` carries toward its node: netem on the

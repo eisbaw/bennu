@@ -83,12 +83,21 @@ pub enum GateEvent {
     Open {
         t: u64,
     },
+    /// PoC-G: the supervisor keeps up to `k` closed epochs unreleased;
+    /// only right after `install` (without it, one).
+    InFlight {
+        t: u64,
+        k: u64,
+    },
 }
 
 impl GateEvent {
     pub fn t(&self) -> u64 {
         match self {
-            GateEvent::Install { t } | GateEvent::Epoch { t, .. } | GateEvent::Open { t } => *t,
+            GateEvent::Install { t }
+            | GateEvent::Epoch { t, .. }
+            | GateEvent::Open { t }
+            | GateEvent::InFlight { t, .. } => *t,
         }
     }
 
@@ -97,6 +106,7 @@ impl GateEvent {
             GateEvent::Install { t } => format!("{t} install\n"),
             GateEvent::Epoch { t, mark, epoch } => format!("{t} {} {epoch}\n", mark.as_str()),
             GateEvent::Open { t } => format!("{t} open\n"),
+            GateEvent::InFlight { t, k } => format!("{t} inflight {k}\n"),
         }
     }
 }
@@ -133,6 +143,10 @@ impl GateLog {
                 },
                 [t, "open"] => GateEvent::Open {
                     t: text::parse_u64(t).map_err(|e| bad(&e))?,
+                },
+                [t, "inflight", k] => GateEvent::InFlight {
+                    t: text::parse_u64(t).map_err(|e| bad(&e))?,
+                    k: text::parse_u64(k).map_err(|e| bad(&e))?,
                 },
                 [t, m, e] => GateEvent::Epoch {
                     t: text::parse_u64(t).map_err(|e| bad(&e))?,
@@ -526,6 +540,8 @@ pub fn timeline(log: &GateLog) -> Result<Timeline, String> {
     let mut epochs: Vec<Epoch> = Vec::new();
     let mut violations = Vec::new();
     let mut blocked = 0u64;
+    // K: closed epochs that may wait for their release at once.
+    let mut max_in_flight = 1u64;
     for (i, (no, ev)) in log.events.iter().enumerate() {
         let at = |m: String| format!("gate.log line {no}: {m}");
         if ev.t() < last_t {
@@ -543,6 +559,15 @@ pub fn timeline(log: &GateLog) -> Result<Timeline, String> {
                 install = Some(t);
             }
             _ if install.is_none() => return Err(at("event before install".into())),
+            GateEvent::InFlight { k, .. } => {
+                if i != 1 {
+                    return Err(at("inflight is not right after install".into()));
+                }
+                if k == 0 {
+                    return Err(at("inflight 0: at least one epoch is in flight".into()));
+                }
+                max_in_flight = k;
+            }
             GateEvent::Open { t } => open = Some(t),
             GateEvent::Epoch { t, mark, epoch } => {
                 let what = format!("{} {epoch}", mark.as_str());
@@ -583,12 +608,13 @@ pub fn timeline(log: &GateLog) -> Result<Timeline, String> {
                                 ),
                             });
                         }
-                        if epoch > 1 && epochs[(epoch - 2) as usize].release.is_none() {
+                        if let Some(old) = epoch.checked_sub(max_in_flight).filter(|&o| o > 0)
+                            && epochs[(old - 1) as usize].release.is_none()
+                        {
                             violations.push(Reason {
                                 code: Code::SecondBlockInFlight,
                                 detail: format!(
-                                    "epoch {epoch}: block at {t} while epoch {} was not released",
-                                    epoch - 1
+                                    "epoch {epoch}: block at {t} while epoch {old} was not released"
                                 ),
                             });
                         }
