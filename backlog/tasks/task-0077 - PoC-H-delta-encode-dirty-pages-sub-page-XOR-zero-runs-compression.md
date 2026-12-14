@@ -1,10 +1,11 @@
 ---
 id: TASK-0077
 title: 'PoC-H: delta-encode dirty pages (sub-page XOR, zero runs, compression)'
-status: To Do
-assignee: []
+status: In Progress
+assignee:
+  - '@claude'
 created_date: '2026-12-13T20:09:10Z'
-updated_date: '2026-12-13T23:11:43Z'
+updated_date: '2026-12-14T00:56:00Z'
 labels:
   - poc
   - wave-4
@@ -26,6 +27,12 @@ Generalization dial 3. Today each dirty page ships whole (4 KiB). The other end 
 - [ ] #3 Planted 'XOR against the wrong base version' is caught by the full-state oracle naming the guest address, shown red then green
 - [ ] #4 Bytes per cut, pause (encode CPU time inside or outside the pause), and standby apply time measured per encoding; recommendation recorded
 <!-- AC:END -->
+
+## Implementation Plan
+
+<!-- SECTION:PLAN:BEGIN -->
+1. hyp: expected ratios + falsify-if, before any encoder. 2. Branch task-0077-poch. 3. New pure crate bennu-pagecodec (lz4_flex, opt-level 3 in dev): per-page encode/decode for raw, zlz4 (zero-page marker + lz4), xlz4 (XOR against base + zero marker + lz4). 4. Supervisor: --pages raw|zlz4|xlz4, encode after cont against a full shadow (the cross-check shadow, now kept also for xlz4); per-cut changed-bytes measurement, encode time and supervisor CPU time in supervisor.log. 5. Receiver: decode against its RAM file before commit, commit raw (redo stays idempotent); decode/apply times in receiver.log. 6. Plant xor-base + oracle scenarios poch-oracle/poch-xor-base (acceptance commit first), red then green. 7. eval candidates zlz4/xlz4; eval-table columns KB/cut, CPU/cut, decode, apply; 3 seeds x txn/kv/writer; comparison.md; recommendation. 8. merge --no-ff, nix develop -c just e2e, push.
+<!-- SECTION:PLAN:END -->
 
 ## Implementation Notes
 
