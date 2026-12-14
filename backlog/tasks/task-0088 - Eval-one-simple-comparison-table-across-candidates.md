@@ -5,7 +5,7 @@ status: Done
 assignee:
   - '@claude'
 created_date: '2026-12-13T22:05:03Z'
-updated_date: '2026-12-14T01:36:34Z'
+updated_date: '2026-12-14T03:14:19Z'
 labels:
   - infra
   - wave-4
@@ -39,6 +39,8 @@ Orchestrator pruning (2026-12-14), read from eval/comparison.md:
 Orchestrator pruning round 2 (2026-12-14): PoC-J (packet journal) dominates fused/fenced. It is equal on pause, hold and bandwidth, and failover drops from ~220 ms to 77-91 ms (p50 ~83). It joins the default path. Next failover lever: the detection timeout (~47 ms) and the test-only device-state save-back (TASK-0096).
 
 Orchestrator pruning round 3 (2026-12-14), PoC-H: zlz4 is dominated by xlz4 on bytes (all workloads) at similar CPU, except that it needs no 128 MiB shadow. Dropped unless shadow memory matters. xlz4 vs raw: neither dominates on the veth rig (25-80x fewer bytes, but 1-3 ms more CPU and a slightly longer hold). It must be judged on a bandwidth-limited link, done in the shaped-link round together with PoC-G.
+
+Orchestrator pruning round 4 (2026-12-14), shaped links: on 1 Gbit links xlz4 beats raw on hold, bytes and txn/s (not strictly, since raw keeps the CPU and memory advantage). Decision: xlz4 is the default for any non-local replication link, raw on veth. PoC-G (K=2) is dominated on every tested link, because with synchronous clients batches never overlap. Parked; revisit only with a multi-client or chatty workload (TASK-0102). Remaining candidates to evaluate: PoC-F (pre-ship rounds, TASK-0075) and PoC-I (log, TASK-0078).
 <!-- SECTION:NOTES:END -->
 
 ## Final Summary

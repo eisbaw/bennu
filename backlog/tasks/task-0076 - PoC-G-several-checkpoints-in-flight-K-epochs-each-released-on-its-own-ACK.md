@@ -5,10 +5,11 @@ status: Done
 assignee:
   - '@claude'
 created_date: '2026-12-13T20:09:08Z'
-updated_date: '2026-12-14T03:13:38Z'
+updated_date: '2026-12-14T03:14:19Z'
 labels:
   - poc
   - wave-5
+  - parked
 dependencies: []
 ordinal: 76000
 ---
