@@ -1,0 +1,5 @@
+gate: LIGHT (implementer run) | 2026-12-15 | exit=0, 488 s, 62 checks, on final code (docs/backlog changed after)
+also: just virtio-save exit 0 (poc-c-drop-vq plant fails as expected); not in e2e
+fork b6cd754/c88ca1e/b17b94f on qemu-bennu bennu before parent
+skipped: lint (advisory); orchestrator did not re-run
+eval: pause p50 128MiB/1vCPU 6.8-15.5 -> 2.7-7.0 ms; 1GiB/4vCPU 9.2-19.6 -> 4.4-7.5 ms; txn 2.4-3.0 ms
