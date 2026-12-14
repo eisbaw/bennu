@@ -183,6 +183,12 @@ pub fn parse_schedstat(text: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("schedstat: no CPU time in '{}'", text.trim()))
 }
 
+/// The second field of `/proc/<tid>/schedstat`: time runnable but waiting
+/// for a CPU, ns.
+pub fn parse_schedstat_wait(text: &str) -> Option<u64> {
+    text.split_whitespace().nth(1)?.parse().ok()
+}
+
 /// Parse `--policy`.
 pub fn parse(
     name: &str,

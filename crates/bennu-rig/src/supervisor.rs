@@ -2026,29 +2026,85 @@ fn connect_qmp(vm_dir: &Path) -> Result<Qmp> {
 /// behind a batch on the replication stream. It ends with the process,
 /// not with the guest: a QEMU that hangs while the supervisor lives keeps
 /// the heartbeats going (a known blind spot of this detector).
+///
+/// `BENNU_PIN_HEARTBEAT=<cpu>` pins this thread alone to that CPU (a rig
+/// experiment: a sender on a core of its own). A send more than three
+/// periods after the previous one is logged with the run-queue wait the
+/// thread accrued in between, so a gap reads as "waited for a CPU" or not.
 fn start_heartbeat(to: SocketAddr, period: Duration) -> Result<()> {
     let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("heartbeat socket: {e}"))?;
+    let pin = match std::env::var("BENNU_PIN_HEARTBEAT") {
+        Ok(v) if !v.is_empty() => Some(
+            v.parse::<usize>()
+                .map_err(|e| format!("BENNU_PIN_HEARTBEAT '{v}': {e}"))?,
+        ),
+        _ => None,
+    };
     thread::spawn(move || {
+        if let Some(cpu) = pin {
+            match pin_thread(cpu) {
+                Ok(()) => eprintln!("bennu-rig supervise: heartbeat thread pinned to CPU {cpu}"),
+                Err(e) => eprintln!("bennu-rig supervise: heartbeat pin to CPU {cpu}: {e}"),
+            }
+        }
         let start = Instant::now();
         let mut seq = 0u64;
         let mut prev = now_ns();
+        let mut prev_wait = run_queue_wait_ns();
         loop {
             seq += 1;
             let t = now_ns();
             if let Err(e) = sock.send_to(crate::detect::render(seq, t).as_bytes(), to) {
                 eprintln!("bennu-rig supervise: heartbeat {seq} to {to}: {e}");
             }
-            // A sender that waited for a CPU is a gap the detector sees.
+            let wait = run_queue_wait_ns();
             let gap = Duration::from_nanos(t.saturating_sub(prev));
             if gap > period * 3 {
-                eprintln!("bennu-rig supervise: heartbeat {seq} sent {gap:?} after the previous one");
+                let waited = match (prev_wait, wait) {
+                    (Some(a), Some(b)) => (b.saturating_sub(a) / 1000).to_string(),
+                    _ => "unknown".to_string(),
+                };
+                eprintln!(
+                    "bennu-rig supervise: heartbeat {seq} sent-gap-us {} run-queue-wait-us {waited}",
+                    gap.as_micros()
+                );
             }
             prev = t;
+            prev_wait = wait;
             let due = start + period * u32::try_from(seq).unwrap_or(u32::MAX);
             thread::sleep(due.saturating_duration_since(Instant::now()));
         }
     });
     Ok(())
+}
+
+/// This thread's cumulative run-queue wait (ns), or None if the kernel has
+/// no schedstat.
+fn run_queue_wait_ns() -> Option<u64> {
+    crate::policy::parse_schedstat_wait(
+        &std::fs::read_to_string("/proc/thread-self/schedstat").ok()?,
+    )
+}
+
+unsafe extern "C" {
+    fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u64) -> i32;
+}
+
+/// Pin the calling thread to `cpu`.
+fn pin_thread(cpu: usize) -> Result<()> {
+    let mut mask = [0u64; 16];
+    let word = mask
+        .get_mut(cpu / 64)
+        .ok_or_else(|| format!("CPU {cpu} beyond {} CPUs", 16 * 64))?;
+    *word = 1 << (cpu % 64);
+    // SAFETY: pid 0 is the calling thread; the mask outlives the call and
+    // its size is passed exactly.
+    let r = unsafe { sched_setaffinity(0, std::mem::size_of_val(&mask), mask.as_ptr()) };
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error().to_string())
+    }
 }
 
 fn connect_receiver(addr: SocketAddr) -> Result<TcpStream> {
@@ -2154,6 +2210,27 @@ fn page_of(ram: &[u8], p: u64) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schedstat_wait_is_the_second_field() {
+        use crate::policy::parse_schedstat_wait;
+        assert_eq!(parse_schedstat_wait("123 4567 8\n"), Some(4567));
+        assert_eq!(parse_schedstat_wait("123"), None);
+        // This kernel has schedstat, else the gap log says "unknown".
+        assert!(run_queue_wait_ns().is_some());
+    }
+
+    #[test]
+    fn pinning_this_thread_moves_it() {
+        std::thread::spawn(|| {
+            pin_thread(0).unwrap();
+            let s = std::fs::read_to_string("/proc/thread-self/status").unwrap();
+            assert!(s.lines().any(|l| l == "Cpus_allowed_list:\t0"), "{s}");
+            assert!(pin_thread(5000).is_err());
+        })
+        .join()
+        .unwrap();
+    }
 
     #[test]
     fn vcpu_thread_is_the_first_thread_id() {
