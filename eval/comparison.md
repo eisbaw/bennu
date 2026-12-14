@@ -1,5 +1,12 @@
 # Candidate comparison
 
+**Baseline shift (TASK-0123):** every table in this file above the
+section "Hot path: optimised rig build" was measured with an
+unoptimised `bennu-rig` (opt-level 0; eval runs `target/debug`). From
+that section on the rig is built with opt-level 3: supervisor CPU per
+cut and hold are lower by about 1 ms, so compare across that line with
+care.
+
 Commit da571a8703b7, qemu 8d6dccdee31d;
 host load (1/5/15 min) 16.07 36.10 62.32 before, 14.43 29.91 57.42 after, 48 CPUs;
 seeds 1..3, 0 runs failed. Ranges are min..max over the runs (one value: within 5%).
@@ -954,3 +961,68 @@ Reading notes.
   datagram of similar size, so this matters less there.
 - The unbounded plant holds 246 KB, which the run's held-bytes check
   names; nothing is dropped and both oracles pass.
+
+## Hot path: optimised rig build, no trigger-path query, where the pause goes (TASK-0123)
+
+Run with `just eval-table 3 1 "fused-kv pocj-kv"` before (master
+f7aecd264e2a, rig at opt-level 0) and after (the same plus
+`[profile.dev.package.bennu-rig] opt-level = 3` and the trigger's first
+queue watch one `WATCH` out), qemu 3db00883d65d, uniprocessor guest.
+Host load (1/5/15 min): before 85.29 84.04 79.77 -> 133.01 94.84 83.60,
+after 83.19 92.03 88.25 -> 57.60 83.42 85.55, 48 CPUs; seeds 1..3, 0
+runs failed.
+
+| candidate | workload | rig | pause p50 ms | hold p50 ms | kill -> next reply ms | txn/s | sup CPU ms/cut | QEMU save / sync / scan+copy ms |
+|---|---|---|---|---|---|---|---|---|
+| fused | kv | opt 0 | 7.420..8.608 | 15.118..15.979 | 230.804..243.279 | 29.531 | 3.039..3.347 | 2.714..2.979 / 0.137..0.147 / 1.096..1.223 |
+| fused | kv | opt 3 | 7.646 | 12.825..14.577 | 220.778 | 38.040..41.228 | 1.924..2.045 | 2.608..2.881 / 0.135 / 1.016..1.137 |
+| pocj | kv | opt 0 | 6.572..11.335 | 12.474..22.216 | 67.169..112.495 | 24.781..37.057 | 2.527..3.242 | 1.987..3.038 / 0.119..0.169 / 0.886..1.267 |
+| pocj | kv | opt 3 | 7.086..9.653 | 13.665..16.738 | 72.839..77.500 | 31.818..40.145 | 1.929..2.163 | 2.666..2.940 / 0.135..0.148 / 1.043..1.177 |
+
+Where the pause goes: p50 per run from `bennu-rig poc-report <run>`
+(stop sent -> QEMU's `stopped-t` after `vm_stop`; QEMU's own save, sync
+and scan+copy; the rest of `stopped-t`..`cont-t`; `cont-t` -> the
+reply read). Ranges over 3 runs, ms.
+
+| runs | pause | stop -> stopped | save | sync | scan+copy | other in QEMU | cont -> reply |
+|---|---|---|---|---|---|---|---|
+| fused-kv, opt 0 | 7.49..9.20 | 3.05..3.96 | 2.72..2.98 | 0.14..0.15 | 1.10..1.23 | 0.01 | 0.50..0.69 |
+| fused-kv, opt 3 | 7.75..8.00 | 3.08..3.13 | 2.63..2.87 | 0.14 | 1.04..1.14 | 0.01 | 0.50..0.63 |
+| pocj-kv, opt 3 | 7.10..9.65 | 3.04..3.98 | 2.69..2.93 | 0.14..0.15 | 1.06..1.18 | 0.01 | 0.46..1.03 |
+| fused-kv, SMP guest, 1 vCPU | 6.91..7.36 | 2.78..3.00 | 2.75..2.82 | 0.13..0.14 | 1.06..1.10 | 0.01 | 0.42..0.49 |
+| fused-kv, SMP guest, 4 vCPUs | 6.83..8.14 | 2.33..3.02 | 2.28..3.11 | 0.13..0.15 | 0.97..1.32 | 0.01 | 0.54..0.65 |
+
+(SMP rows: `BENNU_GUEST=$PWD/result-guest-smp just eval-table 3 1
+"fused-kv fused-kv-v4"`, host load 53.66 81.30 84.82 -> 47.90 75.13
+82.51.)
+
+Reading notes.
+
+- **The optimised rig takes about 1.1 ms of supervisor CPU off every
+  cut** (fused 3.0-3.3 -> 1.9-2.0 ms, pocj 2.5-3.2 -> 1.9-2.2), most of
+  it `devdelta::encode` over the ~79 KB device state between resume and
+  ship. The hold follows on fused (15.1-16.0 -> 12.8-14.6 ms); pocj's
+  ranges overlap (a noisy before run reached 22 ms). The pause does not
+  change: it is QEMU's. The txn/s rise is partly the lower load of the
+  after runs. Cost: an incremental rebuild of bennu-rig 6.8 -> 9.5 s, a
+  full one 78 s.
+- **No queue query before a queued trigger.** Before, every entry to the
+  output trigger asked `x-bennu-queue` first (153 queries in 153 cuts per
+  fused run, from `gate-qmp.log`); after, none on fused runs, 19 per pocj
+  run (the stall watch during the fault, where nothing cuts). Its time
+  saving is inside the hold ranges above, not separately measured.
+- **The stop handoff is the largest single part of the pause**: 2.3-4.0
+  ms p50 from the supervisor sending `x-bennu-cut` to QEMU's stamp after
+  `vm_stop`, against 2.3-3.1 ms of device save. It covers the QMP read
+  and dispatch on QEMU's main loop and `vm_stop` (kicking each vCPU out
+  of KVM and waiting for it, plus run-state notifiers). It is not larger
+  at 4 vCPUs. The in-QEMU remainder outside save, sync and copy is 0.01
+  ms; `cont` and the reply 0.4-1.0 ms. The existing stamps cannot split
+  dispatch from `vm_stop`; a QEMU stamp at command entry would.
+- **Pinning did not help** (one 3-seed run, `BENNU_PIN_PRIMARY=24-35`,
+  load ~48-50): fused-kv pause 9.04-10.74 ms, hold 15.7-18.7 ms, worse
+  than unpinned; on this shared host twelve CPUs are not quieter than
+  the scheduler's choice. No priority run: raising priority needs
+  privileges the rig does not have.
+- Host shared and loaded (1-min load 48-133). Three runs per cell;
+  ranges, not distributions.

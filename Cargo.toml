@@ -18,3 +18,9 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.lz4_flex]
 opt-level = 3
+
+# eval and e2e run target/debug/bennu-rig: the supervisor's per-cut work
+# (devdelta::encode over ~79 KB of device state while output is held, the
+# batch framing) and the receiver's commit and apply are measured paths.
+[profile.dev.package.bennu-rig]
+opt-level = 3

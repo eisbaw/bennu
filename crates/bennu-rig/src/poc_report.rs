@@ -86,6 +86,11 @@ pub fn add_epochs(s: &mut Samples, log: &str) -> Result<()> {
             s.push("    cut-save-ms (device state)", sv as f64 / 1e3);
             s.push("    cut-sync-ms (final dirty sync)", sy as f64 / 1e3);
             s.push("    cut-copy-ms (pages + state to file)", cp as f64 / 1e3);
+            // The rest of stopped..cont: QMP and setup inside the cut.
+            s.push(
+                "    cut-other-ms (stopped..cont minus the three)",
+                r.pause_min_ns() as f64 / 1e6 - (sv + sy + cp) as f64 / 1e3,
+            );
         }
         if let (Some(a), Some(b)) = (r.compare_t, r.compared_t) {
             // PoC-A2: runs while QEMU saves, so it overlaps migrate-ms.
