@@ -228,6 +228,8 @@ pub fn rejoin(
     let store = old.ram_dir.join("rejoin-store");
     std::fs::create_dir(&store).map_err(|e| format!("{}: {e}", store.display()))?;
     let mut recv = start_receiver_on(rig, &dir, &store, Some(&ram), &[], PRIMARY)?;
+    // TASK-0135: how long the guest's output waits across the seed.
+    let pinger = crate::poc::start_seed_pinger(rig, &dir)?;
     rig.set_gate_log(&dir.join("gate.log"));
     rig.gate_install_queue(STANDBY, crate::gate::LIMIT_BYTES, false)?;
     rig.gate_hand_over()?;
@@ -270,6 +272,7 @@ pub fn rejoin(
         },
     )?;
     let ready = sup.wait_line("ready", READY_TIMEOUT)?;
+    crate::poc::stop_seed_pinger(pinger, &dir)?;
     let ready_t = now_ns();
     let (done, differ) = if failover {
         ("protecting".to_string(), Vec::new())
