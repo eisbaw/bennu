@@ -535,8 +535,10 @@ the kill that were not delivered (`info undelivered-after-kill <node>
   `expect emitters none`, but an ack already on its way when the fault
   struck may still release one epoch just after it: the checker then
   sees the primary emit, a false FAIL `outcome-mismatch`, never a false
-  PASS. The rig cuts a killed node's links before it stamps the kill,
-  which keeps that window to the primary's release latency.
+  PASS. The rig closes that window: in its outage cases the client
+  holds after ack K and is released only once the fault took effect, so
+  no reply is in flight at it (seen once in a gate before the hold: an
+  ack that crossed 0.8 ms before the cut released a reply 1 ms after it).
 - A kept run needs `expect promoted none`. A fault the system should
   ride out but that has no declared outcome is still INVALID `no-kill`.
 - Delivered frames trust the rig log's cut windows: a rig that logs a cut
