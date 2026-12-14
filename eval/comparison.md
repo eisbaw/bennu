@@ -399,3 +399,86 @@ periods late):
   after in the interleaved runs (282 ms), twice before in the earlier
   batch at load 130-195 (251, 264 ms), and once after at load 155
   (407 ms; the rig's cut came 650 ms after its kill stamp, TASK-0073).
+
+## PoC-I: the checkpoint stream as a log (TASK-0078)
+
+The receiver's `--archive DIR` hard-links each committed redo record
+(raw pages, whole device state) into a log after its ACK; a cursor is an
+epoch. `crates/bennu-rig/src/archive.rs` folds a base (the seed or a
+keyframe `key-K`) and the consecutive records up to G, newest page
+version wins; compaction writes that fold as `key-G`. Eval cells with
+`-log` archive every record and measure the log after the failover
+(`archive` in the run dir); `-a<N>` kills on ack N instead of 150.
+
+Hot path, `just eval-table 3 1 "fused-txn fused-txn-log fused-writer fused-writer-log"`:
+Commit 6f9077b06254 (dirty: only the archive tmpfs limit, 8g to 16g), qemu 5c0ba845602f;
+host load (1/5/15 min) 57.39 58.13 52.38 before, 37.16 50.50 50.34 after, 48 CPUs;
+seeds 1..3, 0 runs failed. Ranges are min..max over the runs (one value: within 5%).
+
+| candidate | workload | runs | pause p50 ms | hold p50 ms | kill -> next reply ms | MB/s | txn/s | KB/cut | sup CPU ms/cut | standby apply ms |
+|---|---|---|---|---|---|---|---|---|---|---|
+| fused | txn | 3 | 4.657..6.609 | 9.468..12.752 | 220.738 | 11.905..13.473 | 42.187..49.013 | 276.731 | 2.066..2.853 | 0.340..0.452 |
+| fused log | txn | 3 | 4.648..7.586 | 9.626..14.063 | 218.807 | 11.018..13.565 | 37.880..48.763 | 280.045 | 1.987..3.066 | 0.300..0.425 |
+| fused | writer | 3 | 8.454..12.718 | 25.292..32.101 | 234.378 | 104.672..123.167 | 23.306..27.494 | 4507.191 | 5.584..9.103 | 2.663..4.305 |
+| fused log | writer | 3 | 7.989 | 23.655..27.332 | 234.373 | 114.591..130.288 | 25.574..29.088 | 4509.104 | 6.172..6.573 | 2.095 |
+
+Log growth and compaction, one run each (`-log`), compaction of the
+whole log into one keyframe at its newest record, measured in the rig
+after the run (`archive.rs` `compact`, debug build):
+
+| cell | records | window s | log GB | delta MB/s | append p50 / p99 / max | compact fold | key MB |
+|---|---|---|---|---|---|---|---|
+| txn, 3 runs, ack 150 | 153 | 3.1..4.0 | 0.076..0.078 | 14.0..17.3 | 21..27 / 44..68 / 74 us | 92..138 ms | 22.6 |
+| writer, 3 runs, ack 150 | 153 | 5.2..6.0 | 0.72 | 117..133 | 23..25 / 38..52 / 84 us | 552..672 ms | 22.6 |
+| txn, `-a4000` | 4008 | 94.3 | 1.49 | 15.6 | 26 / 59 / 1069 us | 1166 ms | 22.6 |
+| writer, `-a1500` | 1504 | 55.1 | 6.92 | 125.1 | 26 / 44 / 483 us | 8008 ms | 22.6 |
+
+Point in time restore, `just poci`: `poci-pitr` restores G = head-1
+(seed and 6 deltas, 23 MB, folded in about 50 ms) into a fresh paused
+QEMU's RAM file: equal to the primary's plain copy at G; the head
+restored from `key-G` plus its one record: equal; the device state at G
+loaded in that QEMU and saved back: equal modulo `devstate.ignore`;
+G then promoted (primary killed, `cont`) and its guest answers a query.
+`poci-pitr-wrong-squash` folds newest first: the oracle names 15 pages
+by guest address, exactly the ones that fold changed
+(`names-wrong-squash`); the honest fold of the same log stays equal.
+
+Reading notes.
+
+- Regression anchor (AC1): without `--archive` the receiver runs the
+  code it ran before (one `if let` on the archive dir). fused txn and
+  writer here land on PoC-H's numbers above (txn pause 4.9-5.3 then,
+  4.7-6.6 now; hold 9.7-12.0 then, 9.5-12.8 now).
+- Cost to the hot path: none measurable. The link happens after the
+  ACK, so it is outside the pause and outside the hold by construction;
+  it delays the receiver's next read by about 25 us p50, under 70 us
+  p99, against a 10 ms (txn) to 25 ms (writer) hold. The log columns
+  overlap the no-log columns everywhere; the writer-log row even reads
+  faster (host noise at load 37-58). The standby pays tmpfs memory, not
+  time.
+- Growth: the log holds raw decoded records, so it grows at the raw
+  replication rate, not the wire rate: about 15 MB/s on txn, 125 MB/s on
+  the RAM writer (7 GB in 55 s). xlz4 would cut the wire 25-80x but
+  cannot be logged (its batches are deltas against the standby's RAM),
+  so a log that must stay small needs its own encoding (zlz4-style, per
+  record) or compaction on a schedule.
+- Compaction: the whole log folds to one 22.6 MB keyframe in every case:
+  the guest's touched set (about 5360 pages) does not grow with time, so
+  the keyframe is bounded by RAM while the log is not (66x smaller on the
+  long txn run, 306x on the writer). The fold reads the log at about
+  0.9-1.3 GB/s in a debug build: 1.2 s for 1.5 GB, 8 s for 6.9 GB.
+- One outlier: the long writer run's kill -> next reply was 938 ms
+  (detection to promoted 98 ms as usual, then 840 ms to the next reply).
+  The archive is not on that path; it looks like a doubled client
+  retransmit, not established.
+
+Verdict (pruning). PoC-I is a capability, not a latency candidate:
+archive, point-in-time restore and a delayed replica, at no measurable
+cost to pause, hold or failover. Keep it as an option (`--archive`), off
+by default. Before it is on by default it needs: a retention rule
+(compact to a keyframe every K records and drop the records behind it,
+or a byte budget), since raw growth is 15-125 MB/s of standby RAM; and a
+per-record encoding if the log leaves RAM. Not built here: a delayed
+follower as a running process (here: a cursor restored and promoted on
+demand, one epoch behind), retention, compaction off the rig's process,
+and disks.

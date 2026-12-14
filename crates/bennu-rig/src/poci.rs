@@ -52,8 +52,8 @@ use crate::topology::{GUEST_IP, GUEST_MAC, PRIMARY, STANDBY};
 /// The log directory, in the standby's store.
 pub const ARCHIVE_DIR: &str = "archive";
 /// The standby's tmpfs limit when it archives: the writer workload logs
-/// about 40 MB/s.
-pub const ARCHIVE_TMPFS: &str = "8g";
+/// up to about 100 MB/s on an unshaped link (PoC-H raw writer).
+pub const ARCHIVE_TMPFS: &str = "16g";
 /// Cuts of the PITR journey; G is the one before the last.
 const PITR_EPOCHS: u64 = 8;
 const ANNOUNCE_TIMEOUT: Duration = Duration::from_secs(10);
