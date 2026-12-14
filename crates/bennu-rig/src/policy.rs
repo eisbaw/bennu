@@ -183,6 +183,18 @@ pub fn parse_schedstat(text: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("schedstat: no CPU time in '{}'", text.trim()))
 }
 
+/// The second field of `/proc/<tid>/schedstat`: time runnable but waiting
+/// for a CPU, ns.
+pub fn parse_schedstat_wait(text: &str) -> Option<u64> {
+    text.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Major page faults (field 12) of `/proc/<tid>/stat`; the command name in
+/// parentheses may hold spaces, so fields count from its closing one.
+pub fn parse_stat_majflt(text: &str) -> Option<u64> {
+    text.rsplit_once(')')?.1.split_whitespace().nth(9)?.parse().ok()
+}
+
 /// Parse `--policy`.
 pub fn parse(
     name: &str,

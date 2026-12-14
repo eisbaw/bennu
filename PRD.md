@@ -666,7 +666,12 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
    isolated stall coming. Since the grant is on every path a false
    detection is a spurious failover (the live primary is fenced), not
    a second server; the sender's scheduling is a lab question
-   (TASK-0110).
+   (TASK-0110). TASK-0114 caught them: of 7 false detections in 270
+   runs, 4 followed a 56-59 ms sender gap that was run-queue wait, 2 a
+   sender that was blocked or asleep (0 wait), not waiting for a CPU,
+   and 1 went unlogged. Pinning the two sides to separate sockets, or the sender alone
+   to one CPU, did not help on this shared host (no CPU can be isolated
+   without privileges), so it stays opt-in (`BENNU_PIN_*`).
 
 ## Direction after wave 2
 

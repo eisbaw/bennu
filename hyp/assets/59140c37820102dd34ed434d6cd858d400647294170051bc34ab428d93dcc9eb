@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# TASK-0114: per eval run dir, whether the detection was false, and the sender's large
+# heartbeat gaps classified from the supervisor's gap lines:
+#   cpu    run-queue wait >= half of the gap's excess over one period (waited for a CPU)
+#   fault  otherwise, with major page faults in the gap (blocked reading a page)
+#   other  the rest (slept or blocked elsewhere, e.g. in send)
+# False promotion: the detection's last heartbeat was heard more than 1.5 periods before
+# the client ack that triggers the fault, so a heartbeat was due while the primary was
+# untouched. detect-gap: the sender's gap after that heartbeat H (late send of H+1, or the
+# silence after H that the supervisor logged on return).
+# Usage: gap-summary.sh PERIOD_US RUN_DIR...
+period=$1
+shift
+classify='function cls(g, w, f) { return (w != "unknown" && w >= (g - p) / 2) ? "cpu" : (f != "unknown" && f > 0 ? "fault" : "other") }'
+for d in "$@"; do
+    d=${d%/}
+    [ -f "$d/rig.log" ] || continue
+    k=$(grep -o 'after-ack [0-9]*' "$d/rig.log" | head -1 | cut -d' ' -f2)
+    if [ -n "$k" ]; then
+        ack_t=$(awk -v k="$k" '$2=="ack" && $3==k {print $1; exit}' "$d/client.log")
+    else
+        ack_t=$(awk '$2=="ack" {t=$1} END {print t}' "$d/client.log")
+    fi
+    heard=$(awk '$2=="detected" {for (i=1;i<NF;i++) if ($i=="recv-t") print $(i+1); exit}' "$d/receiver.log" 2>/dev/null)
+    margin=-
+    if [ -n "$heard" ] && [ -n "$ack_t" ]; then margin=$(( (ack_t - heard) / 1000000 )); fi
+    false=no
+    if [ "$margin" != - ] && [ "$margin" -gt $((period * 3 / 2000)) ]; then false=yes; fi
+    gaps=$(awk -v p="$period" "$classify"' / sent-gap-us / {
+            for (i=1;i<NF;i++) { if ($i=="sent-gap-us") g=$(i+1); if ($i=="run-queue-wait-us") w=$(i+1); if ($i=="major-faults") f=$(i+1) }
+            n++; c[cls(g, w, f)]++; if (g>max) {max=g; maxw=w}
+            if (g > 50000) { big++; bc[cls(g, w, f)]++ }
+        } END { printf "sender-gaps>3p %d cpu %d fault %d other %d max-us %d max-wait-us %d over50ms %d over50-cpu %d over50-fault %d over50-other %d",
+            n, c["cpu"], c["fault"], c["other"], max, maxw, big, bc["cpu"], bc["fault"], bc["other"] }' \
+        "$d/supervisor.stderr" 2>/dev/null)
+    h=$(awk '$2=="detected" {print $4; exit}' "$d/receiver.log" 2>/dev/null)
+    dgap=none
+    if [ -n "$h" ]; then
+        dgap=$(awk -v h="$h" -v p="$period" "$classify"'
+            $3=="heartbeat" && $4==h+1 && $5=="sent-gap-us" { g=$6; w=$8; f=$10; k="late-send" }
+            $3=="heartbeat" && $4==h && $5=="last-sent" { g=$7; w=$9; f=$11; k="at-exit" }
+            END { if (k=="") print "none-logged"; else printf "%s-%dms-wait-%sus-majflt-%s-%s", k, g/1000, w, (f==""?"na":f), cls(g, w, (f==""?"unknown":f)) }' \
+            "$d/supervisor.stderr" 2>/dev/null)
+    fi
+    maxrecv=$(awk '$2=="heartbeat-gaps" {for (i=1;i<NF;i++) if ($i=="max-recv-us" && $(i+1)>m) m=$(i+1)} END {print m+0}' "$d/receiver.log" 2>/dev/null)
+    verdict=$(awk '/^verdict/ {print $2}' "$d/verdict" 2>/dev/null)
+    lat=$(awk '/^failover-latency-ns/ {printf "%d", $2/1e6}' "$d/verdict" 2>/dev/null)
+    echo "$(basename "$d") false-promotion $false silent-before-ack-ms $margin verdict ${verdict:-none} kill-reply-ms ${lat:--} max-recv-gap-us $maxrecv detect-gap $dgap $gaps"
+done

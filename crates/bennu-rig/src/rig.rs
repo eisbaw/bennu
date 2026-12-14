@@ -190,9 +190,15 @@ impl Rig {
 
     fn command(&mut self, ns: &str, argv: &[&str]) -> Result<Command> {
         let pid = self.pid(ns)?.to_string();
-        self.log_command(ns, argv);
+        let cpus = pin_cpus(ns, |k| std::env::var(k).ok());
+        let mut full: Vec<&str> = Vec::with_capacity(argv.len() + 3);
+        if let Some(cpus) = &cpus {
+            full.extend(["taskset", "-c", cpus.as_str()]);
+        }
+        full.extend(argv);
+        self.log_command(ns, &full);
         let mut c = Command::new("nsenter");
-        c.args(["-t", &pid, "-n", "--"]).args(argv);
+        c.args(["-t", &pid, "-n", "--"]).args(&full);
         Ok(c)
     }
 
@@ -1596,6 +1602,20 @@ fn stat_state(stat: &str) -> Option<char> {
     stat.rsplit_once(')')?.1.trim_start().chars().next()
 }
 
+/// CPU list (taskset syntax) that every command in node `ns` runs on:
+/// `BENNU_PIN_PRIMARY` for the primary's namespace, `BENNU_PIN_STANDBY`
+/// for the standby's, none elsewhere or when unset. The two sides on
+/// different sockets keep one side's load off the other's CPUs; memory
+/// follows by the kernel's default local allocation. Pure.
+fn pin_cpus(ns: &str, var: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let key = match ns {
+        topo::PRIMARY => "BENNU_PIN_PRIMARY",
+        topo::STANDBY => "BENNU_PIN_STANDBY",
+        _ => return None,
+    };
+    var(key).filter(|v| !v.is_empty())
+}
+
 /// Poll `cond` until true or [`SETTLE`] passes.
 fn wait_until(what: &str, mut cond: impl FnMut() -> Result<bool>) -> Result<()> {
     let deadline = Instant::now() + SETTLE;
@@ -1631,6 +1651,18 @@ pub fn write_new(path: &Path, text: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pin_cpus_per_node_side() {
+        let env = |k: &str| match k {
+            "BENNU_PIN_PRIMARY" => Some("0-4".to_string()),
+            "BENNU_PIN_STANDBY" => Some(String::new()),
+            _ => None,
+        };
+        assert_eq!(pin_cpus(topo::PRIMARY, env), Some("0-4".to_string()));
+        assert_eq!(pin_cpus(topo::STANDBY, env), None);
+        assert_eq!(pin_cpus(topo::WITNESS, env), None);
+    }
 
     #[test]
     fn stat_state_skips_a_command_name_with_parentheses() {
