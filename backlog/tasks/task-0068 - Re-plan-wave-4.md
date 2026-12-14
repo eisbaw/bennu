@@ -4,7 +4,7 @@ title: 'Re-plan: wave 4'
 status: To Do
 assignee: []
 created_date: '2026-12-13T17:56:05Z'
-updated_date: '2026-12-13T21:53:24Z'
+updated_date: '2026-12-14T00:51:32Z'
 labels:
   - replan
   - wave-4
@@ -33,4 +33,6 @@ Re-plan task, not feature code. Re-invoke phase2-backlog-snowball with PRD.md, T
 To consider for wave 4 (from the wave-3 review): re-protect (reseed a fresh standby while the primary runs), Remus-style degrade when the standby is lost, the lab.
 
 COMPASS: re-scoped to close waves 3 and 4 and plan wave 5. Record the owner's reorder (speed cycle first) in PRD 'Direction after wave 2/4'. Pin the vocabulary stored / committed / applied / acked / re-emitted in FORMATS and the PRD.
+
+forward-carried from TASK-0081: PoC-J met its target on the rig (fault -> next reply p50 about 83 ms vs about 220 ms; eval/comparison.md). What is left of failover is detection (the 50 ms heartbeat timeout, about 47 ms), fence+grant (about 5 ms) and promotion (about 20 ms, 8 of them a test-only resave, TASK-0096). The next lever is the detection timeout, not the client. The fault in PoC-J runs is isolation, not a kill (a kill plus fence breaks one-authority-change); eval rows pocj/fenced are fence-path rows, fused is the kill path without witness. Journal assumptions and lab work: TASK-0097.
 <!-- SECTION:NOTES:END -->
