@@ -1,0 +1,3 @@
+gate: LIGHT (implementer run) | 2026-12-15 | first attempt exit=1 in 2 s (fork commit not yet pushed); then exit=0, 64 checks, rig ~384 s
+fork 0772d567a65 on qemu-bennu bennu; skipped: lint; not re-run by orchestrator
+eval: 8 GiB first protected cut pause 7.9-10.5 s -> 3.8-16.4 ms with --live-seed 2 (opt-in)
