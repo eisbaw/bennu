@@ -694,7 +694,7 @@ fn run_detector(
             Err(e) => return Err(format!("heartbeat socket: {e}")),
         }
     };
-    let _no_more_acks = apply.lock().map_err(|e| format!("apply lock: {e}"))?;
+    let _no_more_acks = stop_acks(apply)?;
     let detected_t = append(log, &detect::render_detected(&heard, timeout_ms))?;
     // Acks stopped (the lock) before the claim: nothing this standby
     // acks from here on can let the old primary release.
@@ -715,6 +715,12 @@ fn run_detector(
         after_promotion(dir, log, p.epoch, &ring, d.inflight)?;
     }
     append(log, &detect::render_self_promoted(&p)).map(drop)
+}
+
+/// Stop acks for good: from the return on, the main loop commits,
+/// applies and acks no batch.
+fn stop_acks(apply: &Mutex<()>) -> Result<std::sync::MutexGuard<'_, ()>> {
+    apply.lock().map_err(|e| format!("apply lock: {e}"))
 }
 
 /// PoC-J, once granted and promoted (the guest runs): re-emit the held
@@ -1186,5 +1192,67 @@ mod tests {
             .map(|l| l.split_once(' ').unwrap().1.to_string())
             .collect();
         assert_eq!(logged, ["activated 1 planted-without-redo", "activated 1"]);
+    }
+
+    /// H-174fae63: once the detector stopped acks, no later batch of the
+    /// old primary is committed or acked, also after the detector's own
+    /// scope ended (it returns once promoted, before the process exits).
+    #[test]
+    fn no_batch_is_acked_after_the_detector_stopped_acks() {
+        use crate::delta::PAGE;
+        use std::net::TcpStream;
+        let d = scratch("stop-acks");
+        let ram_path = d.join("guest.ram");
+        fs::write(&ram_path, vec![0u8; 2 * PAGE]).unwrap();
+        let ram = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&ram_path)
+            .unwrap();
+        let mut log = File::create(d.join("receiver.log")).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        let apply = Mutex::new(Default::default());
+        let (held, off) = (AtomicU64::new(0), AtomicBool::new(false));
+        let live = vec![5u8; 2 * PAGE];
+        let batch = |e: u64| {
+            let (h, payload) = delta::encode(e, e - 1, &[e % 2], &live, b"dev");
+            [h.line().into_bytes(), payload].concat()
+        };
+        let (acked, served) = std::thread::scope(|s| {
+            let server = s.spawn(|| {
+                serve(
+                    &listener,
+                    &d,
+                    &ram,
+                    &mut log,
+                    (false, None, &off),
+                    false,
+                    &off,
+                    &apply,
+                    &held,
+                )
+            });
+            let mut up = TcpStream::connect(at).unwrap();
+            let mut acks = BufReader::new(up.try_clone().unwrap());
+            up.write_all(&batch(1)).unwrap();
+            let mut first = String::new();
+            acks.read_line(&mut first).unwrap();
+            assert_eq!(first, delta::ack(1));
+            {
+                // The detector: stops acks, promotes, returns.
+                let _detector = stop_acks(&apply).unwrap();
+            }
+            up.write_all(&batch(2)).unwrap();
+            up.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut next = String::new();
+            let _ = acks.read_line(&mut next);
+            drop((up, acks));
+            (next, server.join().unwrap())
+        });
+        assert_eq!(acked, "", "acked after the detector stopped acks");
+        let e = served.unwrap_err();
+        assert!(e.contains("batch 2") && e.contains("acks stopped"), "{e}");
+        assert_eq!(held.load(Ordering::SeqCst), 1);
     }
 }
