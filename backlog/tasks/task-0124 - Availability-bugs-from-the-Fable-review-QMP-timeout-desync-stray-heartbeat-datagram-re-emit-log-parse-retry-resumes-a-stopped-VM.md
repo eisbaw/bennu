@@ -3,11 +3,11 @@ id: TASK-0124
 title: >-
   Availability bugs from the Fable review: QMP timeout desync, stray heartbeat
   datagram, re-emit log parse, retry resumes a stopped VM
-status: In Progress
+status: Done
 assignee:
   - '@claude'
 created_date: '2026-12-14T16:35:01Z'
-updated_date: '2026-12-14T17:10:04Z'
+updated_date: '2026-12-14T17:37:32Z'
 labels:
   - wave-5
   - fable-review
@@ -24,8 +24,8 @@ Source: Fable 5.2 read-only review of master 82195be, 2026-12-14; mechanisms rea
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 Each of (1)-(4) has a test shown red then green (a slow-QMP stand-in for (1), a junk datagram for (2), a long synthetic receiver.log or an in-memory bound check for (3), a stopped-VM cut for (4))
-- [ ] #2 e2e green; no change to output-commit behaviour
+- [x] #1 Each of (1)-(4) has a test shown red then green (a slow-QMP stand-in for (1), a junk datagram for (2), a long synthetic receiver.log or an in-memory bound check for (3), a stopped-VM cut for (4))
+- [x] #2 e2e green; no change to output-commit behaviour
 <!-- AC:END -->
 
 ## Implementation Plan
@@ -33,3 +33,15 @@ Source: Fable 5.2 read-only review of master 82195be, 2026-12-14; mechanisms rea
 <!-- SECTION:PLAN:BEGIN -->
 (1) Qmp: a reply timeout poisons the connection; x-bennu-cut and the liveness query wait without a timeout. (2) junk heartbeat datagrams logged and ignored. (3) recent commits kept in memory for the replay bound. (4) a fused cut refused because the VM was not running is retried unfused without cont. Each with a red-then-green unit test.
 <!-- SECTION:PLAN:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Red then green (unit tests, fake QEMU over a socket pair where QMP is involved): qmp::a_late_reply_is_never_the_next_commands, supervisor::a_slow_liveness_answer_keeps_the_questions_going, receiver::a_stray_datagram_does_not_end_the_heartbeat_watch, journal::the_commit_record_stays_bounded, supervisor::a_retried_cut_resumes_only_a_vm_it_stopped. All five failed on the old behaviour (refactored first, then fixed). Limits: (4) is judged on the fork's error text 'the VM must be running (resume)'; the unfused cut path (cross-check runs, test only) still sends stop/cont itself and would resume an operator-stopped VM; no rig scenario stops the VM mid-run. A hung QEMU now blocks the supervisor in x-bennu-cut without bound: detection of that is the heartbeat's stall-us (TASK-0072), as before for every other stall. Gate: just e2e exit 0 (602 s) on the merge.
+<!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+QMP timeouts put a connection out of step instead of desynchronising it; the cut and liveness query wait unbounded; stray heartbeat datagrams are ignored; the replay bound comes from an in-memory record of the last k+1 commits; a retried cut leaves a VM stopped by someone else stopped.
+<!-- SECTION:FINAL_SUMMARY:END -->
