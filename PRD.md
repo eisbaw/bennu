@@ -735,6 +735,25 @@ TASK-0096). A standby that re-emits before the fence is caught as
 `two-emitters` (`pocj-early-reemit`). Local rig only, loaded host; the
 lab's mirror and its failure modes are TASK-0097.
 
+**Page encoding (PoC-H, TASK-0077, hyp H-c0802c07).** The supervisor
+setting `--pages raw|zlz4|xlz4` (raw is today's batch, byte for byte)
+encodes the dirty pages after `cont`: zlz4 marks zero pages and
+lz4-compresses the others; xlz4 first XORs each page against the version
+the standby holds, which the primary keeps as a full shadow of guest RAM
+(128 MiB). The standby decodes against its RAM file before the commit, so
+committed records stay raw and redo stays an idempotent copy. 3 seeds per
+cell (`eval/comparison.md`): xlz4 ships 25-30x fewer bytes per cut than
+raw on txn and kv and 80x fewer on the RAM writer, for an encode of
+0.4-1.8 ms per cut on txn and kv (5 ms on the writer) and a standby decode
+of 0.4-0.8 ms (8-15 ms on the writer) before its ack. On the rig's veth
+link this buys no hold: kv hold overlaps raw's, the writer's is worse.
+Recommendation: keep raw as the default on the rig; take xlz4 (not zlz4,
+which it dominates on bytes at the same CPU) to the first bandwidth-limited
+link, where bytes are hold. A delta against a wrong base decodes silently
+and stays wrong under later deltas; the full-state oracle names it
+(`poch-xor-base`), a CRC over the decoded pages would refuse it
+(TASK-0098).
+
 ## Milestones
 
 0. **Spikes and PoC (local only).** Which COLO/migration mechanisms the design

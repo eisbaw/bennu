@@ -4,7 +4,7 @@ title: 'PoC-F: stream dirty pages between cuts (KVM dirty ring), staged on the s
 status: To Do
 assignee: []
 created_date: '2026-12-13T19:35:07Z'
-updated_date: '2026-12-13T21:53:27Z'
+updated_date: '2026-12-14T01:29:01Z'
 labels:
   - poc
   - wave-4
@@ -41,4 +41,6 @@ Re-scoped after the Fable review: build on the existing dirty bitmap as pause-fr
 forward-carried from TASK-0080: baseline for later PoCs is target/poc-policies/t80-after2 (bennu-rig policy-report now has save, seal and ship+ack p50 columns). The receiver ACKs on the committed redo record ('committed E' on the wire and in receiver.log; a separate 'applied E' line follows the apply). Batch headers carry '<raw|xor> <dev-crc32c>'; the device state ships as an XOR delta against the parent's (about 270 bytes instead of 79 KB on txn). The pause floor is now the device save (virtio-net's 1024-queue arrays, TASK-0082) plus the vCPU register sync and vm_stop/vm_start, not the pipeline. Fused x-bennu-cut (resume) is used only without the cross-check (TASK-0084).
 
 COMPASS: measure with the realistic writer (TASK-0087) as well as the RAM writer.
+
+forward-carried from TASK-0077: page encodings (--pages xlz4) compose with streaming only if each streamed page is XORed against the version the standby holds at that moment; the standby decodes against its RAM file before commit, which assumes the previous apply ended. A streamed page applied out of that order would make the XOR base wrong, silently (TASK-0098).
 <!-- SECTION:NOTES:END -->

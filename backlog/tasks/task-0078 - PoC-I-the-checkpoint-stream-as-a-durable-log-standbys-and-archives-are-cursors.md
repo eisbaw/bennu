@@ -6,7 +6,7 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-13T20:09:12Z'
-updated_date: '2026-12-13T20:42:28Z'
+updated_date: '2026-12-14T01:29:01Z'
 labels:
   - poc
   - wave-5
@@ -32,4 +32,6 @@ Generalization dial 4 (PRD milestone 6: archive followers with independent curso
 
 <!-- SECTION:NOTES:BEGIN -->
 Deferred to wave 5 (Fable review): serves none of the four current goals; PRD milestone 6.
+
+forward-carried from TASK-0077: xlz4 batches are deltas against the standby's RAM, so a durable log of them is not replayable from an arbitrary cursor; the standby already commits decoded (raw) records, so a log should store those or keyframes.
 <!-- SECTION:NOTES:END -->
