@@ -28,7 +28,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 76] = [
+pub const NAMES: [&str; 78] = [
     "gate-kernel",
     "gate",
     "gate-early-release",
@@ -62,6 +62,8 @@ pub const NAMES: [&str; 76] = [
     "poc-detect",
     "fence-promote-without-grant",
     "poc-c-production",
+    "poc-taildrop",
+    "poc-taildrop-unbounded",
     "poc-c-drop-rom-byte",
     "poc-c-dev-delta-base",
     "poch-oracle",
@@ -252,6 +254,7 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
             crate::poc::crash_point(out, seed, n, p, CrashMode::Clean)
         }
         "poc-c-production" => crate::poc::production(out, seed, name),
+        "poc-taildrop" | "poc-taildrop-unbounded" => crate::poc::taildrop(out, seed, name),
         "fence-partition" => crate::fence::run(out, seed, name, Fence::Partition),
         "fence-grant-before-fence" => crate::fence::run(out, seed, name, Fence::GrantBeforeFence),
         "fence-promote-without-grant" => {
@@ -799,6 +802,8 @@ pub(crate) enum HoldAt {
     KillAck,
     /// After ack K-1: the rig acts before transaction K is sent.
     BeforeKillAck,
+    /// After this ack: the rig acts before the next transaction is sent.
+    At(u64),
 }
 
 impl HoldAt {
@@ -807,6 +812,7 @@ impl HoldAt {
             HoldAt::None => None,
             HoldAt::KillAck => Some(sched.kill_after_ack),
             HoldAt::BeforeKillAck => Some(sched.kill_after_ack - 1),
+            HoldAt::At(k) => Some(k),
         }
     }
 }

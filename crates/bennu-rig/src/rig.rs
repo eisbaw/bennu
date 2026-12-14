@@ -1029,6 +1029,7 @@ impl Rig {
             writer: knobs.writer,
             kv: knobs.kv,
             marker: knobs.marker,
+            udp: knobs.udp,
         };
         // Resolved, so qemu.cmdline replays from its own directory (the
         // working directory QEMU runs in) wherever the run lives.
@@ -1189,12 +1190,28 @@ impl Rig {
 
     /// Stop `pid` (`process`, a process this rig started) for `dur`, then
     /// let it go on: a stall, not a fault, so it is logged as a `note`
-    /// (a run's one `after-ack` line is its fault). Returns the stamp of
-    /// the stop (every thread seen stopped).
-    pub fn stall(&mut self, process: &str, pid: u32, dur: Duration) -> Result<u64> {
+    /// (a run's one `after-ack` line is its fault). `during` runs every
+    /// `every` while it is stopped. Returns the stamps of the stop (every
+    /// thread seen stopped) and of the `kill -CONT`.
+    pub fn stall(
+        &mut self,
+        process: &str,
+        pid: u32,
+        dur: Duration,
+        every: Duration,
+        during: &mut dyn FnMut(&mut Rig) -> Result<()>,
+    ) -> Result<(u64, u64)> {
         freeze(pid)?;
         let stopped = now_ns();
-        thread::sleep(dur);
+        let end = Instant::now() + dur;
+        let mut sampled = Ok(());
+        while Instant::now() < end {
+            // Resume the process even if a sample failed.
+            if sampled.is_ok() {
+                sampled = during(self);
+            }
+            thread::sleep(every.min(end.saturating_duration_since(Instant::now())));
+        }
         let st = Command::new("kill")
             .args(["-CONT", &pid.to_string()])
             .status()
@@ -1202,6 +1219,8 @@ impl Rig {
         if !st.success() {
             return Err(format!("kill -CONT {pid}: {st}"));
         }
+        let resumed = now_ns();
+        sampled?;
         self.event(|t| RigEvent::Note {
             t,
             text: format!(
@@ -1209,7 +1228,7 @@ impl Rig {
                 (t - stopped) / 1_000_000
             ),
         })?;
-        Ok(stopped)
+        Ok((stopped, resumed))
     }
 
     // ---- probes ---------------------------------------------------------

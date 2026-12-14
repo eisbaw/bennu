@@ -122,3 +122,11 @@ pocg-inflight PASS
 # E+1 right after ack E (release-before-ack), and the switch sees E+1's
 # frames before the standby acked E+1 (early-frame).
 pocg-release-next FAIL release-before-ack early-frame
+# poc-taildrop (TASK-0061): the queue drops frames above its bound, by
+# design. The emitter capture (filter-dump ahead of the queue) sees them,
+# so the oracle names them missing-frame and nothing else: no frame of
+# any epoch leaves before its ack. The run itself checks that the frames
+# missing at the switch number exactly the filter's drop count.
+# poc-taildrop-unbounded: planted, nothing is dropped.
+poc-taildrop FAIL missing-frame
+poc-taildrop-unbounded PASS

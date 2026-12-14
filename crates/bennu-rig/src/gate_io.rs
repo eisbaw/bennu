@@ -68,6 +68,11 @@ pub struct QueueState {
     pub held_packets: u64,
     /// Of those, packets of the filling epoch.
     pub filling_packets: u64,
+    pub held_bytes: u64,
+    /// The tail-drop bound and what it dropped (filter-bennu's
+    /// `max-held-bytes`).
+    pub max_held_bytes: u64,
+    pub dropped_packets: u64,
 }
 
 impl QueueState {
@@ -82,6 +87,9 @@ impl QueueState {
             released: n("released")?,
             held_packets: n("held-packets")?,
             filling_packets: n("filling-packets")?,
+            held_bytes: n("held-bytes")?,
+            max_held_bytes: n("max-held-bytes")?,
+            dropped_packets: n("dropped-packets")?,
         })
     }
 }
@@ -448,14 +456,17 @@ mod tests {
 
     #[test]
     fn reads_the_queue_state() {
-        let r = r#"{"return": {"filling-packets": 2, "held-bytes": 300, "held-packets": 5, "epoch": 7, "released": 5, "filters": 1}}"#;
+        let r = r#"{"return": {"filling-packets": 2, "held-bytes": 300, "held-packets": 5, "epoch": 7, "released": 5, "filters": 1, "max-held-bytes": 4194304, "dropped-packets": 3, "dropped-bytes": 4500}}"#;
         assert_eq!(
             QueueState::parse(r).unwrap(),
             QueueState {
                 epoch: 7,
                 released: 5,
                 held_packets: 5,
-                filling_packets: 2
+                filling_packets: 2,
+                held_bytes: 300,
+                max_held_bytes: 4194304,
+                dropped_packets: 3
             }
         );
         let none = r.replace(r#""filters": 1"#, r#""filters": 0"#);
