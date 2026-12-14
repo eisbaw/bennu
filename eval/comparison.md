@@ -576,6 +576,35 @@ Reading:
 - One probe run at load 156-188 failed the gate oracle with
   `missing-frame` after a true detection (one frame emitted, not at the
   switch); unexplained, not tied to the probe so far (hyp).
+## Promotion without the test-only resave; re-emit parsed before cont (TASK-0096)
+
+The shipping path (no vmdesc, so no device compare) no longer saves the
+standby's loaded device state back between load and `cont`; the journeys
+that compare (non-production `poc-c-*`, crash points) still do. PoC-J's
+re-emit (the promoted batch's held frames, the replay bound, the raw
+links) is prepared on a thread from the moment acks stop, in parallel
+with the claim and the promotion, and sent right after `cont`. Before:
+master ca0ad3e; after: the branch. No busy loops (host load 4-9 from
+other jobs), seeds 1-3 interleaved, debug build, ms:
+
+| cell | arm | resave | cont -> re-emitted | fault -> re-emitted | kill -> next reply |
+|---|---|---|---|---|---|
+| fused-kv | before | 6.8..11.0 | - | - | 216..230 |
+| fused-kv | after | 0 | - | - | 219..221 |
+| pocj-kv | before | 10.6..13.1 | 15.0..20.4 | 108..120 | 47..56 |
+| pocj-kv | after | 0 | 1.4..3.1 | 74..90 | 12..29 |
+| pocj-kv-1g-xlz4 | before | 7.6..11.9 | 7.6..8.5 | 91..94 | 29..32 |
+| pocj-kv-1g-xlz4 | after | 0 | 1.5..2.6 | 70..79 | 13..18 |
+
+Fault = the rig's cut on ack K; detection (50 ms + the 10 ms probe) is
+most of fault -> re-emitted. On the pocj cells kill -> next reply is
+timed from the rig's `fence` stamp, which comes after `tc` returns and
+so late (TASK-0073): read it as relative only. The fused cells wait for
+the client's retransmit (200 ms RTO floor), which hides the 7-11 ms
+saved there. At load ~100 the resave took about 40 ms and announced ->
+re-emitted 11-170 ms (TASK-0113's stress runs), so the gain there should
+be larger; not measured.
+
 ## PoC-I: the checkpoint stream as a log (TASK-0078)
 
 The receiver's `--archive DIR` hard-links each committed redo record

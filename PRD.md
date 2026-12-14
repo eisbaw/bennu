@@ -764,8 +764,10 @@ and for the shipping path's kill; the target (p50 under 150 ms, stock
 client) is met. With the client's `rto_min` at 5 ms, PoC-J measures the
 same (68-84 ms), so the client's timer no longer decides it; what is
 left is detection (about 47 ms of the 50 ms timeout), fence and grant
-(about 5 ms) and promotion (about 20 ms, 8 of them a test-only resave,
-TASK-0096). A standby that re-emits before the fence is caught as
+(about 5 ms) and promotion (about 20 ms, of which the shipping path no
+longer pays the 7-13 ms test-only resave since TASK-0096; the re-emit is
+parsed before `cont`, and fault -> re-emitted fell from 91-120 to 70-90 ms;
+the probe of TASK-0113 adds 10 ms). A standby that re-emits before the fence is caught as
 `two-emitters` (`pocj-early-reemit`). Local rig only, loaded host; the
 lab's mirror and its failure modes are TASK-0097.
 

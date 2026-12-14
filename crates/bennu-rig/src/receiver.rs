@@ -594,6 +594,9 @@ pub struct Detect {
     /// stopping acks: an answer refuses the claim and re-arms the timeout,
     /// at most [`detect::PROBE_MAX_REFUSALS`] times in a row (`probe.rs`).
     pub probe: Option<crate::probe::Probe>,
+    /// Save the loaded device state back at promotion
+    /// ([`promote::RESAVE`]): only where a device-state compare follows.
+    pub resave: bool,
 }
 
 /// The witness a detector must ask before it promotes.
@@ -768,24 +771,35 @@ fn run_detector(
     };
     stop_acks(apply)?;
     let detected_t = append(log, &detect::render_detected(&heard, timeout_ms))?;
-    // Acks stopped before the claim: nothing this standby acks from here
-    // on can let the old primary release.
-    if !d.plant_promote_first {
-        claim_until_granted(&d.witness, log)?;
-    }
-    let p = promote::resident(
-        &mut qmp,
-        dir,
-        ram,
-        log,
-        true,
-        None,
-        ("split-detect-ms", detected_t),
-        |_| Ok(now_ns()),
-    )?;
-    if let Some(ring) = ring {
-        after_promotion(dir, log, p.epoch, &ring, d.inflight)?;
-    }
+    let inflight = d.inflight;
+    let p = std::thread::scope(|s| {
+        // PoC-J: the re-emit is read and parsed while the claim and the
+        // promotion run, off the path to the first frame.
+        let reemit = ring
+            .is_some()
+            .then(|| s.spawn(move || prepare_reemit(dir, log, inflight)));
+        // Acks stopped before the claim: nothing this standby acks from
+        // here on can let the old primary release.
+        if !d.plant_promote_first {
+            claim_until_granted(&d.witness, log)?;
+        }
+        let p = promote::resident(
+            &mut qmp,
+            dir,
+            ram,
+            log,
+            true,
+            None,
+            d.resave,
+            ("split-detect-ms", detected_t),
+            |_| Ok(now_ns()),
+        )?;
+        if let (Some(ring), Some(r)) = (&ring, reemit) {
+            let r = r.join().map_err(|_| "re-emit preparation panicked")??;
+            after_promotion(r, p.epoch, log, ring)?;
+        }
+        Ok::<_, String>(p)
+    })?;
     append(log, &detect::render_self_promoted(&p))?;
     if d.plant_promote_first {
         // Planted: the claim, and so the fence, only after the promotion.
@@ -830,18 +844,24 @@ fn stop_acks(apply: &Mutex<bool>) -> Result<()> {
     Ok(())
 }
 
-/// PoC-J, once granted and promoted (the guest runs): re-emit the held
-/// frames of the promoted epoch `epoch` on the uplink, then inject the
-/// journaled client frames since the ack of its parent into the guest's
-/// tap. Logs `re-emitted <E> frames <n>` and `injected <n> since <t>
-/// overflowed <n>`.
-fn after_promotion(
-    dir: &Path,
-    log: &Path,
+/// PoC-J: the re-emit, read and parsed ahead of `cont`.
+struct Reemit {
+    /// The newest committed batch: the one the promotion activates, since
+    /// acks (and so commits) stopped before this was read.
     epoch: u64,
-    ring: &Mutex<journal::Ring>,
-    inflight: u64,
-) -> Result<()> {
+    frames: Vec<Vec<u8>>,
+    /// Journaled frames from this stamp on are injected.
+    bound: u64,
+    up: journal::RawLink,
+    tap: journal::RawLink,
+}
+
+/// Read the newest committed batch's held frames and the journal's replay
+/// bound, and open the uplink and the guest's tap. Run once acks stopped.
+fn prepare_reemit(dir: &Path, log: &Path, inflight: u64) -> Result<Reemit> {
+    let epoch = *committed(dir)?
+        .last()
+        .ok_or_else(|| format!("{}: no committed batch", dir.display()))?;
     let path = dir.join(delta::batch_name(epoch));
     let record = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let nl = record
@@ -850,27 +870,53 @@ fn after_promotion(
         .ok_or_else(|| format!("{}: no header line", path.display()))?;
     let h = delta::Header::parse(&String::from_utf8_lossy(&record[..=nl]))?;
     let b = delta::layout(&h, &record[nl + 1..])?;
-    let n = reemit_frames(b.frames)?;
-    append(log, &format!("re-emitted {epoch} frames {n}"))?;
+    let frames = delta::frames(b.frames)?
+        .into_iter()
+        .map(<[u8]>::to_vec)
+        .collect();
     let bound = journal::replay_bound(
         &fs::read_to_string(log).map_err(|e| format!("{}: {e}", log.display()))?,
         h.parent,
         inflight,
     );
+    Ok(Reemit {
+        epoch,
+        frames,
+        bound,
+        up: journal::RawLink::open(crate::topology::Segment::Up.name(), false)?,
+        tap: journal::RawLink::open(crate::qemu::TAP, false)?,
+    })
+}
+
+/// PoC-J, once granted and promoted (the guest runs) with epoch `epoch`:
+/// re-emit its held frames on the uplink, then inject the journaled client
+/// frames since the ack of its parent into the guest's tap. Logs
+/// `re-emitted <E> frames <n>` and `injected <n> since <t> overflowed <n>`.
+fn after_promotion(r: Reemit, epoch: u64, log: &Path, ring: &Mutex<journal::Ring>) -> Result<()> {
+    if r.epoch != epoch {
+        return Err(format!(
+            "re-emit prepared for batch {} but the promotion activated {epoch}",
+            r.epoch
+        ));
+    }
+    for f in &r.frames {
+        r.up.send(f)?;
+    }
+    append(log, &format!("re-emitted {epoch} frames {}", r.frames.len()))?;
     let (mut frames, overflowed) = {
-        let r = ring.lock().map_err(|e| format!("journal: {e}"))?;
-        (r.since(bound), r.overflowed)
+        let g = ring.lock().map_err(|e| format!("journal: {e}"))?;
+        (g.since(r.bound), g.overflowed)
     };
-    let tap = journal::RawLink::open(crate::qemu::TAP, false)?;
     for f in &mut frames {
         journal::fix_checksums(f);
-        tap.send(f)?;
+        r.tap.send(f)?;
     }
     append(
         log,
         &format!(
-            "injected {} since {bound} overflowed {overflowed}",
-            frames.len()
+            "injected {} since {} overflowed {overflowed}",
+            frames.len(),
+            r.bound
         ),
     )
     .map(drop)

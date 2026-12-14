@@ -75,12 +75,13 @@ internal (run by the rig inside its namespaces):
       [--crash-point after-commit|mid-apply|mid-preship]
       [--heartbeat ADDR --heartbeat-timeout-ms N --vm-dir DIR
        --witness ADDR --term T --node NAME [--journal yes [--inflight K]]
-       [--probe IP]]
+       [--probe IP] [--resave yes]]
       checkpoint receiver, in the standby's namespace; --ram: PoC-A2, apply
       delta batches to that shared RAM file; --heartbeat: promote only once
       the witness granted term T+1; --journal: PoC-J, after the grant and
       promotion re-emit the promoted epoch's frames and inject the journaled ones;
       --probe: confirm a timeout with one ICMP echo to IP before claiming;
+      --resave: save the loaded device state back at promotion (a compare follows);
       --archive: PoC-I, hard-link each committed record into DIR after its ACK
   bennu-rig witness --listen ADDR --state FILE --log FILE --fence-agent ADDR
       --init-holder NODE [--fence-timeout-ms N] [--plant grant-before-fence]
@@ -490,6 +491,7 @@ fn cmd_receive(args: &[String]) -> Result<(), String> {
             "inflight",
             "archive",
             "probe",
+            "resave",
         ],
     )?;
     let witness = match (o.get("witness"), o.get("term"), o.get("node")) {
@@ -574,12 +576,17 @@ fn cmd_receive(args: &[String]) -> Result<(), String> {
                             .and_then(bennu_rig::probe::Probe::open)
                     })
                     .transpose()?,
+                resave: match o.get("resave").map(String::as_str) {
+                    None | Some("no") => false,
+                    Some("yes") => true,
+                    Some(v) => return Err(format!("--resave {v}: want yes or no")),
+                },
             })
         }
         _ => return Err("--heartbeat, --heartbeat-timeout-ms and --vm-dir go together".into()),
     };
-    if detect.is_none() && (o.contains_key("witness") || o.contains_key("probe")) {
-        return Err("--witness and --probe need --heartbeat: only the detector uses them".into());
+    if detect.is_none() && ["witness", "probe", "resave"].iter().any(|k| o.contains_key(*k)) {
+        return Err("--witness, --probe and --resave need --heartbeat: only the detector uses them".into());
     }
     match o.get("ram") {
         None if plant

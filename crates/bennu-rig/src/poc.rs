@@ -504,6 +504,10 @@ fn run_with(
             .collect(),
         _ => vec![],
     };
+    if witness_args.is_some() && !production {
+        // The detector promotes; the device-state compare reads its resave.
+        receiver_args.extend(["--resave", "yes"]);
+    }
     if ship.archive {
         if variant == Variant::A {
             return Err(format!("{scenario}: the log needs delta batches"));
@@ -732,11 +736,11 @@ fn run_with(
         let st = sup.end()?;
         say(&format!("{scenario}: supervisor ended: {st}"));
         // The rig promotes nothing: the standby's detector does, then exits.
-        let (p, heard) = detected_promotion(out, &mut recv, &standby_ram)?;
+        let (p, heard) = detected_promotion(out, &mut recv, &standby_ram, !production)?;
         (p, Some(heard))
     } else {
         let p = match variant {
-            Variant::A => promote(&mut rig, out, &mut recv, &standby_ram)?,
+            Variant::A => promote(&mut rig, out, &mut recv, &standby_ram, !production)?,
             Variant::A2 | Variant::C { .. } | Variant::D { .. } => promote_resident(
                 &mut rig,
                 &mut recv,
@@ -745,6 +749,7 @@ fn run_with(
                 variant != Variant::A2,
                 &out.join("receiver.log"),
                 None,
+                !production,
             )?,
         };
         (p, None)
@@ -915,7 +920,7 @@ fn run_with(
             out,
             scenario,
             &primary_dev,
-            &p.resave,
+            p.resave.as_deref(),
             mode == Mode::DevField,
         )?;
     }
@@ -989,9 +994,10 @@ fn promoted_dev_check(
     out: &Path,
     scenario: &str,
     primary: &Path,
-    standby: &Path,
+    standby: Option<&Path>,
     plant: bool,
 ) -> Result<()> {
+    let standby = standby.ok_or("device-state compare: the promotion saved no device state back")?;
     let ignore = oracle::parse_ignore_list(DEVSTATE_IGNORE)?;
     let (a, b) = (oracle::dev_state(primary)?, oracle::dev_state(standby)?);
     write_new(&out.join("dev-primary.json"), &a)?;
@@ -3261,7 +3267,13 @@ fn rig_promoted(n: &mut OnNode) -> Result<u64> {
 /// `-S -incoming defer` with the primary's command line, load the file,
 /// `cont`, log `promoted`, announce. Announce rounds are 0 while loading,
 /// so the announce comes after `promoted`, as in the migration journey.
-fn promote(rig: &mut Rig, out: &Path, recv: &mut Child, store: &Path) -> Result<Promotion> {
+fn promote(
+    rig: &mut Rig,
+    out: &Path,
+    recv: &mut Child,
+    store: &Path,
+    resave: bool,
+) -> Result<Promotion> {
     stop_receiver(recv)?;
     let start = now_ns();
     let (epoch, file) = receiver::current(store)?;
@@ -3288,7 +3300,7 @@ fn promote(rig: &mut Rig, out: &Path, recv: &mut Child, store: &Path) -> Result<
         &file,
         start,
         prepare,
-        &store.join(promote::RESAVE),
+        resave.then(|| store.join(promote::RESAVE)).as_deref(),
         rig_promoted,
     )
 }
@@ -3303,6 +3315,7 @@ fn promote_resident(
     blocks: bool,
     log: &Path,
     snapshot: Option<&Path>,
+    resave: bool,
 ) -> Result<Promotion> {
     stop_receiver(recv)?;
     promote::resident(
@@ -3312,6 +3325,7 @@ fn promote_resident(
         log,
         blocks,
         snapshot,
+        resave,
         ("split-promote-cmd-ms", now_ns()),
         rig_promoted,
     )
@@ -3324,6 +3338,7 @@ pub(crate) fn detected_promotion(
     out: &Path,
     recv: &mut Child,
     store: &Path,
+    resave: bool,
 ) -> Result<(Promotion, detect::Heard)> {
     let deadline = Instant::now() + DETECT_PROMOTE_TIMEOUT;
     let st = loop {
@@ -3346,7 +3361,7 @@ pub(crate) fn detected_promotion(
     })?;
     let (_, heard, mut p) = detect::parse_report(&read(out, "receiver.log")?)?
         .ok_or("receiver exited 0 without a detection in receiver.log")?;
-    p.resave = store.join(promote::RESAVE);
+    p.resave = resave.then(|| store.join(promote::RESAVE));
     Ok((p, heard))
 }
 
@@ -3997,6 +4012,7 @@ pub fn crash_point(
         true,
         &receiver_log,
         Some(&snapshot),
+        true,
     )?;
     if release_late {
         write_new(&release, "released\n")?;
@@ -4059,7 +4075,7 @@ pub fn crash_point(
                 out,
                 scenario,
                 &keep_dir.join(format!("{e}.dev")),
-                &p.resave,
+                p.resave.as_deref(),
                 false,
             );
             let dev_text = match &dev {
@@ -4254,7 +4270,7 @@ mod tests {
             incoming: 1062 * ms,
             loaded: 1112 * ms,
             loaded_file: PathBuf::new(),
-            resave: PathBuf::new(),
+            resave: None,
             resaved: 1112 * ms,
             cont: 1113 * ms,
             promoted: 1114 * ms,
@@ -4309,7 +4325,7 @@ mod tests {
             incoming: 63 * ms,
             loaded: 80 * ms,
             loaded_file: PathBuf::new(),
-            resave: PathBuf::new(),
+            resave: None,
             resaved: 80 * ms,
             cont: 81 * ms,
             promoted: 82 * ms,

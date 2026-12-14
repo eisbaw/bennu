@@ -1,6 +1,6 @@
 //! Promotion of the resident standby (PRD decision 12): redo the newest
 //! committed batch, load the ROM blocks the seed shipped, load the batch's
-//! device state, save it back for the device-state compare, `cont`,
+//! device state, save it back where a device-state compare follows, `cont`,
 //! `announce-self`. One path, driven either by the rig (`poc.rs`, through
 //! its own QMP connection) or by the receiver's detector (`receiver.rs`,
 //! through the standby's spare QMP socket), behind [`Monitor`].
@@ -51,9 +51,11 @@ pub struct Promotion {
     pub incoming: u64,
     pub loaded: u64,
     /// The stream the standby loaded, and its own device state saved
-    /// right after the load (before `cont`), for the device-state compare.
+    /// right after the load (before `cont`) where a device-state compare
+    /// follows (`None` on the shipping path: no vmdesc, no compare).
+    /// `resaved` is the stamp after that save, equal to `loaded` without one.
     pub loaded_file: PathBuf,
-    pub resave: PathBuf,
+    pub resave: Option<PathBuf>,
     pub resaved: u64,
     /// `cont` sent; promotion marked (what `mark` returned); `announce-self`
     /// returned.
@@ -68,6 +70,8 @@ pub struct Promotion {
 /// the receiver's `log`), with `blocks` load the non-shared RAM blocks the
 /// seed shipped, then [`load_and_cont`]. With `snapshot`, the RAM file
 /// right after the redo is copied there (a test step with its own split).
+/// With `resave`, the loaded device state is saved back to [`RESAVE`] in
+/// `store` for a device-state compare.
 #[allow(clippy::too_many_arguments)]
 pub fn resident<M: Monitor>(
     m: &mut M,
@@ -76,6 +80,7 @@ pub fn resident<M: Monitor>(
     log: &Path,
     blocks: bool,
     snapshot: Option<&Path>,
+    resave: bool,
     start: (&'static str, u64),
     mark: impl FnOnce(&mut M) -> Result<u64>,
 ) -> Result<Promotion> {
@@ -99,7 +104,7 @@ pub fn resident<M: Monitor>(
         &dev,
         start.1,
         prepare,
-        &store.join(RESAVE),
+        resave.then(|| store.join(RESAVE)).as_deref(),
         mark,
     )
 }
@@ -178,11 +183,12 @@ pub fn device_save(m: &mut impl Monitor, file: &Path) -> Result<()> {
     }
 }
 
-/// Load `file` into the paused standby, save its device state to `resave`
-/// (TESTING.md full-state oracle: `migrate-incoming` works once per
-/// process, so the state the standby loaded is read back here, before the
-/// guest runs), `cont`, `mark` the promotion, announce. The save is a
-/// test step with its own split (`split-dev-resave-ms`).
+/// Load `file` into the paused standby, with `resave` save its device
+/// state there (TESTING.md full-state oracle: `migrate-incoming` works
+/// once per process, so the state the standby loaded is read back here,
+/// before the guest runs), `cont`, `mark` the promotion, announce. The
+/// save is a test step with its own split (`split-dev-resave-ms`, 0
+/// without it); the shipping path, which compares nothing, skips it.
 #[allow(clippy::too_many_arguments)]
 pub fn load_and_cont<M: Monitor>(
     m: &mut M,
@@ -191,13 +197,15 @@ pub fn load_and_cont<M: Monitor>(
     file: &Path,
     start: u64,
     prepare: Vec<(&'static str, u64)>,
-    resave: &Path,
+    resave: Option<&Path>,
     mark: impl FnOnce(&mut M) -> Result<u64>,
 ) -> Result<Promotion> {
     let incoming = now_ns();
     let loaded = load_device_state(m, epoch, file)?;
-    device_save(m, resave)?;
-    let resaved = now_ns();
+    if let Some(r) = resave {
+        device_save(m, r)?;
+    }
+    let resaved = if resave.is_some() { now_ns() } else { loaded };
     let cont = now_ns();
     m.execute(r#"{"execute": "cont"}"#)?;
     let promoted = mark(m)?;
@@ -211,7 +219,7 @@ pub fn load_and_cont<M: Monitor>(
         incoming,
         loaded,
         loaded_file: file.to_path_buf(),
-        resave: resave.to_path_buf(),
+        resave: resave.map(Path::to_path_buf),
         resaved,
         cont,
         promoted,
