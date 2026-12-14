@@ -21,7 +21,7 @@
 //! (`receiver.rs`): a standby that emits while the primary still holds
 //! authority is a second emitter (PRD invariant 4).
 //!
-//! Pure: [`Ring`], [`for_mac`], [`fix_checksums`], [`replay_bound`]. IO: an
+//! Pure: [`Ring`], [`for_mac`], [`fix_checksums`], [`Commits`]. IO: an
 //! `AF_PACKET` socket per interface ([`RawLink`]) and the ring's thread.
 
 use std::collections::VecDeque;
@@ -146,36 +146,57 @@ fn fold(mut acc: u32) -> u16 {
     !(acc as u16)
 }
 
-/// The stamp from which journaled frames are injected after promoting
-/// epoch `epoch` with parent `parent`, with up to `k` batches in flight
-/// (PoC-G): the cut of `epoch` followed the primary's read of the ack of
-/// its `k`-th ancestor, so the bound is that ancestor's `committed` line
-/// in the receiver log (stamped just before its ack left; commits are in
-/// parent order, so the ancestor is `k - 1` commits before `parent`'s).
-/// `0` (everything kept) when the chain starts at the seed, or if the line
-/// is not there. Over-replay costs only duplicates the guest's TCP drops.
-/// Pure.
-pub fn replay_bound(receiver_log: &str, parent: u64, k: u64) -> u64 {
-    if parent == 0 {
-        return 0;
+/// The standby's newest commits, `(epoch, stamp)` oldest first, the stamp
+/// taken just before the epoch's ack left (its `committed` line). Kept in
+/// memory so the replay bound at failover costs nothing that grows with
+/// uptime; only the last `k + 1` matter with `k` batches in flight.
+#[derive(Debug, Clone)]
+pub struct Commits {
+    keep: usize,
+    recent: VecDeque<(u64, u64)>,
+}
+
+impl Commits {
+    /// A record for up to `k` batches in flight (PoC-G; 0 counts as 1).
+    pub fn new(k: u64) -> Commits {
+        Commits {
+            keep: usize::try_from(k.max(1)).unwrap_or(usize::MAX).saturating_add(1),
+            recent: VecDeque::new(),
+        }
     }
-    let commits: Vec<(u64, u64)> = receiver_log
-        .lines()
-        .filter_map(|l| {
-            let mut w = l.split(' ');
-            let t = w.next()?.parse().ok()?;
-            (w.next() == Some("committed"))
-                .then(|| w.next()?.parse().ok())
-                .flatten()
-                .map(|e| (e, t))
-        })
-        .collect();
-    let back = usize::try_from(k.max(1) - 1).unwrap_or(usize::MAX);
-    commits
-        .iter()
-        .position(|&(e, _)| e == parent)
-        .and_then(|i| i.checked_sub(back))
-        .map_or(0, |i| commits[i].1)
+
+    /// Record the commit of `epoch`, acked at `t`.
+    pub fn push(&mut self, epoch: u64, t: u64) {
+        if self.recent.len() == self.keep {
+            self.recent.pop_front();
+        }
+        self.recent.push_back((epoch, t));
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.recent.len()
+    }
+
+    /// The stamp from which journaled frames are injected after promoting
+    /// an epoch with parent `parent`, with up to `k` batches in flight
+    /// (PoC-G): the cut of that epoch followed the primary's read of the
+    /// ack of its `k`-th ancestor, so the bound is that ancestor's commit
+    /// stamp (commits are in parent order, so the ancestor is `k - 1`
+    /// commits before `parent`'s). `0` (everything kept) when the chain
+    /// starts at the seed, or if the commit is not recorded.
+    /// Over-replay costs only duplicates the guest's TCP drops. Pure.
+    pub fn replay_bound(&self, parent: u64, k: u64) -> u64 {
+        if parent == 0 {
+            return 0;
+        }
+        let back = usize::try_from(k.max(1) - 1).unwrap_or(usize::MAX);
+        self.recent
+            .iter()
+            .position(|&(e, _)| e == parent)
+            .and_then(|i| i.checked_sub(back))
+            .map_or(0, |i| self.recent[i].1)
+    }
 }
 
 unsafe extern "C" {
@@ -394,24 +415,45 @@ mod tests {
         assert_eq!(arp, before);
     }
 
+    fn commits(pairs: &[(u64, u64)], k: u64) -> Commits {
+        let mut c = Commits::new(k);
+        for &(e, t) in pairs {
+            c.push(e, t);
+        }
+        c
+    }
+
     #[test]
     fn replay_starts_at_the_parents_ack() {
-        let log = "bennu-receiver-log 1\n100 committed 1 pages 3\n150 applied 1\n\
-                   200 committed 2 pages 1\n";
-        assert_eq!(replay_bound(log, 1, 1), 100);
-        assert_eq!(replay_bound(log, 2, 1), 200);
-        assert_eq!(replay_bound(log, 0, 1), 0);
-        assert_eq!(replay_bound(log, 7, 1), 0);
+        let c = commits(&[(1, 100), (2, 200)], 1);
+        assert_eq!(c.replay_bound(1, 1), 100);
+        assert_eq!(c.replay_bound(2, 1), 200);
+        assert_eq!(c.replay_bound(0, 1), 0);
+        assert_eq!(c.replay_bound(7, 1), 0);
     }
 
     #[test]
     fn with_k_in_flight_replay_starts_at_the_kth_ancestors_ack() {
-        let log = "bennu-receiver-log 1\n100 committed 1 pages 3\n150 applied 1\n\
-                   200 committed 3 pages 1\n250 applied 3\n300 committed 4 pages 2\n";
-        assert_eq!(replay_bound(log, 4, 2), 200);
-        assert_eq!(replay_bound(log, 3, 2), 100);
+        let c = commits(&[(1, 100), (3, 200), (4, 300)], 3);
+        assert_eq!(c.replay_bound(4, 2), 200);
+        assert_eq!(c.replay_bound(3, 2), 100);
         // The chain reaches back past the first commit: everything.
-        assert_eq!(replay_bound(log, 1, 2), 0);
-        assert_eq!(replay_bound(log, 4, 3), 100);
+        assert_eq!(c.replay_bound(1, 2), 0);
+        assert_eq!(c.replay_bound(4, 3), 100);
+    }
+
+    /// The record does not grow with uptime, and still answers for the
+    /// newest commit's parent with k in flight.
+    #[test]
+    fn the_commit_record_stays_bounded() {
+        for k in [1u64, 2, 4] {
+            let mut c = Commits::new(k);
+            for e in 1..=100_000u64 {
+                c.push(e, e * 10);
+            }
+            assert!(c.len() <= k as usize + 1, "k {k}: {} commits kept", c.len());
+            // Promoting 100000 (parent 99999): the (k-1)-th commit before it.
+            assert_eq!(c.replay_bound(99_999, k), (100_000 - k) * 10, "k {k}");
+        }
     }
 }

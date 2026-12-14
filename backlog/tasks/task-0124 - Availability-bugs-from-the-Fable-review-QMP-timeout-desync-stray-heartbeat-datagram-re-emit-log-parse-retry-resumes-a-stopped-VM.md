@@ -3,9 +3,11 @@ id: TASK-0124
 title: >-
   Availability bugs from the Fable review: QMP timeout desync, stray heartbeat
   datagram, re-emit log parse, retry resumes a stopped VM
-status: To Do
-assignee: []
+status: In Progress
+assignee:
+  - '@claude'
 created_date: '2026-12-14T16:35:01Z'
+updated_date: '2026-12-14T17:10:04Z'
 labels:
   - wave-5
   - fable-review
@@ -25,3 +27,9 @@ Source: Fable 5.2 read-only review of master 82195be, 2026-12-14; mechanisms rea
 - [ ] #1 Each of (1)-(4) has a test shown red then green (a slow-QMP stand-in for (1), a junk datagram for (2), a long synthetic receiver.log or an in-memory bound check for (3), a stopped-VM cut for (4))
 - [ ] #2 e2e green; no change to output-commit behaviour
 <!-- AC:END -->
+
+## Implementation Plan
+
+<!-- SECTION:PLAN:BEGIN -->
+(1) Qmp: a reply timeout poisons the connection; x-bennu-cut and the liveness query wait without a timeout. (2) junk heartbeat datagrams logged and ignored. (3) recent commits kept in memory for the replay bound. (4) a fused cut refused because the VM was not running is retried unfused without cont. Each with a red-then-green unit test.
+<!-- SECTION:PLAN:END -->

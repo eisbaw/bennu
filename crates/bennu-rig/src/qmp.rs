@@ -37,6 +37,8 @@ pub const GATE_SOCKET: &str = "gate.sock";
 pub const LIVENESS_SOCKET: &str = "liveness.sock";
 /// Bounds one command's reply. Migration commands return at once (the
 /// migration runs in the background), so this only catches a hung QEMU.
+/// Not for `x-bennu-cut`: a seed cut of a large guest takes longer
+/// ([`Qmp::execute_unbounded`]).
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 /// The error text when QEMU's end of a monitor went away: EOF, or a reset
 /// when QEMU was killed with bytes unread (the same event, raced).
@@ -156,9 +158,29 @@ pub struct Qmp {
     /// Events not yet taken by [`Qmp::wait_event`]; `None` unless the
     /// connection asked for them ([`Qmp::keep_events`]).
     events: Option<VecDeque<String>>,
+    /// Bounds [`Qmp::execute`]'s wait for a reply ([`REPLY_TIMEOUT`]).
+    reply_timeout: Duration,
+    /// A reply timed out: it is late, not lost, and would be read as the
+    /// next command's. The connection takes no more commands.
+    out_of_step: bool,
 }
 
 impl Qmp {
+    /// The connection over `s`, before QEMU's greeting is read.
+    fn over(s: UnixStream, transcript: File, what: &str) -> Result<Qmp> {
+        let writer = s.try_clone().map_err(|e| format!("{what}: {e}"))?;
+        Ok(Qmp {
+            reader: BufReader::new(s),
+            writer,
+            transcript,
+            what: what.to_string(),
+            partial: Vec::new(),
+            events: None,
+            reply_timeout: REPLY_TIMEOUT,
+            out_of_step: false,
+        })
+    }
+
     /// Connect to `<dir>/<socket>` ([`SOCKET`] or [`SUPERVISOR_SOCKET`]),
     /// read the greeting, enter command mode. One attempt: the caller
     /// retries while QEMU starts up.
@@ -173,15 +195,7 @@ impl Qmp {
             .create(true)
             .open(transcript)
             .map_err(|e| format!("{}: {e}", transcript.display()))?;
-        let writer = s.try_clone().map_err(|e| format!("{what}: {e}"))?;
-        let mut q = Qmp {
-            reader: BufReader::new(s),
-            writer,
-            transcript,
-            what: what.to_string(),
-            partial: Vec::new(),
-            events: None,
-        };
+        let mut q = Qmp::over(s, transcript, what)?;
         let greeting = q.read_line()?;
         if classify(&greeting)? != Line::Greeting {
             return Err(format!("{what}: QMP greeting expected, got '{greeting}'"));
@@ -204,18 +218,33 @@ impl Qmp {
     }
 
     fn read_line(&mut self) -> Result<String> {
-        self.read_line_within(REPLY_TIMEOUT)?
-            .ok_or_else(|| format!("{}: QMP read: nothing within {REPLY_TIMEOUT:?}", self.what))
+        self.read_reply_line(Some(self.reply_timeout))
     }
 
-    /// The next whole line, or `None` if `timeout` passed first. A line
-    /// cut by the timeout is kept and completed by the next read.
-    fn read_line_within(&mut self, timeout: Duration) -> Result<Option<String>> {
+    /// The next whole line, waiting at most `timeout` (`None`: no bound).
+    /// A timeout leaves the connection out of step: the line is late, not
+    /// lost, and would be read as the answer to whatever is sent next.
+    fn read_reply_line(&mut self, timeout: Option<Duration>) -> Result<String> {
+        let l = self.read_line_within(timeout)?;
+        l.ok_or_else(|| {
+            self.out_of_step = true;
+            format!(
+                "{}: QMP read: nothing within {:?}; the connection takes no more commands",
+                self.what,
+                timeout.unwrap_or_default()
+            )
+        })
+    }
+
+    /// The next whole line, or `None` if `timeout` (`None`: no bound)
+    /// passed first. A line cut by the timeout is kept and completed by
+    /// the next read.
+    fn read_line_within(&mut self, timeout: Option<Duration>) -> Result<Option<String>> {
         // Zero would mean "block forever" to the socket.
-        let t = timeout.max(Duration::from_micros(1));
+        let t = timeout.map(|t| t.max(Duration::from_micros(1)));
         self.reader
             .get_ref()
-            .set_read_timeout(Some(t))
+            .set_read_timeout(t)
             .map_err(|e| format!("{}: {e}", self.what))?;
         match self.reader.read_until(b'\n', &mut self.partial) {
             Ok(_) if self.partial.ends_with(b"\n") => {
@@ -245,7 +274,7 @@ impl Qmp {
         if let Some(e) = queued.pop_front() {
             return Ok(Some(e));
         }
-        let Some(l) = self.read_line_within(timeout)? else {
+        let Some(l) = self.read_line_within(Some(timeout))? else {
             return Ok(None);
         };
         match classify(&l)? {
@@ -258,14 +287,34 @@ impl Qmp {
     }
 
     /// Send one command (a JSON object, one line) and return its
-    /// `{"return": ...}` line; an `{"error": ...}` reply is an error.
+    /// `{"return": ...}` line; an `{"error": ...}` reply is an error. The
+    /// reply is awaited at most [`REPLY_TIMEOUT`]; after a timeout the
+    /// connection refuses every later command.
     pub fn execute(&mut self, cmd: &str) -> Result<String> {
+        self.execute_within(cmd, Some(self.reply_timeout))
+    }
+
+    /// [`Qmp::execute`] without a bound on the wait: for commands whose
+    /// time grows with the guest (a seed cut reads all of RAM) and for
+    /// questions whose late answer is the point (liveness). A hung QEMU
+    /// is the heartbeat's to report, not this caller's.
+    pub fn execute_unbounded(&mut self, cmd: &str) -> Result<String> {
+        self.execute_within(cmd, None)
+    }
+
+    fn execute_within(&mut self, cmd: &str, timeout: Option<Duration>) -> Result<String> {
+        if self.out_of_step {
+            return Err(format!(
+                "{}: {cmd}: refused, out of step: an earlier reply timed out",
+                self.what
+            ));
+        }
         self.log("->", cmd);
         self.writer
             .write_all(format!("{cmd}\n").as_bytes())
             .map_err(|e| format!("{}: QMP write: {e}", self.what))?;
         loop {
-            let l = self.read_line()?;
+            let l = self.read_reply_line(timeout)?;
             match classify(&l)? {
                 Line::Return(r) => return Ok(r.to_string()),
                 Line::Error(e) => return Err(format!("{}: {cmd}: {e}", self.what)),
@@ -280,9 +329,58 @@ impl Qmp {
     }
 }
 
+/// Tests: a connection in command mode to a fake QEMU that answers the
+/// n-th command with `script[n]` (after its delay; `{"return": {}}` at
+/// once past the script's end). The receiver yields each command line
+/// the fake read, in order.
+#[cfg(test)]
+pub fn fake(
+    reply_timeout: Duration,
+    script: Vec<(Duration, &'static str)>,
+) -> (Qmp, std::sync::mpsc::Receiver<String>) {
+    let (ours, qemu) = UnixStream::pair().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut w = qemu.try_clone().unwrap();
+        let mut script = script.into_iter();
+        for line in BufReader::new(qemu).lines() {
+            let Ok(line) = line else { return };
+            let _ = tx.send(line);
+            let (delay, reply) = script.next().unwrap_or((Duration::ZERO, r#"{"return": {}}"#));
+            std::thread::sleep(delay);
+            if writeln!(w, "{reply}").is_err() {
+                return;
+            }
+        }
+    });
+    let mut q = Qmp::over(ours, File::create("/dev/null").unwrap(), "fake QEMU").unwrap();
+    q.reply_timeout = reply_timeout;
+    (q, rx)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A reply that comes after its command timed out must not be taken
+    /// for the reply of the next command on the same connection.
+    #[test]
+    fn a_late_reply_is_never_the_next_commands() {
+        let (mut q, _) = fake(
+            Duration::from_millis(50),
+            vec![
+                (Duration::from_millis(300), r#"{"return": {"n": 1}}"#),
+                (Duration::ZERO, r#"{"return": {"n": 2}}"#),
+            ],
+        );
+        let e = q.execute(r#"{"execute": "one"}"#).unwrap_err();
+        assert!(e.contains("nothing within"), "{e}");
+        std::thread::sleep(Duration::from_millis(400));
+        match q.execute(r#"{"execute": "two"}"#) {
+            Ok(r) => assert_ne!(field_u64(&r, "n").unwrap(), 1, "took one's reply for two's"),
+            Err(e) => assert!(e.contains("out of step"), "{e}"),
+        }
+    }
 
     /// A QEMU killed with our command unread resets the socket instead of
     /// closing it: both must read as [`CLOSED`].
@@ -290,19 +388,12 @@ mod tests {
     fn a_reset_and_an_eof_both_read_as_closed() {
         for unread in [false, true] {
             let (ours, qemu) = UnixStream::pair().unwrap();
-            let mut q = Qmp {
-                reader: BufReader::new(ours.try_clone().unwrap()),
-                writer: ours,
-                transcript: File::create("/dev/null").unwrap(),
-                what: "gate QMP".into(),
-                partial: Vec::new(),
-                events: None,
-            };
+            let mut q = Qmp::over(ours, File::create("/dev/null").unwrap(), "gate QMP").unwrap();
             if unread {
                 q.writer.write_all(b"{}\n").unwrap();
             }
             drop(qemu);
-            let e = q.read_line_within(Duration::from_secs(1)).unwrap_err();
+            let e = q.read_line_within(Some(Duration::from_secs(1))).unwrap_err();
             assert!(is_closed(&e), "{e}");
             assert_eq!(e.contains("reset"), unread, "{e}");
         }

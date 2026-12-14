@@ -207,7 +207,9 @@ pub fn run_delta(
     // The apply lock, held by the main loop from commit to applied, and
     // whether acks stopped: set once by the detector ([`stop_acks`]), never
     // cleared, so no ack follows a detection whatever the lock's holders.
-    let apply = Arc::new(Mutex::new(false));
+    let apply = Arc::new(Mutex::new(Acks::new(
+        detect.as_ref().map_or(1, |d| d.inflight),
+    )));
     // The generation the standby holds (0: none yet).
     let held = Arc::new(AtomicU64::new(0));
     let armed = Arc::new(AtomicBool::new(false));
@@ -300,7 +302,7 @@ fn serve(
     plants: (bool, Option<CrashPoint>, &AtomicBool),
     apply_early: bool,
     reemit: &AtomicBool,
-    apply: &Mutex<bool>,
+    apply: &Mutex<Acks>,
     held_gen: &AtomicU64,
     archive: Option<&Path>,
 ) -> Result<()> {
@@ -433,8 +435,8 @@ fn serve(
         // Before commit: a committed batch that cannot apply would leave no
         // promotable generation.
         fits(&batch, ram_file)?;
-        let acks_stopped = apply.lock().map_err(|e| format!("apply lock: {e}"))?;
-        if *acks_stopped {
+        let mut acks = apply.lock().map_err(|e| format!("apply lock: {e}"))?;
+        if acks.stopped {
             // The detector fired: this standby may be promoted and running
             // on the RAM file, so the old primary's batch is not applied.
             log_line!(log, "{} refused {} acks-stopped", now_ns(), h.epoch)
@@ -492,6 +494,7 @@ fn serve(
         reply
             .write_all(delta::ack(h.epoch).as_bytes())
             .map_err(|e| format!("{peer}: ack {}: {e}", h.epoch))?;
+        acks.commits.push(h.epoch, acked_t);
         // Staging memory at the commit: this batch (decoded, as committed)
         // plus the later batches already waiting on the link (PoC-G).
         let staged = payload.len() as u64 + input.buffer().len() as u64 + queued(input.get_ref());
@@ -638,7 +641,7 @@ fn claim_until_granted(w: &Witness, log: &Path) -> Result<u64> {
 /// What the detector shares with the main loop: the apply lock, the held
 /// generation, and the journal's ring (PoC-J).
 type Shared = (
-    Arc<Mutex<bool>>,
+    Arc<Mutex<Acks>>,
     Arc<AtomicU64>,
     Option<Arc<Mutex<journal::Ring>>>,
 );
@@ -682,7 +685,7 @@ fn run_detector(
     dir: &Path,
     ram: &Path,
     log: &Path,
-    (apply, held): (&Mutex<bool>, &AtomicU64),
+    (apply, held): (&Mutex<Acks>, &AtomicU64),
     ring: Option<Arc<Mutex<journal::Ring>>>,
 ) -> Result<()> {
     let mut last: Option<detect::Heard> = None;
@@ -758,7 +761,7 @@ fn run_detector(
             .map_err(|e| format!("heartbeat socket: {e}"))?;
         match d.sock.recv(&mut buf) {
             Ok(n) => {
-                let h = detect::Heard::new(detect::parse(&buf[..n])?, now_ns());
+                let Some(h) = heard(&buf[..n]) else { continue };
                 if let Some(line) = last.and_then(|p| gaps.add(&p, &h)) {
                     append(log, &line)?;
                 }
@@ -773,7 +776,7 @@ fn run_detector(
             Err(e) => return Err(format!("heartbeat socket: {e}")),
         }
     };
-    stop_acks(apply)?;
+    let commits = stop_acks(apply)?;
     let detected_t = append(log, &detect::render_detected(&heard, timeout_ms, cause))?;
     let (inflight, resave) = (d.inflight, d.resave);
     let start = ("split-detect-ms", detected_t);
@@ -782,7 +785,7 @@ fn run_detector(
         // promotion run, off the path to the first frame.
         let reemit = ring
             .is_some()
-            .then(|| s.spawn(move || prepare_reemit(dir, log, inflight)));
+            .then(|| s.spawn(move || prepare_reemit(dir, &commits, inflight)));
         let loaded = if d.plant_promote_first {
             promote::prepare_resident(&mut qmp, dir, ram, log, true, None, resave, start)?
         } else {
@@ -818,6 +821,19 @@ fn run_detector(
     Ok(())
 }
 
+/// The heartbeat in `datagram`, heard now; anything else that reaches the
+/// port (a scan, a stray sender) is reported and ignored: it is neither a
+/// sign of life nor a reason to end the watch.
+fn heard(datagram: &[u8]) -> Option<detect::Heard> {
+    match detect::parse(datagram) {
+        Ok(beat) => Some(detect::Heard::new(beat, now_ns())),
+        Err(e) => {
+            eprintln!("bennu-rig receive: detector: ignored on the heartbeat port: {e}");
+            None
+        }
+    }
+}
+
 /// The newest heartbeat waiting in `sock`, read without blocking, with
 /// the time it was read as its `recv_t`; `None` if none waits.
 fn drain_heartbeats(sock: &UdpSocket, buf: &mut [u8]) -> Result<Option<detect::Heard>> {
@@ -826,10 +842,7 @@ fn drain_heartbeats(sock: &UdpSocket, buf: &mut [u8]) -> Result<Option<detect::H
     let mut newest = None;
     let r = loop {
         match sock.recv(buf) {
-            Ok(n) => match detect::parse(&buf[..n]) {
-                Ok(beat) => newest = Some(detect::Heard::new(beat, now_ns())),
-                Err(e) => break Err(e),
-            },
+            Ok(n) => newest = heard(&buf[..n]).or(newest),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => break Ok(newest),
             Err(e) => break Err(format!("heartbeat socket: {e}")),
         }
@@ -842,10 +855,28 @@ fn drain_heartbeats(sock: &UdpSocket, buf: &mut [u8]) -> Result<Option<detect::H
 /// Stop acks for good: waits for a commit or apply in progress (the
 /// lock), then sets the flag the main loop checks under it. From the
 /// return on, no batch is committed, applied or acked, however long the
-/// caller lives.
-fn stop_acks(apply: &Mutex<bool>) -> Result<()> {
-    *apply.lock().map_err(|e| format!("apply lock: {e}"))? = true;
-    Ok(())
+/// caller lives. Returns the commits acked until then, now final.
+fn stop_acks(apply: &Mutex<Acks>) -> Result<journal::Commits> {
+    let mut a = apply.lock().map_err(|e| format!("apply lock: {e}"))?;
+    a.stopped = true;
+    Ok(a.commits.clone())
+}
+
+/// What the apply lock guards besides the apply itself: whether acks
+/// stopped, and the newest commits acked (the replay bound's input).
+struct Acks {
+    stopped: bool,
+    commits: journal::Commits,
+}
+
+impl Acks {
+    /// For up to `inflight` batches in flight.
+    fn new(inflight: u64) -> Acks {
+        Acks {
+            stopped: false,
+            commits: journal::Commits::new(inflight),
+        }
+    }
 }
 
 /// PoC-J: the re-emit, read and parsed ahead of `cont`.
@@ -862,7 +893,7 @@ struct Reemit {
 
 /// Read the newest committed batch's held frames and the journal's replay
 /// bound, and open the uplink and the guest's tap. Run once acks stopped.
-fn prepare_reemit(dir: &Path, log: &Path, inflight: u64) -> Result<Reemit> {
+fn prepare_reemit(dir: &Path, commits: &journal::Commits, inflight: u64) -> Result<Reemit> {
     let epoch = *committed(dir)?
         .last()
         .ok_or_else(|| format!("{}: no committed batch", dir.display()))?;
@@ -878,11 +909,7 @@ fn prepare_reemit(dir: &Path, log: &Path, inflight: u64) -> Result<Reemit> {
         .into_iter()
         .map(<[u8]>::to_vec)
         .collect();
-    let bound = journal::replay_bound(
-        &fs::read_to_string(log).map_err(|e| format!("{}: {e}", log.display()))?,
-        h.parent,
-        inflight,
-    );
+    let bound = commits.replay_bound(h.parent, inflight);
     Ok(Reemit {
         epoch,
         frames,
@@ -1183,6 +1210,20 @@ fn latest(dir: &Path, ram: &Path, redo: bool) -> Result<(u64, PathBuf)> {
 mod tests {
     use super::*;
 
+    /// A datagram on the heartbeat port that is not a heartbeat (a scan,
+    /// a stray sender) is skipped; the heartbeat behind it is still heard.
+    #[test]
+    fn a_stray_datagram_does_not_end_the_heartbeat_watch() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx.connect(sock.local_addr().unwrap()).unwrap();
+        tx.send(b"\x00junk").unwrap();
+        tx.send(b"hb 7 100 0").unwrap();
+        let mut buf = [0u8; 128];
+        let h = drain_heartbeats(&sock, &mut buf).unwrap();
+        assert_eq!(h.map(|h| h.seq), Some(7));
+    }
+
     #[test]
     fn acks_are_read_from_every_ack_line() {
         let log = "bennu-receiver-log 1\nclock realtime\nmode delta\nlisten 1.2.3.4:5\nram /r\n\
@@ -1372,7 +1413,7 @@ mod tests {
         let mut log = File::create(d.join("receiver.log")).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let at = listener.local_addr().unwrap();
-        let apply = Mutex::new(Default::default());
+        let apply = Mutex::new(Acks::new(1));
         let (held, off) = (AtomicU64::new(0), AtomicBool::new(false));
         let live = vec![5u8; 2 * PAGE];
         let batch = |e: u64| {
