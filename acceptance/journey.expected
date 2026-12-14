@@ -229,3 +229,69 @@ poc-detect-early-detector FAIL promoted-before-kill
 # "Expected vmdescription section" line). Every acknowledged ID survives
 # on the same connection: a retry that lost the cleared pages loses K.
 poc-c-production PASS
+#
+# Witness and fence (TASK-0066, PRD milestone 4), on the shipping path
+# (as poc-c-production, without its fused-cut plant). A witness process
+# in the witness namespace holds the lease (term, holder), term 1 held by
+# the primary. The standby's detector, on lost heartbeats, takes its
+# apply lock (it acks nothing from then on), claims term 2 carrying term
+# 1, and promotes only once granted. The witness grants term T+1 only to
+# a claim carrying T, after its fence agent (in the switch namespace)
+# cut the holder's switch ports and the rig logged `fence primary`; a
+# fence the agent does not confirm in time gets a refusal (fail closed).
+# The primary keeps running: the fence is the authority change, the
+# triggered `link-down` the fault. Each case declares its outcome in the
+# manifest (promoted standby, emitters standby, serving standby).
+# fence-partition: the replication link is cut on ack K; both nodes keep
+# their client links. The primary's gate gets no ack and holds its
+# output; the standby is granted and promotes after the fence. Checked in
+# the run: the fence precedes the standby's RARP, the rig sent no
+# promotion command; then the witness is killed and restarted on its
+# state file and refuses a second term 2 for the primary (the standby's
+# own retry gets the same grant again).
+fence-partition PASS
+# fence-grant-before-fence: planted witness, grants first and fences
+# 500 ms later: the standby's RARP precedes the fence. No acks reach the
+# primary, so it emits nothing and there is no second emitter: exactly
+# promoted-before-kill.
+fence-grant-before-fence FAIL promoted-before-kill
+# fence-delayed-ack: what the fence is for (PRD open decision 2). Cut
+# policy output (pinned: one cut per reply, no background batch whose ack
+# would be the delayed one). The client holds after ack K; everything the
+# replication link carries toward the primary is delayed 1.5 s (netem on
+# the switch-side port, far above the 50 ms detection timeout); the
+# client sends its last transaction, K+1; once the standby committed the
+# batch holding the reply, so its ack sits in the delay, the replication
+# link is cut on ack K. The standby detects, is granted after the fence
+# and promotes; the client gets reply K+1 from it. The delayed ack still
+# reaches the primary (it is past the cut filter), which releases the
+# reply after the standby's RARP: dropped at its cut uplink. Checked in
+# the run: the late release followed the RARP and the fence, and the
+# primary tried to send (frames captured in front of the cut).
+fence-delayed-ack PASS
+# fence-delayed-ack-no-fence: planted fence agent that cuts nothing; the
+# rig logs `fence primary` and no link-down it did not make. The
+# primary's late release is delivered after the standby's frames:
+# two-emitters primary standby, and the emitters differ from the declared
+# outcome.
+fence-delayed-ack-no-fence FAIL two-emitters outcome-mismatch
+# fence-standby-killed: the standby's power is pulled on ack K (links
+# cut, receiver and QEMU killed). No unprotected mode: the primary
+# releases nothing without an ack, so the client times out: an outage
+# (Remus-style degrade is parked for wave 4). No authority change, so the
+# checker cannot judge the run (FORMATS.md Known gaps): INVALID no-kill.
+# Checked in the run: no guest frame of the primary after the kill plus
+# 50 ms (an ack sent just before it), and the client ended in timeout.
+fence-standby-killed INVALID no-kill
+# fence-witness-unreachable: the standby's witness link is cut, then the
+# replication link on ack K. The standby detects, its claims fail, and it
+# never promotes; the primary holds its output (an outage). INVALID
+# no-kill as above. Checked in the run: a failed claim in receiver.log,
+# no grant, no self-promotion and no guest frame from the standby.
+fence-witness-unreachable INVALID no-kill
+# fence-standby-killed-unprotected: planted, the rig check must bite. As
+# fence-standby-killed, but the supervisor's early-release plant is armed
+# just before the kill: from the next cut on every epoch leaves unshipped,
+# as a primary that degraded to unprotected would emit. The outage check
+# must name output without an ack. INVALID no-kill as above.
+fence-standby-killed-unprotected INVALID no-kill

@@ -415,6 +415,45 @@ pub struct Detect {
     /// Planted: once stdin says `early-detector`, the timeout drops to
     /// [`detect::PLANTED_TIMEOUT_MS`], below the heartbeat period.
     pub plant_early: bool,
+    /// Promote only once this witness granted the next term
+    /// (`witness.rs`); `None`: promote on the detection alone.
+    pub witness: Option<Witness>,
+}
+
+/// The witness a detector must ask before it promotes.
+pub struct Witness {
+    pub addr: SocketAddr,
+    /// The term this standby knows: the one the primary it replicates
+    /// from serves under. It claims `term + 1` by carrying `term`.
+    pub term: u64,
+    /// This standby's name in the witness's lease.
+    pub node: String,
+}
+
+/// Pause between two claims the witness did not grant.
+const CLAIM_RETRY: Duration = Duration::from_millis(100);
+
+/// Ask `w` for the next term until it grants it, logging every answer.
+/// Never gives up: a standby without a grant must not promote, and the
+/// apply lock its caller holds keeps it from acking meanwhile (the
+/// primary then holds its output: an outage, not a second server).
+fn claim_until_granted(w: &Witness, log: &Path) -> Result<u64> {
+    loop {
+        let r = crate::witness::claim(w.addr, w.term, &w.node, crate::witness::FENCE_TIMEOUT * 2);
+        match r {
+            Ok(crate::witness::Reply::Granted(t)) => {
+                append(log, &format!("granted {t} by {}", w.addr))?;
+                return Ok(t);
+            }
+            Ok(crate::witness::Reply::Refused(why)) => {
+                append(log, &format!("claim-refused {} {why}", w.term))?;
+            }
+            Err(e) => {
+                append(log, &format!("claim-failed {} {e}", w.term))?;
+            }
+        }
+        std::thread::sleep(CLAIM_RETRY);
+    }
 }
 
 /// Connect to the standby QEMU, then run [`run_detector`] on its own
@@ -508,6 +547,11 @@ fn run_detector(
     };
     let _no_more_acks = apply.lock().map_err(|e| format!("apply lock: {e}"))?;
     let detected_t = append(log, &detect::render_detected(&heard, timeout_ms))?;
+    // Acks stopped (the lock) before the claim: nothing this standby
+    // acks from here on can let the old primary release.
+    if let Some(w) = &d.witness {
+        claim_until_granted(w, log)?;
+    }
     let p = promote::resident(
         &mut qmp,
         dir,

@@ -96,7 +96,7 @@ use crate::trigger;
 /// more than that per cut, so most ticks are skipped anyway (recorded).
 pub const PERIOD_MS: u64 = 50;
 /// TCP port of the receiver on the standby's replication address.
-const RECEIVER_PORT: u16 = 4445;
+pub(crate) const RECEIVER_PORT: u16 = 4445;
 /// Failure detection (hyp H-34384181, registered before
 /// measuring): the supervisor's heartbeat period and the detector's
 /// timeout, both below the client's 200 ms RTO floor, and the liveness
@@ -110,18 +110,18 @@ const _: () = assert!(crate::detect::PLANTED_TIMEOUT_MS < HEARTBEAT_MS);
 const HEARTBEAT_PORT: u16 = 4446;
 /// Bounds the supervisor's start up to its first stored checkpoint, and
 /// the wait for the planted epoch.
-const SUPERVISOR_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const SUPERVISOR_TIMEOUT: Duration = Duration::from_secs(30);
 /// PoC-A2 oracle runs: epochs before the supervisor stops (the first is
 /// the seed with all of RAM).
 const ORACLE_EPOCHS: u64 = 4;
 /// The shared RAM file on each node's tmpfs, and the device-state file.
-const RAM: &str = "guest.ram";
+pub(crate) const RAM: &str = "guest.ram";
 const DEVSTATE: &str = "devstate";
 const ANNOUNCE_OFF: &str =
     r#"{"execute": "migrate-set-parameters", "arguments": {"announce-rounds": 0}}"#;
 /// Bounds the promoted QEMU's load of the checkpoint.
 const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
-const POLL: Duration = Duration::from_millis(1);
+pub(crate) const POLL: Duration = Duration::from_millis(1);
 
 /// Which PoC a journey runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,7 +169,7 @@ impl Variant {
 }
 
 /// Where the gate oracle sees the guest's frames before the gate.
-enum Emitter {
+pub(crate) enum Emitter {
     /// A capture on the node's tap (`sch_plug` gates the uplink).
     Tap(String),
     /// QEMU's `filter-dump` ahead of the in-QEMU queue (pcap file).
@@ -179,7 +179,11 @@ enum Emitter {
 /// Gate the primary with `kind` (the plant `passthrough`: a queue that
 /// holds nothing), and start the emitter capture. Returns the install
 /// stamp and where the emitter capture is.
-fn install_gate(rig: &mut Rig, kind: GateKind, passthrough: bool) -> Result<(u64, Emitter)> {
+pub(crate) fn install_gate(
+    rig: &mut Rig,
+    kind: GateKind,
+    passthrough: bool,
+) -> Result<(u64, Emitter)> {
     if kind == GateKind::Queue {
         let t = rig.gate_install_queue(PRIMARY, gate::LIMIT_BYTES, passthrough)?;
         return Ok((t, Emitter::Dump(rig.emit_dump(PRIMARY))));
@@ -196,7 +200,7 @@ fn install_gate(rig: &mut Rig, kind: GateKind, passthrough: bool) -> Result<(u64
 /// Writes `acks` from `receiver.log` when there is one (the standby's own
 /// stamps, which the oracle then judges against), then [`gate_verdict`].
 /// Returns the verdict text and the oracle's exit code.
-fn judge_gate(
+pub(crate) fn judge_gate(
     rig: &Rig,
     harness: &Path,
     out: &Path,
@@ -315,7 +319,7 @@ const NO_VMDESC: &str = "Expected vmdescription section";
 /// [`Mode::BackgroundQuiet`]: background batches acknowledged before the kill.
 const QUIET_BACKGROUND: usize = 2;
 /// Bounds the detector's promotion, from the kill to the receiver's exit.
-const DETECT_PROMOTE_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const DETECT_PROMOTE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn run(out: &Path, seed: u64, scenario: &str, mode: Mode, variant: Variant) -> Result<()> {
     run_with(
@@ -1546,7 +1550,7 @@ fn measure_run(out: &Path, seed: u64, scenario: &str, spec: &Spec) -> Result<()>
 
 /// The epoch records of `supervisor.log` so far (complete lines only: the
 /// supervisor may be writing one).
-fn epoch_records(out: &Path) -> Result<Vec<EpochRecord>> {
+pub(crate) fn epoch_records(out: &Path) -> Result<Vec<EpochRecord>> {
     let text = read(out, "supervisor.log")?;
     let complete = &text[..text.rfind('\n').map_or(0, |i| i + 1)];
     complete
@@ -2407,7 +2411,7 @@ fn oracle_case(text: &str, scenario: &str) -> Result<String> {
     }
 }
 
-fn read(out: &Path, f: &str) -> Result<String> {
+pub(crate) fn read(out: &Path, f: &str) -> Result<String> {
     fs::read_to_string(out.join(f)).map_err(|e| format!("{f}: {e}"))
 }
 
@@ -2415,7 +2419,7 @@ fn read(out: &Path, f: &str) -> Result<String> {
 /// `store`; with `ram`, the PoC-A2 receiver applying batches to that file.
 /// `armed`: extra arguments of a plant or hook armed later through stdin
 /// ([`arm_receiver`]).
-fn start_receiver(
+pub(crate) fn start_receiver(
     rig: &mut Rig,
     out: &Path,
     store: &Path,
@@ -2505,7 +2509,12 @@ fn first_planted_ack(log: &str) -> Result<Option<u64>> {
 /// keeps current; it loads only at promotion. Announce is off (QEMU
 /// announces at the end of a load even while paused) and RAM stays out of
 /// the stream it will load. Returns when QEMU was started.
-fn start_resident(rig: &mut Rig, out: &Path, ram: &Path, knobs: crate::qemu::Knobs) -> Result<u64> {
+pub(crate) fn start_resident(
+    rig: &mut Rig,
+    out: &Path,
+    ram: &Path,
+    knobs: crate::qemu::Knobs,
+) -> Result<u64> {
     let t = now_ns();
     rig.start_incoming(STANDBY, GUEST_IP, GUEST_MAC, knobs, Some(ram))?;
     check_target_cmdline(out)?;
@@ -2523,7 +2532,7 @@ fn check_target_cmdline(out: &Path) -> Result<()> {
     })
 }
 
-fn heartbeat_addr() -> String {
+pub(crate) fn heartbeat_addr() -> String {
     format!("{}:{HEARTBEAT_PORT}", repl_addr())
 }
 
@@ -2533,7 +2542,7 @@ fn repl_addr() -> std::net::Ipv4Addr {
 
 /// The running supervisor: its process, its stdin (the plant trigger) and
 /// its stdout lines.
-struct Supervisor {
+pub(crate) struct Supervisor {
     child: Child,
     stdin: Option<ChildStdin>,
     lines: Receiver<String>,
@@ -2541,35 +2550,40 @@ struct Supervisor {
 }
 
 /// Supervisor options beyond the fixed ones.
-struct SupArgs<'a> {
+pub(crate) struct SupArgs<'a> {
     /// PoC-A2 and PoC-C: the primary's shared RAM file.
-    ram: Option<&'a Path>,
+    pub(crate) ram: Option<&'a Path>,
     /// `--capture` (`None`: the supervisor's default for `ram`).
-    capture: Option<&'a str>,
-    plant: Option<&'a str>,
+    pub(crate) capture: Option<&'a str>,
+    pub(crate) plant: Option<&'a str>,
     /// `--policy` (`None`: the supervisor's default, [`crate::policy::DEFAULT`]).
-    policy: Option<&'a str>,
+    pub(crate) policy: Option<&'a str>,
     /// `--gate` (`None`: netlink).
-    gate: Option<&'a str>,
-    epochs: Option<u64>,
+    pub(crate) gate: Option<&'a str>,
+    pub(crate) epochs: Option<u64>,
     /// Oracle runs: the copy of RAM at the last cut.
-    reference: Option<&'a Path>,
+    pub(crate) reference: Option<&'a Path>,
     /// `--victim`: the guest address of the marker page.
-    victim: Option<u64>,
+    pub(crate) victim: Option<u64>,
     /// `--keep-dev`: the device state of each epoch, as cut.
-    keep_dev: Option<&'a Path>,
+    pub(crate) keep_dev: Option<&'a Path>,
     /// `--keep-ram`: a plain copy of RAM at each cut (crash points).
-    keep_ram: Option<&'a Path>,
+    pub(crate) keep_ram: Option<&'a Path>,
     /// `--crash-point`: a supervisor-side hook, armed through stdin.
-    crash_point: Option<&'a str>,
+    pub(crate) crash_point: Option<&'a str>,
     /// `--heartbeat`: heartbeats to the standby's detector every
     /// [`HEARTBEAT_MS`].
-    heartbeat: bool,
+    pub(crate) heartbeat: bool,
     /// `false`: `--fuse no`, every cut unfused (stop, cut, cont).
-    fuse: bool,
+    pub(crate) fuse: bool,
 }
 
-fn start_supervisor(rig: &mut Rig, out: &Path, store: &Path, a: &SupArgs) -> Result<Supervisor> {
+pub(crate) fn start_supervisor(
+    rig: &mut Rig,
+    out: &Path,
+    store: &Path,
+    a: &SupArgs,
+) -> Result<Supervisor> {
     let exe = rig.exe().to_string_lossy().into_owned();
     let s = |p: PathBuf| p.to_string_lossy().into_owned();
     let file = if a.capture.is_some_and(|c| c.starts_with("cut")) {
@@ -2672,7 +2686,7 @@ impl Supervisor {
     /// The next stdout line starting with `word`; lines of other kinds
     /// are skipped. Fails if the supervisor exits or is silent for
     /// `timeout`.
-    fn wait_line(&mut self, word: &str, timeout: Duration) -> Result<String> {
+    pub(crate) fn wait_line(&mut self, word: &str, timeout: Duration) -> Result<String> {
         let deadline = Instant::now() + timeout;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -2688,7 +2702,7 @@ impl Supervisor {
 
     /// `e`, with the supervisor's exit status and stderr if it died: a
     /// stalled client is usually a dead supervisor.
-    fn explain(&mut self, e: String) -> String {
+    pub(crate) fn explain(&mut self, e: String) -> String {
         match self.child.try_wait() {
             Ok(Some(st)) => format!(
                 "{e}\nsupervisor exited {st}: {}",
@@ -2700,7 +2714,7 @@ impl Supervisor {
 
     /// Planted: tell the supervisor to release every later epoch early;
     /// returns once it confirmed (`armed <t>`), with that stamp.
-    fn arm(&mut self, word: &str) -> Result<u64> {
+    pub(crate) fn arm(&mut self, word: &str) -> Result<u64> {
         self.stdin
             .as_mut()
             .expect("piped")
@@ -2732,7 +2746,7 @@ impl Supervisor {
     /// Detection runs, after the kill: the supervisor may have ended on its
     /// own (its QEMU or its receiver gone); kill it if not. Returns how it
     /// ended, for the run's output.
-    fn end(&mut self) -> Result<String> {
+    pub(crate) fn end(&mut self) -> Result<String> {
         if let Some(st) = self.child.try_wait().map_err(|e| e.to_string())? {
             let err = fs::read_to_string(&self.stderr).unwrap_or_default();
             return Ok(format!("exited {st}: {}", err.trim_end()));
@@ -2837,7 +2851,7 @@ fn promote_resident(
 /// Detection runs: wait until the receiver, whose detector promoted the
 /// standby, exited 0; then its report from `receiver.log` (timing split
 /// only; the rig observes the promotion itself, [`observe_promotion`]).
-fn detected_promotion(
+pub(crate) fn detected_promotion(
     out: &Path,
     recv: &mut Child,
     store: &Path,
@@ -2870,7 +2884,7 @@ fn detected_promotion(
 /// The rig's own evidence of a self-promotion: the standby's first RARP
 /// in the capture, logged as `promoted <standby> rarp <t>` (stamped now,
 /// after the captures stopped). Returns its frame time.
-fn observe_promotion(rig: &mut Rig, seen: &[capture::Seen]) -> Result<u64> {
+pub(crate) fn observe_promotion(rig: &mut Rig, seen: &[capture::Seen]) -> Result<u64> {
     let t = capture::first_rarp(seen, GUEST_MAC, STANDBY, 0)
         .ok_or_else(|| format!("no RARP of {STANDBY} in the capture: promotion not observed"))?;
     rig.event(|now| RigEvent::Promoted {
@@ -2883,7 +2897,7 @@ fn observe_promotion(rig: &mut Rig, seen: &[capture::Seen]) -> Result<u64> {
 
 /// Detection runs: the rig logged no promotion of its own and sent the
 /// standby no promotion command; the receiver's detector did it all.
-fn rig_did_not_promote(out: &Path) -> Result<()> {
+pub(crate) fn rig_did_not_promote(out: &Path) -> Result<()> {
     let own = read(out, "rig.log")?
         .lines()
         .filter(|l| l.split(' ').skip(1).eq(["promoted", STANDBY]))
@@ -2936,7 +2950,7 @@ fn render_detection(t: &Times, p: &Promotion, h: &detect::Heard) -> String {
 
 /// The first `receiver.log` line whose event (after the stamp) is `word`,
 /// waiting up to `timeout` for it.
-fn wait_receiver_line(out: &Path, word: &str, timeout: Duration) -> Result<String> {
+pub(crate) fn wait_receiver_line(out: &Path, word: &str, timeout: Duration) -> Result<String> {
     let deadline = Instant::now() + timeout;
     loop {
         if let Some(l) = read(out, "receiver.log")?
@@ -2952,7 +2966,7 @@ fn wait_receiver_line(out: &Path, word: &str, timeout: Duration) -> Result<Strin
     }
 }
 
-fn stop_receiver(recv: &mut Child) -> Result<()> {
+pub(crate) fn stop_receiver(recv: &mut Child) -> Result<()> {
     recv.kill()
         .and_then(|()| recv.wait().map(drop))
         .map_err(|e| format!("stop receiver: {e}"))
@@ -3525,7 +3539,7 @@ pub fn crash_point(
 
 /// Wait until `supervisor.log` holds the record of `epoch`, which the
 /// supervisor writes once the gate's release of it returned.
-fn wait_released(out: &Path, epoch: u64, timeout: Duration) -> Result<()> {
+pub(crate) fn wait_released(out: &Path, epoch: u64, timeout: Duration) -> Result<()> {
     let deadline = Instant::now() + timeout;
     loop {
         let log = read(out, "supervisor.log")?;

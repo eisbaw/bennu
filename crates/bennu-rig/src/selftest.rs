@@ -99,7 +99,7 @@ fn expect_refusal(out: &std::process::Output, want: &str) -> Result<()> {
 
 /// Every journey scenario of the selftest: each is re-judged by
 /// [`replay_journeys`].
-const JOURNEYS: [&str; 20] = [
+const JOURNEYS: [&str; 27] = [
     "unprotected",
     "unprotected-noop-kill",
     "migration",
@@ -120,6 +120,13 @@ const JOURNEYS: [&str; 20] = [
     "poc-detect",
     "poc-detect-early-detector",
     "poc-c-production",
+    "fence-partition",
+    "fence-grant-before-fence",
+    "fence-delayed-ack",
+    "fence-delayed-ack-no-fence",
+    "fence-standby-killed",
+    "fence-standby-killed-unprotected",
+    "fence-witness-unreachable",
 ];
 
 /// AC: a run is re-judged from its artifact directory alone:
@@ -511,6 +518,34 @@ pub fn selftest(out: &Path, seed: u64) -> Result<()> {
         (
             "planted device-state delta against the wrong base: the standby refuses it",
             Box::new(|| scenario(out, "poc-c-dev-delta-base", seed)),
+        ),
+        (
+            "witness and fence: replication partition, fenced, granted, promoted; witness restart",
+            Box::new(|| scenario(out, "fence-partition", seed)),
+        ),
+        (
+            "planted witness granting before the fence: promoted-before-kill",
+            Box::new(|| scenario(out, "fence-grant-before-fence", seed)),
+        ),
+        (
+            "delayed ack in flight at the partition: the fence drops the late release",
+            Box::new(|| scenario(out, "fence-delayed-ack", seed)),
+        ),
+        (
+            "planted fence that cuts nothing: the late release gives two emitters",
+            Box::new(|| scenario(out, "fence-delayed-ack-no-fence", seed)),
+        ),
+        (
+            "standby killed: the primary releases nothing without an ack (outage)",
+            Box::new(|| scenario(out, "fence-standby-killed", seed)),
+        ),
+        (
+            "planted unprotected primary after the standby's kill: the outage check bites",
+            Box::new(|| scenario(out, "fence-standby-killed-unprotected", seed)),
+        ),
+        (
+            "standby cut off from the witness: it detects and never promotes",
+            Box::new(|| scenario(out, "fence-witness-unreachable", seed)),
         ),
         (
             "journeys re-judged from their directories alone",
