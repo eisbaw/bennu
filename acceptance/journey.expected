@@ -161,6 +161,16 @@ poc-c-reboot PASS
 # serial (<id>)/state/scr, nothing else. The guest never reads that
 # register after boot, so the failover passes.
 poc-c-dev-field PASS
+# poc-c-drop-vq: planted, poc-c whose every cut leaves virtio-net's
+# per-queue state from the TX queue (queue 1) on out of the device state
+# (x-bennu-cut plant-drop-vq), as a save that trims the queue arrays too
+# far would. The promoted guest cannot send, so the client times out and
+# the ID query of the promoted node fails. The device-state compare sees
+# it only through the standby's load (both sides are saved by the same
+# code): with the ring addresses zero the load reads an inconsistent
+# avail index and marks virtio-net broken, so the compare must name
+# virtio-net's virtio field.
+poc-c-drop-vq FAIL reply-timeout query-failed
 #
 # Crash points (crashpoint.expected says how each is reached and what the
 # standby must activate). Every reached point fails over with every

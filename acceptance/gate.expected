@@ -65,6 +65,8 @@ poc-c-migrate-refused PASS
 poc-c-reboot PASS
 # poc-c-dev-field: as poc-c (the plant is in the device state only).
 poc-c-dev-field PASS
+# poc-c-drop-vq: as poc-c-dev-field.
+poc-c-drop-vq PASS
 poc-detect PASS
 # poc-c-production: as poc-detect (promoted through the witness); the
 # failed fused cut of E is retried before cont, so E is closed once and
