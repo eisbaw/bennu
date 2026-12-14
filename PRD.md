@@ -791,7 +791,8 @@ K`. With the eval's one synchronous client no cut ever overlapped, so
 K=2 bought nothing (hold equal or 1-2 ms worse) and stays off; the
 journeys `pocg-inflight` (PASS, two in flight at the kill) and
 `pocg-release-next` (planted release of E+1 on the ack of E: FAIL
-missing-id) show the mechanism and its check. Judge K>1 again only with
+missing-id) show the mechanism and its check; with K>1 parked they run
+in `just pocg`, outside the e2e budget. Judge K>1 again only with
 a workload whose output arrives while a batch is in flight.
 
 **Pre-ship rounds (PoC-F, TASK-0075, hyp H-fd21007f).** The dials are

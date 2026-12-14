@@ -341,3 +341,25 @@ poci: qemu-bin guest
     done
     echo "runs in $dir; $bad not as expected"
     [ "$bad" -eq 0 ]
+
+# PoC-G (TASK-0076), parked as dominated and outside the e2e budget (TASK-0105): two batches in
+# flight at the kill (PASS) and the planted release of E+1 on the ack of E (FAIL missing-id),
+# each run asserting its expected verdict, then re-judged from its directory alone
+pocg seed="1": qemu-bin guest
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build --workspace --locked
+    dir="target/pocg/$(date +%Y%m%dT%H%M%S)-$$"
+    mkdir -p "$dir"
+    bad=0
+    for s in pocg-inflight pocg-release-next; do
+        if target/debug/bennu-rig scenario "$s" --out "$dir/$s" --seed {{ seed }} >"$dir/$s.log" 2>&1 \
+            && target/debug/bennu-harness replay --run "$dir/$s" | grep -q '^replay reproduced '; then
+            echo "$s: as expected, replay reproduced"
+        else
+            bad=$((bad + 1))
+            echo "$s: not as expected, see $dir/$s.log" >&2
+        fi
+    done
+    echo "runs in $dir; $bad not as expected"
+    [ "$bad" -eq 0 ]
