@@ -190,36 +190,33 @@ poc-e-release-ahead FAIL reply-timeout missing-id
 #
 # Failure detection (TASK-0065): poc-c, but the rig does not promote.
 # The supervisor sends a UDP heartbeat every 10 ms on its own socket over
-# the replication link; the receiver's detector promotes the standby
-# itself after 50 ms without one (redo, ROM blocks, device load, cont,
-# announce-self) and acks no batch from then on. The rig only pulls the
-# power (QEMU frozen, kill stamped, links cut, QEMU reaped; the
-# supervisor lives until the cut, so heartbeats stop after the kill
-# stamp) and derives "promoted" from the standby's first RARP in the
-# capture (`promoted standby rarp <t>`), never from the receiver's
-# report. Checked in the run: no rig-form promoted line, no QMP command
-# from the rig to the standby, last heartbeat -> promoted at most 250 ms (hyp
-# H-34384181), and every acknowledged ID on the same connection.
+# the replication link (on a shaped link in a band of its own, never
+# queued behind a batch); the receiver's detector, after 50 ms without
+# one, stops acking for good (no batch is committed, applied or acked
+# from then on, also after it promoted), claims term 2 from the witness
+# and promotes the standby itself only once granted (redo, ROM blocks,
+# device load, cont, announce-self). The witness and its fence agent are
+# those of the fence journeys (TASK-0092: no promotion without a grant).
+# The rig only pulls the power (QEMU frozen, kill stamped, links cut,
+# QEMU reaped; the supervisor lives until the cut, so heartbeats stop
+# after the kill stamp) and derives "promoted" from the standby's first
+# RARP in the capture (`promoted standby rarp <t>`), never from the
+# receiver's report. The agent's fence of the killed primary is logged
+# as `note fence-after-kill primary`: the kill is the run's one authority
+# change. Checked in the run: no rig-form promoted line, no QMP command
+# from the rig to the standby, the grant before the self-promotion and
+# the fence note before the RARP, last heartbeat -> promoted at most
+# 250 ms (hyp H-34384181), and every acknowledged ID on the same
+# connection.
 poc-detect PASS
-# poc-detect-early-detector: planted on the standby. Once the client has
-# ack K-2 the rig arms the receiver, whose timeout drops to 2 ms, below
-# the heartbeat period, so it promotes at the next gap between two
-# heartbeats while the primary is alive; the switch follows its RARP and
-# the standby serves. The client holds after ack K, so the guest is quiet
-# at the kill (a reply straddling the kill would make the run INVALID
-# ack-before-reply-frame); once the receiver logged its promotion the
-# kill fires, then the client is released. A promoted standby acks
-# nothing, so the primary releases nothing more: no frame of the primary
-# follows the standby's, hence no two-emitters, and every acknowledged ID
-# is on the standby. Exactly promoted-before-kill.
-poc-detect-early-detector FAIL promoted-before-kill
 #
 # poc-c-production (TASK-0083): the path that ships, locked in. PoC-C
 # without the cross-check and without --keep-dev, so every cut is one
 # fused x-bennu-cut (stop, cut, cont inside QEMU) asking for no vmdesc;
 # the device state ships as a delta; default policy (output-bg); the
-# standby's detector promotes on lost heartbeats (as poc-detect: the rig
-# only pulls the power and reads the RARP). Planted fault, not a bug:
+# standby's detector promotes on lost heartbeats through the witness's
+# grant (as poc-detect: the rig only pulls the power and reads the RARP).
+# Planted fault, not a bug:
 # the client holds after ack K-1, the rig arms the supervisor, then
 # releases the client; the next cut is fused and fails inside QEMU right
 # after the dirty bitmap was cleared (planted-fail-fused <E>), which
@@ -256,6 +253,13 @@ fence-partition PASS
 # primary, so it emits nothing and there is no second emitter: exactly
 # promoted-before-kill.
 fence-grant-before-fence FAIL promoted-before-kill
+# fence-promote-without-grant: planted standby (TASK-0109), as
+# fence-partition with an honest witness; its detector promotes first
+# and claims after (`--plant promote-before-grant`), so its RARP precedes
+# the fence the claim leads to. No acks reach the primary, so it emits
+# nothing: exactly promoted-before-kill. What the grant is for: without
+# it a false detection is a second server.
+fence-promote-without-grant FAIL promoted-before-kill
 # fence-delayed-ack: what the fence is for (PRD open decision 2). Cut
 # policy output (pinned: one cut per reply, no background batch whose ack
 # would be the delayed one). The client holds after ack K; everything the

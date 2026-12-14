@@ -311,6 +311,13 @@ How the rig produces the evidence:
   to the witness. So `fence` precedes the grant and any promotion it
   allows, and a promotion seen before it is the system's bug
   (`promoted-before-kill`), not the log's.
+- In a detection run the witness also fences the primary the rig
+  already killed (TASK-0092). That fence changes no authority, the kill
+  did: the rig logs its cuts as `link-down` and the fence as `note
+  fence-after-kill <node>`, so the kill stays the run's one authority
+  change (`one-authority-change`). The checker therefore does not judge
+  a promotion between the kill and that fence (a killed primary cannot
+  emit); the rig checks in the run that the note precedes the RARP.
 - A fence run's fault is a `link-down` with `after-ack` stamped after
   the K-th client ack; steps the rig takes between that ack and the cut
   (holding the client, a delay on a link, waiting for the standby to
