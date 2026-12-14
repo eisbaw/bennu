@@ -3,11 +3,11 @@ id: TASK-0127
 title: >-
   Live seed: copy RAM while the guest runs, so the first cut pauses only for the
   last pass
-status: In Progress
+status: Done
 assignee:
   - '@claude'
 created_date: '2026-12-14T19:26:18Z'
-updated_date: '2026-12-14T20:11:17Z'
+updated_date: '2026-12-14T20:36:17Z'
 labels:
   - wave-5
   - perf
@@ -38,3 +38,9 @@ Fork: x-bennu-seed-pass (running VM, before the first cut): start tracking, sync
 <!-- SECTION:NOTES:BEGIN -->
 Built: fork x-bennu-seed-pass (running VM, before the first cut: start tracking, sync, snapshot+clear, write the index; reads no page); supervisor --live-seed N (eval ls<N>): passes streamed as 'seed <pass>' messages (16384 pages each), pass 1 skips RAM-file holes (SEEK_DATA) and zero pages; receiver writes seed pages straight to its RAM file, refused once a generation is held; first cut after a live seed ships without skip-zero. Plant --plant skip-seed-pass. Journeys poc-c-live-seed-oracle / -skip-pass in e2e (walking writer: its pass-1 pages are the plant's quiet victims; a rewriting writer repaired them and the plant went void on seed 2). 8 GiB: first-cut pause 7.9-10.5 s -> 3.8-16.4 ms, seed total 8.6-11.4 s -> 0.73-1.11 s (eval/comparison.md 'Live seed'). Gotchas: (1) zero check in QEMU held the BQL 7-9 s at 8 GiB and starved the guest (console silent 10 s, guest work/s 1500 -> 335-525); moved to the supervisor. (2) reading the mapping allocates tmpfs holes (8 s); SEEK_DATA fixed it. Not default; known gap: with --preship, nothing (preship refuses before the first cut now).
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Live seed (--live-seed N, eval ls<N>): x-bennu-seed-pass in the fork clears the dirty bitmap while the guest runs; the supervisor streams those pages as seed messages (pass 1 skips RAM-file holes and zero pages); the standby writes them into its RAM file before any generation; the first cut ships what the last pass left. 8 GiB: first-cut pause 7.9-10.5 s -> 3.8-16.4 ms, seed total 8.6-11.4 s -> 0.73-1.11 s (3 runs each). Oracle equal at the first cut (128 MiB x3, 8 GiB x1); planted skip-seed-pass named on 3/3 seeds; ls2 eval failovers PASS (fused and pocj, 8 GiB). Gate: just e2e exit 0, 64 checks. Not the default.
+<!-- SECTION:FINAL_SUMMARY:END -->
