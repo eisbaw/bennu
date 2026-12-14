@@ -1,0 +1,4 @@
+gate: LIGHT (implementer run) | 2026-12-14 | exit=0 (implementer-reported)
+ran: nix develop -c just e2e on branch final: 429 s, load ~35; merged tree differs from gated tree only by docs SVG d0a89a3
+skipped: lint (advisory); orchestrator did not re-run
+eval: 180 interleaved runs at load ~100: false promotions unpinned 2/60, split 0/60, split+sender core 3/60 (n.s.); H-4ed38c0c falsified, successor H-28268fb8
