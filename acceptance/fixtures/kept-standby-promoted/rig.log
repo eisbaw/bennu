@@ -1,0 +1,4 @@
+bennu-rig-log 3
+clock realtime
+1349 link-down primary-wit after-ack 3
+1600 promoted standby rarp 1450

@@ -187,11 +187,16 @@ pub fn header() -> String {
     format!("{MAGIC} {VERSION}\nclock {CLOCK}\n")
 }
 
-/// What took authority from the primary.
+/// What took authority from the primary, or, in a run where it keeps it,
+/// the fault the run is judged from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthorityKind {
     Kill,
     Fence,
+    /// No kill or fence of the primary, and the manifest declares that
+    /// none is promoted: the reference instant is the triggered fault (a
+    /// kept run, acceptance/FORMATS.md "Checker rules").
+    Kept,
 }
 
 impl AuthorityKind {
@@ -199,6 +204,7 @@ impl AuthorityKind {
         match self {
             AuthorityKind::Kill => "kill",
             AuthorityKind::Fence => "fence",
+            AuthorityKind::Kept => "fault",
         }
     }
 }
@@ -281,6 +287,14 @@ impl RigLog {
             } => Some((*t, *seq)),
             _ => None,
         })
+    }
+
+    /// The line carrying `after-ack` (the rule `one-trigger` allows one):
+    /// (its time, the triggering seq).
+    pub fn trigger(&self) -> Option<(u64, u64)> {
+        self.events
+            .iter()
+            .find_map(|e| e.after_ack().map(|seq| (e.t(), seq)))
     }
 
     /// Whether `link` is cut at `t`: its last `link-down` or `link-up`

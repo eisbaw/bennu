@@ -28,12 +28,17 @@
 //!   the late frames are delivered: FAIL `two-emitters primary standby`.
 //! - `fence-standby-killed`: the standby's power is pulled on ack K. The
 //!   primary has no unprotected mode: without acks it releases nothing
-//!   more and the client times out (an outage). No authority change, so
-//!   the checker says INVALID `no-kill`; the rig checks the outage.
+//!   more and the client times out (an outage). A kept run (the primary
+//!   keeps authority): FAIL `reply-timeout`; the rig checks the outage too.
 //! - `fence-witness-unreachable`: the standby's witness link is cut, then
 //!   the replication link on ack K. The standby detects, cannot claim, and
-//!   does not promote; INVALID `no-kill`; the rig checks the standby never
-//!   emitted and never promoted.
+//!   does not promote; an outage, FAIL `reply-timeout`; the rig checks the
+//!   standby never emitted and never promoted.
+//! - `partition-*` (TASK-0067, the partition matrix): the primary killed,
+//!   its QEMU dead under a live supervisor, its client link cut, the
+//!   witness killed, the primary's witness link cut, and the fenced old
+//!   primary returning after the promotion. Cases where the primary keeps
+//!   authority are kept runs, judged from their fault.
 
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -85,10 +90,49 @@ pub enum Case {
     /// is cut in one batch on ack K (its QEMU keeps running, cut off).
     /// Detect, fence (the agent cuts the links again), grant, promote.
     Isolate,
+    /// Partition matrix (TASK-0067). The primary's power pulled as a
+    /// detection run pulls it (QEMU frozen, kill stamped, links cut).
+    PrimaryKilled,
+    /// The primary's QEMU dies, its supervisor, kernel and links live.
+    QemuDies,
+    /// The primary's client link cut: the primary keeps authority, no
+    /// one detects it (an outage).
+    ClientCut,
+    /// The witness process killed: the primary keeps serving.
+    WitnessKilled,
+    /// The primary's witness link cut: the primary never talks to the
+    /// witness, so nothing happens.
+    PrimaryWitnessCut,
+    /// As `Partition`; once the standby promoted, every link of the
+    /// fenced old primary is restored while the client runs on.
+    OldPrimaryReturns,
     /// A hung process on a live primary: one of its processes is frozen
     /// (SIGSTOP) on ack K, its links stay up and its kernel answers the
     /// probe. Detect by progress (`detect.rs`), fence, grant, promote.
     Freeze(Frozen),
+}
+
+/// What a case's manifest declares before the run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    /// The standby is promoted, emits and serves.
+    Promoted,
+    /// The primary keeps authority and serves (a kept run).
+    PrimaryServes,
+    /// The primary keeps authority, holds its output, nobody serves.
+    Outage,
+}
+
+impl Case {
+    fn outcome(self) -> Outcome {
+        match self {
+            Case::StandbyKilled { .. } | Case::WitnessUnreachable | Case::ClientCut => {
+                Outcome::Outage
+            }
+            Case::WitnessKilled | Case::PrimaryWitnessCut => Outcome::PrimaryServes,
+            _ => Outcome::Promoted,
+        }
+    }
 }
 
 /// The primary's process a freeze journey stops.
@@ -227,6 +271,9 @@ const OUTAGE_REPLY_TIMEOUT_MS: u64 = 2000;
 /// release in that window is the last acked epoch, not output without an
 /// ack.
 const OUTAGE_GRACE: Duration = Duration::from_millis(50);
+/// Transactions after ack K in `partition-old-primary-returns`: at the
+/// journey client's pace, about a second of traffic after the heal.
+const RETURN_TRANSACTIONS: u64 = 60;
 /// The term the primary serves under from the start (the witness's
 /// initial lease).
 const FIRST_TERM: u64 = 1;
@@ -238,7 +285,7 @@ pub fn run(out: &Path, seed: u64, scenario: &str, case: Case) -> Result<()> {
 pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -> Result<()> {
     let want = journey_case(JOURNEY_EXPECTED, opts.case.unwrap_or(scenario))?;
     let journal = opts.journal != Journal::Off;
-    let outage = matches!(case, Case::StandbyKilled { .. } | Case::WitnessUnreachable);
+    let outage = case.outcome() == Outcome::Outage;
     let reply_timeout_ms = if outage {
         OUTAGE_REPLY_TIMEOUT_MS
     } else {
@@ -263,6 +310,11 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         }
         if let Some(l) = opts.link {
             s.repl_netem = l;
+        }
+        if case == Case::OldPrimaryReturns {
+            // The client runs on well past the heal, so a returning
+            // primary that emits meets its traffic.
+            s.transactions = s.kill_after_ack + RETURN_TRANSACTIONS;
         }
     })?;
     let mut rig = Rig::build(out)?;
@@ -338,7 +390,10 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     if opts.rejoin.is_some() {
         receiver_args.extend(["--keep-generation", &generation_arg]);
     }
-    if matches!(opts.rejoin, Some(crate::rejoin::Mode::Rejoin { delta: true, .. })) {
+    if matches!(
+        opts.rejoin,
+        Some(crate::rejoin::Mode::Rejoin { delta: true, .. })
+    ) {
         // What changes on the promoted standby, from the generation on.
         receiver_args.extend(["--track", "yes"]);
     }
@@ -442,8 +497,29 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     // The fault, on ack K.
     let mut delayed_epoch = None;
     let fault_t = match case {
-        Case::Partition | Case::GrantBeforeFence | Case::PromoteBeforeGrant => {
-            rig.cut_on_ack("primary-repl", trigger.seq)?
+        Case::Partition
+        | Case::GrantBeforeFence
+        | Case::PromoteBeforeGrant
+        | Case::OldPrimaryReturns => rig.cut_on_ack("primary-repl", trigger.seq)?,
+        Case::PrimaryKilled => rig.kill_node_frozen(PRIMARY, Some(trigger.seq))?,
+        Case::QemuDies => rig.kill_qemu_only(PRIMARY, trigger.seq)?,
+        Case::ClientCut => rig.cut_on_ack("primary-up", trigger.seq)?,
+        Case::PrimaryWitnessCut => rig.cut_on_ack("primary-wit", trigger.seq)?,
+        Case::WitnessKilled => {
+            let t = rig.event(|t| RigEvent::Kill {
+                t,
+                node: WITNESS.into(),
+                after_ack: Some(trigger.seq),
+            })?;
+            wit.0
+                .kill()
+                .and_then(|()| wit.0.wait().map(drop))
+                .map_err(|e| format!("kill witness: {e}"))?;
+            rig.event(|t| RigEvent::Dead {
+                t,
+                node: WITNESS.into(),
+            })?;
+            t
         }
         Case::Isolate => rig.cut_all_on_ack(&topo::links_of(PRIMARY), trigger.seq)?,
         Case::Freeze(what) => {
@@ -481,12 +557,20 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         "{scenario}: fault on ack {} at {fault_t}",
         trigger.seq
     ));
-    let promotes = !outage;
+    let promotes = case.outcome() == Outcome::Promoted;
     let promotion = if promotes {
         Some(detected_promotion(out, &mut recv, &standby_ram, false)?)
     } else {
         None
     };
+    if case == Case::OldPrimaryReturns {
+        // The fenced old primary comes back: every link restored while
+        // the client runs on (its port cut by the fence included).
+        for l in topo::links_of(PRIMARY) {
+            rig.restore(&l)?;
+        }
+        say(&format!("{scenario}: old primary's links restored"));
+    }
     if case == Case::WitnessUnreachable {
         // A claim was tried and failed; the detector holds, unpromoted.
         let l = wait_receiver_line(out, "claim-failed", DETECT_PROMOTE_TIMEOUT)?;
@@ -498,8 +582,13 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     }
     let status = client.wait().map_err(|e| format!("client wait: {e}"))?;
     say(&format!("{scenario}: client {status}"));
-    if promotes {
-        query_node(&mut rig, &harness, out, STANDBY, None)?;
+    let serving = match case.outcome() {
+        Outcome::Promoted => Some(STANDBY),
+        Outcome::PrimaryServes => Some(PRIMARY),
+        Outcome::Outage => None,
+    };
+    if let Some(node) = serving {
+        query_node(&mut rig, &harness, out, node, None)?;
     }
     // The delayed ack reaches the primary, which then releases the reply:
     // wait for that release before the captures stop, so its frames are
@@ -510,7 +599,9 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     };
     let seen = rig.stop_captures()?;
     rig.write_guest_frames(&seen, &[PRIMARY, STANDBY])?;
-    let rarp = if promotes {
+    // Logged whenever the standby announced itself, so the checker judges
+    // a promotion no case expects too.
+    let rarp = if promotes || crate::capture::first_rarp(&seen, GUEST_MAC, STANDBY, 0).is_some() {
         Some(observe_promotion(&mut rig, &seen)?)
     } else {
         None
@@ -521,13 +612,18 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     say(&format!(
         "{scenario}: gate oracle (information): exit {gate_exit:?}\n{gate_text}"
     ));
-    judge_journey(out, &harness, &want, promotes)?;
+    judge_journey(out, &harness, &want, serving.is_some())?;
     ensure(resident_t < fault_t, || {
         "the resident standby started after the fault".into()
     })?;
     let fence_t = crate::rig::fence_stamp(&read(out, "rig.log")?, PRIMARY);
     match case {
-        Case::Partition | Case::DelayedAck { fence: true } | Case::Freeze(_) => {
+        Case::Partition
+        | Case::OldPrimaryReturns
+        | Case::QemuDies
+        | Case::PrimaryKilled
+        | Case::DelayedAck { fence: true }
+        | Case::Freeze(_) => {
             rig_did_not_promote(out)?;
             let f = fence_t.ok_or("no 'fence primary' in rig.log")?;
             let r = rarp.expect("promoted");
@@ -734,7 +830,9 @@ fn refused_then_promoted(out: &Path, scenario: &str, stalled_t: u64, fault_t: u6
         .filter(|&t| t >= stalled_t && t < fault_t)
         .collect();
     let last_refusal = *refused.last().ok_or_else(|| {
-        format!("no claim refused on an answered probe between the stall at {stalled_t} and the fault")
+        format!(
+            "no claim refused on an answered probe between the stall at {stalled_t} and the fault"
+        )
     })?;
     let committed_after = log
         .lines()
@@ -754,27 +852,37 @@ fn refused_then_promoted(out: &Path, scenario: &str, stalled_t: u64, fault_t: u6
         refused.len()
     ));
     ensure(promoted >= committed_after, || {
-        format!("promoted {promoted}, older than batch {committed_after} committed after the refusal")
+        format!(
+            "promoted {promoted}, older than batch {committed_after} committed after the refusal"
+        )
     })
 }
 
-/// The manifest, with the case's outcome declared before the run. The
-/// outage cases declare none: they have no authority change, so the
-/// checker cannot judge an outcome (INVALID `no-kill`).
+/// The manifest, with the case's outcome ([`Case::outcome`]) declared
+/// before the run.
 fn fence_manifest(
     out: &Path,
     harness: &Path,
     sched: &crate::schedule::Schedule,
     case: Case,
 ) -> Result<Manifest> {
-    let expect = match case {
-        Case::StandbyKilled { .. } | Case::WitnessUnreachable => None,
-        _ => Some(Expect {
+    let expect = Some(match case.outcome() {
+        Outcome::Promoted => Expect {
             promoted: Some(STANDBY.into()),
             emitters: vec![STANDBY.into()],
             serving: Some(STANDBY.into()),
-        }),
-    };
+        },
+        Outcome::PrimaryServes => Expect {
+            promoted: None,
+            emitters: vec![PRIMARY.into()],
+            serving: Some(PRIMARY.into()),
+        },
+        Outcome::Outage => Expect {
+            promoted: None,
+            emitters: vec![],
+            serving: None,
+        },
+    });
     let m = Manifest {
         nonce: fresh_nonce(harness)?,
         min_acks_before_kill: sched.kill_after_ack,

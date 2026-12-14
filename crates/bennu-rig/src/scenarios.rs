@@ -28,7 +28,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 85] = [
+pub const NAMES: [&str; 91] = [
     "gate-kernel",
     "gate",
     "gate-early-release",
@@ -103,6 +103,12 @@ pub const NAMES: [&str; 85] = [
     "fence-freeze-qemu",
     "fence-freeze-supervisor",
     "fence-isolate",
+    "partition-primary-killed",
+    "partition-qemu-dies",
+    "partition-client-cut",
+    "partition-witness-killed",
+    "partition-primary-witness-cut",
+    "partition-old-primary-returns",
     "fence-isolate-rto5",
     "pocj-isolate",
     "pocj-isolate-rto5",
@@ -286,6 +292,16 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
             crate::fence::run(out, seed, name, Fence::WitnessUnreachable)
         }
         "fence-freeze-qemu" => crate::fence::run(out, seed, name, Fence::Freeze(Frozen::Qemu)),
+        "partition-primary-killed" => crate::fence::run(out, seed, name, Fence::PrimaryKilled),
+        "partition-qemu-dies" => crate::fence::run(out, seed, name, Fence::QemuDies),
+        "partition-client-cut" => crate::fence::run(out, seed, name, Fence::ClientCut),
+        "partition-witness-killed" => crate::fence::run(out, seed, name, Fence::WitnessKilled),
+        "partition-primary-witness-cut" => {
+            crate::fence::run(out, seed, name, Fence::PrimaryWitnessCut)
+        }
+        "partition-old-primary-returns" => {
+            crate::fence::run(out, seed, name, Fence::OldPrimaryReturns)
+        }
         "fence-freeze-supervisor" => {
             crate::fence::run(out, seed, name, Fence::Freeze(Frozen::Supervisor))
         }
@@ -318,7 +334,9 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
         }
         n if n.starts_with("eval-") => crate::poc::eval(out, seed, n),
         n if n.starts_with("scale-oracle-") => crate::poc::scale_oracle(out, n),
-        n if n.starts_with("poc-c-live-seed-oracle-m") => crate::poc::live_seed_oracle(out, n, false),
+        n if n.starts_with("poc-c-live-seed-oracle-m") => {
+            crate::poc::live_seed_oracle(out, n, false)
+        }
         n if n.starts_with("profile-") => crate::profile::run(out, n),
         n if n.starts_with("measure-") => crate::poc::measure(out, seed, n),
         n if n.starts_with("silence-") => crate::poc::silence(out, seed, n),

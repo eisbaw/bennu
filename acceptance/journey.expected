@@ -290,26 +290,29 @@ fence-delayed-ack PASS
 # two-emitters primary standby, and the emitters differ from the declared
 # outcome.
 fence-delayed-ack-no-fence FAIL two-emitters outcome-mismatch
+# Outage cases are kept runs (FORMATS.md, TASK-0067): the primary keeps
+# authority, the manifest declares promoted none, emitters none, serving
+# none, and the checker judges from the fault (the line with after-ack).
 # fence-standby-killed: the standby's power is pulled on ack K (links
 # cut, receiver and QEMU killed). No unprotected mode: the primary
 # releases nothing without an ack, so the client times out: an outage
-# (Remus-style degrade is parked for wave 4). No authority change, so the
-# checker cannot judge the run (FORMATS.md Known gaps): INVALID no-kill.
-# Checked in the run: no guest frame of the primary after the kill plus
-# 50 ms (an ack sent just before it), and the client ended in timeout.
-fence-standby-killed INVALID no-kill
+# (Remus-style degrade is parked for wave 4). Also checked in the run: no
+# guest frame of the primary after the kill plus 50 ms (an ack sent just
+# before it), and the client ended in timeout.
+fence-standby-killed FAIL reply-timeout
 # fence-witness-unreachable: the standby's witness link is cut, then the
 # replication link on ack K. The standby detects, its claims fail, and it
-# never promotes; the primary holds its output (an outage). INVALID
-# no-kill as above. Checked in the run: a failed claim in receiver.log,
-# no grant, no self-promotion and no guest frame from the standby.
-fence-witness-unreachable INVALID no-kill
-# fence-standby-killed-unprotected: planted, the rig check must bite. As
-# fence-standby-killed, but the supervisor's early-release plant is armed
-# just before the kill: from the next cut on every epoch leaves unshipped,
-# as a primary that degraded to unprotected would emit. The outage check
-# must name output without an ack. INVALID no-kill as above.
-fence-standby-killed-unprotected INVALID no-kill
+# never promotes; the primary holds its output (an outage). Also checked
+# in the run: a failed claim in receiver.log, no grant, no self-promotion
+# and no guest frame from the standby.
+fence-witness-unreachable FAIL reply-timeout
+# fence-standby-killed-unprotected: planted. As fence-standby-killed, but
+# the supervisor's early-release plant is armed just before the kill:
+# from the next cut on every epoch leaves unshipped, as a primary that
+# degraded to unprotected would emit. The client is served, so no
+# timeout; the primary emits where none was declared. The rig's outage
+# check must also name output without an ack.
+fence-standby-killed-unprotected FAIL outcome-mismatch
 #
 # fence-freeze-qemu, fence-freeze-supervisor (TASK-0072): a hung process
 # on a live primary. On ack K one of the primary's processes is frozen
@@ -325,6 +328,44 @@ fence-standby-killed-unprotected INVALID no-kill
 # the RARP.
 fence-freeze-qemu PASS
 fence-freeze-supervisor PASS
+#
+# Partition matrix (TASK-0067), outside the gate except as noted. Each
+# case declares its outcome in the manifest before the run. Shipping path
+# with witness and fence, as the fence journeys. Cases not listed here:
+# replication link down is fence-partition, the standby killed is
+# fence-standby-killed, a hung QEMU is fence-freeze-qemu.
+# partition-primary-killed: the primary's power pulled on ack K as a
+# detection run pulls it (QEMU frozen, kill stamped, links cut, QEMU
+# reaped). Detect, claim, the agent fences the dead primary (a note),
+# grant, promote. Declared promoted, emitters and serving standby.
+partition-primary-killed PASS
+# partition-qemu-dies: the primary's QEMU is frozen, the kill stamped,
+# QEMU SIGKILLed and reaped on ack K; its supervisor, kernel and links
+# live, so heartbeats may go on. The liveness query of TASK-0072 (or the
+# silent bound, if the supervisor ends) must detect it; the fence cuts
+# the primary's links (a note after the kill). Declared standby.
+partition-qemu-dies PASS
+# partition-client-cut: the primary's client link cut on ack K, the rest
+# up. Heartbeats and acks flow, so nothing detects it and nobody takes
+# over: an outage. Kept run, declared promoted none, emitters none (the
+# primary's frames die at the cut port), serving none.
+partition-client-cut FAIL reply-timeout
+# partition-witness-killed: the witness process is killed on ack K
+# (`kill witness`). The witness is only asked at a claim, so the primary
+# serves on. Kept run, declared promoted none, emitters primary, serving
+# primary (queried through its gate, which the live standby acks).
+partition-witness-killed PASS
+# partition-primary-witness-cut: the primary's witness link cut on ack K.
+# The primary never talks to the witness: nothing happens. Kept run,
+# declared as partition-witness-killed.
+partition-primary-witness-cut PASS
+# partition-old-primary-returns: as fence-partition; once the standby
+# promoted, every link of the fenced old primary is restored while the
+# client runs on (60 transactions after K). The old primary gets no ack
+# (the detector stops acking for good) and no grant, so its gate holds
+# everything: it must not emit. Declared standby; a frame of the old
+# primary after the heal gives two-emitters and outcome-mismatch.
+partition-old-primary-returns PASS
 #
 # PoC-J (TASK-0081): a packet journal on the standby, so failover need not
 # wait for the client's TCP retransmit. The witness and fence journeys'

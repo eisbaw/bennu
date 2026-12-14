@@ -294,6 +294,17 @@ itself in a kill run; in a fence run a `link-down` (the partition the
 system reacts to, which leads to the fence) or a `freeze` (a hung
 process on a primary whose links stay up, TASK-0072).
 
+A **kept run** is one in which the primary keeps authority: the log has
+no `kill` or `fence` of the primary and the manifest declares `expect
+promoted none` (TASK-0067: a standby or the witness killed, a link the
+system rides out, the primary cut from clients). Its kill is the fault,
+the line carrying `after-ack` (any node or link: `kill <standby>`,
+`link-down`, `freeze`): the instant the run is judged from. The rules
+that speak of a killed primary (`kill-incomplete`,
+`primary-emitted-after-kill`) do not apply to it; everything after the
+fault is judged by the declared outcome, and a primary that serves is
+the declared `expect serving primary`.
+
 `seen-t` of an observed `promoted` bounds the promotion from above: the
 node was promoted at or before it. The rig never takes a node's own report
 that it promoted; only its frames on the wire or its QEMU's state.
@@ -447,7 +458,7 @@ INVALID preconditions; then, only if none failed, the FAIL rules. Within a
 class every violated rule is reported.
 
 "The kill" is the authority change (rig log): a `kill` or a `fence` of
-the primary. The **judged node** is the node whose records are judged and
+the primary, or the fault of a kept run. The **judged node** is the node whose records are judged and
 that must carry the first reply after the kill: with a declared outcome,
 `expect serving` (none for `none`); otherwise the promoted node, if
 exactly one was promoted. Version 3 rules read guest frames where version
@@ -463,8 +474,8 @@ INVALID (a precondition failed; the run proves nothing):
 | `nonce-mismatch` | client log nonce differs from the manifest's |
 | `client-log-incomplete` | no `end` line |
 | `client-connect-failed` | client ended `connect-failed` |
-| `no-kill` | no `kill <primary>` and no `fence <primary>` |
-| `kill-trigger-mismatch` | the fault (kill run: the kill; fence run: the `link-down` or `freeze` carrying `after-ack`, at or before the fence) has no `after-ack <seq>`; or `<seq>` is not K (the rig acts on the K-th ack, and seqs start at 1, so that ack is seq K); or the client log has no `ack <seq>` at or before the fault |
+| `no-kill` | no `kill <primary>` and no `fence <primary>`, and not a kept run (no `expect promoted none`, or no line carrying `after-ack`); the detail names the missing kill whichever applies |
+| `kill-trigger-mismatch` | the fault (kill run: the kill; fence run: the `link-down` or `freeze` carrying `after-ack`, at or before the fence; kept run: the line carrying `after-ack`, which is the kill) has no `after-ack <seq>`; or `<seq>` is not K (the rig acts on the K-th ack, and seqs start at 1, so that ack is seq K); or the client log has no `ack <seq>` at or before the fault |
 | `kill-incomplete` | kill run: no `dead <primary>`; or one of the primary's links does not end the log down. A fence run has no such precondition: whether the fence held is judged on delivered frames |
 | `too-few-acks-before-kill` | fewer than K acks at or before the kill |
 | `client-idle-after-kill` | client ended `done` with no ack after the kill |
@@ -513,15 +524,14 @@ the kill that were not delivered (`info undelivered-after-kill <node>
   guest frames, and a `query-status` poll only bounds the promotion by its
   period: a promotion just before the kill that the poll sees after it
   passes. A self-promotion the rig never observes is not reported at all.
-- Every run needs an authority change: a fault that leaves the primary in
-  charge (standby killed, witness down, a cut the system rides out) is
-  INVALID `no-kill`. Such cases need a trigger on another event and a
-  reference instant other than the kill. Until then the fence journeys
-  that expect an outage (`fence-standby-killed`, `fence-witness-unreachable`)
-  are INVALID `no-kill` by design and judged by rig checks in the run
-  (journey.expected says which). `fence-standby-killed-unprotected` shows
-  the outage check bites; the unreachable-witness check was shown red once
-  by hand (a fail-open claim, TASK-0066 notes), not in the gate.
+- A kept run judges emitters from its fault. An outage case declares
+  `expect emitters none`, but an ack already on its way when the fault
+  struck may still release one epoch just after it: the checker then
+  sees the primary emit, a false FAIL `outcome-mismatch`, never a false
+  PASS. The rig cuts a killed node's links before it stamps the kill,
+  which keeps that window to the primary's release latency.
+- A kept run needs `expect promoted none`. A fault the system should
+  ride out but that has no declared outcome is still INVALID `no-kill`.
 - Delivered frames trust the rig log's cut windows: a rig that logs a cut
   it did not make hides the frames it lets through (the planted no-op
   kill is still INVALID through `primary-emitted-after-kill`, which counts

@@ -1,0 +1,8 @@
+bennu-verdict 2
+verdict FAIL
+reason two-emitters primary standby 1405 1450 1505
+reason outcome-mismatch promoted expected none observed standby
+reason outcome-mismatch emitters expected primary observed primary standby
+acks 5
+acks-before-kill 3
+failover-latency-ns 61

@@ -567,6 +567,10 @@ pub fn selftest(out: &Path, seed: u64) -> Result<()> {
             Box::new(|| scenario(out, "fence-standby-killed-unprotected", seed)),
         ),
         (
+            "partition: the fenced old primary returns after promotion and emits nothing",
+            Box::new(|| scenario(out, "partition-old-primary-returns", seed)),
+        ),
+        (
             "standby cut off from the witness: it detects and never promotes",
             Box::new(|| scenario(out, "fence-witness-unreachable", seed)),
         ),
