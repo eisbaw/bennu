@@ -131,6 +131,13 @@
 //! the epoch's record sums them (`pre-rounds`, `pre-pages`, `pre-bytes`).
 //! With the cross-check the shadow takes the pre-shipped pages as sent.
 //!
+//! `--live-seed N` (cut; TASK-0127, [`live_seed`]): before the first cut,
+//! N passes over guest RAM while it runs (`x-bennu-seed-pass`), sent as
+//! `seed <pass>` messages the standby writes straight into its RAM file;
+//! the first cut then carries only what the last pass left dirty (zero
+//! pages included). `--plant skip-seed-pass`: the last pass is cleared
+//! and never sent.
+//!
 //! `--keep-ram DIR` (cut): a plain copy of the whole RAM at each cut, taken
 //! while the guest is stopped, as `DIR/<epoch>.ram`; the newest two stay.
 //! The reference for a crash point's generation (the held cut or its
@@ -315,6 +322,12 @@ pub enum Plant {
     /// save that stopped too early would. The standby promotes with
     /// virtio-net's TX queue unset, so the journey must fail.
     DropVq,
+    /// Live seed (`--live-seed N`): the last pass clears its dirty bits in
+    /// QEMU but is never sent (`planted-skip-seed-pass <N> pages <n>`; its
+    /// page indices in `<file>.skipped`), so the standby lacks every page
+    /// that pass carried and no later write repaired. The full-state
+    /// oracle must find only such pages.
+    SkipSeedPass,
 }
 
 /// The field `--plant dev-field` changes: the 16550 scratch register of
@@ -348,7 +361,8 @@ impl Plant {
             | Plant::DevDeltaBase
             | Plant::XorBase
             | Plant::ReleaseNext
-            | Plant::DropVq => None,
+            | Plant::DropVq
+            | Plant::SkipSeedPass => None,
         }
     }
 }
@@ -422,6 +436,10 @@ pub struct Config {
     /// PoC-F, `--preship R,K`: a pre-ship round every R after the last
     /// cut; a page ships once clean for K rounds (1 to 3).
     pub preship: Option<(Duration, u8)>,
+    /// Cut mode, `--live-seed N` (TASK-0127): N passes over RAM while the
+    /// guest runs before the first cut ([`live_seed`]); 0: the first cut
+    /// reads all of RAM with the guest stopped.
+    pub live_seed: u8,
 }
 
 /// PoC-F: the pre-ship rounds of the filling epoch (see `--preship`).
@@ -475,11 +493,7 @@ impl Preship {
             let (h, payload) = delta::encode_preship(epoch, &idx, f.live.as_slice());
             if let Some(sh) = f.shadow.as_mut() {
                 // The shadow models the standby, which stages what was sent.
-                let data = &payload[idx.len() * 8..];
-                for (&p, d) in idx.iter().zip(data.as_chunks::<{ delta::PAGE }>().0) {
-                    let o = p as usize * delta::PAGE;
-                    sh[o..o + delta::PAGE].copy_from_slice(d);
-                }
+                shadow_take(sh, &idx, &payload);
             }
             let line = h.line();
             link.write_all(line.as_bytes())
@@ -510,6 +524,119 @@ impl Preship {
         }
         Ok(())
     }
+}
+
+/// The shadow takes the pages of a loose-pages `payload` of `idx`.
+fn shadow_take(sh: &mut [u8], idx: &[u64], payload: &[u8]) {
+    let data = &payload[idx.len() * 8..];
+    for (&p, d) in idx.iter().zip(data.as_chunks::<{ delta::PAGE }>().0) {
+        let o = p as usize * delta::PAGE;
+        sh[o..o + delta::PAGE].copy_from_slice(d);
+    }
+}
+
+/// Pages per live seed message: bounds the supervisor's and the
+/// standby's buffer (64 MiB of page data), not the pass.
+const SEED_CHUNK: usize = 16384;
+
+/// Live seed (TASK-0127, `--live-seed N`): N passes over guest RAM while
+/// it runs, before the first cut. Each pass asks QEMU to clear the dirty
+/// bits it holds (`x-bennu-seed-pass`; the first pass: every page) and
+/// sends those pages, read from the RAM mapping after the clear, as
+/// `seed <pass>` messages the standby writes straight into its RAM file.
+/// The first pass leaves out zero pages (the standby's file starts all
+/// zero), judged here and not in QEMU, which would hold its BQL through
+/// all of RAM and stall the guest. A write that races the read marks the
+/// page dirty again, so a later pass or the first cut carries it; the
+/// first cut then ships what the last pass left dirty, with the guest
+/// stopped, and makes the standby's copy exact. One `seed-pass` line per
+/// pass in `supervisor.log`.
+fn live_seed(
+    qmp: &mut Qmp,
+    link: &mut TcpStream,
+    ram: &File,
+    f: &mut Fork,
+    file: &Path,
+    passes: u8,
+    skip_last: bool,
+    log: &mut File,
+) -> Result<()> {
+    let idx_file = file.with_extension("seed");
+    for pass in 1..=passes {
+        let t0 = now_ns();
+        let reply = qmp.execute(&format!(
+            r#"{{"execute": "x-bennu-seed-pass", "arguments": {{"filename": "{}"}}}}"#,
+            opt_path(&idx_file)?
+        ))?;
+        let qmp_t = now_ns();
+        let n = qmp::field_u64(&reply, "pages")?;
+        let raw = std::fs::read(&idx_file).map_err(|e| format!("{}: {e}", idx_file.display()))?;
+        if raw.len() as u64 != n * 8 {
+            return Err(format!(
+                "x-bennu-seed-pass: {n} pages, the index file has {} bytes",
+                raw.len()
+            ));
+        }
+        let mut idx: Vec<u64> = raw
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|b| u64::from_le_bytes(*b))
+            .collect();
+        if pass == 1 {
+            // The standby's file starts all zero: leave out the holes of
+            // the RAM file (never written; reading them would allocate
+            // them) and pages that read zero. A write after QEMU's clear
+            // marks its page dirty again, so a later pass carries it.
+            let ranges = crate::mapping::data_ranges(ram)
+                .map_err(|e| format!("seed pass 1: data ranges: {e}"))?;
+            let live = f.live.as_slice();
+            idx.retain(|&p| {
+                crate::mapping::in_ranges(&ranges, p * delta::PAGE as u64)
+                    // An OR vectorises; a zero page is read whole anyway.
+                    && page_of(live, p).iter().fold(0, |a, &b| a | b) != 0
+            });
+        }
+        let mut bytes = 0;
+        let planted = skip_last && pass == passes;
+        if planted {
+            if idx.is_empty() {
+                return Err(format!("plant void: seed pass {pass} found no dirty page"));
+            }
+            let kept = file.with_extension("skipped");
+            let le: Vec<u8> = idx.iter().flat_map(|p| p.to_le_bytes()).collect();
+            std::fs::write(&kept, le).map_err(|e| format!("{}: {e}", kept.display()))?;
+            say(&format!("planted-skip-seed-pass {pass} pages {}", idx.len()))?;
+        } else {
+            for chunk in idx.chunks(SEED_CHUNK) {
+                let (h, payload) =
+                    delta::encode_loose(delta::Loose::Seed, u64::from(pass), chunk, f.live.as_slice());
+                if let Some(sh) = f.shadow.as_mut() {
+                    shadow_take(sh, chunk, &payload);
+                }
+                let line = h.line();
+                link.write_all(line.as_bytes())
+                    .and_then(|()| link.write_all(&payload))
+                    .map_err(|e| format!("seed pass {pass}: send: {e}"))?;
+                bytes += (line.len() + payload.len()) as u64;
+            }
+        }
+        let t1 = now_ns();
+        writeln!(
+            log,
+            "seed-pass {pass} t {t0} pages {} dirty {n} bytes {bytes} sync-us {} scan-us {} \
+             qmp-us {} pass-us {}{}",
+            idx.len(),
+            qmp::field_u64(&reply, "sync-us")?,
+            qmp::field_u64(&reply, "scan-us")?,
+            (qmp_t - t0) / 1000,
+            (t1 - t0) / 1000,
+            if planted { " planted-skipped" } else { "" }
+        )
+        .map_err(|e| format!("supervisor log: {e}"))?;
+    }
+    f.live_seeded = true;
+    Ok(())
 }
 
 /// Delta mode: the guest's RAM file and the shadow of the generation the
@@ -555,6 +682,9 @@ struct Fork {
     fuse: bool,
     /// `--frames`.
     frames: bool,
+    /// Live seed passes wrote the standby's RAM file: the first cut must
+    /// not skip zero pages.
+    live_seeded: bool,
 }
 
 /// What a PoC-C cut plants.
@@ -683,6 +813,7 @@ pub fn run(cfg: &Config) -> Result<()> {
                 older_dev: None,
                 fuse: cfg.fuse,
                 frames: cfg.frames,
+                live_seeded: false,
             })
         }
         _ => None,
@@ -739,6 +870,21 @@ pub fn run(cfg: &Config) -> Result<()> {
         watch_stdin(Arc::clone(&crash_armed), crashpoint::ARM);
     }
 
+    if let (Some(f), Capture::Cut { ram, .. }) = (fork.as_mut(), &cfg.capture)
+        && cfg.live_seed > 0
+    {
+        let ram = File::open(ram).map_err(|e| format!("{}: {e}", ram.display()))?;
+        live_seed(
+            &mut qmp,
+            &mut link,
+            &ram,
+            f,
+            &cfg.file,
+            cfg.live_seed,
+            cfg.plant == Plant::SkipSeedPass,
+            &mut log,
+        )?;
+    }
     let start = Instant::now();
     let mut tick = 0;
     let mut first = true;
@@ -947,7 +1093,10 @@ pub fn run(cfg: &Config) -> Result<()> {
             for &p in &b.missed {
                 say(&format!("missed-page {:#x}", p * delta::PAGE as u64))?;
             }
-            if !matches!(cfg.plant, Plant::ClearDirtyBit | Plant::FailAfterClear) {
+            if !matches!(
+                cfg.plant,
+                Plant::ClearDirtyBit | Plant::FailAfterClear | Plant::SkipSeedPass
+            ) {
                 return Err(format!(
                     "cross-check: epoch {}: {} page(s) changed since the last cut but not \
                      reported dirty: {}",
@@ -1509,9 +1658,13 @@ fn cut_fork(
     };
     let mut args = format!(r#""filename": "{}""#, opt_path(file)?);
     if f.parent == 0 {
-        // The standby's RAM file starts all zero, and its non-shared
-        // blocks (ROMs) empty: the seed carries them, once.
-        args.push_str(r#", "skip-zero": true, "blocks": true"#);
+        // The standby's non-shared blocks (ROMs) start empty: the seed
+        // carries them, once. Its RAM file starts all zero, unless live
+        // seed passes wrote it: then a page that became zero must ship.
+        args.push_str(r#", "blocks": true"#);
+        if !f.live_seeded {
+            args.push_str(r#", "skip-zero": true"#);
+        }
     }
     if keep.dev.is_none() && reference.is_none() && !plants.dev_field {
         args.push_str(r#", "vmdesc": false"#);
@@ -1901,7 +2054,13 @@ fn check_config(cfg: &Config) -> Result<()> {
             );
         }
     }
+    if cfg.live_seed > 0 && !fork {
+        return Err("--live-seed N needs --capture cut or cut-checked".into());
+    }
     match cfg.plant {
+        Plant::SkipSeedPass if cfg.live_seed == 0 => {
+            Err("--plant skip-seed-pass needs --live-seed N".into())
+        }
         Plant::ReleaseNext if cfg.inflight < 2 => {
             Err("--plant release-next needs --inflight 2 or more".into())
         }

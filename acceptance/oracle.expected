@@ -29,6 +29,17 @@ poc-a2-drop-page names-dropped-page
 poc-c-oracle equal
 poc-c-clear-dirty-bit names-dropped-page
 #
+# poc-c-live-seed-oracle (TASK-0127): two live seed passes (the guest runs
+# and a walking page writer writes new pages through them), then the first cut,
+# whose RAM copy is the reference: compared before any later batch could
+# repair what the passes missed. Cross-check on. Must be equal.
+# poc-c-live-seed-skip-pass: planted, the last pass is cleared in QEMU and
+# never sent. Some page must differ and every differing page must be one
+# that pass carried (names-skipped-pass). The walker's pages written during
+# the first pass are in the skipped one and not written again before the cut.
+poc-c-live-seed-oracle equal
+poc-c-live-seed-skip-pass names-skipped-pass
+#
 # poc-c-fail-after-clear (TASK-0046): PoC-C batches, cross-check on, cut
 # on output. The guest's marker page (bennu_marker=1) is written only on
 # the first connection it accepts, so it changes in exactly one epoch E

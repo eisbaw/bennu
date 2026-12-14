@@ -447,6 +447,14 @@ pub fn selftest(out: &Path, seed: u64) -> Result<()> {
             Box::new(|| scenario(out, "poc-c-oracle", seed)),
         ),
         (
+            "live seed: two passes while the guest writes, then the first cut: standby equals primary at it",
+            Box::new(|| scenario(out, "poc-c-live-seed-oracle", seed)),
+        ),
+        (
+            "live seed, planted last pass never sent: the oracle finds only that pass's pages",
+            Box::new(|| scenario(out, "poc-c-live-seed-skip-pass", seed)),
+        ),
+        (
             "PoC-C, planted dirty bit cleared before the copy (cross-check and oracle)",
             Box::new(|| scenario(out, "poc-c-clear-dirty-bit", seed)),
         ),

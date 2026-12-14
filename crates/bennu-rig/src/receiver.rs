@@ -330,6 +330,33 @@ fn serve(
         let hold = crash_point.filter(|_| armed.load(Ordering::SeqCst));
         if let Some(ph) = delta::Preship::parse(&line) {
             let ph = ph?;
+            if ph.kind == delta::Loose::Seed {
+                // Live seed: no generation yet, so nothing promotable to
+                // tear; the first batch makes the file exact.
+                if held != 0 || !pre.is_empty() {
+                    return Err(format!(
+                        "seed pass {}: this standby holds generation {held} already",
+                        ph.epoch
+                    ));
+                }
+                let mut payload = vec![0u8; ph.payload_len()?];
+                input
+                    .read_exact(&mut payload)
+                    .map_err(|e| format!("seed pass {}: receive: {e}", ph.epoch))?;
+                let pages = delta::decode_preship(&ph, &payload)?;
+                write_seed(ram_file, &pages)
+                    .map_err(|e| format!("seed pass {}: {e}", ph.epoch))?;
+                log_line!(
+                    log,
+                    "{} seed {} pages {} bytes {} recv-t {recv_t}",
+                    now_ns(),
+                    ph.epoch,
+                    ph.pages,
+                    line.len() + payload.len()
+                )
+                .map_err(|e| format!("receiver log: {e}"))?;
+                continue;
+            }
             if ph.epoch <= held || (!pre.is_empty() && ph.epoch != staged_for) {
                 return Err(format!(
                     "preship {}: this standby holds generation {held} and stages epoch \
@@ -1122,6 +1149,22 @@ fn fits(batch: &delta::Batch, ram: &File) -> Result<()> {
         )),
         _ => Ok(()),
     }
+}
+
+/// Live seed: `pages` (ascending, from [`delta::decode_preship`]) into the
+/// RAM file, each inside it.
+fn write_seed(ram: &File, pages: &[(u64, &[u8])]) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    let size = ram.metadata().map_err(|e| e.to_string())?.len();
+    for &(p, data) in pages {
+        let off = p * delta::PAGE as u64;
+        if off + delta::PAGE as u64 > size {
+            return Err(format!("page at {off:#x} is past the RAM file ({size:#x})"));
+        }
+        ram.write_all_at(data, off)
+            .map_err(|e| format!("write {off:#x}: {e}"))?;
+    }
+    Ok(())
 }
 
 fn apply_file(batch: &delta::Batch, ram: &File) -> Result<()> {

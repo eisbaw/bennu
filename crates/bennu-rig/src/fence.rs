@@ -178,6 +178,8 @@ pub struct Opts {
     /// answered and the claim refused; the standby must go on applying
     /// and later promote a newer generation (TASK-0112).
     pub stall_first: bool,
+    /// `--live-seed N` (TASK-0127; `None`: the first cut reads all RAM).
+    pub live_seed: Option<u8>,
 }
 
 /// The supervisor stall of [`Opts::stall_first`]: past the 50 ms
@@ -356,6 +358,7 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         inflight: opts.inflight,
         period_ms: None,
         preship: None,
+        live_seed: opts.live_seed,
         background_ms: None,
     };
     let mut sup = start_supervisor(&mut rig, out, &primary_ram, &sup_args)?;

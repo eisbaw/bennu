@@ -335,6 +335,8 @@ pub struct Ship {
     pub archive: bool,
     /// TASK-0061: stall the standby with the egress queue bounded.
     pub taildrop: Option<TailDrop>,
+    /// TASK-0127: live seed passes before the first cut (`None`: none).
+    pub live_seed: Option<u8>,
 }
 
 /// Clean rounds before a pre-shipped page is due: the 2-bit counter's
@@ -585,6 +587,7 @@ fn run_with(
         inflight: ship.inflight,
         period_ms: ship.pipelined.map(|_| POCG_PERIOD_MS),
         preship: preship.as_deref(),
+        live_seed: ship.live_seed,
         background_ms: ship.background_ms,
     };
     let mut sup = start_supervisor(&mut rig, out, &primary_ram, &sup_args)?;
@@ -1642,6 +1645,7 @@ pub fn eval(out: &Path, seed: u64, scenario: &str) -> Result<()> {
             link: ship.link,
             inflight: ship.inflight,
             stall_first: false,
+            live_seed: ship.live_seed,
         };
         return crate::fence::run_with(out, seed, scenario, crate::fence::Case::Isolate, opts);
     }
@@ -1675,7 +1679,7 @@ pub fn parse_eval(scenario: &str) -> Result<Ship> {
         format!(
             "{scenario}: want eval-<fused|unfused|periodic|pocj|fenced|zlz4|xlz4>-<txn|writer|kv>\
              [-rto5][-zlz4|-xlz4][-1g|-1g5|-1g20][-k<N>][-tau<ms>][-b<s>][-log][-a<N>]\
-             [-m<MiB>][-v<N>][-ring]"
+             [-m<MiB>][-v<N>][-ring][-ls<N>]"
         )
     };
     let rest = scenario.strip_prefix("eval-").ok_or_else(want)?;
@@ -1694,7 +1698,16 @@ pub fn parse_eval(scenario: &str) -> Result<Ship> {
     let (mut archive, mut kill_ack) = (false, None);
     let (mut tau_ms, mut background_ms) = (None, None);
     let (mut ram_mib, mut vcpus, mut ring) = (None, None, false);
+    let mut live_seed = None;
     for m in words {
+        // TASK-0127: `ls<N>`, N live seed passes before the first cut.
+        if let Some(n) = m.strip_prefix("ls") {
+            let n: u8 = n.parse().ok().filter(|n| *n > 0).ok_or_else(want)?;
+            if live_seed.replace(n).is_some() {
+                return Err(want());
+            }
+            continue;
+        }
         // Scale sweep: `m<MiB>` guest RAM, `v<N>` vCPUs, `ring` KVM's dirty
         // ring ([`DIRTY_RING`] entries) instead of the bitmap.
         let positive = |s: &str| s.parse::<u32>().ok().filter(|n| *n > 0);
@@ -1829,6 +1842,9 @@ pub fn parse_eval(scenario: &str) -> Result<Ship> {
     if ring {
         named.push_str(" ring");
     }
+    if let Some(n) = live_seed {
+        named.push_str(&format!(" ls{n}"));
+    }
     if archive && isolate.is_some() {
         return Err(format!(
             "{scenario}: log runs on the shipping path only, not pocj or fenced"
@@ -1851,6 +1867,7 @@ pub fn parse_eval(scenario: &str) -> Result<Ship> {
         background_ms,
         archive,
         taildrop: None,
+        live_seed,
     })
 }
 
@@ -2233,6 +2250,7 @@ fn measure_run(out: &Path, seed: u64, scenario: &str, spec: &Spec) -> Result<()>
             inflight: None,
             period_ms: None,
             preship: preship.as_deref(),
+            live_seed: None,
             background_ms: spec.background_ms,
         },
     )?;
@@ -2475,6 +2493,9 @@ pub enum OraclePlant {
     /// PoC-H, `xlz4` pages: one page encoded against an older version
     /// than the standby holds (`--plant xor-base`).
     XorBase,
+    /// Live seed: the last pass cleared in QEMU and never sent
+    /// (`--plant skip-seed-pass`); every differing page must be one of it.
+    SkipSeedPass,
 }
 
 pub fn oracle(
@@ -2493,8 +2514,53 @@ pub fn oracle(
         pages,
         crate::qemu::Knobs::default(),
         ORACLE_EPOCHS,
+        None,
     )
 }
+
+/// `poc-c-live-seed-oracle` / `poc-c-live-seed-skip-pass` (TASK-0127):
+/// `poc-c-oracle` after [`LIVE_SEED_PASSES`] live seed passes, with the
+/// walking writer ([`WALK`]) running through them, and the RAM compare at
+/// the first cut: right after the passes, before a later batch could
+/// repair what they missed. Planted: the last pass is never sent. The
+/// walker writes each page once and returns to it only seconds later, so
+/// the pages it wrote during the first pass are the plant's quiet victims
+/// (a writer that rewrites its pages would repair them before the cut).
+/// `-m<MiB>` after the clean name: that guest size, judged as the clean one.
+pub fn live_seed_oracle(out: &Path, scenario: &str, skip_pass: bool) -> Result<()> {
+    const CLEAN: &str = "poc-c-live-seed-oracle";
+    let mut knobs = crate::qemu::Knobs {
+        writer: Some(WALK),
+        ..crate::qemu::Knobs::default()
+    };
+    if let Some(m) = scenario.strip_prefix(CLEAN).filter(|m| !m.is_empty()) {
+        knobs.machine.ram_mib = m
+            .strip_prefix("-m")
+            .and_then(|n| n.parse().ok())
+            .filter(|n| *n > 0)
+            .ok_or_else(|| format!("{scenario}: want {CLEAN}[-m<MiB>]"))?;
+    }
+    let case = if skip_pass { scenario } else { CLEAN };
+    oracle_with(
+        out,
+        scenario,
+        case,
+        Variant::C { cross_check: true },
+        if skip_pass {
+            OraclePlant::SkipSeedPass
+        } else {
+            OraclePlant::None
+        },
+        None,
+        knobs,
+        1,
+        Some(LIVE_SEED_PASSES),
+    )
+}
+
+/// Live seed passes of the oracle journeys: the first reads all of RAM,
+/// the second what the first let the guest dirty.
+const LIVE_SEED_PASSES: u8 = 2;
 
 /// `scale-oracle-m<MiB>-v<N>[-ring]` (TASK-0115): `poc-c-oracle` (cross-check
 /// at every cut, full RAM compare at the last) on a guest of that size,
@@ -2522,6 +2588,7 @@ pub fn scale_oracle(out: &Path, scenario: &str) -> Result<()> {
         None,
         knobs,
         SCALE_ORACLE_EPOCHS,
+        None,
     )
 }
 
@@ -2566,12 +2633,15 @@ fn oracle_with(
     pages: Option<&str>,
     knobs: crate::qemu::Knobs,
     epochs: u64,
+    live_seed: Option<u8>,
 ) -> Result<()> {
     let planted = plant_kind == OraclePlant::Page;
     let xor_base = plant_kind == OraclePlant::XorBase;
+    let skip_pass = plant_kind == OraclePlant::SkipSeedPass;
     let fork = matches!(variant, Variant::C { .. } | Variant::D { .. });
     // The planted bug and the stdout line naming its page.
     let (plant, plant_word) = match (fork, xor_base) {
+        _ if skip_pass => ("skip-seed-pass", "planted-skip-seed-pass"),
         (_, true) => ("xor-base", "planted-xor-base"),
         (true, false) => ("clear-dirty-bit", "planted-clear"),
         (false, false) => ("drop-page", "dropped-page"),
@@ -2595,7 +2665,7 @@ fn oracle_with(
         &SupArgs {
             ram: Some(&primary_file),
             capture: variant.capture(),
-            plant: (planted || xor_base).then_some(plant),
+            plant: (planted || xor_base || skip_pass).then_some(plant),
             // A fixed epoch count, and no client: the guest emits nothing.
             policy: Some("periodic"),
             gate: Some(variant.gate().word()),
@@ -2612,9 +2682,15 @@ fn oracle_with(
             inflight: None,
             period_ms: None,
             preship: None,
+            live_seed,
             background_ms: None,
         },
     )?;
+    let skipped_line = if skip_pass {
+        Some(sup.wait_line(plant_word, SUPERVISOR_TIMEOUT)?)
+    } else {
+        None
+    };
     let dropped = if planted || xor_base {
         let l = sup.wait_line(plant_word, SUPERVISOR_TIMEOUT)?;
         Some(l.rsplit(' ').next().unwrap_or_default().to_string())
@@ -2623,7 +2699,7 @@ fn oracle_with(
     };
     // PoC-C cross-check: the supervisor names each changed page the batch
     // lacks (after shipping it); outside the plant a miss ends it.
-    let missed = if fork && planted {
+    let missed = if fork && (planted || skip_pass) {
         let l = sup.wait_line("missed-page", SUPERVISOR_TIMEOUT)?;
         Some(l.rsplit(' ').next().unwrap_or_default().to_string())
     } else {
@@ -2699,21 +2775,27 @@ fn oracle_with(
         .map(EpochRecord::parse)
         .collect::<Result<Vec<_>>>()?
         .iter()
-        .skip(1)
+        // A live seed's first cut carries only what the passes left.
+        .skip(if live_seed.is_some() { 0 } else { 1 })
         .filter_map(|r| r.pages)
         .sum();
-    let outcome = match (ram_outcome(&ram_diff, dropped.as_deref()), &roms) {
+    let ram = match &skipped_line {
+        Some(_) => skipped_outcome(&ram_diff, &read_index(&primary_ram.join("cut.skipped"))?),
+        None => ram_outcome(&ram_diff, dropped.as_deref()),
+    };
+    let outcome = match (ram, &roms) {
         (ram, Some((rom, _))) if ram == "equal" => rom.clone(),
         (ram, _) => ram,
     };
     let text = format!(
-        "bennu-oracle 1\nsupervisor {done}\nbatch-epoch {epoch}\ndropped-page {}\ncross-check-missed {}\n\
+        "bennu-oracle 1\nsupervisor {done}\nbatch-epoch {epoch}\ndropped-page {}\nskipped-pass {}\ncross-check-missed {}\n\
          device-fields {fields}\npages-after-seed {later_pages}\noutcome {outcome}\n\
          # RAM at the last cut (reference copy) vs the standby's RAM file\n{ram_report}\
          # transport: primary device state vs the copy the standby keeps\n{}\
          # same cut vs a cut 200 ms of guest time later (must differ)\n{}\
          # non-shared RAM blocks, primary vs standby after loading the shipped ones\n{}",
         dropped.as_deref().unwrap_or("none"),
+        skipped_line.as_deref().unwrap_or("none"),
         missed.as_deref().unwrap_or("none"),
         oracle::render_dev(&dev_same),
         oracle::render_dev(&dev_later),
@@ -2808,6 +2890,7 @@ pub fn dev_delta_base(out: &Path, scenario: &str, variant: Variant) -> Result<()
             inflight: None,
             period_ms: None,
             preship: None,
+            live_seed: None,
             background_ms: None,
         },
     )?;
@@ -2947,6 +3030,7 @@ pub fn tracking(out: &Path, scenario: &str, case: Tracking) -> Result<()> {
             inflight: None,
             period_ms: None,
             preship: None,
+            live_seed: None,
             background_ms: None,
         },
     )?;
@@ -3324,6 +3408,30 @@ fn later_fork_cut(rig: &mut Rig, cut: &Path, dev: &Path) -> Result<()> {
 }
 
 /// The RAM verdict in the words of `acceptance/oracle.expected`. Pure.
+/// `--plant skip-seed-pass`: `names-skipped-pass` when pages differ and
+/// every one is a page of the skipped pass (page indices `skipped`). Pure.
+fn skipped_outcome(d: &[oracle::PageDiff], skipped: &[u64]) -> String {
+    let all_skipped = d
+        .iter()
+        .all(|p| skipped.binary_search(&(p.gpa / crate::delta::PAGE as u64)).is_ok());
+    match d {
+        [] => "equal".into(),
+        _ if all_skipped => "names-skipped-pass".into(),
+        _ => format!("differs-{}-pages", d.len()),
+    }
+}
+
+/// A file of u64 LE page indices, as QEMU writes them.
+fn read_index(p: &Path) -> Result<Vec<u64>> {
+    let raw = fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    Ok(raw
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|b| u64::from_le_bytes(*b))
+        .collect())
+}
+
 fn ram_outcome(d: &[oracle::PageDiff], dropped: Option<&str>) -> String {
     match (d, dropped) {
         ([], _) => "equal".into(),
@@ -3533,6 +3641,8 @@ pub(crate) struct SupArgs<'a> {
     pub(crate) preship: Option<&'a str>,
     /// `--background-ms` (output-bg; `None`: the supervisor's default).
     pub(crate) background_ms: Option<u64>,
+    /// `--live-seed N` (TASK-0127; `None`: the first cut reads all RAM).
+    pub(crate) live_seed: Option<u8>,
 }
 
 pub(crate) fn start_supervisor(
@@ -3636,6 +3746,10 @@ pub(crate) fn start_supervisor(
     let background = a.background_ms.map(|b| b.to_string());
     if let Some(b) = &background {
         argv.extend(["--background-ms", b]);
+    }
+    let live_seed = a.live_seed.map(|n| n.to_string());
+    if let Some(n) = &live_seed {
+        argv.extend(["--live-seed", n]);
     }
     let stderr = out.join("supervisor.stderr");
     let mut child = rig.spawn_piped(PRIMARY, &argv, &stderr)?;
@@ -4370,6 +4484,7 @@ pub fn crash_point(
         inflight: None,
         period_ms: None,
         preship: preship_arg.as_deref(),
+        live_seed: None,
         background_ms: None,
     };
     let mut sup = start_supervisor(&mut rig, out, &primary_ram, &sup_args)?;
@@ -4897,6 +5012,21 @@ mod tests {
     }
 
     #[test]
+    fn a_skipped_seed_pass_is_named_only_by_its_own_pages() {
+        let page = |gpa| oracle::PageDiff { gpa, first_byte: 0 };
+        let skipped = [1, 0x153, 0x2a0];
+        assert_eq!(skipped_outcome(&[], &skipped), "equal");
+        assert_eq!(
+            skipped_outcome(&[page(0x153000), page(0x2a0000)], &skipped),
+            "names-skipped-pass"
+        );
+        assert_eq!(
+            skipped_outcome(&[page(0x153000), page(0x2000)], &skipped),
+            "differs-2-pages"
+        );
+    }
+
+    #[test]
     fn oracle_expectations_cover_both_scenarios() {
         assert_eq!(
             oracle_case(ORACLE_EXPECTED, "poc-a2-oracle").unwrap(),
@@ -4986,6 +5116,11 @@ mod tests {
             Some(("xlz4", "kv"))
         );
         assert_eq!(parse_eval("eval-pocj-kv").unwrap().link, None);
+        let s = parse_eval("eval-fused-kv-m8192-ls2").unwrap();
+        assert_eq!((s.eval, s.live_seed), (Some(("fused m8192 v1 ls2", "kv")), Some(2)));
+        assert_eq!(parse_eval("eval-fused-kv").unwrap().live_seed, None);
+        assert!(parse_eval("eval-fused-kv-ls0").is_err());
+        assert!(parse_eval("eval-fused-kv-ls1-ls2").is_err());
         for bad in [
             "eval-fused",
             "eval-often-txn",

@@ -150,6 +150,7 @@ pub fn pitr(out: &Path, scenario: &str, plant: bool) -> Result<()> {
             inflight: None,
             period_ms: None,
             preship: None,
+            live_seed: None,
             background_ms: None,
         },
     )?;

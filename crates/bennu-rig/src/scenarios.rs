@@ -28,7 +28,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 79] = [
+pub const NAMES: [&str; 81] = [
     "gate-kernel",
     "gate",
     "gate-early-release",
@@ -54,6 +54,8 @@ pub const NAMES: [&str; 79] = [
     "poc-c-ack-before-publication",
     "poc-c-unchecked",
     "poc-c-oracle",
+    "poc-c-live-seed-oracle",
+    "poc-c-live-seed-skip-pass",
     "poc-c-clear-dirty-bit",
     "poc-c-fail-after-clear",
     "poc-c-migrate-refused",
@@ -141,6 +143,8 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
             crate::poc::run(out, seed, name, Mode::Clean, Pc::C { cross_check: false })
         }
         "poc-c-oracle" => crate::poc::oracle(out, name, C_CHECKED, OraclePlant::None, None),
+        "poc-c-live-seed-oracle" => crate::poc::live_seed_oracle(out, name, false),
+        "poc-c-live-seed-skip-pass" => crate::poc::live_seed_oracle(out, name, true),
         "poc-c-clear-dirty-bit" => {
             crate::poc::oracle(out, name, C_CHECKED, OraclePlant::Page, None)
         }
@@ -287,6 +291,7 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
         }
         n if n.starts_with("eval-") => crate::poc::eval(out, seed, n),
         n if n.starts_with("scale-oracle-") => crate::poc::scale_oracle(out, n),
+        n if n.starts_with("poc-c-live-seed-oracle-m") => crate::poc::live_seed_oracle(out, n, false),
         n if n.starts_with("profile-") => crate::profile::run(out, n),
         n if n.starts_with("measure-") => crate::poc::measure(out, seed, n),
         n if n.starts_with("silence-") => crate::poc::silence(out, seed, n),
