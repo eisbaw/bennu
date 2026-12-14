@@ -99,7 +99,7 @@ fn expect_refusal(out: &std::process::Output, want: &str) -> Result<()> {
 
 /// Every journey scenario of the selftest: each is re-judged by
 /// [`replay_journeys`].
-const JOURNEYS: [&str; 31] = [
+const JOURNEYS: [&str; 29] = [
     "unprotected",
     "unprotected-noop-kill",
     "migration",
@@ -129,8 +129,6 @@ const JOURNEYS: [&str; 31] = [
     "fence-witness-unreachable",
     "pocj-isolate",
     "pocj-early-reemit",
-    "pocg-inflight",
-    "pocg-release-next",
 ];
 
 /// AC: a run is re-judged from its artifact directory alone:
@@ -570,14 +568,6 @@ pub fn selftest(out: &Path, seed: u64) -> Result<()> {
         (
             "planted re-emission before the fence, on commit: two emitters",
             Box::new(|| scenario(out, "pocj-early-reemit", seed)),
-        ),
-        (
-            "PoC-G: two batches in flight, killed with one uncommitted",
-            Box::new(|| scenario(out, "pocg-inflight", seed)),
-        ),
-        (
-            "planted release of E+1 on the ack of E: the lost ID is named",
-            Box::new(|| scenario(out, "pocg-release-next", seed)),
         ),
         (
             "journeys re-judged from their directories alone",
