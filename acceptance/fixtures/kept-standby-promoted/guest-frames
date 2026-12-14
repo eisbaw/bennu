@@ -1,0 +1,11 @@
+bennu-guest-frames 1
+clock realtime
+until 3000
+captured primary-up primary
+captured standby-up standby
+1105 primary-up reply
+1205 primary-up reply
+1305 primary-up reply
+1405 primary-up reply
+1450 standby-up other
+1505 primary-up reply

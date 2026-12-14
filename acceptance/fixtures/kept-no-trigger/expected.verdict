@@ -1,0 +1,6 @@
+bennu-verdict 2
+verdict INVALID
+reason no-kill no 'kill primary' in the rig log
+acks 5
+acks-before-kill 0
+failover-latency-ns none

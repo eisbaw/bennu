@@ -1,0 +1,6 @@
+bennu-verdict 2
+verdict FAIL
+reason outcome-mismatch emitters expected none observed primary
+acks 5
+acks-before-kill 3
+failover-latency-ns 61

@@ -1,0 +1,6 @@
+bennu-rig-log 3
+clock realtime
+1340 link-down standby-up
+1340 link-down standby-repl
+1349 kill standby after-ack 3
+1360 dead standby
