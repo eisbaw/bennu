@@ -1,0 +1,3 @@
+gate: LIGHT (implementer run) | 2026-12-14 | exit=0, 572 s, 62 checks, on bb16cc5 with gitlink staged; fork 4ddef1939d0 on qemu-bennu bennu
+eval: scan+copy at 8 GiB 15.8-18.1 -> 0.93-0.98 ms; oracle equal 3/3 at 8 GiB/4 vCPU
+known: crash-mid-preship-apply-early plant flake predates change, hyp E-931b74f4 (not in gate)
