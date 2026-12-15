@@ -39,6 +39,11 @@
 //!   is granted term 2 as sole holder and serves on unprotected (PRD
 //!   decision 15). A kept run, primary serves: PASS; the rig checks no
 //!   output before the grant ([`sole_check`]).
+//! - `fence-receiver-killed` (TASK-0157): the standby's receiver process
+//!   is killed on ack K, its links up: the stream ends with a FIN or RST.
+//!   The primary logs `standby-lost`, is granted term 2 at once and serves
+//!   on; checked as `fence-standby-killed`. `-exit`: planted supervisor
+//!   that ends on the stream error, holding: an outage.
 //! - `fence-witness-unreachable`: both witness links are cut, then
 //!   the replication link on ack K; the primary cannot go sole either. The standby detects, cannot claim, and
 //!   does not promote (it would go on applying, but nothing arrives); an outage, FAIL `reply-timeout`; the rig checks the
@@ -94,6 +99,14 @@ pub enum Case {
     /// the outage check must catch it.
     StandbyKilled {
         unprotected: bool,
+    },
+    /// TASK-0157: the standby's receiver process is killed on ack K, its
+    /// links up: the stream ends with a FIN or RST, not silence. The
+    /// primary takes the sole path at once and serves on. `exit`:
+    /// planted supervisor that ends on the stream error instead
+    /// (`--plant exit-on-stream-error`): nobody serves.
+    ReceiverKilled {
+        exit: bool,
     },
     WitnessUnreachable,
     /// Pull the power as the network sees it: every link of the primary
@@ -160,6 +173,7 @@ impl Case {
         match self {
             Case::WitnessUnreachable | Case::ClientCut | Case::StaleKilled { .. } => Outcome::Outage,
             Case::StandbyKilled { .. }
+            | Case::ReceiverKilled { .. }
             | Case::ReplCut
             | Case::WitnessKilled
             | Case::PrimaryWitnessCut
@@ -625,6 +639,11 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
             crate::rig::stop_tree(recv.child()).map_err(|e| format!("standby node: {e}"))?;
             t
         }
+        Case::ReceiverKilled { .. } => {
+            let t = crate::reprotect::kill_receiver(&mut rig, out, &mut recv, Some(trigger.seq))?;
+            say(&format!("{scenario}: the standby's node ended after its receiver"));
+            t
+        }
         Case::DelayedAck { .. } => {
             let (e, t) = delay_then_partition(&mut rig, out, &release, trigger.seq)?;
             delayed_epoch = Some(e);
@@ -776,8 +795,16 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         ));
     }
     match case {
-        Case::StandbyKilled { unprotected: false } | Case::ReplCut => {
-            sole_check(out, &seen, fault_t)?
+        Case::StandbyKilled { unprotected: false }
+        | Case::ReplCut
+        | Case::ReceiverKilled { exit: false } => sole_check(out, &seen, fault_t)?,
+        Case::ReceiverKilled { exit: true } => {
+            let log = read(out, "supervisor.log")?;
+            ensure(
+                log.contains(" standby-lost ") && !log.contains(" unprotected term "),
+                || "plant void: the supervisor did not end on the stream error".into(),
+            )?;
+            say(&format!("{scenario}: the planted supervisor ended on the stream error, holding"));
         }
         Case::StandbyKilled { unprotected: true } => match sole_check(out, &seen, fault_t) {
             Err(e) if e.contains("output before the grant") => {
@@ -1704,6 +1731,8 @@ impl NodeOpts {
             Some("early-release")
         } else if opts.reprotect.is_some_and(|r| r.stale_hello) {
             Some("stale-hello")
+        } else if case == (Case::ReceiverKilled { exit: true }) {
+            Some("exit-on-stream-error")
         } else if weather == Some(crate::weather::Plant::ReleaseOnSend) {
             Some("release-on-send")
         } else {
@@ -1962,7 +1991,10 @@ fn protection_expected(
     match case.outcome() {
         Outcome::Promoted => false,
         _ => match case {
-            Case::StandbyKilled { .. } | Case::ReplCut | Case::StaleKilled { .. } => false,
+            Case::StandbyKilled { .. }
+            | Case::ReceiverKilled { .. }
+            | Case::ReplCut
+            | Case::StaleKilled { .. } => false,
             Case::Weather { .. } => weather.is_none_or(|(c, plant)| {
                 c.protected || plant == Some(crate::weather::Plant::Never)
             }),

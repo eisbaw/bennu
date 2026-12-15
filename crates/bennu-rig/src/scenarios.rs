@@ -28,7 +28,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 101] = [
+pub const NAMES: [&str; 104] = [
     "gate-kernel",
     "gate",
     "gate-early-release",
@@ -103,7 +103,10 @@ pub const NAMES: [&str; 101] = [
     "fence-delayed-ack-no-fence",
     "fence-standby-killed",
     "fence-standby-killed-unprotected",
+    "fence-receiver-killed",
+    "fence-receiver-killed-exit",
     "reprotect-cycles",
+    "reprotect-receiver-killed",
     "reprotect-stale-hello",
     "reprotect-witness-return",
     "failover-cycles",
@@ -303,15 +306,35 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
             crate::fence::run(out, seed, name, Fence::StandbyKilled { unprotected: true })
         }
         "failover-cycles" | "failover-cycles-ignore-lease" => crate::cycles::run(out, seed, name),
-        "reprotect-cycles" | "reprotect-stale-hello" | "reprotect-witness-return" => {
+        "fence-receiver-killed" => {
+            crate::fence::run(out, seed, name, Fence::ReceiverKilled { exit: false })
+        }
+        "fence-receiver-killed-exit" => {
+            crate::fence::run(out, seed, name, Fence::ReceiverKilled { exit: true })
+        }
+        "reprotect-cycles"
+        | "reprotect-stale-hello"
+        | "reprotect-witness-return"
+        | "reprotect-receiver-killed" => {
             let stale_hello = name == "reprotect-stale-hello";
             let witness_return = name == "reprotect-witness-return";
+            // TASK-0157: a receiver killed mid-run, then the returning
+            // standby's receiver killed in its live seed.
+            let receiver = name == "reprotect-receiver-killed";
             let opts = crate::fence::Opts {
                 reprotect: Some(crate::reprotect::Reprotect {
-                    cycles: if stale_hello || witness_return { 1 } else { 3 },
+                    cycles: if stale_hello || witness_return {
+                        1
+                    } else if receiver {
+                        2
+                    } else {
+                        3
+                    },
                     stale_hello,
                     witness_return,
+                    receiver,
                 }),
+                live_seed: receiver.then_some(2),
                 case: Some("reprotect-cycles"),
                 ..crate::fence::Opts::default()
             };

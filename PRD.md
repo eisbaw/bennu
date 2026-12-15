@@ -734,6 +734,12 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
     ended while heartbeats still pass asks the witness's lease (`lease`)
     every 250 ms and ends the same way once another node holds a later
     term, instead of waiting for the primary to die.
+    A replication stream error (closed, reset, a failed write, also in a
+    live seed, whose writes are bounded by the same bound) means the
+    standby is lost, however it ended (TASK-0157): the supervisor logs
+    `standby-lost` and asks at once, not after the bound; a receiver
+    killed with its links up -> next reply 12-13 ms. With `never` a
+    stream error still ends the supervisor, holding.
     Witness unreachable: the primary keeps holding and asks again every
     bound. A stale-term refusal of the primary's own claim (the standby
     won the term) ends the supervisor, holding. A replication stream

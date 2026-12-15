@@ -424,7 +424,12 @@ impl Gate {
 
     /// Open the gate for good (`plug release_indefinite`): everything held
     /// leaves. Logged before the kernel is told. Fails on any dropped frame.
+    /// A no-op on an open gate (a re-protection lost in its seed): the
+    /// gate log has one `open` per unprotected stretch.
     pub fn open(&mut self) -> Result<()> {
+        if self.plug.is_open() {
+            return Ok(());
+        }
         self.plug.open();
         self.append(|t| GateEvent::Open { t })?;
         if self.is_queue() {

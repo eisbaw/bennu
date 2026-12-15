@@ -2061,7 +2061,7 @@ pub(crate) fn alive(pid: u32) -> bool {
 }
 
 /// `kill -<sig> <pid>`.
-fn signal(pid: u32, sig: &str) -> Result<()> {
+pub(crate) fn signal(pid: u32, sig: &str) -> Result<()> {
     let st = Command::new("kill")
         .args([&format!("-{sig}"), &pid.to_string()])
         .status()

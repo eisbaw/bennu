@@ -534,3 +534,30 @@ reprotect n="3": qemu-bin guest
     grep '^round ' "$dir"/failover-cycles-r*/failover-cycles || true
     echo "runs in $dir; $bad failed"
     [ "$bad" -eq 0 ]
+
+# TASK-0157, outside the e2e budget (e2e runs fence-receiver-killed): a lost standby, N runs each.
+# Its power pulled (fence-standby-killed: silence, the primary goes sole after --unprotected-after);
+# its receiver killed with links up (fence-receiver-killed: a FIN or RST, sole at once) and the
+# planted supervisor that ends on that stream error (FAIL reply-timeout); reprotect-receiver-killed
+# (a receiver killed mid-run, the returning standby's receiver killed in its live seed, re-protected,
+# then a failover). Each asserts its verdict; then the per-cycle timing rows
+standby-lost n="3": qemu-bin guest
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build --workspace --locked
+    dir="target/standby-lost/$(date +%Y%m%dT%H%M%S)-$$"
+    mkdir -p "$dir"
+    bad=0
+    for r in $(seq 1 {{ n }}); do
+        for s in fence-standby-killed fence-receiver-killed fence-receiver-killed-exit reprotect-receiver-killed; do
+            if target/debug/bennu-rig scenario "$s" --out "$dir/$s-r$r" --seed "$r" >"$dir/$s-r$r.log" 2>&1; then
+                echo "$s run $r: $(grep -h '^verdict' "$dir/$s-r$r/verdict")"
+            else
+                bad=$((bad + 1))
+                echo "$s run $r: failed, see $dir/$s-r$r.log" >&2
+            fi
+        done
+    done
+    grep '^cycle ' "$dir"/reprotect-*/reprotect || true
+    echo "runs in $dir; $bad failed"
+    [ "$bad" -eq 0 ]
