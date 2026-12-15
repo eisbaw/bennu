@@ -333,10 +333,11 @@ fence-witness-unreachable FAIL reply-timeout
 # fence-standby-killed-unprotected: planted. As fence-standby-killed, but
 # the supervisor's early-release plant is armed just before the kill:
 # from the next cut on every epoch leaves unshipped, without waiting for
-# the witness's grant. The declared outcome (primary serves) holds, so
-# the checker says PASS; the rig's sole check must name output before the
-# grant.
-fence-standby-killed-unprotected PASS
+# the witness's grant. It serves on without ever being granted a term:
+# declared protected no (as fence-standby-killed), observed yes, so FAIL
+# outcome-mismatch (TASK-0154); the rig's sole check must also name
+# output before the grant.
+fence-standby-killed-unprotected FAIL outcome-mismatch
 #
 # fence-freeze-qemu, fence-freeze-supervisor (TASK-0072): a hung process
 # on a live primary. On ack K one of the primary's processes is frozen
