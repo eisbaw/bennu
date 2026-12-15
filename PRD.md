@@ -166,6 +166,15 @@ and ships the union. At 8 GiB re-protection takes 1.4-1.6 s against
 2.0-2.3 s with a full live seed, most of it starting the standby QEMU;
 the rejoined standby passed the RAM oracle and a second failover. One
 batch in flight only; not after pre-ship rounds.
+A QEMU that already cut can seed a new standby (TASK-0134):
+`x-bennu-restart` forgets the old session (non-shared blocks shipped,
+last cut, pre-ship countdown) and marks every page dirty, so the next
+seed pass or cut carries all of RAM; the output queue's epochs go on and
+the new session's first batch is the queue's filling epoch with parent 0.
+Every supervisor session starts with it (0.2 ms at 128 MiB) except a
+delta rejoin. RAM oracle equal at the re-seed's first cut; without the
+restart the new standby lacks every page not dirtied since the old
+session's last cut (`poc-c-reseed-*`).
 
 ### Stage 2 protocol (one protected standby)
 

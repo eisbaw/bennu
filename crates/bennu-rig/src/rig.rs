@@ -1023,7 +1023,8 @@ impl Rig {
     /// A second QEMU on `node`, whose first one is gone ([`Rig::remove_guest`]):
     /// a migration target as [`Rig::start_incoming`] on the shared RAM file
     /// `ram`, which is kept as it is if it exists (a rejoin keeps the old
-    /// primary's RAM). The first QEMU's directory moves to `vm-<node>-old`.
+    /// primary's RAM). The first QEMU's directory moves to `vm-<node>-old`
+    /// (`-old2`, `-old3`, ... for later ones).
     pub fn restart_incoming(
         &mut self,
         node: &str,
@@ -1033,7 +1034,13 @@ impl Rig {
         ram: &Path,
     ) -> Result<()> {
         let dir = self.vm_dir(node);
-        let old = self.out.join(format!("vm-{node}-old"));
+        let old = (1..)
+            .map(|n| match n {
+                1 => self.out.join(format!("vm-{node}-old")),
+                n => self.out.join(format!("vm-{node}-old{n}")),
+            })
+            .find(|p| !p.exists())
+            .expect("an unused name");
         fs::rename(&dir, &old)
             .map_err(|e| format!("{} -> {}: {e}", dir.display(), old.display()))?;
         self.start_vm(node, ip, mac, knobs, Start::Incoming, Some(ram), true)?;
@@ -1493,6 +1500,19 @@ impl Rig {
     /// The log of the next gate installed.
     pub fn set_gate_log(&mut self, log: &Path) {
         self.gate_log = log.to_path_buf();
+    }
+
+    /// TASK-0134: a new `log` for the queue already installed on `node`
+    /// (an earlier supervisor's gate was handed over), for the next
+    /// supervisor to attach to; hand it over as after an install.
+    pub fn gate_queue_log(&mut self, node: &str, log: &Path) -> Result<u64> {
+        if self.gate.is_some() {
+            return Err("gate: already installed".into());
+        }
+        self.gate_log = log.to_path_buf();
+        let (g, t) = Gate::queue_log(node, gate::LIMIT_BYTES, log)?;
+        self.gate = Some(g);
+        Ok(t)
     }
 
     /// Hand the installed gate to another process (the checkpoint

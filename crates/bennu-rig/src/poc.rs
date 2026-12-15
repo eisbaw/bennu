@@ -2547,6 +2547,9 @@ pub enum OraclePlant {
     /// Live seed: the last pass cleared in QEMU and never sent
     /// (`--plant skip-seed-pass`); every differing page must be one of it.
     SkipSeedPass,
+    /// Reseed: no `x-bennu-restart` (`--plant no-restart`); every differing
+    /// page must be one the new standby holds as zero (never seeded).
+    NoRestart,
 }
 
 pub fn oracle(
@@ -2686,13 +2689,144 @@ fn oracle_with(
     epochs: u64,
     live_seed: Option<u8>,
 ) -> Result<()> {
+    oracle_full(
+        out, scenario, case, variant, plant_kind, pages, knobs, epochs, live_seed, false,
+    )
+}
+
+/// `poc-c-reseed-oracle`, `poc-c-reseed-skip-pass`, `poc-c-reseed-no-restart`
+/// (TASK-0134): the oracle on a primary QEMU that already protected another
+/// standby. A first session ([`first_session`]: a supervisor, a standby
+/// QEMU and a receiver, [`RESEED_FIRST_EPOCHS`] periodic cuts with the
+/// walking writer running) ends; the standby QEMU, its receiver and its
+/// RAM file are replaced by fresh ones; a new supervisor on the same
+/// primary QEMU seeds the new standby, and the oracle compares at its
+/// first cut. Clean and skip-pass: two live seed passes after
+/// `x-bennu-restart`. no-restart: the planted supervisor skips the
+/// restart and seeds with a stopped first cut (a seed pass is refused on
+/// a QEMU that cut): the new standby lacks every page not dirtied since
+/// the first session's last cut, which it holds as zero.
+pub fn reseed_oracle(out: &Path, scenario: &str) -> Result<()> {
+    let (plant, live_seed) = match scenario {
+        "poc-c-reseed-oracle" => (OraclePlant::None, Some(LIVE_SEED_PASSES)),
+        "poc-c-reseed-skip-pass" => (OraclePlant::SkipSeedPass, Some(LIVE_SEED_PASSES)),
+        "poc-c-reseed-no-restart" => (OraclePlant::NoRestart, None),
+        _ => return Err(format!("{scenario}: not a reseed oracle")),
+    };
+    let knobs = crate::qemu::Knobs {
+        writer: Some(WALK),
+        ..crate::qemu::Knobs::default()
+    };
+    oracle_full(
+        out,
+        scenario,
+        scenario,
+        Variant::C { cross_check: true },
+        plant,
+        None,
+        knobs,
+        1,
+        live_seed,
+        true,
+    )
+}
+
+/// Cuts of the first session of a reseed oracle.
+const RESEED_FIRST_EPOCHS: u64 = 3;
+
+/// The first session of a reseed oracle, its logs in `out/first-session`:
+/// a receiver on the standby QEMU already started (`standby_file`, its
+/// store a subdirectory of `standby_ram`) and a supervisor protecting it
+/// for [`RESEED_FIRST_EPOCHS`] cuts. Then the receiver and the standby
+/// QEMU go, the RAM file is emptied, a fresh standby QEMU starts on it,
+/// and the primary's queue gets a new `gate.log` for the next supervisor.
+fn first_session(
+    rig: &mut Rig,
+    out: &Path,
+    (primary_ram, primary_file): (&Path, &Path),
+    (standby_ram, standby_file): (&Path, &Path),
+    knobs: crate::qemu::Knobs,
+) -> Result<()> {
+    let first = out.join("first-session");
+    let store = standby_ram.join("first-store");
+    for d in [&first, &store] {
+        fs::create_dir(d).map_err(|e| format!("{}: {e}", d.display()))?;
+    }
+    let mut recv = start_receiver_on(rig, &first, &store, Some(standby_file), &[], STANDBY)?;
+    let mut sup = start_supervisor(
+        rig,
+        out,
+        primary_ram,
+        &SupArgs {
+            ram: Some(primary_file),
+            capture: Some("cut"),
+            plant: None,
+            policy: Some("periodic"),
+            gate: Some("queue"),
+            epochs: Some(RESEED_FIRST_EPOCHS),
+            reference: None,
+            victim: None,
+            keep_dev: None,
+            keep_ram: None,
+            crash_point: None,
+            heartbeat: false,
+            fuse: true,
+            frames: false,
+            pages: None,
+            inflight: None,
+            period_ms: None,
+            preship: None,
+            live_seed: Some(LIVE_SEED_PASSES),
+            swapped: None,
+            seed_base: None,
+            unprotected_after: None,
+            background_ms: None,
+        },
+    )?;
+    let done = sup.wait_line("done", SUPERVISOR_TIMEOUT)?;
+    let st = sup.end()?;
+    for f in ["supervisor.log", "supervisor.stderr", "queue.log"] {
+        fs::rename(out.join(f), first.join(f)).map_err(|e| format!("{f}: {e}"))?;
+    }
+    stop_receiver(&mut recv)?;
+    rig.remove_guest(STANDBY)?;
+    // A fresh file: all zero (sparse), the guest's size.
+    fs::File::create(standby_file)
+        .and_then(|f| f.set_len(knobs.machine.ram_bytes()))
+        .map_err(|e| format!("{}: {e}", standby_file.display()))?;
+    rig.restart_incoming(STANDBY, GUEST_IP, GUEST_MAC, knobs, standby_file)?;
+    rig.qmp(STANDBY, crate::supervisor::X_IGNORE_SHARED)?;
+    rig.qmp(STANDBY, ANNOUNCE_OFF)?;
+    rig.gate_queue_log(PRIMARY, &out.join("gate.log"))?;
+    rig.gate_hand_over()?;
+    say(&format!(
+        "first session: supervisor {done} ({st}); standby QEMU, receiver and RAM file replaced"
+    ));
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn oracle_full(
+    out: &Path,
+    scenario: &str,
+    case: &str,
+    variant: Variant,
+    plant_kind: OraclePlant,
+    pages: Option<&str>,
+    knobs: crate::qemu::Knobs,
+    epochs: u64,
+    live_seed: Option<u8>,
+    reseed: bool,
+) -> Result<()> {
     let planted = plant_kind == OraclePlant::Page;
     let xor_base = plant_kind == OraclePlant::XorBase;
     let skip_pass = plant_kind == OraclePlant::SkipSeedPass;
+    let no_restart = plant_kind == OraclePlant::NoRestart;
     let fork = matches!(variant, Variant::C { .. } | Variant::D { .. });
     // The planted bug and the stdout line naming its page.
     let (plant, plant_word) = match (fork, xor_base) {
         _ if skip_pass => ("skip-seed-pass", "planted-skip-seed-pass"),
+        _ if no_restart => ("no-restart", "planted-no-restart"),
         (_, true) => ("xor-base", "planted-xor-base"),
         (true, false) => ("clear-dirty-bit", "planted-clear"),
         (false, false) => ("drop-page", "dropped-page"),
@@ -2705,9 +2839,21 @@ fn oracle_with(
     let (primary_file, standby_file) = (primary_ram.join(RAM), standby_ram.join(RAM));
     let reference = primary_ram.join("reference.ram");
     rig.boot_vm(PRIMARY, GUEST_IP, GUEST_MAC, knobs, Some(&primary_file))?;
+    if reseed {
+        rig.set_gate_log(&out.join("first-session-gate.log"));
+    }
     install_gate(&mut rig, variant.gate(), false)?;
     rig.gate_hand_over()?;
     start_resident(&mut rig, out, &standby_file, knobs)?;
+    if reseed {
+        first_session(
+            &mut rig,
+            out,
+            (&primary_ram, &primary_file),
+            (&standby_ram, &standby_file),
+            knobs,
+        )?;
+    }
     let mut recv = start_receiver(&mut rig, out, &standby_ram, Some(&standby_file), &[])?;
     let mut sup = start_supervisor(
         &mut rig,
@@ -2716,7 +2862,7 @@ fn oracle_with(
         &SupArgs {
             ram: Some(&primary_file),
             capture: variant.capture(),
-            plant: (planted || xor_base || skip_pass).then_some(plant),
+            plant: (planted || xor_base || skip_pass || no_restart).then_some(plant),
             // A fixed epoch count, and no client: the guest emits nothing.
             policy: Some("periodic"),
             gate: Some(variant.gate().word()),
@@ -2745,6 +2891,9 @@ fn oracle_with(
     } else {
         None
     };
+    if no_restart {
+        sup.wait_line(plant_word, SUPERVISOR_TIMEOUT)?;
+    }
     let dropped = if planted || xor_base {
         let l = sup.wait_line(plant_word, SUPERVISOR_TIMEOUT)?;
         Some(l.rsplit(' ').next().unwrap_or_default().to_string())
@@ -2753,7 +2902,7 @@ fn oracle_with(
     };
     // PoC-C cross-check: the supervisor names each changed page the batch
     // lacks (after shipping it); outside the plant a miss ends it.
-    let missed = if fork && (planted || skip_pass) {
+    let missed = if fork && (planted || skip_pass || no_restart) {
         let l = sup.wait_line("missed-page", SUPERVISOR_TIMEOUT)?;
         Some(l.rsplit(' ').next().unwrap_or_default().to_string())
     } else {
@@ -2801,7 +2950,9 @@ fn oracle_with(
     let primary_state = oracle::dev_state(&primary_dev)?;
     let dev_same = oracle::dev_diff(&primary_state, &oracle::dev_state(&kept)?)?;
     // PoC-C: the non-shared blocks the seed shipped, loaded as at promotion.
-    let roms = if fork {
+    // Not with no-restart: its standby lacks most of RAM, and loading the
+    // device state on it can kill QEMU (virtio rings read from zero pages).
+    let roms = if fork && !no_restart {
         Some(rom_oracle(
             &mut rig,
             &standby_ram,
@@ -2833,10 +2984,13 @@ fn oracle_with(
         .collect::<Result<Vec<_>>>()?
         .iter()
         // A live seed's first cut carries only what the passes left.
-        .skip(if live_seed.is_some() { 0 } else { 1 })
+        .skip(if live_seed.is_some() || reseed { 0 } else { 1 })
         .filter_map(|r| r.pages)
         .sum();
     let ram = match &skipped_line {
+        None if no_restart => {
+            unseeded_outcome(&ram_diff, &standby_file, knobs.machine.ram_bytes())?
+        }
         Some(_) => skipped_outcome(
             &ram_diff,
             &read_index(&primary_ram.join("cut.skipped"))?,
@@ -3499,6 +3653,26 @@ fn skipped_outcome(d: &[oracle::PageDiff], skipped: &[u64], ram_size: u64) -> St
         _ if all_skipped => "names-skipped-pass".into(),
         _ => format!("differs-{}-pages", d.len()),
     }
+}
+
+/// `--plant no-restart`: `names-unseeded-pages` when pages differ and the
+/// standby holds every one of them as zero (never seeded); `equal` or
+/// `differs-<n>-pages` otherwise.
+fn unseeded_outcome(d: &[oracle::PageDiff], standby: &Path, ram_size: u64) -> Result<String> {
+    use std::os::unix::fs::FileExt;
+    let f = fs::File::open(standby).map_err(|e| format!("{}: {e}", standby.display()))?;
+    let mut page = vec![0u8; crate::delta::PAGE];
+    let mut all_zero = true;
+    for p in d {
+        f.read_exact_at(&mut page, oracle::offset(p.gpa, ram_size))
+            .map_err(|e| format!("{}: {e}", standby.display()))?;
+        all_zero &= page.iter().all(|&b| b == 0);
+    }
+    Ok(match d {
+        [] => "equal".into(),
+        _ if all_zero => "names-unseeded-pages".into(),
+        _ => format!("differs-{}-pages", d.len()),
+    })
 }
 
 /// A file of u64 LE page indices, as QEMU writes them.

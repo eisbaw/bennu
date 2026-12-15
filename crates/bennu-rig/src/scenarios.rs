@@ -28,7 +28,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 93] = [
+pub const NAMES: [&str; 96] = [
     "gate-kernel",
     "gate",
     "gate-early-release",
@@ -56,6 +56,9 @@ pub const NAMES: [&str; 93] = [
     "poc-c-oracle",
     "poc-c-live-seed-oracle",
     "poc-c-live-seed-skip-pass",
+    "poc-c-reseed-oracle",
+    "poc-c-reseed-skip-pass",
+    "poc-c-reseed-no-restart",
     "poc-c-clear-dirty-bit",
     "poc-c-fail-after-clear",
     "poc-c-migrate-refused",
@@ -157,6 +160,9 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
         "poc-c-oracle" => crate::poc::oracle(out, name, C_CHECKED, OraclePlant::None, None),
         "poc-c-live-seed-oracle" => crate::poc::live_seed_oracle(out, name, false),
         "poc-c-live-seed-skip-pass" => crate::poc::live_seed_oracle(out, name, true),
+        "poc-c-reseed-oracle" | "poc-c-reseed-skip-pass" | "poc-c-reseed-no-restart" => {
+            crate::poc::reseed_oracle(out, name)
+        }
         "poc-c-clear-dirty-bit" => {
             crate::poc::oracle(out, name, C_CHECKED, OraclePlant::Page, None)
         }
