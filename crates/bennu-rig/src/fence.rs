@@ -1870,6 +1870,7 @@ impl NodeOpts {
                 supervise: self.supervise.clone(),
                 receive: self.receive.clone(),
                 extra: self.extra.clone(),
+                log_dir: None,
             };
             crate::nodes::write(rig, out, &spec)?;
         }

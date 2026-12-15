@@ -99,8 +99,9 @@
 //!   promotion, where the rig's device-state compare must name it.
 //! - `--plant fail-fused` (cut, fused): once armed by `fail-fused` on
 //!   stdin, the next fused `x-bennu-cut` fails right after the dirty bitmap
-//!   was cleared (`planted-fail-fused <E>`), the VM left stopped; it is
-//!   retried unfused in the same stopped window, then `cont`. Once.
+//!   was cleared (`planted-fail-fused <E>`); the fork resumes the VM it
+//!   stopped, `query-status` says it runs, and the cut is retried fused.
+//!   Once.
 //! - `--plant dev-delta-base` (cut): from the first cut whose grandparent's
 //!   device state differs from the parent's and encodes as a delta
 //!   against it, the device state is encoded so, a base the standby does not
@@ -200,7 +201,7 @@
 //! any error ends it.
 
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -213,6 +214,7 @@ use bennu_harness::gate::Mark;
 use bennu_harness::text::now_ns;
 use bennu_wire::crc32c::crc32c;
 
+use crate::evlog::Sink;
 use crate::checkpoint::{self, EpochRecord};
 use crate::crashpoint::{self, CrashPoint};
 use crate::delta;
@@ -578,7 +580,7 @@ impl Preship {
         link: &mut TcpStream,
         f: &mut Fork,
         epoch: u64,
-        log: &mut File,
+        log: &mut Sink,
     ) -> Result<()> {
         let t0 = now_ns();
         let reply = qmp.execute(&format!(
@@ -688,7 +690,7 @@ fn live_seed(
     file: &Path,
     passes: u8,
     skip_last: bool,
-    log: &mut File,
+    log: &mut Sink,
 ) -> Result<Option<String>> {
     // A zero timeout is refused by the socket: at least 1 ms.
     link.set_write_timeout(lost_after.map(|d| d.max(Duration::from_millis(1))))
@@ -794,7 +796,7 @@ fn live_seed(
 /// (`x-bennu-restart`, TASK-0134): every page dirty, nothing counted as
 /// shipped, so the seed carries all of RAM even if this QEMU cut for an
 /// earlier standby. Logged `restart t <t> us <us>`.
-fn restart(qmp: &mut Qmp, log: &mut File) -> Result<()> {
+fn restart(qmp: &mut Qmp, log: &mut Sink) -> Result<()> {
     let t0 = now_ns();
     qmp.execute(r#"{"execute": "x-bennu-restart"}"#)?;
     writeln!(log, "restart t {t0} us {}", (now_ns() - t0) / 1000)
@@ -1011,7 +1013,14 @@ pub fn run(cfg: &Config) -> Result<()> {
         // Only the output trigger reads the queue's events.
         GateKind::Queue => Driver::queue(&cfg.vm_dir, matches!(cfg.policy, Policy::Output { .. }))?,
     };
-    let mut gate = Gate::attach(&cfg.gate_log, driver)?;
+    // The rig installs the gate and writes its log, then hands it over; a
+    // node agent's supervisor writes its own (TASK-0164: nothing read back).
+    let mut gate = match &cfg.serving {
+        Some(s) if !cfg.gate_log.exists() && cfg.gate == GateKind::Queue => {
+            Gate::create_queue(&s.node, crate::gate::LIMIT_BYTES, &cfg.gate_log, driver)?
+        }
+        _ => Gate::attach(&cfg.gate_log, driver)?,
+    };
     if cfg.inflight > 1 {
         gate.set_in_flight(cfg.inflight)?;
     }
@@ -1052,11 +1061,7 @@ pub fn run(cfg: &Config) -> Result<()> {
         }
         None => Vec::new(),
     };
-    let mut log = OpenOptions::new()
-        .append(true)
-        .create_new(true)
-        .open(&cfg.log)
-        .map_err(|e| format!("{}: {e}", cfg.log.display()))?;
+    let mut log = Sink::create_new(&cfg.log)?;
     let uri = format!("file:{}", opt_path(&cfg.file)?);
     write!(
         log,
@@ -1495,7 +1500,7 @@ struct Pipe {
     acks: std::sync::mpsc::Receiver<Result<u64>>,
     /// Shipped and unacknowledged, oldest first; logged once released.
     inflight: std::collections::VecDeque<EpochRecord>,
-    log: File,
+    log: Sink,
     /// `--plant release-next`.
     release_next: bool,
     /// The newest epoch released (a planted release may run ahead).
@@ -1505,7 +1510,7 @@ struct Pipe {
 impl Pipe {
     /// Start reading acks from `link` (after the seed, whose ack the
     /// synchronous path read: nothing else is buffered on the stream).
-    fn start(k: u64, link: &TcpStream, log: &File, release_next: bool) -> Result<Pipe> {
+    fn start(k: u64, link: &TcpStream, log: &Sink, release_next: bool) -> Result<Pipe> {
         let stream = link.try_clone().map_err(|e| format!("ack reader: {e}"))?;
         let (tx, acks) = std::sync::mpsc::channel();
         thread::spawn(move || {
@@ -2091,8 +2096,12 @@ fn cut_fork(
             if plants.fail_fused {
                 say(&format!("planted-fail-fused {epoch}"))?;
             }
-            let (r, c) = retry_cut(qmp, epoch, &cut_cmd(""), &e)?;
-            cont = c;
+            let (r, after) = retry_cut(qmp, epoch, fused && !fail, &cut_cmd, &e)?;
+            match after {
+                After::Resumed => resumed = true,
+                After::Cont => {}
+                After::Stopped => cont = false,
+            }
             (r, now_ns())
         }
     };
@@ -2925,19 +2934,44 @@ fn start_liveness(vm_dir: &Path, period: Duration) -> Result<Liveness> {
 /// then sends `cont`: not when the fused cut was refused because the VM
 /// was not running, since then someone else stopped it (an operator, a
 /// guest panic, an I/O-error pause) and it stays stopped.
-fn retry_cut(qmp: &mut Qmp, epoch: u64, cmd: &str, first: &str) -> Result<(String, bool)> {
+fn retry_cut(
+    qmp: &mut Qmp,
+    epoch: u64,
+    fused: bool,
+    cut: &dyn Fn(&str) -> String,
+    first: &str,
+) -> Result<(String, After)> {
     eprintln!("bennu-rig supervise: epoch {epoch}: x-bennu-cut failed, retrying once: {first}");
+    let after = if fused {
+        let st = qmp.execute(r#"{"execute": "query-status"}"#)?;
+        if qmp::field(&st, "running")? == "true" {
+            After::Resumed
+        } else {
+            eprintln!(
+                "bennu-rig supervise: epoch {epoch}: the VM was stopped by someone else ({}); cut, not resumed",
+                qmp::field(&st, "status").unwrap_or_default()
+            );
+            After::Stopped
+        }
+    } else {
+        After::Cont
+    };
+    let extra = if after == After::Resumed { r#", "resume": true"# } else { "" };
     let r = qmp
-        .execute_unbounded(cmd)
+        .execute_unbounded(&cut(extra))
         .map_err(|e2| format!("epoch {epoch}: x-bennu-cut failed twice: {first}; then {e2}"))?;
-    // The fork's refusal of `resume` on a VM that is not running.
-    let stopped_elsewhere = first.contains("the VM must be running (resume)");
-    if stopped_elsewhere {
-        eprintln!(
-            "bennu-rig supervise: epoch {epoch}: the VM was stopped by someone else; cut, not resumed"
-        );
-    }
-    Ok((r, !stopped_elsewhere))
+    Ok((r, after))
+}
+
+/// How [`retry_cut`] leaves the VM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum After {
+    /// Retried fused: the cut resumed it.
+    Resumed,
+    /// Stopped by this supervisor's `stop`: the caller sends `cont`.
+    Cont,
+    /// Stopped by something else: left stopped.
+    Stopped,
 }
 
 /// Ask `query-status` every `period`; `sent` holds the stamp of the
@@ -3020,7 +3054,7 @@ pub use crate::timers::{REPROTECT_RETRY, UNPROTECTED_AFTER};
 /// again a bound later). A stale-term refusal means the standby was
 /// granted the term (this primary is fenced): an error, the supervisor
 /// ends holding.
-fn ask_sole(s: &Serving, epoch: u64, waited: Duration, log: &mut File) -> Result<Option<u64>> {
+fn ask_sole(s: &Serving, epoch: u64, waited: Duration, log: &mut Sink) -> Result<Option<u64>> {
     let ms = waited.as_millis();
     let r = crate::witness::claim(s.witness, s.term, &s.node, crate::timers::SOLE_CLAIM);
     let (line, out) = match r {
@@ -3077,7 +3111,7 @@ fn serve_unprotected(gate: &mut Gate, link: &TcpStream, cfg: &Config, term: u64)
 /// a fence lifted within the holder timeout would let out is not
 /// covered). Cut capture with one batch in flight only: pipelining
 /// (`--inflight`) and the PoC-A2 delta path release unchecked.
-fn still_holder(s: &Serving, epoch: u64, waited: Duration, cfg: &Config, log: &mut File) -> Result<()> {
+fn still_holder(s: &Serving, epoch: u64, waited: Duration, cfg: &Config, log: &mut Sink) -> Result<()> {
     if waited <= crate::witness::HOLDER_TIMEOUT {
         return Ok(());
     }
@@ -3118,7 +3152,7 @@ fn still_holder(s: &Serving, epoch: u64, waited: Duration, cfg: &Config, log: &m
 /// it grants (the sole path of PRD decision 15). Returns the granted term.
 /// A stale-term refusal (the standby won) ends the supervisor, as in
 /// [`ask_sole`]. Planted `exit-on-stream-error`: ends holding instead.
-fn standby_lost(s: &Serving, why: &str, epoch: u64, cfg: &Config, log: &mut File) -> Result<u64> {
+fn standby_lost(s: &Serving, why: &str, epoch: u64, cfg: &Config, log: &mut Sink) -> Result<u64> {
     let line = format!("standby-lost epoch {epoch}: {why}");
     eprintln!("bennu-rig supervise: {line}");
     log.write_all(format!("{} {line}\n", now_ns()).as_bytes())
@@ -3153,7 +3187,7 @@ fn go_sole(
     serving: &mut Option<Serving>,
     term: u64,
     (unacked, link_fd): (&AtomicU64, &AtomicI32),
-    log: &mut File,
+    log: &mut Sink,
 ) -> Result<(TcpStream, BufReader<TcpStream>)> {
     unacked.store(0, Ordering::SeqCst);
     link_fd.store(-1, Ordering::SeqCst);
@@ -3189,7 +3223,7 @@ fn wait_for_standby(
     addr: SocketAddr,
     term: u64,
     retry: Duration,
-    log: &mut File,
+    log: &mut Sink,
 ) -> Result<(TcpStream, BufReader<TcpStream>)> {
     loop {
         thread::sleep(retry);
@@ -3217,11 +3251,8 @@ fn wait_for_standby(
 /// slice). `cat` reads it.
 fn write_status(cfg: &Config, term: u64, protected: bool) -> Result<()> {
     let path = cfg.status.clone().unwrap_or_else(|| cfg.log.with_file_name("status"));
-    let staging = path.with_extension("staging");
     let yes = if protected { "yes" } else { "no" };
-    std::fs::write(&staging, format!("role primary\nterm {term}\nprotected {yes}\n"))
-        .and_then(|()| std::fs::rename(&staging, &path))
-        .map_err(|e| format!("{}: {e}", path.display()))
+    crate::evlog::write_status(&path, &format!("role primary\nterm {term}\nprotected {yes}\n"))
 }
 
 /// Open the replication stream with the term this primary serves under
@@ -3376,10 +3407,10 @@ mod tests {
     /// A query-status answered after the reply timeout (QEMU's main loop
     /// held by a long cut) must not end the liveness questions with one
     /// left pending: its stamp would then count as a QEMU stall forever.
-    /// A fused cut refused because the VM was not running (an operator's
-    /// `stop`, a guest panic, an I/O-error pause) is retried unfused, and
-    /// the VM is left stopped; a fused cut that failed after stopping the
-    /// VM itself is retried and resumed.
+    /// A failed fused cut leaves the VM as it found it, so `query-status`
+    /// decides, whatever the error's text: a VM something else stopped (an
+    /// operator's `stop`, a guest panic, an I/O-error pause) is cut as it
+    /// is and left stopped; a running one is cut fused again.
     #[test]
     fn a_rejoin_seed_ships_each_page_once() {
         assert_eq!(union_sorted(&[1, 4, 9], &[2, 4, 10]), [1, 2, 4, 9, 10]);
@@ -3388,21 +3419,29 @@ mod tests {
 
     #[test]
     fn a_retried_cut_resumes_only_a_vm_it_stopped() {
-        let refused = r#"{"error": {"class": "GenericError", "desc": "x-bennu-cut: the VM must be running (resume)"}}"#;
-        let failed = r#"{"error": {"class": "GenericError", "desc": "x-bennu-cut: planted failure after the dirty bitmap was cleared"}}"#;
-        for (first, want_cont) in [(refused, false), (failed, true)] {
-            let (mut q, _) = qmp::fake(
-                Duration::from_secs(5),
-                vec![
-                    (Duration::ZERO, first),
-                    (Duration::ZERO, r#"{"return": {"pages": 1}}"#),
-                ],
-            );
-            let e = q
-                .execute(r#"{"execute": "x-bennu-cut", "arguments": {"resume": true}}"#)
-                .unwrap_err();
-            let (_, cont) = retry_cut(&mut q, 3, r#"{"execute": "x-bennu-cut"}"#, &e).unwrap();
-            assert_eq!(cont, want_cont, "{first}");
+        // The same unknown text for both: only the VM's state decides.
+        let error = r#"{"error": {"class": "GenericError", "desc": "x-bennu-cut: some reworded failure"}}"#;
+        let paused = r#"{"return": {"status": "paused", "running": false}}"#;
+        let io = r#"{"return": {"status": "io-error", "running": false}}"#;
+        let running = r#"{"return": {"status": "running", "running": true}}"#;
+        let cmd = |extra: &str| format!(r#"{{"execute": "x-bennu-cut", "arguments": {{"filename": "c"{extra}}}}}"#);
+        for (status, fused, want) in [
+            (paused, true, After::Stopped),
+            (io, true, After::Stopped),
+            (running, true, After::Resumed),
+            ("", false, After::Cont),
+        ] {
+            let mut script = vec![(Duration::ZERO, error)];
+            if fused {
+                script.push((Duration::ZERO, status));
+            }
+            script.push((Duration::ZERO, r#"{"return": {"pages": 1}}"#));
+            let (mut q, asked) = qmp::fake(Duration::from_secs(5), script);
+            let e = q.execute(&cmd(r#", "resume": true"#)).unwrap_err();
+            let (_, after) = retry_cut(&mut q, 3, fused, &cmd, &e).unwrap();
+            assert_eq!(after, want, "{status}");
+            let retried = asked.try_iter().last().unwrap();
+            assert_eq!(retried.contains("resume"), want == After::Resumed, "{retried}");
         }
     }
 

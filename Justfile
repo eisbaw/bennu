@@ -613,3 +613,27 @@ reboot n="3": qemu-bin guest
     done
     echo "runs in $dir; $bad failed"
     [ "$bad" -eq 0 ]
+
+# TASK-0164, outside the e2e budget: the nodes' log file systems filled mid-run, N runs each.
+# node-log-full (the nodes' default bounded logs: the supervisor and the receiver report the failed
+# writes and serve on; failover PASS) and its red control node-log-full-complete (logs complete:
+# the supervisor ends on the full file system, the gate holds, the client stalls)
+log-full n="3": qemu-bin guest
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build --workspace --locked
+    dir="target/log-full/$(date +%Y%m%dT%H%M%S)-$$"
+    mkdir -p "$dir"
+    bad=0
+    for r in $(seq 1 {{ n }}); do
+        for s in node-log-full node-log-full-complete; do
+            if target/debug/bennu-rig scenario "$s" --out "$dir/$s-r$r" --seed "$r" >"$dir/$s-r$r.log" 2>&1; then
+                echo "$s run $r: $(grep -h 'bounded logs:\|complete logs:' "$dir/$s-r$r.log" | cut -c1-160)"
+            else
+                bad=$((bad + 1))
+                echo "$s run $r: failed, see $dir/$s-r$r.log" >&2
+            fi
+        done
+    done
+    echo "runs in $dir; $bad failed"
+    [ "$bad" -eq 0 ]

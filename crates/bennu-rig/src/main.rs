@@ -409,8 +409,10 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
             "status",
             "check",
             "start",
+            "logs",
         ],
     )?;
+    bennu_rig::evlog::set_policy(o.get("logs").map_or("complete", String::as_str))?;
     let ms = |k: &str| -> Result<Option<Duration>, String> {
         o.get(k)
             .map(|s| {
@@ -610,8 +612,10 @@ fn cmd_receive(args: &[String]) -> Result<(), String> {
             "resave",
             "keep-generation",
             "track",
+            "logs",
         ],
     )?;
+    bennu_rig::evlog::set_policy(o.get("logs").map_or("complete", String::as_str))?;
     let witness = match (o.get("witness"), o.get("term"), o.get("node")) {
         (None, None, None) => None,
         (Some(a), Some(t), Some(n)) => {

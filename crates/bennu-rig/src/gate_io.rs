@@ -21,7 +21,7 @@
 //! ([`Driver::Queue`]): `x-bennu-cut` closes epochs, `x-bennu-release`
 //! releases them, `X_BENNU_OUTPUT_HELD` says an epoch holds output.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -29,6 +29,7 @@ use std::process::{Command, Stdio};
 use bennu_harness::gate::{self as oracle, GateEvent, GateLog, Mark};
 use bennu_harness::text::now_ns;
 
+use crate::evlog::Sink;
 use crate::gate::{self, Plug, Stats};
 use crate::netlink::{PlugAction, Rtnl};
 use crate::qmp::{self, Qmp};
@@ -38,7 +39,7 @@ use crate::topology as topo;
 pub struct Gate {
     node: String,
     plug: Plug,
-    log: File,
+    log: Sink,
     driver: Driver,
 }
 
@@ -139,11 +140,7 @@ impl Gate {
         let mut g = Gate {
             node: node.to_string(),
             plug: Plug::default(),
-            log: OpenOptions::new()
-                .append(true)
-                .create_new(true)
-                .open(log)
-                .map_err(|e| format!("{}: {e}", log.display()))?,
+            log: Sink::create_new(log)?,
             driver: Driver::Tc(enter),
         };
         g.log
@@ -181,11 +178,7 @@ impl Gate {
         let mut g = Gate {
             node: node.to_string(),
             plug: Plug::default(),
-            log: OpenOptions::new()
-                .append(true)
-                .create_new(true)
-                .open(log)
-                .map_err(|e| format!("{}: {e}", log.display()))?,
+            log: Sink::create_new(log)?,
             driver: Driver::Observer,
         };
         g.log
@@ -218,12 +211,27 @@ impl Gate {
         Ok(Gate {
             node: parsed.node,
             plug,
-            log: OpenOptions::new()
-                .append(true)
-                .open(log)
-                .map_err(|e| format!("{}: {e}", log.display()))?,
+            log: Sink::append(log)?,
             driver,
         })
+    }
+
+    /// The node agent's supervisor (TASK-0164): QEMU's queue, installed by
+    /// the node, and a `log` this supervisor creates (header and install
+    /// event) instead of reading one back. The queue may have closed
+    /// epochs for an earlier supervisor of the same QEMU: its filling
+    /// epoch is adopted from `x-bennu-queue`, as [`Gate::attach`] does.
+    pub fn create_queue(node: &str, limit: u64, log: &Path, mut driver: Driver) -> Result<Gate> {
+        let Driver::Queue(q) = &mut driver else {
+            return Err(format!("{}: create_queue wants the queue driver", log.display()));
+        };
+        let plug = Plug::starting_at(QueueState::parse(&q.execute(r#"{"execute": "x-bennu-queue"}"#)?)?.epoch);
+        let mut g = Gate { node: node.to_string(), plug, log: Sink::create_new(log)?, driver };
+        g.log
+            .write_all(oracle::log_header(node, limit).as_bytes())
+            .map_err(|e| format!("{}: {e}", log.display()))?;
+        g.append(|t| GateEvent::Install { t })?;
+        Ok(g)
     }
 
     /// `tc qdisc change ... plug <op>`, or its netlink equivalent.

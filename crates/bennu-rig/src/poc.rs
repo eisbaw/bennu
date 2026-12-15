@@ -293,8 +293,9 @@ pub enum Mode {
     /// promoted by the standby's detector as in [`Mode::Detect`]; no
     /// device-state compare at promotion (it needs the vmdesc). With
     /// `fail_fused` the client holds after ack K-1, the rig arms
-    /// `--plant fail-fused` and releases it: the next fused cut fails and
-    /// is retried unfused; the standby must promote that epoch or a later
+    /// `--plant fail-fused` and releases it: the next fused cut fails (the
+    /// fork resumes the VM) and is retried fused; the standby must promote
+    /// that epoch or a later
     /// one. Both: the standby QEMU must have loaded a stream without vmdesc.
     Production {
         fail_fused: bool,
@@ -727,7 +728,7 @@ fn run_with(
     // could leave: its epoch.
     let failed_fused = if fail_fused {
         let l = sup.wait_line("planted-fail-fused", SUPERVISOR_TIMEOUT)?;
-        say(&format!("{scenario}: supervisor {l}, retried unfused"));
+        say(&format!("{scenario}: supervisor {l}, retried"));
         Some(stalled_epoch(&l)?)
     } else {
         None

@@ -53,6 +53,7 @@ use std::time::Duration;
 use bennu_harness::text::now_ns;
 use bennu_wire::crc32c::Crc32c;
 
+use crate::evlog::Sink;
 use crate::checkpoint;
 use crate::crashpoint::{self, CrashPoint};
 use crate::delta;
@@ -73,6 +74,13 @@ macro_rules! log_line {
     }};
 }
 
+/// Append one line to `log` through a handle of its own (another thread's
+/// or a later step's), under the process's log policy ([`Sink`]).
+fn append_line(log: &Path, line: &str) -> Result<()> {
+    let mut f = Sink::append(log)?;
+    log_line!(f, "{line}").map_err(|e| format!("{}: {e}", log.display()))
+}
+
 /// Name of the symlink naming the promotable checkpoint.
 pub const CURRENT: &str = "current";
 
@@ -81,11 +89,7 @@ pub const CURRENT: &str = "current";
 /// bound. Returns when the supervisor closes the connection.
 pub fn run(listen: SocketAddr, dir: &Path, log: &Path) -> Result<()> {
     let listener = TcpListener::bind(listen).map_err(|e| format!("bind {listen}: {e}"))?;
-    let mut log = OpenOptions::new()
-        .append(true)
-        .create_new(true)
-        .open(log)
-        .map_err(|e| format!("{}: {e}", log.display()))?;
+    let mut log = Sink::create_new(log)?;
     log_line!(log, "bennu-receiver-log 1\nclock realtime\nlisten {listen}")
         .map_err(|e| format!("receiver log: {e}"))?;
     println!("listening {listen}");
@@ -243,11 +247,7 @@ pub fn run_delta(
     }
     let listener = TcpListener::bind(listen).map_err(|e| format!("bind {listen}: {e}"))?;
     let log_path = log;
-    let mut log = OpenOptions::new()
-        .append(true)
-        .create_new(true)
-        .open(log)
-        .map_err(|e| format!("{}: {e}", log.display()))?;
+    let mut log = Sink::create_new(log)?;
     // Memory commit where only this process's detector promotes (see
     // [`Held`]); the store's files where anything else reads them.
     let memory = detect.is_some() && crash_point.is_none() && archive.is_none() && !plant;
@@ -342,7 +342,7 @@ fn wait_lease_moved(
     term: u64,
     node: &str,
     detector: &std::thread::JoinHandle<()>,
-    log: &mut File,
+    log: &mut Sink,
 ) -> Result<()> {
     loop {
         if detector.is_finished() {
@@ -375,7 +375,7 @@ fn greet(
     input: &mut impl BufRead,
     reply: &mut impl Write,
     term: Option<u64>,
-    log: &mut File,
+    log: &mut Sink,
 ) -> Result<Option<String>> {
     let mut line = String::new();
     input
@@ -412,7 +412,7 @@ fn serve(
     listener: &TcpListener,
     dir: &Path,
     ram_file: &File,
-    log: &mut File,
+    log: &mut Sink,
     plants: (bool, Option<CrashPoint>, &AtomicBool),
     apply_early: bool,
     reemit: &AtomicBool,
@@ -1275,11 +1275,7 @@ pub fn activate_held(h: &Held, dir: &Path, ram: &Path, log: &Path) -> Result<(u6
     let dev = dir.join(format!("dev-{epoch}"));
     fs::write(&dev, &*h.dev).map_err(|e| format!("{}: {e}", dev.display()))?;
     let note = if h.applied { " redo-skipped" } else { "" };
-    OpenOptions::new()
-        .append(true)
-        .open(log)
-        .and_then(|mut f| log_line!(f, "{} activated {epoch}{note}", now_ns()))
-        .map_err(|e| format!("{}: {e}", log.display()))?;
+    append_line(log, &format!("{} activated {epoch}{note}", now_ns()))?;
     Ok((epoch, dev))
 }
 
@@ -1408,11 +1404,7 @@ fn queued(s: &std::net::TcpStream) -> u64 {
 /// Append `<t> <line>` to the log through its own handle; returns `t`.
 fn append(log: &Path, line: &str) -> Result<u64> {
     let t = now_ns();
-    OpenOptions::new()
-        .append(true)
-        .open(log)
-        .and_then(|mut f| log_line!(f, "{t} {line}"))
-        .map_err(|e| format!("{}: {e}", log.display()))?;
+    append_line(log, &format!("{t} {line}"))?;
     Ok(t)
 }
 
@@ -1445,7 +1437,7 @@ pub fn acks_of_log(text: &str) -> Vec<(u64, u64)> {
 /// Crash-point hook: log `<t> <line>` and park until killed. A log that
 /// cannot be written still parks: the rig then sees no `held` line and
 /// reports the point not reached.
-fn hold_at(log: &mut File, line: &str) -> ! {
+fn hold_at(log: &mut Sink, line: &str) -> ! {
     if let Err(e) = log_line!(log, "{} {line}", now_ns()).and_then(|()| log.flush()) {
         eprintln!("bennu-rig receive: receiver log: {e}");
     }
@@ -1463,10 +1455,7 @@ fn watch_stdin(armed: Arc<AtomicBool>, log: PathBuf, word: &'static str) {
                 continue;
             }
             armed.store(true, Ordering::SeqCst);
-            let noted = OpenOptions::new()
-                .append(true)
-                .open(&log)
-                .and_then(|mut f| log_line!(f, "{} armed", now_ns()));
+            let noted = append_line(&log, &format!("{} armed", now_ns()));
             if let Err(e) = noted {
                 eprintln!("bennu-rig receive: {}: {e}", log.display());
             }
@@ -1620,11 +1609,7 @@ pub fn redo_latest(dir: &Path, ram: &Path) -> Result<(u64, PathBuf)> {
 pub fn activate(dir: &Path, ram: &Path, log: &Path, redo: bool) -> Result<(u64, PathBuf)> {
     let (epoch, dev) = latest(dir, ram, redo)?;
     let plant = if redo { "" } else { " planted-without-redo" };
-    OpenOptions::new()
-        .append(true)
-        .open(log)
-        .and_then(|mut f| log_line!(f, "{} activated {epoch}{plant}", now_ns()))
-        .map_err(|e| format!("{}: {e}", log.display()))?;
+    append_line(log, &format!("{} activated {epoch}{plant}", now_ns()))?;
     Ok((epoch, dev))
 }
 
@@ -1867,7 +1852,7 @@ mod tests {
             .write(true)
             .open(&ram_path)
             .unwrap();
-        let mut log = File::create(d.join("receiver.log")).unwrap();
+        let mut log = Sink::create_new(&d.join("receiver.log")).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let at = listener.local_addr().unwrap();
         let apply = Mutex::new(Acks::new(1));
@@ -1966,7 +1951,7 @@ mod tests {
                 .write(true)
                 .open(&ram_path)
                 .unwrap();
-            let mut log = File::create(d.join("receiver.log")).unwrap();
+            let mut log = Sink::create_new(&d.join("receiver.log")).unwrap();
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let at = listener.local_addr().unwrap();
             let apply = Mutex::new(Acks::new(1));
