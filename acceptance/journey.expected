@@ -281,8 +281,11 @@ fence-grant-before-fence FAIL promoted-before-kill
 # nothing: exactly promoted-before-kill. What the grant is for: without
 # it a false detection is a second server.
 fence-promote-without-grant FAIL promoted-before-kill
-# fence-delayed-ack: what the fence is for (PRD open decision 2). Cut
-# policy output (pinned: one cut per reply, no background batch whose ack
+# fence-delayed-ack: what the fence is for (PRD open decision 2), judged
+# alone: the supervisor runs without the lease read before a late release
+# (--plant release-on-any-ack; TASK-0158 would otherwise end it
+# lost-lease on the late ack, see partition-old-primary-returns-late-ack).
+# Cut policy output (pinned: one cut per reply, no background batch whose ack
 # would be the delayed one). The client holds after ack K; everything the
 # replication link carries toward the primary is delayed 1.5 s (netem on
 # the switch-side port, far above the 50 ms detection timeout); the
@@ -338,6 +341,22 @@ fence-witness-unreachable FAIL reply-timeout
 # outcome-mismatch (TASK-0154); the rig's sole check must also name
 # output before the grant.
 fence-standby-killed-unprotected FAIL outcome-mismatch
+# fence-receiver-killed (TASK-0157): the standby's receiver process is
+# SIGKILLed on ack K, its links up, so the replication stream ends with a
+# FIN or RST instead of silence (a receiver that crashed or restarted).
+# The standby's node ends by itself. The primary logs standby-lost, asks
+# the witness at once, is granted term 2 as sole holder and serves on
+# unprotected. A kept run declared primary serves, protected no: PASS.
+# Checked in the run as fence-standby-killed (no frame before the grant,
+# one term change, client served).
+fence-receiver-killed PASS
+# fence-receiver-killed-exit: planted. As fence-receiver-killed, but the
+# supervisor ends on the stream error, holding (--plant
+# exit-on-stream-error, the behaviour before TASK-0157): its node ends
+# and stops QEMU, nobody serves: the client times out, the declared
+# emitter and term change do not happen, and the primary's guest cannot
+# be queried.
+fence-receiver-killed-exit FAIL reply-timeout outcome-mismatch outcome-mismatch query-failed
 #
 # reprotect-cycles (TASK-0138, TASK-0134, TASK-0093): re-protection by the
 # nodes. Three times: the standby's power is pulled on an ack, the
@@ -370,6 +389,14 @@ fence-standby-killed-unprotected FAIL outcome-mismatch
 # new standby, at term 2 from the lease, must refuse it naming both terms
 # ('stale-term sender 1, receiver 2'), end non-zero, and leave its RAM
 # file all zero.
+# reprotect-receiver-killed (TASK-0157), judged as reprotect-cycles, live
+# seed 2 passes: two cycles, the standby's receiver killed with its links
+# up each time. Cycle 1 on an ack: the primary goes sole (term 2) at once
+# on the stream error and serves on. The node comes back; once its
+# receiver logged the primary's hello, it is killed in its live seed:
+# the supervisor logs the loss in the seed, goes sole again (term 3)
+# and re-seeds the next node that comes back. Then the failover as
+# above. PASS.
 reprotect-cycles PASS
 #
 # fence-freeze-qemu, fence-freeze-supervisor (TASK-0072): a hung process
@@ -425,6 +452,21 @@ partition-primary-witness-cut PASS
 # everything: it must not emit. Declared standby; a frame of the old
 # primary after the heal gives two-emitters and outcome-mismatch.
 partition-old-primary-returns PASS
+# partition-old-primary-returns-late-ack (TASK-0158, H-f99f0c4f): as
+# fence-delayed-ack (the client's last reply's ack delayed toward the
+# primary, then the partition and the fence), and once the standby
+# promoted every link of the fenced old primary is restored, before the
+# delayed ack arrives; its own sole claim is held off past it
+# (--unprotected-after 6000). The ack waited far past the witness's holder
+# timeout, so the old primary reads the lease before releasing: term 2
+# held by the standby, it ends lost-lease and releases nothing. Declared
+# standby: PASS. Checked in the run: the supervisor logged lease-lost for
+# that epoch and never released it, the fence before the RARP.
+partition-old-primary-returns-late-ack PASS
+# partition-old-primary-returns-late-ack-any: planted. As above, but the
+# supervisor releases on any ack (--plant release-on-any-ack): the late
+# reply leaves the restored uplink after the standby's frames.
+partition-old-primary-returns-late-ack-any FAIL two-emitters outcome-mismatch
 # partition-repl-cut (TASK-0136): the replication link alone cut for good
 # on ack K; both nodes and the witness up. The standby claims and is
 # refused (the witness hears the primary); after --unprotected-after the

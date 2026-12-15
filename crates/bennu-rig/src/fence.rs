@@ -34,11 +34,22 @@
 //!   reply. With the fence the primary's uplink is cut by then: PASS, its
 //!   late frames undelivered. `-no-fence`: the planted agent cuts nothing,
 //!   the late frames are delivered: FAIL `two-emitters primary standby`.
+//! - `partition-old-primary-returns-late-ack` (TASK-0158): `fence-delayed-ack`
+//!   plus the fenced old primary's links restored after the promotion,
+//!   before its delayed ack arrives; its sole claim is held off past the
+//!   ack. The ack waited far past the holder timeout: it reads the lease,
+//!   finds the standby's term and ends lost-lease, releasing nothing:
+//!   PASS. `-any`: planted, it releases on the ack: two emitters.
 //! - `fence-standby-killed`: the standby's power is pulled on ack K. The
 //!   primary holds its output until its batch waited `--unprotected-after`,
 //!   is granted term 2 as sole holder and serves on unprotected (PRD
 //!   decision 15). A kept run, primary serves: PASS; the rig checks no
 //!   output before the grant ([`sole_check`]).
+//! - `fence-receiver-killed` (TASK-0157): the standby's receiver process
+//!   is killed on ack K, its links up: the stream ends with a FIN or RST.
+//!   The primary logs `standby-lost`, is granted term 2 at once and serves
+//!   on; checked as `fence-standby-killed`. `-exit`: planted supervisor
+//!   that ends on the stream error, holding: an outage.
 //! - `fence-witness-unreachable`: both witness links are cut, then
 //!   the replication link on ack K; the primary cannot go sole either. The standby detects, cannot claim, and
 //!   does not promote (it would go on applying, but nothing arrives); an outage, FAIL `reply-timeout`; the rig checks the
@@ -89,11 +100,29 @@ pub enum Case {
     DelayedAck {
         fence: bool,
     },
+    /// TASK-0158: `DelayedAck` with the fence, and the fenced old
+    /// primary's links restored once the standby promoted, before the
+    /// delayed ack arrives (`--unprotected-after` 5 s keeps its own sole
+    /// claim out of the way). The ack waited far past the holder timeout:
+    /// the old primary reads the lease, finds the standby's term and ends
+    /// lost-lease, releasing nothing. `any`: planted supervisor that
+    /// releases on any ack (`--plant release-on-any-ack`): two emitters.
+    ReturnsLateAck {
+        any: bool,
+    },
     /// `unprotected`: planted, the primary releases without acks once the
     /// standby is gone (`--plant early-release`, armed before the kill):
     /// the outage check must catch it.
     StandbyKilled {
         unprotected: bool,
+    },
+    /// TASK-0157: the standby's receiver process is killed on ack K, its
+    /// links up: the stream ends with a FIN or RST, not silence. The
+    /// primary takes the sole path at once and serves on. `exit`:
+    /// planted supervisor that ends on the stream error instead
+    /// (`--plant exit-on-stream-error`): nobody serves.
+    ReceiverKilled {
+        exit: bool,
     },
     WitnessUnreachable,
     /// Pull the power as the network sees it: every link of the primary
@@ -160,6 +189,7 @@ impl Case {
         match self {
             Case::WitnessUnreachable | Case::ClientCut | Case::StaleKilled { .. } => Outcome::Outage,
             Case::StandbyKilled { .. }
+            | Case::ReceiverKilled { .. }
             | Case::ReplCut
             | Case::WitnessKilled
             | Case::PrimaryWitnessCut
@@ -340,7 +370,7 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     } else {
         POSITIVE_REPLY_TIMEOUT_MS
     };
-    let delayed = matches!(case, Case::DelayedAck { .. });
+    let delayed = matches!(case, Case::DelayedAck { .. } | Case::ReturnsLateAck { .. });
     // An outage case declares that the primary emits nothing after the
     // fault, so no reply may be in flight at it: the client holds after
     // ack K and is released once the fault took effect (otherwise an ack
@@ -625,7 +655,12 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
             crate::rig::stop_tree(recv.child()).map_err(|e| format!("standby node: {e}"))?;
             t
         }
-        Case::DelayedAck { .. } => {
+        Case::ReceiverKilled { .. } => {
+            let t = crate::reprotect::kill_receiver(&mut rig, out, &mut recv, Some(trigger.seq))?;
+            say(&format!("{scenario}: the standby's node ended after its receiver"));
+            t
+        }
+        Case::DelayedAck { .. } | Case::ReturnsLateAck { .. } => {
             let (e, t) = delay_then_partition(&mut rig, out, &release, trigger.seq)?;
             delayed_epoch = Some(e);
             t
@@ -644,7 +679,7 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     } else {
         None
     };
-    if case == Case::OldPrimaryReturns {
+    if matches!(case, Case::OldPrimaryReturns | Case::ReturnsLateAck { .. }) {
         // The fenced old primary comes back: every link restored while
         // the client runs on (its port cut by the fence included).
         for l in topo::links_of(PRIMARY) {
@@ -688,9 +723,13 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     // The delayed ack reaches the primary, which then releases the reply:
     // wait for that release before the captures stop, so its frames are
     // in the evidence.
-    let late = match delayed_epoch {
-        Some(e) => Some(wait_release(out, e, ACK_DELAY * 4)?),
-        None => None,
+    let late = match (delayed_epoch, case) {
+        (Some(e), Case::ReturnsLateAck { any: false }) => {
+            lease_lost_check(out, e, ACK_DELAY * 4)?;
+            None
+        }
+        (Some(e), _) => Some(wait_release(out, e, ACK_DELAY * 4)?),
+        (None, _) => None,
     };
     // The lease once the client ended: with the first, it judges
     // `expect protected` (TASK-0154).
@@ -732,6 +771,7 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         | Case::PrimaryKilled
         | Case::Weather { failover: true }
         | Case::DelayedAck { fence: true }
+        | Case::ReturnsLateAck { .. }
         | Case::Freeze(_) => {
             rig_did_not_promote(out)?;
             let f = fence_t.ok_or("no 'fence primary' in rig.log")?;
@@ -776,8 +816,21 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         ));
     }
     match case {
-        Case::StandbyKilled { unprotected: false } | Case::ReplCut => {
-            sole_check(out, &seen, fault_t)?
+        Case::StandbyKilled { unprotected: false }
+        | Case::ReplCut
+        | Case::ReceiverKilled { exit: false } => {
+            sole_check(out, &seen, fault_t)?;
+            if case == (Case::ReceiverKilled { exit: false }) {
+                lost_then_sole(out)?;
+            }
+        }
+        Case::ReceiverKilled { exit: true } => {
+            let log = read(out, "supervisor.log")?;
+            ensure(
+                log.contains(" standby-lost ") && !log.contains(" unprotected term "),
+                || "plant void: the supervisor did not end on the stream error".into(),
+            )?;
+            say(&format!("{scenario}: the planted supervisor ended on the stream error, holding"));
         }
         Case::StandbyKilled { unprotected: true } => match sole_check(out, &seen, fault_t) {
             Err(e) if e.contains("output before the grant") => {
@@ -1176,6 +1229,40 @@ fn committed(log: &str) -> Vec<u64> {
             (w.nth(1) == Some("committed")).then(|| w.next()?.parse().ok())?
         })
         .collect()
+}
+
+/// TASK-0157: the primary saw the stream error (`standby-lost`) and its
+/// very next line is the grant (`unprotected term 2`): sole at once on the
+/// error, not a bound later.
+fn lost_then_sole(out: &Path) -> Result<()> {
+    let log = read(out, "supervisor.log")?;
+    let mut lines = log.lines().skip_while(|l| !l.contains(" standby-lost "));
+    let lost = lines.next().ok_or("no standby-lost in supervisor.log")?;
+    let next = lines.next().unwrap_or("");
+    ensure(next.contains(&format!(" unprotected term {} ", FIRST_TERM + 1)), || {
+        format!("after '{lost}' the supervisor logged '{next}', not the sole grant")
+    })?;
+    say(&format!("the stream error, then the grant: '{lost}', '{next}'"));
+    Ok(())
+}
+
+/// TASK-0158: the old primary got the delayed ack of epoch `e`, read the
+/// lease (the standby's term) and ended lost-lease without releasing `e`.
+fn lease_lost_check(out: &Path, e: u64, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    let want = format!(" lease-lost epoch {e} ");
+    while !read(out, "supervisor.log")?.contains(&want) {
+        ensure(Instant::now() < deadline, || {
+            format!("no '{}' in supervisor.log within {timeout:?}", want.trim())
+        })?;
+        thread::sleep(POLL);
+    }
+    ensure(
+        !epoch_records(out)?.iter().any(|r| r.epoch == e),
+        || format!("epoch {e} released although the lease was lost"),
+    )?;
+    say(&format!("the old primary read the lease on the late ack of epoch {e}: lost, nothing released"));
+    Ok(())
 }
 
 /// Wait until the supervisor logged epoch `e` (it logs an epoch once it
@@ -1704,6 +1791,13 @@ impl NodeOpts {
             Some("early-release")
         } else if opts.reprotect.is_some_and(|r| r.stale_hello) {
             Some("stale-hello")
+        } else if case == (Case::ReceiverKilled { exit: true }) {
+            Some("exit-on-stream-error")
+        } else if matches!(case, Case::ReturnsLateAck { any: true } | Case::DelayedAck { .. }) {
+            // fence-delayed-ack judges the fence alone: without the lease
+            // check (TASK-0158) the late ack releases, and the fence must
+            // drop it (or, planted away, two emitters).
+            Some("release-on-any-ack")
         } else if weather == Some(crate::weather::Plant::ReleaseOnSend) {
             Some("release-on-send")
         } else {
@@ -1712,7 +1806,7 @@ impl NodeOpts {
         if let Some(p) = plant {
             sup("--plant", p.into());
         }
-        if matches!(case, Case::DelayedAck { .. }) {
+        if matches!(case, Case::DelayedAck { .. } | Case::ReturnsLateAck { .. }) {
             // The delayed ack needs the one cut the reply triggers, and no
             // background cut whose ack would be the one delayed instead.
             sup("--policy", "output".into());
@@ -1747,6 +1841,11 @@ impl NodeOpts {
         }
         if weather == Some(crate::weather::Plant::Never) {
             n.extra.push("unprotected-after never".into());
+        }
+        if matches!(case, Case::ReturnsLateAck { .. }) {
+            // Past the delayed ack: the old primary's sole claim, refused
+            // stale-term, would otherwise end it before the ack arrives.
+            n.extra.push(format!("unprotected-after {}", ACK_DELAY.as_millis() * 4));
         }
         n
     }
@@ -1962,7 +2061,10 @@ fn protection_expected(
     match case.outcome() {
         Outcome::Promoted => false,
         _ => match case {
-            Case::StandbyKilled { .. } | Case::ReplCut | Case::StaleKilled { .. } => false,
+            Case::StandbyKilled { .. }
+            | Case::ReceiverKilled { .. }
+            | Case::ReplCut
+            | Case::StaleKilled { .. } => false,
             Case::Weather { .. } => weather.is_none_or(|(c, plant)| {
                 c.protected || plant == Some(crate::weather::Plant::Never)
             }),

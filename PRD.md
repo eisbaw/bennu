@@ -734,6 +734,22 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
     ended while heartbeats still pass asks the witness's lease (`lease`)
     every 250 ms and ends the same way once another node holds a later
     term, instead of waiting for the primary to die.
+    A replication stream error (closed, reset, a failed write, also in a
+    live seed, whose writes are bounded by the same bound) means the
+    standby is lost, however it ended (TASK-0157): the supervisor logs
+    `standby-lost` and asks at once, not after the bound; a receiver
+    killed with its links up -> next reply 12-13 ms. With `never` a
+    stream error still ends the supervisor, holding.
+    An ack is no proof of the lease (TASK-0158, H-f99f0c4f): one that
+    waited past the witness's 50 ms holder timeout may have crossed a
+    failover whose fence was lifted since, so before releasing on it the
+    supervisor reads the lease: its node and term, release; anything else
+    ends it lost-lease (exit 4), holding; no answer, hold and ask again.
+    Limits: both apply to cut capture with one batch in flight only
+    (`--inflight` above 1 and the PoC-A2 delta path neither go sole nor
+    read the lease); a faster release rests on the fence alone; while
+    the witness is unreachable a slow ack holds output until it answers,
+    even with a healthy standby.
     Witness unreachable: the primary keeps holding and asks again every
     bound. A stale-term refusal of the primary's own claim (the standby
     won the term) ends the supervisor, holding. A replication stream

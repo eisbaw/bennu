@@ -16,6 +16,11 @@
 //! (`reprotected <T> ...`). No rig promotion: a later failover is the
 //! standby's detector and the witness's grant, judged by the checker.
 //!
+//! In a receiver cycle (TASK-0157) the standby's receiver process is
+//! killed with its links up: the first on an ack, each later one in the
+//! live seed of the node that came back (once it logged the hello).
+//! The stream error is the loss; the supervisor goes sole at once.
+//!
 //! In a witness-return cycle the standby is not lost: its receiver ends
 //! resync-needed (exit 3) and its node agent starts the fresh standby by
 //! itself.
@@ -50,6 +55,11 @@ pub struct Reprotect {
     /// TASK-0093: the standby is not lost but cut off while the witness is
     /// unreachable (see [`witness_return`]).
     pub witness_return: bool,
+    /// TASK-0157: the standby's receiver is killed, its links up (see
+    /// [`kill_receiver`]): the first loss on an ack, every later one in
+    /// the live seed of the node that came back (the cycle before ends
+    /// unprotected).
+    pub receiver: bool,
 }
 
 /// The ack the primary is killed on after the cycles (the journey's K):
@@ -71,16 +81,19 @@ const REPROTECTED_BOUND: Duration = Duration::from_secs(20);
 pub struct Cycle {
     pub ack: u64,
     pub kill_t: u64,
+    /// The primary was protected at the loss: it must hold its output
+    /// until the sole grant. A loss in the seed of a re-protection finds
+    /// it unprotected already.
+    pub protected_at_kill: bool,
     /// The node started coming back (links restored first).
     pub node_back_t: u64,
     /// The new receiver listens.
     pub listening_t: u64,
-    /// The supervisor's `reprotected` line was read.
-    pub reprotected_seen_t: u64,
+    /// The supervisor's `reprotected` line was read, and its
+    /// unprotected -> released first cut of the new standby, ms; `None`
+    /// when the next loss came in the new standby's seed.
+    pub reprotected: Option<(u64, u64)>,
     pub term: u64,
-    /// The supervisor's unprotected -> released first cut of the new
-    /// standby, ms.
-    pub unprotected_ms: u64,
 }
 
 /// Run `r.cycles` cycles (see the module doc), the first on ack `first`.
@@ -100,64 +113,183 @@ pub(crate) fn run(
 ) -> Result<Vec<Cycle>> {
     let mut cycles = Vec::new();
     let mut at = first;
+    // The node that came back in the cycle before is being seeded: this
+    // cycle's loss is its receiver, killed in the seed.
+    let mut in_seed = false;
+    // The witness-return cycle waits for the sole grant itself.
+    let mut returned = None;
     for i in 1..=r.cycles {
-        let ack = wait_acks(out, client, at)?;
-        let (kill_t, line) = if r.witness_return {
-            witness_return(rig, out, sup, ack)?
+        let (ack, kill_t) = if in_seed {
+            (acks_now(out)?, kill_in_seed(rig, out, recv, i)?)
         } else {
-            // Power pulled as kill_node does it, but noted, not a `kill`
-            // line: the rig log has one kill per node, the primary's last.
-            let t = rig.cut_all(&topo::links_of(STANDBY))?;
-            rig.event(|t| bennu_harness::rig_log::RigEvent::Note {
-                t,
-                text: format!("standby power pulled on ack {ack} (re-protection cycle {i})"),
-            })?;
-            rig.remove_guest(STANDBY)?;
-            crate::rig::stop_tree(recv.child()).map_err(|e| format!("standby node: {e}"))?;
-            let line = sup
+            let ack = wait_acks(out, client, at)?;
+            let t = if r.witness_return {
+                let (t, line) = witness_return(rig, out, sup, ack)?;
+                returned = Some(line);
+                t
+            } else if r.receiver {
+                let t = kill_receiver(rig, out, recv, None)?;
+                rig.event(|t| bennu_harness::rig_log::RigEvent::Note {
+                    t,
+                    text: format!("that was on ack {ack} (re-protection cycle {i})"),
+                })?;
+                t
+            } else {
+                // Power pulled as kill_node does it, but noted, not a `kill`
+                // line: the rig log has one kill per node, the primary's last.
+                let t = rig.cut_all(&topo::links_of(STANDBY))?;
+                rig.event(|t| bennu_harness::rig_log::RigEvent::Note {
+                    t,
+                    text: format!("standby power pulled on ack {ack} (re-protection cycle {i})"),
+                })?;
+                rig.remove_guest(STANDBY)?;
+                crate::rig::stop_tree(recv.child()).map_err(|e| format!("standby node: {e}"))?;
+                t
+            };
+            (ack, t)
+        };
+        let line = match returned.take() {
+            Some(l) => l,
+            None => sup
                 .wait_line("unprotected", UNPROTECTED_BOUND)
-                .map_err(|e| format!("cycle {i}: {e}"))?;
-            (t, line)
+                .map_err(|e| format!("cycle {i}: {e}"))?,
         };
         let term: u64 = word_after(&line, "unprotected")?;
-        say(&format!("reprotect cycle {i}: standby killed on ack {ack}; {line}"));
+        say(&format!("reprotect cycle {i}: standby lost on ack {ack}; {line}"));
+        let protected_at_kill = !in_seed;
         let node_back_t = now_ns();
         if r.witness_return {
             // Its agent started a fresh standby on the resync by itself.
             recv.wait_line("listening", REPROTECTED_BOUND)
                 .map_err(|e| format!("cycle {i}: {STANDBY} node: {e}"))?;
         } else {
-            *recv = restart_standby(rig, out)?;
+            *recv = restart_standby(rig, out, !r.receiver)?;
         }
         let listening_t = now_ns();
         if r.stale_hello {
             stale_hello_check(out, recv, ram_file, term)?;
             return Ok(cycles);
         }
-        let line = sup
-            .wait_line("reprotected", REPROTECTED_BOUND)
-            .map_err(|e| format!("cycle {i}: {e}"))?;
-        let reprotected_seen_t = now_ns();
-        let (t, ms) = (word_after(&line, "reprotected")?, word_after(&line, "unprotected-ms")?);
-        ensure(t == term, || format!("cycle {i}: unprotected under {term}, '{line}'"))?;
-        let status = read(out, &format!("status-{PRIMARY}"))?;
-        ensure(
-            status == format!("role primary\nterm {term}\nprotected yes\n"),
-            || format!("cycle {i}: status after '{line}':\n{status}"),
-        )?;
-        say(&format!("reprotect cycle {i}: {line}"));
+        in_seed = r.receiver && i < r.cycles;
+        let reprotected = if in_seed {
+            None
+        } else {
+            let line = sup
+                .wait_line("reprotected", REPROTECTED_BOUND)
+                .map_err(|e| format!("cycle {i}: {e}"))?;
+            let seen_t = now_ns();
+            let (t, ms) = (word_after(&line, "reprotected")?, word_after(&line, "unprotected-ms")?);
+            ensure(t == term, || format!("cycle {i}: unprotected under {term}, '{line}'"))?;
+            let status = read(out, &format!("status-{PRIMARY}"))?;
+            ensure(
+                status == format!("role primary\nterm {term}\nprotected yes\n"),
+                || format!("cycle {i}: status after '{line}':\n{status}"),
+            )?;
+            say(&format!("reprotect cycle {i}: {line}"));
+            Some((seen_t, ms))
+        };
         cycles.push(Cycle {
             ack,
             kill_t,
+            protected_at_kill,
             node_back_t,
             listening_t,
-            reprotected_seen_t,
+            reprotected,
             term,
-            unprotected_ms: ms,
         });
         at = acks_now(out)? + CYCLE_ACKS;
     }
     Ok(cycles)
+}
+
+/// Bounds the standby node's own end after its receiver was killed.
+const NODE_END_BOUND: Duration = Duration::from_secs(10);
+
+/// TASK-0157: SIGKILL the standby's receiver process (by its node log),
+/// its links up, so the replication stream ends with a FIN or RST, not
+/// silence. With `after_ack` the kill is the run's fault (`kill standby
+/// after-ack K`), else a note. The node agent must end by itself (a role
+/// process killed is nothing it handles; it stops its QEMU first); the rig
+/// then reaps what is left. Returns the kill's stamp.
+pub(crate) fn kill_receiver(
+    rig: &mut Rig,
+    out: &Path,
+    recv: &mut Supervisor,
+    after_ack: Option<u64>,
+) -> Result<u64> {
+    use bennu_harness::rig_log::RigEvent;
+    let pid = crate::node::last_pid(&crate::nodes::log(out, STANDBY)?, "receiver")
+        .ok_or_else(|| format!("node-{STANDBY}.log: no receiver pid"))?;
+    let t = match after_ack {
+        Some(seq) => rig.event(|t| RigEvent::Kill {
+            t,
+            node: STANDBY.into(),
+            after_ack: Some(seq),
+        })?,
+        None => rig.event(|t| RigEvent::Note {
+            t,
+            text: format!("standby receiver {pid} killed, links up"),
+        })?,
+    };
+    crate::rig::signal(pid, "KILL")?;
+    let deadline = Instant::now() + NODE_END_BOUND;
+    while crate::rig::alive(recv.child().id()) {
+        ensure(Instant::now() < deadline, || {
+            format!("the {STANDBY} node still runs {NODE_END_BOUND:?} after its receiver was killed")
+        })?;
+        thread::sleep(POLL);
+    }
+    rig.remove_guest(STANDBY)?;
+    crate::rig::stop_tree(recv.child()).map_err(|e| format!("standby node: {e}"))?;
+    if after_ack.is_some() {
+        rig.event(|t| RigEvent::Dead {
+            t,
+            node: STANDBY.into(),
+        })?;
+    }
+    Ok(t)
+}
+
+/// TASK-0157: the node that came back is being seeded: once its receiver
+/// logged the primary's hello (the seed follows at once: restart, live
+/// seed passes), kill it as [`kill_receiver`] does. The supervisor must
+/// have seen the loss in the live seed (`standby-lost epoch 0: seed pass`),
+/// checked here once it went sole again.
+fn kill_in_seed(rig: &mut Rig, out: &Path, recv: &mut Supervisor, i: u32) -> Result<u64> {
+    let log = latest_logs(out, STANDBY)?.join("receiver.log");
+    let deadline = Instant::now() + REPROTECTED_BOUND;
+    while !fs::read_to_string(&log).unwrap_or_default().contains(" hello ") {
+        ensure(Instant::now() < deadline, || {
+            format!("cycle {i}: no hello in {} within {REPROTECTED_BOUND:?}", log.display())
+        })?;
+        thread::sleep(Duration::from_millis(1));
+    }
+    let lost_before = seed_losses(out)?;
+    let t = kill_receiver(rig, out, recv, None)?;
+    rig.event(|t| bennu_harness::rig_log::RigEvent::Note {
+        t,
+        text: format!("that was in its seed (re-protection cycle {i})"),
+    })?;
+    let deadline = Instant::now() + UNPROTECTED_BOUND;
+    while seed_losses(out)? == lost_before {
+        ensure(Instant::now() < deadline, || {
+            format!(
+                "cycle {i}: the receiver was killed after the primary's hello, but the supervisor \
+                 logged no loss in the live seed:\n{}",
+                read(out, "supervisor.log").unwrap_or_default()
+            )
+        })?;
+        thread::sleep(POLL);
+    }
+    Ok(t)
+}
+
+/// The supervisor's `standby-lost` lines of a live seed.
+fn seed_losses(out: &Path) -> Result<usize> {
+    Ok(read(out, "supervisor.log")?
+        .lines()
+        .filter(|l| l.contains(" standby-lost epoch 0: seed pass "))
+        .count())
 }
 
 /// How long the witness stays unreachable after the replication cut in a
@@ -252,13 +384,15 @@ fn word_after(line: &str, key: &str) -> Result<u64> {
         .ok_or_else(|| format!("no number after '{key}' in '{line}'"))
 }
 
-/// The standby node boots again: its links restored, its agent started
+/// The standby node boots again: its links restored if `cut`, its agent started
 /// from its config (it takes the current term from the witness's lease
 /// and comes up as a fresh standby, logging into the first unused
 /// `standby-<k>/`). Returns the agent once its receiver listens.
-pub(crate) fn restart_standby(rig: &mut Rig, out: &Path) -> Result<Supervisor> {
-    for l in topo::links_of(STANDBY) {
-        rig.restore(&l)?;
+pub(crate) fn restart_standby(rig: &mut Rig, out: &Path, cut: bool) -> Result<Supervisor> {
+    if cut {
+        for l in topo::links_of(STANDBY) {
+            rig.restore(&l)?;
+        }
     }
     let mut node = crate::nodes::start(rig, out, STANDBY)?;
     node.wait_line("listening", REPROTECTED_BOUND)
@@ -334,24 +468,30 @@ pub fn report(out: &Path, seen: &[Seen], cycles: &[Cycle], grace: Duration) -> R
                 }
             })
             .ok_or_else(|| format!("cycle {}: no 'sole {PRIMARY} term {}' in witness.log", i + 1, c.term))?;
+        // A loss in a re-protection's seed finds the primary unprotected.
         let early = seen
             .iter()
-            .filter(|s| s.node == PRIMARY && s.headers.src_mac == GUEST_MAC)
+            .filter(|s| c.protected_at_kill && s.node == PRIMARY && s.headers.src_mac == GUEST_MAC)
             .filter(|s| s.t >= c.kill_t + grace && s.t < sole_t)
             .count();
         ensure(early == 0, || {
             format!("cycle {}: {early} guest frame(s) of {PRIMARY} after the standby's kill and before the sole grant", i + 1)
         })?;
+        let (back, total, sup_ms) = match c.reprotected {
+            Some((seen_t, sup_ms)) => (
+                format!("{:.1}", ms(c.listening_t, seen_t)),
+                format!("{:.1}", ms(c.kill_t, seen_t)),
+                sup_ms.to_string(),
+            ),
+            None => ("-".into(), "-".into(), "-".into()),
+        };
         text.push_str(&format!(
-            "cycle {} {} {} {:.1} {:.1} {:.1} {:.1} {}\n",
+            "cycle {} {} {} {:.1} {:.1} {back} {total} {sup_ms}\n",
             i + 1,
             c.ack,
             c.term,
             ms(c.kill_t, sole_t),
             ms(c.node_back_t, c.listening_t),
-            ms(c.listening_t, c.reprotected_seen_t),
-            ms(c.kill_t, c.reprotected_seen_t),
-            c.unprotected_ms
         ));
     }
     write_new(&out.join("reprotect"), &text)?;

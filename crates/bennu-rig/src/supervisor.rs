@@ -204,7 +204,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -381,6 +381,13 @@ pub enum Plant {
     /// primary that lost the lease would. The receiver, which took the
     /// witness's term, must refuse it, naming both terms.
     StaleHello,
+    /// TASK-0157: a replication stream error (closed, reset, a failed
+    /// write) ends the supervisor holding, as before a lost standby took
+    /// the sole path. From the start, not armed.
+    ExitOnStreamError,
+    /// TASK-0158: an ack releases its epoch however long it waited, without
+    /// reading the lease first. From the start, not armed.
+    ReleaseOnAnyAck,
 }
 
 /// The field `--plant dev-field` changes: the 16550 scratch register of
@@ -419,7 +426,9 @@ impl Plant {
             | Plant::SkipSeedPass
             | Plant::LateHold
             | Plant::NoRestart
-            | Plant::StaleHello => None,
+            | Plant::StaleHello
+            | Plant::ExitOnStreamError
+            | Plant::ReleaseOnAnyAck => None,
         }
     }
 }
@@ -652,9 +661,16 @@ const SEED_CHUNK: usize = 16384;
 /// first cut then ships what the last pass left dirty, with the guest
 /// stopped, and makes the standby's copy exact. One `seed-pass` line per
 /// pass in `supervisor.log`.
+///
+/// `lost_after` (`--unprotected-after`): a write that makes no progress
+/// for that long, or fails, means the standby is gone (TASK-0157): the
+/// seed stops and returns why, for the caller to take the sole path.
+/// Without it a failed write is an error.
+#[allow(clippy::too_many_arguments)]
 fn live_seed(
     qmp: &mut Qmp,
     link: &mut TcpStream,
+    lost_after: Option<Duration>,
     ram: &File,
     base: Option<Vec<u64>>,
     f: &mut Fork,
@@ -662,7 +678,10 @@ fn live_seed(
     passes: u8,
     skip_last: bool,
     log: &mut File,
-) -> Result<()> {
+) -> Result<Option<String>> {
+    // A zero timeout is refused by the socket: at least 1 ms.
+    link.set_write_timeout(lost_after.map(|d| d.max(Duration::from_millis(1))))
+        .map_err(|e| format!("replication socket timeout: {e}"))?;
     let idx_file = file.with_extension("seed");
     for pass in 1..=passes {
         let t0 = now_ns();
@@ -727,9 +746,16 @@ fn live_seed(
                     shadow_take(sh, chunk, &payload);
                 }
                 let line = h.line();
-                link.write_all(line.as_bytes())
-                    .and_then(|()| link.write_all(&payload))
-                    .map_err(|e| format!("seed pass {pass}: send: {e}"))?;
+                let sent = link
+                    .write_all(line.as_bytes())
+                    .and_then(|()| link.write_all(&payload));
+                match sent {
+                    Ok(()) => {}
+                    Err(e) if lost_after.is_some() => {
+                        return Ok(Some(format!("seed pass {pass}: send: {e}")));
+                    }
+                    Err(e) => return Err(format!("seed pass {pass}: send: {e}")),
+                }
                 bytes += (line.len() + payload.len()) as u64;
             }
         }
@@ -748,7 +774,9 @@ fn live_seed(
         .map_err(|e| format!("supervisor log: {e}"))?;
     }
     f.live_seeded = true;
-    Ok(())
+    link.set_write_timeout(None)
+        .map_err(|e| format!("replication socket timeout: {e}"))?;
+    Ok(None)
 }
 
 /// Start a new session in QEMU for a standby whose RAM file is all zero
@@ -1085,9 +1113,10 @@ pub fn run(cfg: &Config) -> Result<()> {
         {
             let ram = File::open(ram).map_err(|e| format!("{}: {e}", ram.display()))?;
             let base = seed_base.map(crate::poc::read_index).transpose()?;
-            live_seed(
+            let lost = live_seed(
                 &mut qmp,
                 &mut link,
+                cfg.unprotected_after,
                 &ram,
                 base,
                 f,
@@ -1096,6 +1125,20 @@ pub fn run(cfg: &Config) -> Result<()> {
                 cfg.plant == Plant::SkipSeedPass,
                 &mut log,
             )?;
+            if let Some(why) = lost {
+                // No generation on the standby yet; the sole path anyway,
+                // so the lost standby can never be continued (TASK-0157).
+                let s = serving.as_ref().ok_or("unprotected-after without a lease")?;
+                let term = standby_lost(s, &why, 0, cfg, &mut log)?;
+                // A re-protection that failed in its seed: unprotected since
+                // the earlier grant.
+                unprotected_since.get_or_insert(now_ns());
+                let water = (&*unacked, &*link_fd);
+                (link, acks) = go_sole(&mut gate, &link, cfg, &mut serving, term, water, &mut log)?;
+                f.new_session();
+                seed_base = None;
+                continue 'session;
+            }
         }
         let start = Instant::now();
         let mut tick = 0;
@@ -1297,28 +1340,14 @@ pub fn run(cfg: &Config) -> Result<()> {
                         let shipped = send_batch(
                             &mut link, &mut acks, &b.header, &b.payload, &mut r, stall, hold, late,
                         )?;
-                        if let (Shipped::Sole, Some(term)) = (shipped, granted) {
-                            serve_unprotected(&mut gate, &link, cfg, term)?;
-                            unacked.store(0, Ordering::SeqCst);
-                            link_fd.store(-1, Ordering::SeqCst);
-                            unprotected_since = Some(now_ns());
-                            // sch_plug gates hold one session: a queue only.
-                            let Some(retry) = cfg.reprotect.filter(|_| gate.is_queue()) else {
-                                // Unprotected for good: heartbeats go on.
-                                loop {
-                                    thread::park();
-                                }
-                            };
-                            let s = serving.as_mut().ok_or("sole without a lease")?;
-                            s.term = term;
-                            let hello_term = if cfg.plant == Plant::StaleHello {
-                                say(&format!("planted-stale-hello {}", term - 1))?;
-                                term - 1
-                            } else {
-                                term
-                            };
-                            (link, acks) = wait_for_standby(cfg.standby, hello_term, retry, &mut log)?;
-                            link_fd.store(std::os::fd::AsRawFd::as_raw_fd(&link), Ordering::SeqCst);
+                        if let Shipped::Lost(why) = &shipped {
+                            let s = serving.as_ref().ok_or("unprotected-after without a lease")?;
+                            granted = Some(standby_lost(s, why, epoch, cfg, &mut log)?);
+                        }
+                        if let (Shipped::Sole | Shipped::Lost(_), Some(term)) = (shipped, granted) {
+                            unprotected_since.get_or_insert(now_ns());
+                            let water = (&*unacked, &*link_fd);
+                            (link, acks) = go_sole(&mut gate, &link, cfg, &mut serving, term, water, &mut log)?;
                             f.new_session();
                             seed_base = None;
                             continue 'session;
@@ -1340,6 +1369,14 @@ pub fn run(cfg: &Config) -> Result<()> {
                     wait_held_filling(&mut gate, PLANT_WAIT)?;
                 }
                 if cfg.plant != Plant::ReleaseOnSend {
+                    // TASK-0158: cut capture, one batch in flight (the path that
+                    // goes sole); measured to the release, not to the ack.
+                    if let (Some(s), Some(_), Some(sent)) = (&serving, &batch, r.encoded_t)
+                        && cfg.plant != Plant::ReleaseOnAnyAck
+                    {
+                        let waited = Duration::from_nanos(now_ns().saturating_sub(sent));
+                        still_holder(s, r.epoch, waited, cfg, &mut log)?;
+                    }
                     r.released_t = now_ns();
                     gate.release_planted(r.epoch, ahead)?;
                     r.release_us = Some((now_ns() - r.released_t) / 1000);
@@ -2456,12 +2493,16 @@ fn ship_delta(
 }
 
 /// What a batch's wait for its ack ended in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Shipped {
     Acked,
     /// The standby was given up: the witness granted this primary the
     /// next term ([`Late`]).
     Sole,
+    /// The stream failed (closed, reset, a failed write): the standby is
+    /// gone whatever the reason, so this batch will never be acked. Only
+    /// a bounded wait reports it; the caller takes the sole path.
+    Lost(String),
 }
 
 /// The bound on a batch's wait for its ack (`--unprotected-after`), and
@@ -2528,7 +2569,8 @@ fn send_batch(
 /// [`send_batch`] with the send and the ack bounded by `late`: the
 /// socket's timeouts are set to what is left until the next deadline, and
 /// at each deadline the witness is asked. A partial write or ack line is
-/// kept and continued. The timeouts are cleared again before returning.
+/// kept and continued. The timeouts are cleared again before returning,
+/// except after a stream error ([`Shipped::Lost`]): that stream is done.
 fn send_batch_bounded(
     link: &mut TcpStream,
     acks: &mut BufReader<TcpStream>,
@@ -2571,10 +2613,10 @@ fn send_batch_bounded(
                     break 'ship true;
                 }
                 match link.write(&part[off..]) {
-                    Ok(0) => return Err(format!("ship batch {}: connection closed", r.epoch)),
+                    Ok(0) => return Ok(Shipped::Lost(format!("ship batch {}: connection closed", r.epoch))),
                     Ok(n) => off += n,
                     Err(e) if timed_out(&e) || e.kind() == ErrorKind::Interrupted => {}
-                    Err(e) => return Err(format!("ship batch {}: {e}", r.epoch)),
+                    Err(e) => return Ok(Shipped::Lost(format!("ship batch {}: {e}", r.epoch))),
                 }
             }
         }
@@ -2585,7 +2627,7 @@ fn send_batch_bounded(
             }
             let mut byte = [0u8; 64];
             match acks.read(&mut byte) {
-                Ok(0) => return Err(format!("ack of batch {}: connection closed", r.epoch)),
+                Ok(0) => return Ok(Shipped::Lost(format!("ack of batch {}: connection closed", r.epoch))),
                 Ok(n) => {
                     ack.extend_from_slice(&byte[..n]);
                     if ack.ends_with(b"\n") {
@@ -2593,7 +2635,7 @@ fn send_batch_bounded(
                     }
                 }
                 Err(e) if timed_out(&e) || e.kind() == ErrorKind::Interrupted => {}
-                Err(e) => return Err(format!("ack of batch {}: {e}", r.epoch)),
+                Err(e) => return Ok(Shipped::Lost(format!("ack of batch {}: {e}", r.epoch))),
             }
         }
     };
@@ -2987,6 +3029,121 @@ fn serve_unprotected(gate: &mut Gate, link: &TcpStream, cfg: &Config, term: u64)
     let _ = link.shutdown(std::net::Shutdown::Both);
     write_status(cfg, term, false)?;
     say(&format!("unprotected {term}"))
+}
+
+/// TASK-0158: an ack carries no proof that this primary still holds the
+/// lease. One that waited longer than the witness's holder timeout may
+/// have crossed a failover: the witness can have stopped hearing this
+/// primary, fenced it and granted the standby, and a fence lifted later
+/// would let the release out beside the promoted standby (two emitters,
+/// H-f99f0c4f). So before such a release the lease is read: this node
+/// and this term, release (`lease-checked`); anything else ends the
+/// supervisor as [`LOST_LEASE`], holding; a witness that cannot be asked
+/// keeps the output held, asking again every `--unprotected-after`
+/// (`lease-failed`). `waited` runs from the batch's encoding to the
+/// release. A faster release goes unchecked: a grant to another node
+/// comes after the fence, and a fence is not lifted that soon (what
+/// a fence lifted within the holder timeout would let out is not
+/// covered). Cut capture with one batch in flight only: pipelining
+/// (`--inflight`) and the PoC-A2 delta path release unchecked.
+fn still_holder(s: &Serving, epoch: u64, waited: Duration, cfg: &Config, log: &mut File) -> Result<()> {
+    if waited <= crate::witness::HOLDER_TIMEOUT {
+        return Ok(());
+    }
+    let ms = waited.as_millis();
+    loop {
+        let (line, out) = match crate::witness::lease_within(s.witness, crate::witness::FENCE_TIMEOUT) {
+            Ok(l) if l.term == s.term && l.holder == s.node => {
+                (format!("lease-checked epoch {epoch} acked-ms {ms}"), Some(Ok(())))
+            }
+            Ok(l) => (
+                format!("lease-lost epoch {epoch} acked-ms {ms} term {} holder {}", l.term, l.holder),
+                Some(Err(format!(
+                    "{LOST_LEASE}: the ack of epoch {epoch} came after {ms} ms; serving as {} under \
+                     term {}, but the witness's lease is term {} held by {}",
+                    s.node, s.term, l.term, l.holder
+                ))),
+            ),
+            Err(e) => (format!("lease-failed epoch {epoch} acked-ms {ms} {e}"), None),
+        };
+        log.write_all(format!("{} {line}\n", now_ns()).as_bytes())
+            .and_then(|()| log.flush())
+            .map_err(|e| format!("supervisor log: {e}"))?;
+        match out {
+            Some(r) => return r,
+            None => {
+                eprintln!("bennu-rig supervise: {line}");
+                thread::sleep(cfg.unprotected_after.unwrap_or(UNPROTECTED_AFTER));
+            }
+        }
+    }
+}
+
+/// TASK-0157: the replication stream failed (`why`), in the seed or with
+/// the batch of `epoch` in flight: the standby is gone, whatever ended it
+/// (a receiver that crashed or restarted closes or resets the stream with
+/// every link up). Logged `standby-lost`; then hold, asking the witness
+/// for the next term at once and every `--unprotected-after` after, until
+/// it grants (the sole path of PRD decision 15). Returns the granted term.
+/// A stale-term refusal (the standby won) ends the supervisor, as in
+/// [`ask_sole`]. Planted `exit-on-stream-error`: ends holding instead.
+fn standby_lost(s: &Serving, why: &str, epoch: u64, cfg: &Config, log: &mut File) -> Result<u64> {
+    let line = format!("standby-lost epoch {epoch}: {why}");
+    eprintln!("bennu-rig supervise: {line}");
+    log.write_all(format!("{} {line}\n", now_ns()).as_bytes())
+        .and_then(|()| log.flush())
+        .map_err(|e| format!("supervisor log: {e}"))?;
+    if cfg.plant == Plant::ExitOnStreamError {
+        say("planted-exit-on-stream-error")?;
+        return Err(why.to_string());
+    }
+    let bound = cfg
+        .unprotected_after
+        .ok_or("standby lost without --unprotected-after")?;
+    let since = Instant::now();
+    loop {
+        if let Some(term) = ask_sole(s, epoch, since.elapsed(), log)? {
+            return Ok(term);
+        }
+        thread::sleep(bound);
+    }
+}
+
+/// The witness named this primary sole holder of `term`: serve on
+/// unprotected ([`serve_unprotected`]) and, with `--reprotect-ms` and the
+/// queue, wait for the next standby under `term`; its stream and reader.
+/// Keeps the waterlevel's view (`unacked`, `link_fd`) in step. Without
+/// re-protection it never returns: it serves on unprotected for good
+/// (the heartbeats go on).
+fn go_sole(
+    gate: &mut Gate,
+    link: &TcpStream,
+    cfg: &Config,
+    serving: &mut Option<Serving>,
+    term: u64,
+    (unacked, link_fd): (&AtomicU64, &AtomicI32),
+    log: &mut File,
+) -> Result<(TcpStream, BufReader<TcpStream>)> {
+    unacked.store(0, Ordering::SeqCst);
+    link_fd.store(-1, Ordering::SeqCst);
+    serve_unprotected(gate, link, cfg, term)?;
+    // sch_plug gates hold one session: a queue only.
+    let Some(retry) = cfg.reprotect.filter(|_| gate.is_queue()) else {
+        loop {
+            thread::park();
+        }
+    };
+    let s = serving.as_mut().ok_or("sole without a lease")?;
+    s.term = term;
+    let hello_term = if cfg.plant == Plant::StaleHello {
+        say(&format!("planted-stale-hello {}", term - 1))?;
+        term - 1
+    } else {
+        term
+    };
+    let (l, a) = wait_for_standby(cfg.standby, hello_term, retry, log)?;
+    link_fd.store(std::os::fd::AsRawFd::as_raw_fd(&l), Ordering::SeqCst);
+    Ok((l, a))
 }
 
 /// Bounds one connection attempt to a standby while unprotected: its node

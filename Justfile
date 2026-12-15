@@ -534,3 +534,57 @@ reprotect n="3": qemu-bin guest
     grep '^round ' "$dir"/failover-cycles-r*/failover-cycles || true
     echo "runs in $dir; $bad failed"
     [ "$bad" -eq 0 ]
+
+# TASK-0157, outside the e2e budget (e2e runs fence-receiver-killed): a lost standby, N runs each.
+# Its power pulled (fence-standby-killed: silence, the primary goes sole after --unprotected-after);
+# its receiver killed with links up (fence-receiver-killed: a FIN or RST, sole at once) and the
+# planted supervisor that ends on that stream error (FAIL reply-timeout); reprotect-receiver-killed
+# (a receiver killed mid-run, the returning standby's receiver killed in its live seed, re-protected,
+# then a failover). Each asserts its verdict; then the per-cycle timing rows
+standby-lost n="3": qemu-bin guest
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build --workspace --locked
+    dir="target/standby-lost/$(date +%Y%m%dT%H%M%S)-$$"
+    mkdir -p "$dir"
+    bad=0
+    for r in $(seq 1 {{ n }}); do
+        for s in fence-standby-killed fence-receiver-killed fence-receiver-killed-exit reprotect-receiver-killed; do
+            if target/debug/bennu-rig scenario "$s" --out "$dir/$s-r$r" --seed "$r" >"$dir/$s-r$r.log" 2>&1; then
+                echo "$s run $r: $(grep -h '^verdict' "$dir/$s-r$r/verdict")"
+            else
+                bad=$((bad + 1))
+                echo "$s run $r: failed, see $dir/$s-r$r.log" >&2
+            fi
+        done
+    done
+    grep '^cycle ' "$dir"/reprotect-*/reprotect || true
+    echo "runs in $dir; $bad failed"
+    [ "$bad" -eq 0 ]
+
+# TASK-0158, outside the e2e budget (e2e runs partition-old-primary-returns once): the fenced old
+# primary returning, N runs; then the late-ack pair 3 runs each: its links restored before a
+# delayed ack arrives, the lease read before the release (PASS) and the planted release on any ack
+# (FAIL two-emitters). Each asserts its verdict
+old-primary-returns n="10": qemu-bin guest
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build --workspace --locked
+    dir="target/old-primary-returns/$(date +%Y%m%dT%H%M%S)-$$"
+    mkdir -p "$dir"
+    bad=0
+    run() {
+        if target/debug/bennu-rig scenario "$1" --out "$dir/$1-r$2" --seed "$2" >"$dir/$1-r$2.log" 2>&1; then
+            echo "$1 run $2: $(grep -h '^verdict' "$dir/$1-r$2/verdict")"
+        else
+            bad=$((bad + 1))
+            echo "$1 run $2: failed, see $dir/$1-r$2.log" >&2
+        fi
+    }
+    for r in $(seq 1 {{ n }}); do run partition-old-primary-returns "$r"; done
+    for r in 1 2 3; do
+        run partition-old-primary-returns-late-ack "$r"
+        run partition-old-primary-returns-late-ack-any "$r"
+    done
+    echo "runs in $dir; $bad failed"
+    [ "$bad" -eq 0 ]

@@ -123,7 +123,7 @@ const JOURNEYS: [&str; 31] = [
     "fence-grant-before-fence",
     "fence-delayed-ack",
     "fence-delayed-ack-no-fence",
-    "fence-standby-killed",
+    "fence-receiver-killed",
     "fence-standby-killed-unprotected",
     "reprotect-cycles",
     "fence-witness-unreachable",
@@ -564,8 +564,8 @@ pub fn selftest(out: &Path, seed: u64) -> Result<()> {
             Box::new(|| scenario(out, "fence-delayed-ack-no-fence", seed)),
         ),
         (
-            "standby killed: the primary holds until the witness names it sole holder, then serves on",
-            Box::new(|| scenario(out, "fence-standby-killed", seed)),
+            "standby's receiver killed, links up: a stream error is a lost standby, the primary goes sole and serves on",
+            Box::new(|| scenario(out, "fence-receiver-killed", seed)),
         ),
         (
             "planted primary releasing before the sole grant: the sole check bites",

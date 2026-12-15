@@ -117,6 +117,10 @@ impl Plug {
         self.filling
     }
 
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
     /// The oldest closed epoch awaiting its release.
     pub fn in_flight(&self) -> Option<u64> {
         self.in_flight.front().copied()
