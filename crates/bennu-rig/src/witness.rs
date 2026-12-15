@@ -54,16 +54,10 @@ use crate::topology as topo;
 pub const WITNESS_PORT: u16 = 4450;
 /// Port of the fence agent on the switch's witness-segment address.
 pub const FENCE_AGENT_PORT: u16 = 4451;
-/// How long the witness waits for the fence agent's confirmation before
-/// it refuses the claim. On the rig a fence is one spawned `tc`, which
-/// took up to 140 ms on a loaded host.
-pub const FENCE_TIMEOUT: Duration = Duration::from_millis(2000);
+pub use crate::timers::{FENCE_TIMEOUT, HOLDER_TIMEOUT};
 /// The planted grant-before-fence: how long after the grant the fence
 /// follows, so the grantee's promotion lands before it.
 pub const PLANT_FENCE_DELAY: Duration = Duration::from_millis(500);
-/// How long the witness must not have heard the holder before it grants
-/// a claim: the standby's detection timeout (`poc::DETECT_TIMEOUT_MS`).
-pub const HOLDER_TIMEOUT: Duration = Duration::from_millis(50);
 
 const STATE_MAGIC: &str = "bennu-witness-state 1";
 

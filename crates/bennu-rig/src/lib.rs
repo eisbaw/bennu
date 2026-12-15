@@ -52,6 +52,7 @@ pub mod schedule;
 pub mod selftest;
 pub mod supervisor;
 pub mod tcpopt;
+pub mod timers;
 pub mod topology;
 pub mod trigger;
 pub mod vm;

@@ -29,7 +29,6 @@
 //! timing split only. The rig never takes it as evidence that the standby
 //! promoted; that comes from the standby's RARP in the capture.
 
-use std::time::Duration;
 
 use crate::promote::Promotion;
 use crate::rig::Result;
@@ -131,19 +130,7 @@ impl Stall {
     }
 }
 
-/// A heartbeat reporting QEMU stalled this long ([`Stall`]) means a hung
-/// QEMU: detected at once, without the probe (the sender's own kernel is
-/// alive, so the probe could only refuse). The same as [`SILENT_BOUND`]:
-/// the primary may make no progress for this long, by either sign.
-pub const QEMU_STALL: Duration = SILENT_BOUND;
-
-/// How long a primary whose kernel answers the probe may stay silent
-/// before the standby claims anyway. A hung supervisor and a heartbeat
-/// thread that waits for a CPU look the same from here (no heartbeat, a
-/// kernel that answers), so only time tells them apart: this sits above
-/// the longest sender stall measured under host load (130 ms,
-/// TASK-0114). It bounds failover for a hung supervisor.
-pub const SILENT_BOUND: Duration = Duration::from_millis(200);
+pub use crate::timers::{PROBE_DEADLINE, QEMU_STALL, SILENT_BOUND};
 
 /// Whether heartbeat `h` reports a hung QEMU ([`QEMU_STALL`]). Pure.
 pub fn qemu_stalled(h: &Heard) -> bool {
@@ -200,10 +187,6 @@ pub fn next(last: Option<Heard>, now: u64, timeout_ns: u64) -> Next {
     }
 }
 
-/// How long the detector waits for the primary's kernel to answer its
-/// liveness probe (`probe.rs`) once the timeout passed. It adds to every
-/// true failover.
-pub const PROBE_DEADLINE: Duration = Duration::from_millis(10);
 
 /// The `receiver.log` line of a probe after heartbeat `h` timed out:
 /// answered after `rtt_us` (not put to the witness), or not within the
