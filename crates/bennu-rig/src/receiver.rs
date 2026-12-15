@@ -28,7 +28,9 @@
 //! disk, and the RAM file holds either its parent with part of it applied
 //! or all of it: [`redo_latest`] re-applies it (idempotent), which gives
 //! exactly generation E. The device state stays in the batch file until
-//! promotion loads it.
+//! promotion loads it. A receiver whose own detector promotes (no crash
+//! point, no archive) keeps the record in its memory instead ([`Held`]):
+//! no file on the path to the ack, and no redo once the apply finished.
 //!
 //! PoC-F: `preship <E>` messages (`delta.rs`) carry pages of the epoch the
 //! primary is filling. They are staged in memory, never written to the RAM
@@ -246,10 +248,14 @@ pub fn run_delta(
         .create_new(true)
         .open(log)
         .map_err(|e| format!("{}: {e}", log.display()))?;
+    // Memory commit where only this process's detector promotes (see
+    // [`Held`]); the store's files where anything else reads them.
+    let memory = detect.is_some() && crash_point.is_none() && archive.is_none() && !plant;
     log_line!(
         log,
-        "bennu-receiver-log 1\nclock realtime\nmode delta\nlisten {listen}\nram {}",
-        ram.display()
+        "bennu-receiver-log 1\nclock realtime\nmode delta\nlisten {listen}\nram {}\ncommit {}",
+        ram.display(),
+        if memory { "memory" } else { "file" }
     )
     .map_err(|e| format!("receiver log: {e}"))?;
     let term = detect.as_ref().map(|d| d.witness.term);
@@ -281,6 +287,7 @@ pub fn run_delta(
         &held,
         archive,
         term,
+        memory,
     );
     if let Err(e) = &served
         && e.starts_with(HELLO_REFUSED)
@@ -413,6 +420,7 @@ fn serve(
     held_gen: &AtomicU64,
     archive: Option<&Path>,
     term: Option<u64>,
+    memory: bool,
 ) -> Result<()> {
     let (plant, crash_point, armed) = plants;
     let (stream, peer) = listener.accept().map_err(|e| format!("accept: {e}"))?;
@@ -423,7 +431,10 @@ fn serve(
     let mut pending = greet(&mut input, &mut reply, term, log)?;
     let mut held = 0u64;
     // The device state of generation `held`: the base of the next delta.
-    let mut held_dev: Vec<u8> = Vec::new();
+    let mut held_dev: Arc<Vec<u8>> = Arc::default();
+    // A batch's receive buffer, reused: the payload of a batch no longer
+    // needed (memory commit: the record this batch replaces).
+    let mut spare: Vec<u8> = Vec::new();
     // PoC-F: pages pre-shipped for epoch `staged_for`, newest version of
     // each, until that epoch's batch commits.
     let mut pre: std::collections::BTreeMap<u64, Vec<u8>> = Default::default();
@@ -538,7 +549,8 @@ fn serve(
                 h.epoch, h.parent
             ));
         }
-        let mut payload = vec![0u8; h.payload_len()?];
+        let mut payload = std::mem::take(&mut spare);
+        payload.resize(h.payload_len()?, 0);
         input
             .read_exact(&mut payload)
             .map_err(|e| format!("batch {}: receive: {e}", h.epoch))?;
@@ -573,12 +585,14 @@ fn serve(
         } else {
             delta::merge_staged(&h, &payload, &pre)?
         };
+        let payload = Arc::new(payload);
         let (batch, prefix) = delta::decode_keeping_prefix(&h, &payload)?;
-        let dev = rebuild_dev(&h, batch.blob, &held_dev)?;
+        let dev = Arc::new(rebuild_dev(&h, batch.blob, &held_dev)?);
         // Before commit: a committed batch that cannot apply would leave no
         // promotable generation.
         fits(&batch, ram_file)?;
         let mut acks = apply.lock().map_err(|e| format!("apply lock: {e}"))?;
+        let checked_t = now_ns();
         if acks.stopped {
             // The detector fired: this standby may be promoted and running
             // on the RAM file, so the old primary's batch is not applied.
@@ -608,7 +622,22 @@ fn serve(
             // Shipped once (the seed); kept for promotion, never dropped.
             write_whole(dir, BLOCKS, &[batch.blocks])?;
         }
-        let record = commit(dir, &h, &payload, prefix, &dev)?;
+        // Memory commit (the detector's path): the record is this batch,
+        // kept under the apply lock for the detector's promotion; no file.
+        let record = if memory {
+            let old = acks.held.replace(Held {
+                header: h.clone(),
+                payload: Arc::clone(&payload),
+                dev: Arc::clone(&dev),
+                applied: false,
+            });
+            if let Some(v) = old.and_then(|o| Arc::try_unwrap(o.payload).ok()) {
+                spare = v;
+            }
+            None
+        } else {
+            Some(commit(dir, &h, &payload, prefix, &dev)?)
+        };
         let committed_t = now_ns();
         held = h.epoch;
         held_gen.store(held, Ordering::SeqCst);
@@ -644,7 +673,7 @@ fn serve(
         log_line!(
             log,
             "{acked_t} committed {} pages {} blob {} dev {} recv-t {recv_t} received-t \
-             {received_t} committed-t {committed_t} decoded-t {decoded_t} enc {} staged {staged} \
+             {received_t} committed-t {committed_t} decoded-t {decoded_t} checked-t {checked_t} enc {} staged {staged} \
              preshipped {preshipped}",
             h.epoch,
             h.pages,
@@ -659,7 +688,8 @@ fn serve(
             // the log does (`archive.rs`).
             let t0 = now_ns();
             let name = a.join(delta::batch_name(h.epoch));
-            fs::hard_link(&record, &name).map_err(|e| format!("{}: {e}", name.display()))?;
+            let record = record.as_ref().ok_or("the archive needs a file commit")?;
+            fs::hard_link(record, &name).map_err(|e| format!("{}: {e}", name.display()))?;
             let t1 = now_ns();
             log_line!(log, "{t1} archived {} ns {}", h.epoch, t1 - t0)
                 .map_err(|e| format!("receiver log: {e}"))?;
@@ -677,9 +707,17 @@ fn serve(
             );
         }
         apply_file(&batch, ram_file)?;
-        drop_older(dir, h.epoch)?;
+        if let Some(r) = acks.held.as_mut() {
+            r.applied = true;
+        } else {
+            drop_older(dir, h.epoch)?;
+        }
         held_dev = dev;
         pre.clear();
+        drop(batch);
+        if let Ok(v) = Arc::try_unwrap(payload) {
+            spare = v;
+        }
         log_line!(log, "{} applied {}", now_ns(), h.epoch)
             .and_then(|()| log.flush())
             .map_err(|e| format!("receiver log: {e}"))?;
@@ -981,7 +1019,7 @@ fn run_detector(
             Asked::NoAnswer => armed = now_ns(),
         }
     };
-    let commits = stop_acks(apply)?;
+    let (commits, record) = stop_acks(apply)?;
     let detected_t = append(log, &detect::render_detected(&heard, timeout_ms, cause))?;
     let (inflight, resave) = (d.inflight, d.resave);
     let (keep, track) = (d.keep_generation.as_deref(), d.track);
@@ -991,11 +1029,11 @@ fn run_detector(
         // off the path to the first frame.
         let reemit = ring
             .is_some()
-            .then(|| s.spawn(move || prepare_reemit(dir, &commits, inflight)));
+            .then(|| s.spawn(|| prepare_reemit(dir, record.as_ref(), &commits, inflight)));
         // Acks stopped after the grant, so the newest committed batch is
         // final. Planted: prepared and continued before any claim.
         let loaded =
-            promote::prepare_resident(&mut qmp, dir, ram, log, true, keep, track, resave, start)?;
+            promote::prepare_resident(&mut qmp, dir, record.as_ref(), ram, log, true, keep, track, resave, start)?;
         let p = promote::cont(&mut qmp, loaded, |_| Ok(now_ns()))?;
         if let (Some(ring), Some(r)) = (&ring, reemit) {
             let r = r.join().map_err(|_| "re-emit preparation panicked")??;
@@ -1169,10 +1207,10 @@ fn drain_heartbeats(sock: &UdpSocket, buf: &mut [u8]) -> Result<Option<detect::H
 /// lock), then sets the flag the main loop checks under it. From the
 /// return on, no batch is committed, applied or acked, however long the
 /// caller lives. Returns the commits acked until then, now final.
-fn stop_acks(apply: &Mutex<Acks>) -> Result<journal::Commits> {
+fn stop_acks(apply: &Mutex<Acks>) -> Result<(journal::Commits, Option<Held>)> {
     let mut a = apply.lock().map_err(|e| format!("apply lock: {e}"))?;
     a.stopped = true;
-    Ok(a.commits.clone())
+    Ok((a.commits.clone(), a.held.clone()))
 }
 
 /// What the apply lock guards besides the apply itself: whether acks
@@ -1180,6 +1218,9 @@ fn stop_acks(apply: &Mutex<Acks>) -> Result<journal::Commits> {
 struct Acks {
     stopped: bool,
     commits: journal::Commits,
+    /// Memory commit: the newest committed batch (`None` with a file
+    /// commit, whose record is `batch-E` in the store).
+    held: Option<Held>,
 }
 
 impl Acks {
@@ -1188,8 +1229,55 @@ impl Acks {
         Acks {
             stopped: false,
             commits: journal::Commits::new(inflight),
+            held: None,
         }
     }
+}
+
+/// The redo record of a memory commit: the batch as received (pages raw)
+/// and its whole device state. Only the receiver's own detector promotes
+/// from it, so it lives as long as the process: a receiver that dies
+/// loses the standby, as a standby host's loss would (PRD decision 2:
+/// an ack survives the primary's loss, not the standby's). Paths that
+/// promote from the store after the receiver stopped, crash points and
+/// the archive commit to files instead.
+#[derive(Clone)]
+pub struct Held {
+    pub header: delta::Header,
+    pub payload: Arc<Vec<u8>>,
+    pub dev: Arc<Vec<u8>>,
+    /// The pages are in the RAM file: promotion need not redo them.
+    pub applied: bool,
+}
+
+impl Held {
+    /// Bytes of the record as a file commit would write it.
+    pub fn bytes(&self) -> u64 {
+        (self.payload.len() + self.dev.len()) as u64 - self.header.blob + self.header.line().len() as u64
+    }
+}
+
+/// Promotion from a memory commit (see [`Held`]): redo its pages unless
+/// the apply finished, write its device state to `dev-<E>` in `dir` for
+/// the load, and log `activated <E>` (`redo-skipped` when applied).
+pub fn activate_held(h: &Held, dir: &Path, ram: &Path, log: &Path) -> Result<(u64, PathBuf)> {
+    let epoch = h.header.epoch;
+    if !h.applied {
+        let ram_file = OpenOptions::new()
+            .write(true)
+            .open(ram)
+            .map_err(|e| format!("{}: {e}", ram.display()))?;
+        apply_file(&delta::layout(&h.header, &h.payload)?, &ram_file)?;
+    }
+    let dev = dir.join(format!("dev-{epoch}"));
+    fs::write(&dev, &*h.dev).map_err(|e| format!("{}: {e}", dev.display()))?;
+    let note = if h.applied { " redo-skipped" } else { "" };
+    OpenOptions::new()
+        .append(true)
+        .open(log)
+        .and_then(|mut f| log_line!(f, "{} activated {epoch}{note}", now_ns()))
+        .map_err(|e| format!("{}: {e}", log.display()))?;
+    Ok((epoch, dev))
 }
 
 /// PoC-J: the re-emit, read and parsed ahead of `cont`.
@@ -1204,27 +1292,42 @@ struct Reemit {
     tap: journal::RawLink,
 }
 
-/// Read the newest committed batch's held frames and the journal's replay
-/// bound, and open the uplink and the guest's tap. Run once acks stopped.
-fn prepare_reemit(dir: &Path, commits: &journal::Commits, inflight: u64) -> Result<Reemit> {
-    let epoch = *committed(dir)?
-        .last()
-        .ok_or_else(|| format!("{}: no committed batch", dir.display()))?;
-    let path = dir.join(delta::batch_name(epoch));
-    let record = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let nl = record
-        .iter()
-        .position(|&b| b == b'\n')
-        .ok_or_else(|| format!("{}: no header line", path.display()))?;
-    let h = delta::Header::parse(&String::from_utf8_lossy(&record[..=nl]))?;
-    let b = delta::layout(&h, &record[nl + 1..])?;
+/// Read the newest committed batch's held frames (from `held`, a memory
+/// commit, else its record in `dir`) and the journal's replay bound, and
+/// open the uplink and the guest's tap. Run once acks stopped.
+fn prepare_reemit(
+    dir: &Path,
+    held: Option<&Held>,
+    commits: &journal::Commits,
+    inflight: u64,
+) -> Result<Reemit> {
+    let read;
+    let (h, body): (delta::Header, &[u8]) = match held {
+        Some(r) => (r.header.clone(), &r.payload),
+        None => {
+            let epoch = *committed(dir)?
+                .last()
+                .ok_or_else(|| format!("{}: no committed batch", dir.display()))?;
+            let path = dir.join(delta::batch_name(epoch));
+            read = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let nl = read
+                .iter()
+                .position(|&b| b == b'\n')
+                .ok_or_else(|| format!("{}: no header line", path.display()))?;
+            (
+                delta::Header::parse(&String::from_utf8_lossy(&read[..=nl]))?,
+                &read[nl + 1..],
+            )
+        }
+    };
+    let b = delta::layout(&h, body)?;
     let frames = delta::frames(b.frames)?
         .into_iter()
         .map(<[u8]>::to_vec)
         .collect();
     let bound = commits.replay_bound(h.parent, inflight);
     Ok(Reemit {
-        epoch,
+        epoch: h.epoch,
         frames,
         bound,
         up: journal::RawLink::open(crate::topology::Segment::Up.name(), false)?,
@@ -1773,6 +1876,7 @@ mod tests {
                     &held,
                     None,
                     None,
+                    true,
                 )
             });
             let mut up = TcpStream::connect(at).unwrap();
@@ -1794,6 +1898,23 @@ mod tests {
         let e = served.unwrap_err();
         assert!(e.contains("batch 2") && e.contains("acks stopped"), "{e}");
         assert_eq!(held.load(Ordering::SeqCst), 1);
+        // Memory commit: batch 1 is the record, applied, and no file.
+        let mut rec = apply.lock().unwrap().held.clone().unwrap();
+        assert_eq!((rec.header.epoch, rec.applied), (1, true));
+        assert!(committed(&d).unwrap().is_empty());
+        // Promotion redoes the pages only when the apply did not finish.
+        let page1 = |p: &Path| fs::read(p).unwrap()[PAGE..2 * PAGE].to_vec();
+        let promote_log = d.join("promote.log");
+        File::create(&promote_log).unwrap();
+        fs::write(&ram_path, vec![0u8; 4 * PAGE]).unwrap();
+        activate_held(&rec, &d, &ram_path, &promote_log).unwrap();
+        assert_eq!(page1(&ram_path), vec![0u8; PAGE], "an applied record is not redone");
+        rec.applied = false;
+        let (e, dev) = activate_held(&rec, &d, &ram_path, &promote_log).unwrap();
+        assert_eq!(page1(&ram_path), vec![5u8; PAGE]);
+        assert_eq!((e, fs::read(dev).unwrap()), (1, b"dev".to_vec()));
+        let logged = fs::read_to_string(&promote_log).unwrap();
+        assert!(logged.contains("activated 1 redo-skipped\n") && logged.ends_with("activated 1\n"), "{logged}");
     }
 
     /// TASK-0143: a receiver of term 2 refuses the old primary's stream
@@ -1851,6 +1972,7 @@ mod tests {
                         held,
                         None,
                         Some(2),
+                        false,
                     )
                 });
                 let mut up = TcpStream::connect(at).unwrap();
