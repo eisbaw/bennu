@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/bennu-logo.svg" alt="Bennu" width="480"></p>
+
 # Bennu
 
 Continuous checkpoint failover for QEMU/KVM virtual machines, in the
