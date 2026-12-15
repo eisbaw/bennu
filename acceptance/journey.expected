@@ -305,25 +305,31 @@ fence-delayed-ack-no-fence FAIL two-emitters outcome-mismatch
 # authority, the manifest declares promoted none, emitters none, serving
 # none, and the checker judges from the fault (the line with after-ack).
 # fence-standby-killed: the standby's power is pulled on ack K (links
-# cut, receiver and QEMU killed). No unprotected mode: the primary
-# releases nothing without an ack, so the client times out: an outage
-# (Remus-style degrade is parked for wave 4). Also checked in the run: no
-# guest frame of the primary after the kill plus 50 ms (an ack sent just
-# before it), and the client ended in timeout.
-fence-standby-killed FAIL reply-timeout
-# fence-witness-unreachable: the standby's witness link is cut, then the
+# cut, receiver and QEMU killed). The primary holds its output until its
+# in-flight batch has waited --unprotected-after (default 1000 ms), asks
+# the witness for term 2 and, granted (sole holder, no fence), opens its
+# gate and serves on unprotected (PRD decision 15, TASK-0136). A kept
+# run declared primary serves: PASS. Also checked in the run: no guest
+# frame of the primary after the kill plus 50 ms and before the witness's
+# sole grant, the lease is term 2 holder primary, the supervisor logged
+# `unprotected term 2`, and the client was served to the end.
+fence-standby-killed PASS
+# fence-witness-unreachable: both nodes' witness links are cut, then the
 # replication link on ack K. The standby detects, its claims fail, and it
-# never promotes; the primary holds its output (an outage). Also checked
-# in the run: a failed claim in receiver.log, no grant, no self-promotion
-# and no guest frame from the standby.
+# never promotes; the primary cannot go sole either and holds its output
+# (an outage). Also checked in the run: a failed claim in receiver.log,
+# no grant, no self-promotion and no guest frame from the standby; no
+# guest frame of the primary after the fault plus 50 ms, the client
+# timed out, and the supervisor logged a failed sole claim and no
+# `unprotected`.
 fence-witness-unreachable FAIL reply-timeout
 # fence-standby-killed-unprotected: planted. As fence-standby-killed, but
 # the supervisor's early-release plant is armed just before the kill:
-# from the next cut on every epoch leaves unshipped, as a primary that
-# degraded to unprotected would emit. The client is served, so no
-# timeout; the primary emits where none was declared. The rig's outage
-# check must also name output without an ack.
-fence-standby-killed-unprotected FAIL outcome-mismatch
+# from the next cut on every epoch leaves unshipped, without waiting for
+# the witness's grant. The declared outcome (primary serves) holds, so
+# the checker says PASS; the rig's sole check must name output before the
+# grant.
+fence-standby-killed-unprotected PASS
 #
 # fence-freeze-qemu, fence-freeze-supervisor (TASK-0072): a hung process
 # on a live primary. On ack K one of the primary's processes is frozen
@@ -378,6 +384,14 @@ partition-primary-witness-cut PASS
 # everything: it must not emit. Declared standby; a frame of the old
 # primary after the heal gives two-emitters and outcome-mismatch.
 partition-old-primary-returns PASS
+# partition-repl-cut (TASK-0136): the replication link alone cut for good
+# on ack K; both nodes and the witness up. The standby claims and is
+# refused (the witness hears the primary); after --unprotected-after the
+# primary goes sole (term 2) and serves on; the standby's next claim is
+# refused stale-term and it ends. Kept run, primary serves: PASS. Also
+# checked in the run as fence-standby-killed (no frame before the grant,
+# one term change, client served).
+partition-repl-cut PASS
 #
 # PoC-J (TASK-0081): a packet journal on the standby, so failover need not
 # wait for the client's TCP retransmit. The witness and fence journeys'
@@ -483,10 +497,39 @@ weather-flap PASS
 # primary holds its output until the link returns (TASK-0150; until then
 # a spurious failover). Ride-outs, kept runs as above. 2 s is within the
 # client's 10 s reply timeout.
+# weather-outage-2000 (TASK-0136): past --unprotected-after (1000 ms) the
+# primary asks the witness for term 2, is granted sole holder, opens its
+# gate and serves on unprotected; the standby's next claim (term 1) is
+# refused stale-term and it ends non-zero to be seeded again. Still a
+# kept run, primary serves: PASS. -never: --unprotected-after never, the
+# primary holds the whole 2 s as before TASK-0136: PASS.
 weather-outage-50 PASS
 weather-outage-80 PASS
 weather-outage-200 PASS
 weather-outage-2000 PASS
+weather-outage-2000-never PASS
+# weather-data-down (TASK-0136): the data band of the replication link
+# down for good on ack K, heartbeats clear: the standby never times out,
+# the primary goes sole after 1 s and serves on. Primary serves: PASS.
+# weather-data-down-kill: the data band down from ack 2; once the
+# primary went sole (term 2) the witness is restarted (it must restore
+# the sole lease), then the primary's power is pulled on ack K. The
+# standby, behind released output, claims carrying term 1, is refused
+# stale-term and ends non-zero; nobody serves: an outage, declared
+# promoted none, emitters none, serving none: FAIL reply-timeout. Also
+# checked in the run: the restored lease, the stale-term refusal, the
+# receiver's non-zero exit, no promotion and no standby frame.
+# -adopt-term: planted standby that takes the lease's term from the
+# refusal and claims on; the witness, no longer hearing the primary,
+# fences and grants it, and it promotes its generation from before the
+# outage: promoted and emitting where none was declared; its connection
+# state is older than the client's, which times out. The rig queries the
+# promoted standby and must find acknowledged IDs missing (stale-missing).
+# (Verdict list set after the first run: the reply-timeout was not
+# predicted.)
+weather-data-down PASS
+weather-data-down-kill FAIL reply-timeout
+weather-data-down-kill-adopt-term FAIL reply-timeout outcome-mismatch outcome-mismatch
 # weather-<case>-grant-on-claim: planted witness that grants on the claim
 # alone, without its own silence from the holder (TASK-0150). An outage of
 # 80 ms always times the standby out: fenced and failed over while the
