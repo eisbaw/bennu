@@ -10,6 +10,12 @@
 //! acking for good and promotes. The primary keeps running: the authority change
 //! is the `fence primary` line, the fault the triggered `link-down`.
 //!
+//! Both nodes run the node agent (`node.rs`, TASK-0137) from configs the
+//! rig writes (`nodes.rs`): the rig starts the witness first, then the
+//! standby's node, then the primary's; a case's plants and settings go
+//! into the configs. The rejoin journeys keep the rig's own assembly
+//! ([`start_legacy`]).
+//!
 //! - `fence-partition`: the replication and witness links are cut on ack K. Detect,
 //!   fence, grant, promote; PASS. Then the witness is restarted and must
 //!   refuse a second term 2 (`witness-restart`).
@@ -57,9 +63,10 @@ use bennu_harness::rig_log::RigEvent;
 use crate::capture::Seen;
 use crate::checkpoint::EpochRecord;
 use crate::poc::{
-    DETECT_PROMOTE_TIMEOUT, DETECT_TIMEOUT_MS, POLL, RAM, SUPERVISOR_TIMEOUT, SupArgs,
-    arm_receiver, detected_promotion, epoch_records, heartbeat_addr, install_gate, judge_gate,
-    observe_promotion, probe_addr, read, rig_did_not_promote, start_receiver, start_resident,
+    DETECT_PROMOTE_TIMEOUT, DETECT_TIMEOUT_MS, Emitter, POLL, RAM, SUPERVISOR_TIMEOUT, SupArgs,
+    Supervisor,
+    detected_promotion, epoch_records, heartbeat_addr, install_gate, judge_gate,
+    observe_promotion, probe_addr, read, read_receiver_log, rig_did_not_promote, start_receiver, start_resident,
     start_supervisor, wait_receiver_line,
 };
 use crate::rig::{Result, Rig, write_new};
@@ -405,10 +412,6 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     let standby_ram = rig.mount_tmpfs_sized("standby-ram", &ram_tmpfs)?;
     let (primary_file, standby_file) = (primary_ram.join(RAM), standby_ram.join(RAM));
     let knobs = opts.knobs;
-    let boot = rig.boot_vm(PRIMARY, GUEST_IP, GUEST_MAC, knobs, Some(&primary_file))?;
-    let gate_kind = crate::supervisor::GateKind::Queue;
-    let (install_t, emitter) = install_gate(&mut rig, gate_kind, false)?;
-    rig.gate_hand_over()?;
     let protected = protection_expected(case, weather.as_ref().map(|w| (&w.1, w.3)));
     let manifest = fence_manifest(out, &harness, &sched, case, protected)?;
     if weather.is_some() {
@@ -420,7 +423,7 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     } else if sched.repl_netem.delay_us > 0 {
         rig.netem("primary-repl", sched.repl_netem.delay_us)?;
     }
-    let resident_t = start_resident(&mut rig, out, &standby_file, knobs)?;
+    // The witness first: a node takes its role from the witness's lease.
     let agent = rig.start_fence_agent(case == Case::DelayedAck { fence: false })?;
     let witness_at = witness_addr();
     let plant = if case == Case::GrantBeforeFence {
@@ -436,111 +439,25 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     rig.mount_tmpfs("witness-state")?;
     let mut wit = start_witness(&mut rig, out, witness_at, agent, plant, "")?;
     log_lease(&mut rig, out)?;
-    let (hb_at, hb_timeout) = (heartbeat_addr(), DETECT_TIMEOUT_MS.to_string());
-    let probe_to = probe_addr();
-    let standby_vm = out
-        .join(format!("vm-{STANDBY}"))
-        .to_string_lossy()
-        .into_owned();
-    let (wit_s, term) = (witness_at.to_string(), FIRST_TERM.to_string());
-    let inflight = opts.inflight.filter(|&k| k > 1).map(|k| k.to_string());
-    let mut receiver_args = vec![
-        "--heartbeat",
-        &hb_at,
-        "--heartbeat-timeout-ms",
-        &hb_timeout,
-        "--vm-dir",
-        &standby_vm,
-        "--witness",
-        &wit_s,
-        "--term",
-        &term,
-        "--node",
-        STANDBY,
-        // Confirm a timeout with the primary kernel's answer (TASK-0113).
-        "--probe",
-        &probe_to,
-    ];
     if journal {
         // The receiver opens the journal link when it starts.
         rig.start_journal_mirror()?;
-        receiver_args.extend(["--journal", "yes"]);
-        if let Some(k) = &inflight {
-            receiver_args.extend(["--inflight", k]);
-        }
     }
-    if opts.journal == Journal::EarlyReemit {
-        receiver_args.extend(["--plant", "early-reemit"]);
-    }
-    if case == Case::PromoteBeforeGrant {
-        receiver_args.extend(["--plant", "promote-before-grant"]);
-    }
-    if case == (Case::StaleKilled { adopt: true }) {
-        receiver_args.extend(["--plant", "adopt-term"]);
-    }
-    let unprotected_after = weather
-        .as_ref()
-        .is_some_and(|w| w.3 == Some(crate::weather::Plant::Never))
-        .then(|| "never".to_string());
     let generation = standby_ram.join(crate::rejoin::GENERATION);
-    let generation_arg = generation.to_string_lossy().into_owned();
-    if opts.rejoin.is_some() {
-        receiver_args.extend(["--keep-generation", &generation_arg]);
-    }
-    if matches!(
-        opts.rejoin,
-        Some(crate::rejoin::Mode::Rejoin { delta: true, .. })
-    ) {
-        // What changes on the promoted standby, from the generation on.
-        receiver_args.extend(["--track", "yes"]);
-    }
-    let mut recv = start_receiver(
-        &mut rig,
-        out,
-        &standby_ram,
-        Some(&standby_file),
-        &receiver_args,
-    )?;
-    let sup_args = SupArgs {
-        ram: Some(&primary_file),
-        capture: Some("cut"),
-        plant: if case == (Case::StandbyKilled { unprotected: true }) {
-            Some("early-release")
-        } else if opts.reprotect.is_some_and(|r| r.stale_hello) {
-            Some("stale-hello")
-        } else if weather
-            .as_ref()
-            .is_some_and(|w| w.3 == Some(crate::weather::Plant::ReleaseOnSend))
-        {
-            Some("release-on-send")
-        } else {
-            None
-        },
-        // The delayed ack needs the one cut the reply triggers, and no
-        // background cut whose ack would be the one delayed instead.
-        policy: delayed.then_some("output"),
-        gate: Some(gate_kind.word()),
-        epochs: None,
-        reference: None,
-        victim: None,
-        keep_dev: None,
-        keep_ram: None,
-        crash_point: None,
-        heartbeat: true,
-        fuse: true,
-        frames: journal,
-        pages: opts.pages,
-        inflight: opts.inflight,
-        period_ms: None,
-        preship: None,
-        live_seed: opts.live_seed,
-        swapped: None,
-        seed_base: None,
-        unprotected_after: unprotected_after.as_deref(),
-        background_ms: None,
+    let nodes = NodeOpts::of(case, &opts, weather.as_ref().and_then(|w| w.3));
+    let started = match opts.rejoin {
+        Some(mode) => start_legacy(&mut rig, out, (&primary_ram, &standby_ram), knobs, mode, &generation)?,
+        None => nodes.start(&mut rig, out, (&primary_ram, &standby_ram), knobs)?,
     };
-    let mut sup = start_supervisor(&mut rig, out, &primary_ram, &sup_args)?;
-    let first = sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
+    let Started {
+        boot,
+        install_t,
+        emitter,
+        resident_t,
+        mut recv,
+        mut sup,
+        first,
+    } = started;
     rig.event(|t| RigEvent::Note {
         t,
         text: format!(
@@ -569,7 +486,7 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         if let Err(e) = wait_kill_ack(&mut rig, &mut client, out, &pre) {
             return Err(sup.explain(e));
         }
-        arm_receiver(&mut recv, out, "early-reemit")?;
+        crate::poc::arm_node_receiver(&mut recv, out, "early-reemit")?;
         rest.faults.retain(|f| f.after_ack > pre.kill_after_ack);
         say(&format!(
             "{scenario}: early re-emission armed after ack {}",
@@ -621,14 +538,8 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     }
     let cycles = match opts.reprotect {
         Some(r) => {
-            let node = crate::reprotect::StandbyNode {
-                ram_dir: &standby_ram,
-                ram_file: &standby_file,
-                knobs,
-                args: &receiver_args,
-            };
             let c = crate::reprotect::run(
-                &mut rig, out, &mut client, &mut sup, &mut recv, &node, r, REPROTECT_FIRST_ACK,
+                &mut rig, out, &mut client, &mut sup, &mut recv, &standby_file, r, REPROTECT_FIRST_ACK,
             )
             .map_err(|e| sup.explain(e))?;
             if r.stale_hello {
@@ -690,7 +601,8 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         Case::Freeze(what) => {
             let pid = match what {
                 Frozen::Qemu => rig.qemu_pid(PRIMARY)?,
-                Frozen::Supervisor => sup.pid(),
+                Frozen::Supervisor => crate::node::last_pid(&crate::nodes::log(out, PRIMARY)?, "supervisor")
+                    .ok_or("node-primary.log: no supervisor pid")?,
             };
             rig.freeze_on_ack(&format!("{PRIMARY}-{}", what.word()), pid, trigger.seq)?
         }
@@ -710,9 +622,7 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
             // Power pulled: links first, so no RST from the dying
             // receiver tells the primary; its ack read just waits.
             let t = rig.kill_node(STANDBY, Some(trigger.seq))?;
-            recv.kill()
-                .and_then(|()| recv.wait().map(drop))
-                .map_err(|e| format!("kill receiver: {e}"))?;
+            crate::rig::stop_tree(recv.child()).map_err(|e| format!("standby node: {e}"))?;
             t
         }
         Case::DelayedAck { .. } => {
@@ -730,7 +640,7 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     }
     let promotes = case.outcome() == Outcome::Promoted;
     let promotion = if promotes {
-        Some(detected_promotion(out, &mut recv, &standby_ram, false)?)
+        Some(detected_promotion(out, recv.child(), &standby_ram, false)?)
     } else {
         None
     };
@@ -747,17 +657,20 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         let l = wait_receiver_line(out, "claim-failed", DETECT_PROMOTE_TIMEOUT)?;
         say(&format!("{scenario}: receiver {l}"));
         ensure(
-            recv.try_wait().map_err(|e| e.to_string())?.is_none(),
+            recv.child().try_wait().map_err(|e| e.to_string())?.is_none(),
             || "the receiver ended although the witness was unreachable".into(),
         )?;
     }
     let status = client.wait().map_err(|e| format!("client wait: {e}"))?;
     say(&format!("{scenario}: client {status}"));
     // The stale standby has claimed and ended by now (or, planted, promoted).
-    let recv_exit = if matches!(case, Case::StaleKilled { .. }) {
-        Some(wait_exit(&mut recv, STALE_EXIT_BOUND)?)
-    } else {
-        None
+    let recv_exit = match case {
+        Case::StaleKilled { adopt: false } => Some(wait_resync(out, STALE_EXIT_BOUND)?),
+        Case::StaleKilled { adopt: true } => {
+            wait_receiver_line(out, "self-promoted", STALE_EXIT_BOUND)?;
+            None
+        }
+        _ => None,
     };
     if case == (Case::StaleKilled { adopt: true }) {
         // What the stale promoted standby holds, for the rig's own
@@ -794,11 +707,7 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     // A detector still watching (a kept run) ends first: a supervisor
     // ended under it is a silence the witness confirms, so a fence would
     // follow the run into its rig log.
-    if recv.try_wait().map_err(|e| e.to_string())?.is_none() {
-        recv.kill()
-            .and_then(|()| recv.wait().map(drop))
-            .map_err(|e| format!("end receiver: {e}"))?;
-    }
+    crate::rig::stop_tree(recv.child()).map_err(|e| format!("end standby node: {e}"))?;
     let st = sup.end()?;
     say(&format!("{scenario}: supervisor {st}"));
     let (gate_text, gate_exit) = judge_gate(&rig, &harness, out, &emitter, install_t)?;
@@ -884,7 +793,7 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
                 !sup_log.contains(" unprotected ") && sup_log.contains(" sole-failed "),
                 || "the primary went sole without a witness, or never asked".into(),
             )?;
-            let log = read(out, "receiver.log")?;
+            let log = read_receiver_log(out)?;
             let promoted = log.lines().any(|l| l.contains(" self-promoted "));
             let granted = log.lines().any(|l| l.contains(" granted "));
             let from_standby = seen
@@ -922,7 +831,7 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         let since = first_standby.unwrap_or(rarp.expect("promoted"));
         let next = next_ack(out, since)?;
         let text = render_timing(
-            &read(out, "receiver.log")?,
+            &read_receiver_log(out)?,
             fault_t,
             heard.recv_t,
             fence_t,
@@ -993,7 +902,7 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
 /// `freeze-timing` (fault -> detected, and the cause).
 fn freeze_check(out: &Path, scenario: &str, what: Frozen, fault_t: u64) -> Result<()> {
     let (want, bound) = what.expected();
-    let log = read(out, "receiver.log")?;
+    let log = read_receiver_log(out)?;
     let det = log
         .lines()
         .find(|l| l.contains(" detected "))
@@ -1037,7 +946,7 @@ fn freeze_check(out: &Path, scenario: &str, what: Frozen, fault_t: u64) -> Resul
 /// a batch after its last refusal (it went on applying), and then
 /// promoted that batch or a newer one, by `receiver.log`.
 fn refused_then_promoted(out: &Path, scenario: &str, blip_t: u64, fault_t: u64) -> Result<()> {
-    let log = read(out, "receiver.log")?;
+    let log = read_receiver_log(out)?;
     let stamped = |l: &str| l.split(' ').next().and_then(|t| t.parse::<u64>().ok());
     let word = |l: &str, i: usize| l.split(' ').nth(i).map(str::to_string);
     let refused: Vec<u64> = log
@@ -1235,11 +1144,11 @@ fn delay_then_partition(rig: &mut Rig, out: &Path, release: &Path, k: u64) -> Re
         t,
         text: format!("delay primary-repl toward {PRIMARY} {us} us (acks in flight)"),
     })?;
-    let before = committed(&read(out, "receiver.log")?).last().copied();
+    let before = committed(&read_receiver_log(out)?).last().copied();
     write_new(release, "released\n")?;
     let deadline = Instant::now() + SUPERVISOR_TIMEOUT;
     let e = loop {
-        if let Some(&e) = committed(&read(out, "receiver.log")?)
+        if let Some(&e) = committed(&read_receiver_log(out)?)
             .iter()
             .find(|&&e| Some(e) > before)
         {
@@ -1326,7 +1235,7 @@ fn isolate_checks(
     ensure(f < r, || {
         format!("fence at {f}, RARP at {r}: not fenced first")
     })?;
-    let log = read(out, "receiver.log")?;
+    let log = read_receiver_log(out)?;
     let stamp = |word: &str| {
         log.lines().find_map(|l| {
             let mut w = l.split(' ');
@@ -1474,15 +1383,24 @@ fn stale_setup(
     Ok(())
 }
 
-/// Wait up to `bound` for `child` to end; its exit status.
-fn wait_exit(child: &mut Child, bound: Duration) -> Result<std::process::ExitStatus> {
+/// Wait up to `bound` for the standby node's receiver to end
+/// resync-needed (its agent then starts a fresh standby); the node log's
+/// line saying so.
+pub(crate) fn wait_resync(out: &Path, bound: Duration) -> Result<String> {
     let deadline = Instant::now() + bound;
     loop {
-        if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
-            return Ok(st);
+        if let Some(l) = crate::nodes::log(out, STANDBY)?
+            .lines()
+            .find(|l| l.contains(" receiver exited ") && l.ends_with(crate::receiver::RESYNC))
+        {
+            return Ok(l.split_once(' ').map_or(l, |(_, r)| r).to_string());
         }
         if Instant::now() > deadline {
-            return Err(format!("the receiver still runs {} ms after the client ended", bound.as_millis()));
+            return Err(format!(
+                "the standby's receiver did not end {} within {} ms",
+                crate::receiver::RESYNC,
+                bound.as_millis()
+            ));
         }
         thread::sleep(POLL);
     }
@@ -1544,9 +1462,10 @@ fn stale_check(
     out: &Path,
     seen: &[Seen],
     fault_t: u64,
-    exit: Option<std::process::ExitStatus>,
+    exit: Option<String>,
     adopt: bool,
 ) -> Result<()> {
+    // The stale standby's own log: its node starts a fresh standby after it.
     let log = read(out, "receiver.log")?;
     let refused = stamp_of(&log, "claim-refused", &format!("{FIRST_TERM} stale-term "));
     let promoted = log.lines().any(|l| l.contains(" self-promoted "));
@@ -1578,14 +1497,14 @@ fn stale_check(
         return Ok(());
     }
     let from_standby = standby_frames_after(seen, fault_t).len();
-    let ok = exit.is_some_and(|e| e.code() == Some(crate::receiver::RESYNC_EXIT.into()));
+    let ok = exit.as_deref().is_some_and(|e| e.contains(&format!("exit status: {}", crate::receiver::RESYNC_EXIT)));
     let ms = refused.map(|t| t.saturating_sub(fault_t) / 1_000_000);
     write_new(
         &out.join("stale-timing"),
         &format!(
             "fault-to-refused-ms {}\nreceiver-exit {}\n",
             ms.map_or("none".into(), |m| m.to_string()),
-            exit.map_or("running".into(), |e| e.to_string())
+            exit.clone().unwrap_or_else(|| "running".into())
         ),
     )?;
     ensure(refused.is_some() && ok && !promoted && from_standby == 0, || {
@@ -1597,7 +1516,7 @@ fn stale_check(
     say(&format!(
         "stale standby refused stale-term {} ms after the kill and ended ({}); never promoted",
         ms.unwrap_or(0),
-        exit.map_or("?".into(), |e| e.to_string())
+        exit.clone().unwrap_or_else(|| "?".into())
     ));
     Ok(())
 }
@@ -1745,6 +1664,227 @@ pub fn claim_cli(at: SocketAddr, term: u64, node: &str) -> Result<()> {
     )?;
     print!("{r}");
     Ok(())
+}
+
+/// A fence journey's processes once both nodes are up.
+struct Started {
+    boot: Duration,
+    install_t: u64,
+    emitter: Emitter,
+    resident_t: u64,
+    /// The standby's node agent (legacy: its receiver).
+    recv: Supervisor,
+    /// The primary's node agent (legacy: its supervisor).
+    sup: Supervisor,
+    /// The supervisor's `ready` line.
+    first: String,
+}
+
+/// What a case adds to the node agents' own options: plants, PoC-J, the
+/// shipping-path settings it varies.
+struct NodeOpts {
+    supervise: Vec<String>,
+    receive: Vec<String>,
+    /// Config lines (`unprotected-after never`).
+    extra: Vec<String>,
+}
+
+impl NodeOpts {
+    fn of(case: Case, opts: &Opts, weather: Option<crate::weather::Plant>) -> NodeOpts {
+        let mut n = NodeOpts {
+            supervise: Vec::new(),
+            receive: Vec::new(),
+            extra: Vec::new(),
+        };
+        let mut sup = |a: &str, v: String| n.supervise.extend([a.to_string(), v]);
+        if opts.journal != Journal::Off {
+            sup("--frames", "yes".into());
+        }
+        let plant = if case == (Case::StandbyKilled { unprotected: true }) {
+            Some("early-release")
+        } else if opts.reprotect.is_some_and(|r| r.stale_hello) {
+            Some("stale-hello")
+        } else if weather == Some(crate::weather::Plant::ReleaseOnSend) {
+            Some("release-on-send")
+        } else {
+            None
+        };
+        if let Some(p) = plant {
+            sup("--plant", p.into());
+        }
+        if matches!(case, Case::DelayedAck { .. }) {
+            // The delayed ack needs the one cut the reply triggers, and no
+            // background cut whose ack would be the one delayed instead.
+            sup("--policy", "output".into());
+        }
+        if let Some(p) = opts.pages {
+            sup("--pages", p.into());
+        }
+        if let Some(k) = opts.inflight {
+            sup("--inflight", k.to_string());
+        }
+        if let Some(s) = opts.live_seed {
+            sup("--live-seed", s.to_string());
+        }
+        let mut recv = |a: &str, v: String| n.receive.extend([a.to_string(), v]);
+        if opts.journal != Journal::Off {
+            recv("--journal", "yes".into());
+            if let Some(k) = opts.inflight.filter(|&k| k > 1) {
+                recv("--inflight", k.to_string());
+            }
+        }
+        let plant = if opts.journal == Journal::EarlyReemit {
+            Some("early-reemit")
+        } else if case == Case::PromoteBeforeGrant {
+            Some("promote-before-grant")
+        } else if case == (Case::StaleKilled { adopt: true }) {
+            Some("adopt-term")
+        } else {
+            None
+        };
+        if let Some(p) = plant {
+            recv("--plant", p.into());
+        }
+        if weather == Some(crate::weather::Plant::Never) {
+            n.extra.push("unprotected-after never".into());
+        }
+        n
+    }
+
+    /// Write both nodes' configs, power on the standby's node and wait
+    /// for its receiver, then the primary's, and wait for its guest and
+    /// its supervisor's first stored checkpoint.
+    fn start(&self, rig: &mut Rig, out: &Path, (primary_ram, standby_ram): (&Path, &Path), knobs: crate::qemu::Knobs) -> Result<Started> {
+        for (node, role, ram_dir) in [
+            (STANDBY, crate::node::Role::Standby, standby_ram),
+            (PRIMARY, crate::node::Role::Primary, primary_ram),
+        ] {
+            let spec = crate::nodes::Spec {
+                node,
+                role,
+                ram_dir,
+                knobs,
+                supervise: self.supervise.clone(),
+                receive: self.receive.clone(),
+                extra: self.extra.clone(),
+            };
+            crate::nodes::write(rig, out, &spec)?;
+        }
+        let resident_t = bennu_harness::text::now_ns();
+        let mut recv = crate::nodes::start(rig, out, STANDBY)?;
+        recv.wait_line("listening", SUPERVISOR_TIMEOUT)
+            .map_err(|e| format!("{STANDBY} node: {e}"))?;
+        let t0 = Instant::now();
+        let mut sup = crate::nodes::start(rig, out, PRIMARY)?;
+        let boot = rig.wait_booted(PRIMARY, GUEST_IP, knobs, t0)?;
+        crate::poc::check_target_cmdline(out)?;
+        let first = sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
+        Ok(Started {
+            boot,
+            install_t: gate_install_stamp(&read(out, "gate.log")?)?,
+            emitter: Emitter::Dump(rig.emit_dump(PRIMARY)),
+            resident_t,
+            recv,
+            sup,
+            first,
+        })
+    }
+}
+
+/// The `install` stamp of a gate log. Pure.
+fn gate_install_stamp(log: &str) -> Result<u64> {
+    log.lines()
+        .find_map(|l| match l.split(' ').collect::<Vec<_>>()[..] {
+            [t, "install"] => t.parse().ok(),
+            _ => None,
+        })
+        .ok_or_else(|| "gate.log: no install line".to_string())
+}
+
+/// TASK-0116's rejoin journeys keep the rig's own assembly: after the
+/// journey the rig rejoins the fenced old primary itself, with a
+/// supervisor of its own on the promoted standby and its own gate there
+/// (`rejoin.rs`), a delta rejoin the node agent does not do (parked by
+/// the MVP cut).
+fn start_legacy(
+    rig: &mut Rig,
+    out: &Path,
+    (primary_ram, standby_ram): (&Path, &Path),
+    knobs: crate::qemu::Knobs,
+    mode: crate::rejoin::Mode,
+    generation: &Path,
+) -> Result<Started> {
+    let (primary_file, standby_file) = (primary_ram.join(RAM), standby_ram.join(RAM));
+    let boot = rig.boot_vm(PRIMARY, GUEST_IP, GUEST_MAC, knobs, Some(&primary_file))?;
+    let (install_t, emitter) = install_gate(rig, crate::supervisor::GateKind::Queue, false)?;
+    rig.gate_hand_over()?;
+    let resident_t = start_resident(rig, out, &standby_file, knobs)?;
+    let (hb_at, hb_timeout) = (heartbeat_addr(), DETECT_TIMEOUT_MS.to_string());
+    let probe_to = probe_addr();
+    let standby_vm = out.join(format!("vm-{STANDBY}")).to_string_lossy().into_owned();
+    let (wit_s, term) = (witness_addr().to_string(), FIRST_TERM.to_string());
+    let generation = generation.to_string_lossy().into_owned();
+    let mut args = vec![
+        "--heartbeat",
+        &hb_at,
+        "--heartbeat-timeout-ms",
+        &hb_timeout,
+        "--vm-dir",
+        &standby_vm,
+        "--witness",
+        &wit_s,
+        "--term",
+        &term,
+        "--node",
+        STANDBY,
+        "--probe",
+        &probe_to,
+        "--journal",
+        "yes",
+        "--keep-generation",
+        &generation,
+    ];
+    if matches!(mode, crate::rejoin::Mode::Rejoin { delta: true, .. }) {
+        // What changes on the promoted standby, from the generation on.
+        args.extend(["--track", "yes"]);
+    }
+    let recv = start_receiver(rig, out, standby_ram, Some(&standby_file), &args)?;
+    let sup_args = SupArgs {
+        ram: Some(&primary_file),
+        capture: Some("cut"),
+        plant: None,
+        policy: None,
+        gate: Some(crate::supervisor::GateKind::Queue.word()),
+        epochs: None,
+        reference: None,
+        victim: None,
+        keep_dev: None,
+        keep_ram: None,
+        crash_point: None,
+        heartbeat: true,
+        fuse: true,
+        frames: true,
+        pages: None,
+        inflight: None,
+        period_ms: None,
+        preship: None,
+        live_seed: None,
+        swapped: None,
+        seed_base: None,
+        unprotected_after: None,
+        background_ms: None,
+    };
+    let mut sup = start_supervisor(rig, out, primary_ram, &sup_args)?;
+    let first = sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
+    Ok(Started {
+        boot,
+        install_t,
+        emitter,
+        resident_t,
+        recv: Supervisor::wrap(recv, out.join("receiver.stderr")),
+        sup,
+        first,
+    })
 }
 
 #[cfg(test)]

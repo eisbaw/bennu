@@ -521,6 +521,8 @@ pub struct Config {
     /// standby's RAM file (the old primary's) may differ from this
     /// guest's. Its file is not all zero, so no page is skipped as zero.
     pub seed_base: Option<PathBuf>,
+    /// `--status FILE`: the status file (`None`: `status` beside `log`).
+    pub status: Option<PathBuf>,
 }
 
 /// PoC-F: the pre-ship rounds of the filling epoch (see `--preship`).
@@ -892,6 +894,9 @@ struct ForkBatch {
 
 pub fn run(cfg: &Config) -> Result<()> {
     check_config(cfg)?;
+    if let Some(s) = &cfg.serving {
+        holds_lease(s)?;
+    }
     for d in [&cfg.keep_dev, &cfg.keep_ram].into_iter().flatten() {
         std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
     }
@@ -2248,7 +2253,10 @@ fn ship(
 
 /// Plant and mode combinations that make sense, checked before anything
 /// happens.
-fn check_config(cfg: &Config) -> Result<()> {
+/// The settings [`run`] refuses, checked without touching QEMU, the gate
+/// or the network (`bennu-rig supervise --check yes`: the node agent's
+/// start).
+pub fn check_config(cfg: &Config) -> Result<()> {
     let delta = matches!(cfg.capture, Capture::Delta { .. });
     let fork = matches!(cfg.capture, Capture::Cut { .. });
     let checked = matches!(
@@ -2859,6 +2867,31 @@ fn seed_allowance(bytes: usize) -> Duration {
     Duration::from_millis(bytes as u64 * 1000 / SEED_FLOOR_BYTES_PER_S)
 }
 
+/// Error prefix of a supervisor whose sole claim was refused stale-term:
+/// another node holds a later term, so this one must not serve. The
+/// process ends with [`LOST_LEASE_EXIT`]; a node agent comes back as a
+/// standby.
+pub const LOST_LEASE: &str = "lost-lease";
+/// Exit status of a supervisor that ended with [`LOST_LEASE`].
+pub const LOST_LEASE_EXIT: u8 = 4;
+
+/// A supervisor serves only as the witness's holder of its term (review
+/// C3): a node started from a static config after another node took over
+/// (a power-cycled old primary) must not protect, let alone release,
+/// anything. A lease naming another node, or another term, ends it with
+/// [`LOST_LEASE`] before it touches QEMU; a witness that cannot be asked
+/// within [`CONNECT_TIMEOUT`] is an error.
+fn holds_lease(s: &Serving) -> Result<()> {
+    let l = crate::witness::lease_within(s.witness, CONNECT_TIMEOUT)?;
+    if l.term == s.term && l.holder == s.node {
+        return Ok(());
+    }
+    Err(format!(
+        "{LOST_LEASE}: serving as {} under term {}, but the witness's lease is term {} held by {}",
+        s.node, s.term, l.term, l.holder
+    ))
+}
+
 /// `--unprotected-after` unless given (PRD decision 15).
 pub const UNPROTECTED_AFTER: Duration = Duration::from_millis(1000);
 /// `--reprotect-ms` unless given (TASK-0138): a standby node that comes
@@ -2887,7 +2920,7 @@ fn ask_sole(s: &Serving, epoch: u64, waited: Duration, log: &mut File) -> Result
         ),
         Ok(crate::witness::Reply::Refused(why)) if why.starts_with("stale-term") => (
             format!("sole-refused epoch {epoch} unacked-ms {ms} {why}"),
-            Err(format!("lost the lease of term {}: {why}", s.term)),
+            Err(format!("{LOST_LEASE}: term {}: {why}", s.term)),
         ),
         Ok(crate::witness::Reply::Refused(why)) => (
             format!("sole-refused epoch {epoch} unacked-ms {ms} {why}"),
@@ -2958,8 +2991,8 @@ fn wait_for_standby(
 /// `role primary`, `term <T>`, `protected yes|no` (TASK-0142's first
 /// slice). `cat` reads it.
 fn write_status(cfg: &Config, term: u64, protected: bool) -> Result<()> {
-    let path = cfg.log.with_file_name("status");
-    let staging = cfg.log.with_file_name("status.staging");
+    let path = cfg.status.clone().unwrap_or_else(|| cfg.log.with_file_name("status"));
+    let staging = path.with_extension("staging");
     let yes = if protected { "yes" } else { "no" };
     std::fs::write(&staging, format!("role primary\nterm {term}\nprotected {yes}\n"))
         .and_then(|()| std::fs::rename(&staging, &path))

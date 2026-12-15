@@ -206,17 +206,17 @@ pub(crate) fn judge_gate(
 ) -> Result<(String, Option<i32>)> {
     match fs::read_to_string(out.join("receiver.log")) {
         Ok(log) => {
-            // Re-protected runs (TASK-0138): the earlier standbys' acks,
-            // in their own directories, come first (their epochs did).
-            let mut acks = Vec::new();
-            for i in 1.. {
-                match fs::read_to_string(out.join(format!("standby-{i}/receiver.log"))) {
+            // Re-protected runs (TASK-0138): the later standbys' acks, in
+            // the directories their node agent gave them (`standby-<k>`,
+            // k from 2), come after the first one's (their epochs did).
+            let mut acks = receiver::acks_of_log(&log);
+            for k in 2.. {
+                match fs::read_to_string(out.join(format!("{STANDBY}-{k}/receiver.log"))) {
                     Ok(l) => acks.extend(receiver::acks_of_log(&l)),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-                    Err(e) => return Err(format!("standby-{i}/receiver.log: {e}")),
+                    Err(e) => return Err(format!("{STANDBY}-{k}/receiver.log: {e}")),
                 }
             }
-            acks.extend(receiver::acks_of_log(&log));
             write_new(&out.join("acks"), &gate_oracle::Acks::render(&acks))?
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -3721,6 +3721,29 @@ pub(crate) fn oracle_case(text: &str, scenario: &str) -> Result<String> {
     }
 }
 
+/// The standby's current `receiver.log`: in `out`, or, once its node agent
+/// started later standbys, in the directory of the newest (its node log
+/// names it, `node.rs`).
+pub(crate) fn receiver_log(out: &Path) -> PathBuf {
+    fs::read_to_string(out.join(crate::node::log_name(STANDBY)))
+        .ok()
+        .and_then(|l| {
+            crate::node::roles(&l)
+                .into_iter()
+                .rev()
+                .find(|(_, role, _, _)| role == "standby")
+                .map(|(_, _, _, dir)| dir)
+        })
+        .unwrap_or_else(|| out.to_path_buf())
+        .join("receiver.log")
+}
+
+/// [`receiver_log`], read.
+pub(crate) fn read_receiver_log(out: &Path) -> Result<String> {
+    let p = receiver_log(out);
+    fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))
+}
+
 pub(crate) fn read(out: &Path, f: &str) -> Result<String> {
     fs::read_to_string(out.join(f)).map_err(|e| format!("{f}: {e}"))
 }
@@ -3799,9 +3822,20 @@ pub(crate) fn arm_receiver(recv: &mut Child, out: &Path, word: &str) -> Result<u
         .ok_or("receiver started without a plant or hook")?
         .write_all(format!("{word}\n").as_bytes())
         .map_err(|e| format!("receiver stdin: {e}"))?;
+    wait_armed(out)
+}
+
+/// [`arm_receiver`] through the standby's node agent.
+pub(crate) fn arm_node_receiver(node: &mut Supervisor, out: &Path, word: &str) -> Result<u64> {
+    node.say_word(word)?;
+    wait_armed(out)
+}
+
+/// The stamp of `receiver.log`'s `armed` line, once there.
+fn wait_armed(out: &Path) -> Result<u64> {
     let deadline = Instant::now() + SUPERVISOR_TIMEOUT;
     loop {
-        let log = read(out, "receiver.log")?;
+        let log = read_receiver_log(out)?;
         if let Some(t) = log.lines().find_map(|l| l.strip_suffix(" armed")) {
             return t
                 .parse()
@@ -3847,7 +3881,7 @@ pub(crate) fn start_resident(
 }
 
 /// The standby's command line is the primary's plus `-S -incoming defer`.
-fn check_target_cmdline(out: &Path) -> Result<()> {
+pub(crate) fn check_target_cmdline(out: &Path) -> Result<()> {
     let cmdline = |n: &str| read(out, &format!("vm-{n}/qemu.cmdline"));
     let (p, s) = (cmdline(PRIMARY)?, cmdline(STANDBY)?);
     ensure(s == p.replace('\n', " -S -incoming defer\n"), || {
@@ -3924,8 +3958,9 @@ fn repl_addr_of(node: &str) -> std::net::Ipv4Addr {
     topo::addr(node, topo::Segment::Repl).expect("a data node has a replication address")
 }
 
-/// The running supervisor: its process, its stdin (the plant trigger) and
-/// its stdout lines.
+/// A process the rig talks to: the running supervisor, or a node agent
+/// (`node.rs`), whose role's process has its stdin and stdout: the
+/// process, its stdin (the plant trigger) and its stdout lines.
 pub(crate) struct Supervisor {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -4116,25 +4151,47 @@ pub(crate) fn start_supervisor(
         argv.extend(["--seed-base", p]);
     }
     let stderr = logs.join("supervisor.stderr");
-    let mut child = rig.spawn_piped(node, &argv, &stderr)?;
-    let stdout = child.stdout.take().expect("piped");
-    let (tx, lines) = mpsc::channel();
-    thread::spawn(move || {
-        for l in BufReader::new(stdout).lines().map_while(|l| l.ok()) {
-            if tx.send(l).is_err() {
-                break;
-            }
-        }
-    });
-    Ok(Supervisor {
-        stdin: child.stdin.take(),
-        child,
-        lines,
-        stderr,
-    })
+    let child = rig.spawn_piped(node, &argv, &stderr)?;
+    Ok(Supervisor::wrap(child, stderr))
 }
 
 impl Supervisor {
+    /// Talk to `child` (its stdout lines read on a thread of their own;
+    /// none if taken already); `stderr` explains its end.
+    pub(crate) fn wrap(mut child: Child, stderr: PathBuf) -> Supervisor {
+        let (tx, lines) = mpsc::channel();
+        if let Some(stdout) = child.stdout.take() {
+            thread::spawn(move || {
+                for l in BufReader::new(stdout).lines().map_while(|l| l.ok()) {
+                    if tx.send(l).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        Supervisor {
+            stdin: child.stdin.take(),
+            child,
+            lines,
+            stderr,
+        }
+    }
+
+    /// The process itself (of a node agent: the agent, not its children).
+    pub(crate) fn child(&mut self) -> &mut Child {
+        &mut self.child
+    }
+
+    /// Write `word` to its stdin (through a node agent: its role's
+    /// process reads it).
+    pub(crate) fn say_word(&mut self, word: &str) -> Result<()> {
+        self.stdin
+            .as_mut()
+            .ok_or("started without stdin")?
+            .write_all(format!("{word}\n").as_bytes())
+            .map_err(|e| format!("stdin: {e}"))
+    }
+
     /// The next stdout line starting with `word`; lines of other kinds
     /// are skipped. Fails if the supervisor exits or is silent for
     /// `timeout`.
@@ -4181,11 +4238,6 @@ impl Supervisor {
         stamp(&line)
     }
 
-    /// The supervisor's process id (the rig execs it, see `Rig::command`).
-    pub(crate) fn pid(&self) -> u32 {
-        self.child.id()
-    }
-
     /// Every stdout line received so far, without waiting.
     fn drain(&mut self) -> Vec<String> {
         self.lines.try_iter().collect()
@@ -4220,10 +4272,7 @@ impl Supervisor {
         if let Some(st) = self.child.try_wait().map_err(|e| e.to_string())? {
             return Err(self.explain(format!("supervisor already exited ({st}) at the kill")));
         }
-        self.child
-            .kill()
-            .and_then(|()| self.child.wait().map(drop))
-            .map_err(|e| format!("kill supervisor: {e}"))
+        crate::rig::stop_tree(&mut self.child).map_err(|e| format!("kill supervisor: {e}"))
     }
 }
 
@@ -4328,25 +4377,36 @@ pub(crate) fn detected_promotion(
     resave: bool,
 ) -> Result<(Promotion, detect::Heard)> {
     let deadline = Instant::now() + DETECT_PROMOTE_TIMEOUT;
+    // A receiver ends once promoted; under a node agent (`recv`) only the
+    // receiver ends, so its log line says it.
+    let promoted = || -> bool {
+        fs::read_to_string(receiver_log(out))
+            .is_ok_and(|l| l.lines().any(|l| l.split(' ').nth(1) == Some("self-promoted")))
+    };
     let st = loop {
         if let Some(st) = recv.try_wait().map_err(|e| format!("receiver: {e}"))? {
-            break st;
+            break Some(st);
+        }
+        if promoted() {
+            break None;
         }
         if Instant::now() > deadline {
-            stop_receiver(recv)?;
+            crate::rig::stop_tree(recv)?;
             return Err(format!(
                 "the standby's detector did not promote within {DETECT_PROMOTE_TIMEOUT:?}"
             ));
         }
         thread::sleep(POLL);
     };
-    ensure(st.success(), || {
-        format!(
-            "receiver exited {st}: {}",
-            fs::read_to_string(out.join("receiver.stderr")).unwrap_or_default()
-        )
-    })?;
-    let (_, heard, mut p) = detect::parse_report(&read(out, "receiver.log")?)?
+    if let Some(st) = st {
+        ensure(st.success(), || {
+            format!(
+                "receiver exited {st}: {}",
+                fs::read_to_string(out.join("receiver.stderr")).unwrap_or_default()
+            )
+        })?;
+    }
+    let (_, heard, mut p) = detect::parse_report(&read_receiver_log(out)?)?
         .ok_or("receiver exited 0 without a detection in receiver.log")?;
     p.resave = resave.then(|| store.join(promote::RESAVE));
     Ok((p, heard))
@@ -4470,7 +4530,7 @@ fn render_detection(t: &Times, p: &Promotion, h: &detect::Heard) -> String {
 pub(crate) fn wait_receiver_line(out: &Path, word: &str, timeout: Duration) -> Result<String> {
     let deadline = Instant::now() + timeout;
     loop {
-        if let Some(l) = read(out, "receiver.log")?
+        if let Some(l) = read_receiver_log(out)?
             .lines()
             .find(|l| l.split(' ').nth(1) == Some(word))
         {
@@ -4488,7 +4548,7 @@ pub(crate) fn wait_applied(out: &Path, epoch: u64) -> Result<()> {
     let want = format!(" applied {epoch}");
     let deadline = Instant::now() + SUPERVISOR_TIMEOUT;
     loop {
-        if read(out, "receiver.log")?
+        if read_receiver_log(out)?
             .lines()
             .any(|l| l.ends_with(&want))
         {

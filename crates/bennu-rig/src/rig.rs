@@ -22,6 +22,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -74,6 +75,10 @@ enum Guest {
     /// QEMU running the reference guest on a tap in the node bridge, and
     /// its QMP connection once one was needed.
     Vm { qemu: Child, qmp: Option<Qmp> },
+    /// A node agent (`node.rs`, process group `pgid`) runs QEMU: the rig
+    /// reads its pid from the VM directory's pid file and keeps a QMP
+    /// connection per QEMU it started (`(pid, monitor)`).
+    Node { pgid: u32, qmp: Option<(u32, Qmp)> },
 }
 
 struct Capture {
@@ -107,6 +112,8 @@ pub struct Rig {
     gate_log: PathBuf,
     /// The netlink sockets of the link weather steps change, once opened.
     weather_nl: Option<WeatherLink>,
+    /// Nodes whose tap exists (it outlives each QEMU).
+    taps: std::collections::BTreeSet<String>,
 }
 
 /// Netlink sockets on both veth ends of one link ([`Rig::weather_ready`]).
@@ -137,6 +144,7 @@ impl Rig {
             capture_stop: None,
             gate: None,
             weather_nl: None,
+            taps: Default::default(),
             gate_log: out.join("gate.log"),
         };
         for ns in topo::NAMESPACES {
@@ -915,7 +923,7 @@ impl Rig {
     pub fn announce(&mut self, node: &str) -> Result<()> {
         let holder = match self.guests.get(node) {
             Some(Guest::StandIn { holder, .. }) => holder.clone(),
-            Some(Guest::Vm { .. }) => {
+            Some(Guest::Vm { .. } | Guest::Node { .. }) => {
                 return Err(format!(
                     "announce: {node} runs a VM; it announces itself after a migration (QEMU announce-self, migration parameters announce-*)"
                 ));
@@ -943,7 +951,7 @@ impl Rig {
             None => return Err(format!("no guest on {node}")),
             // A killed QEMU sends nothing more by itself; its tap stays, so
             // anything it did send is still captured after the kill.
-            Some(Guest::Vm { .. }) => return Ok(()),
+            Some(Guest::Vm { .. } | Guest::Node { .. }) => return Ok(()),
             Some(Guest::StandIn { .. }) => {}
         }
         self.run(node, &["ip", "link", "del", "dev", GUEST_PORT])?;
@@ -965,6 +973,15 @@ impl Rig {
             }
             Some(Guest::Vm { mut qemu, .. }) => {
                 kill_and_reap(&mut qemu, &format!("QEMU on {node}"))?;
+                Ok(now_ns())
+            }
+            Some(Guest::Node { pgid, .. }) => {
+                // Power off: the agent, QEMU and the role's process at once.
+                let qemu = self.node_qemu_pid(node).ok();
+                signal_group(pgid, "KILL")?;
+                if let Some(pid) = qemu {
+                    reap_orphan(pid, &format!("QEMU on {node}"))?;
+                }
                 Ok(now_ns())
             }
         }
@@ -989,6 +1006,18 @@ impl Rig {
         ram: Option<&Path>,
     ) -> Result<Duration> {
         let t0 = self.start_vm(node, ip, mac, knobs, Start::Boot, ram, false)?;
+        self.wait_booted(node, ip, knobs, t0)
+    }
+
+    /// Wait until the guest on `node` (a VM, or a node agent's) listens
+    /// on `ip` with the vCPUs `knobs` asks for; the time since `t0`.
+    pub fn wait_booted(
+        &mut self,
+        node: &str,
+        ip: Ipv4Addr,
+        knobs: qemu::Knobs,
+        t0: Instant,
+    ) -> Result<Duration> {
         let d = self.wait_listening(node, ip, t0)?;
         let console = self.vm_dir(node).join(qemu::CONSOLE);
         let text =
@@ -1055,8 +1084,131 @@ impl Rig {
     pub fn qemu_pid(&self, node: &str) -> Result<u32> {
         match self.guests.get(node) {
             Some(Guest::Vm { qemu, .. }) => Ok(qemu.id()),
+            Some(Guest::Node { .. }) => self.node_qemu_pid(node),
             _ => Err(format!("qemu_pid: no VM on {node}")),
         }
+    }
+
+    /// Start the node agent on `node` (`bennu-rig node --config FILE`, in
+    /// its own process group, stdin and stdout piped: its role's process
+    /// talks there, stderr to `stderr`). The rig adds the node's tap the
+    /// first time and writes the run's `qemu` and `guest` identity files;
+    /// the agent starts QEMU in `vm-<node>/`. Returns at once.
+    pub fn start_node(&mut self, node: &str, config: &Path, stderr: &Path) -> Result<Child> {
+        if self.guests.contains_key(node) {
+            return Err(format!("{node} already runs a guest"));
+        }
+        let bin = vm::qemu_bin()?;
+        for (name, text) in [
+            ("qemu", vm::qemu_identity(&bin)?),
+            ("guest", vm::guest()?.identity()?),
+        ] {
+            let p = self.out.join(name);
+            if !p.exists() {
+                write_new(&p, &text)?;
+            }
+        }
+        if self.taps.insert(node.to_string()) {
+            self.add_tap(node)?;
+        }
+        let exe = self.exe.to_string_lossy().into_owned();
+        let cfg = config.to_string_lossy().into_owned();
+        let f = File::create(stderr).map_err(|e| format!("{}: {e}", stderr.display()))?;
+        let child = self
+            .command(node, &[&exe, "node", "--config", &cfg])?
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(f)
+            .spawn()
+            .map_err(|e| format!("{node}: node agent: {e}"))?;
+        self.guests.insert(
+            node.to_string(),
+            Guest::Node {
+                pgid: child.id(),
+                qmp: None,
+            },
+        );
+        Ok(child)
+    }
+
+    /// The QEMU command line a node agent runs for the reference guest
+    /// (`ip`, `mac`, `knobs`) on the shared RAM file `qemu::RAM_FILE` in
+    /// its VM directory: what [`Rig::boot_vm`] runs, plus `filter-dump`
+    /// recording every guest frame before the output gate (the gate
+    /// oracle's emitter capture, [`Rig::emit_dump`]). The agent adds the
+    /// gate itself.
+    pub fn node_qemu_args(&self, ip: Ipv4Addr, mac: [u8; 6], knobs: qemu::Knobs) -> Result<Vec<String>> {
+        let bin = vm::qemu_bin()?;
+        let bin = fs::canonicalize(&bin).map_err(|e| format!("{}: {e}", bin.display()))?;
+        let spec = qemu::Vm {
+            ip,
+            prefix: PREFIX_LEN,
+            port: topo::GUEST_PORT_TCP,
+            mac,
+            forget_seq: knobs.forget_seq,
+            writer: knobs.writer,
+            kv: knobs.kv,
+            marker: knobs.marker,
+            udp: knobs.udp,
+        };
+        let mut argv = vec![bin.to_string_lossy().into_owned()];
+        argv.extend(qemu::guest_args(
+            &vm::guest()?.image(),
+            &spec,
+            &knobs.machine,
+            Start::Boot,
+            qemu::Ram::SharedFile,
+        )?);
+        argv.extend([
+            "-object".to_string(),
+            format!(
+                "filter-dump,id=bennu-emit,netdev=net0,queue=rx,file={EMIT_DUMP},\
+                 maxlen={CAPTURE_SNAPLEN},x-host-clock=on"
+            ),
+        ]);
+        Ok(argv)
+    }
+
+    /// The QEMU of `node`'s agent, from its pid file.
+    fn node_qemu_pid(&self, node: &str) -> Result<u32> {
+        let p = self.vm_dir(node).join(crate::node::PIDFILE);
+        let t = fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+        t.trim()
+            .parse()
+            .map_err(|e| format!("{}: '{}': {e}", p.display(), t.trim()))
+    }
+
+    /// [`Rig::qmp`] on a node agent's QEMU: a new connection whenever the
+    /// pid file names another QEMU than the last one.
+    fn node_qmp(&mut self, node: &str, cmd: &str) -> Result<String> {
+        let dir = self.vm_dir(node);
+        let what = format!("QEMU on {node}");
+        let deadline = Instant::now() + SETTLE;
+        let pid = loop {
+            match self.node_qemu_pid(node) {
+                Ok(p) if alive(p) => break p,
+                Ok(p) if Instant::now() > deadline => return Err(format!("{what} ({p}) ended")),
+                Err(e) if Instant::now() > deadline => return Err(e),
+                _ => thread::sleep(POLL),
+            }
+        };
+        let Some(Guest::Node { qmp, .. }) = self.guests.get_mut(node) else {
+            return Err(format!("qmp: no node agent on {node}"));
+        };
+        if qmp.as_ref().is_none_or(|(p, _)| *p != pid) {
+            let q = loop {
+                match Qmp::connect(&dir, crate::qmp::SOCKET, &dir.join("qmp.log"), &what) {
+                    Ok(q) => break q,
+                    Err(e) if Instant::now() > deadline || !alive(pid) => {
+                        return Err(format!("{e} (after {SETTLE:?})"));
+                    }
+                    Err(_) => thread::sleep(POLL),
+                }
+            };
+            *qmp = Some((pid, q));
+        }
+        qmp.as_mut().expect("connected above").1.execute(cmd)
     }
 
     /// Run one QMP command on the VM on `node` and return its
@@ -1066,6 +1218,9 @@ impl Rig {
     pub fn qmp(&mut self, node: &str, cmd: &str) -> Result<String> {
         self.log_command(node, &["qmp", cmd]);
         let dir = self.vm_dir(node);
+        if let Some(Guest::Node { .. }) = self.guests.get(node) {
+            return self.node_qmp(node, cmd);
+        }
         let Some(Guest::Vm { qemu, qmp }) = self.guests.get_mut(node) else {
             return Err(format!("qmp: no VM on {node}"));
         };
@@ -1241,14 +1396,18 @@ impl Rig {
                 return Ok(t0.elapsed());
             }
             let exited = match self.guests.get_mut(node) {
-                Some(Guest::Vm { qemu, .. }) => qemu.try_wait().map_err(|e| e.to_string())?,
+                Some(Guest::Vm { qemu, .. }) => qemu
+                    .try_wait()
+                    .map_err(|e| e.to_string())?
+                    .map(|st| format!("QEMU exited {st}")),
+                Some(Guest::Node { .. }) => match self.node_qemu_pid(node) {
+                    Ok(pid) if !alive(pid) => Some(format!("QEMU {pid} ended")),
+                    _ => None,
+                },
                 _ => return Err(format!("wait_listening: no VM on {node}")),
             };
             if exited.is_some() || Instant::now() > deadline {
-                let why = match exited {
-                    Some(st) => format!("QEMU exited {st}"),
-                    None => format!("no '{ready}' within {BOOT_TIMEOUT:?}"),
-                };
+                let why = exited.unwrap_or_else(|| format!("no '{ready}' within {BOOT_TIMEOUT:?}"));
                 let err = fs::read_to_string(&log).unwrap_or_default();
                 return Err(format!(
                     "VM on {node}: {why}\nqemu.stderr:\n{err}console.log:\n{text}"
@@ -1313,7 +1472,15 @@ impl Rig {
             node: node.to_string(),
             after_ack: Some(after_ack),
         })?;
-        self.reap_guest(node)?;
+        if let Some(Guest::Node { .. }) = self.guests.get(node) {
+            // QEMU alone: its agent reaps it and ends; its links stay up.
+            let pid = self.node_qemu_pid(node)?;
+            signal(pid, "KILL")?;
+            wait_until(&format!("QEMU {pid} on {node} reaped"), || Ok(!alive(pid)))?;
+            self.guests.remove(node);
+        } else {
+            self.reap_guest(node)?;
+        }
         self.event(|t| RigEvent::Dead {
             t,
             node: node.to_string(),
@@ -1821,6 +1988,72 @@ fn check_no_drops(link: &str, tcpdump_stderr: &str) -> Result<()> {
 }
 
 /// SIGKILL a child this rig started, and reap it.
+/// Kill `child` and reap it; a node agent (the leader of its own process
+/// group) with its whole group. One that already ended is only reaped.
+pub(crate) fn stop_tree(child: &mut Child) -> Result<()> {
+    if child.try_wait().map_err(|e| e.to_string())?.is_none() {
+        let pid = child.id();
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        // Field 5 of stat, the process group, counted after the command name.
+        let pgrp = stat.rsplit_once(')').and_then(|(_, r)| r.split_whitespace().nth(2)?.parse::<u32>().ok());
+        if pgrp == Some(pid) {
+            signal_group(pid, "KILL")?;
+        } else {
+            child.kill().map_err(|e| format!("kill {pid}: {e}"))?;
+        }
+    }
+    child.wait().map(drop).map_err(|e| format!("wait: {e}"))
+}
+
+/// Whether `pid` runs: it exists and is no zombie.
+pub(crate) fn alive(pid: u32) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|s| stat_state(&s))
+        .is_some_and(|c| c != 'Z')
+}
+
+/// `kill -<sig> <pid>`.
+fn signal(pid: u32, sig: &str) -> Result<()> {
+    let st = Command::new("kill")
+        .args([&format!("-{sig}"), &pid.to_string()])
+        .status()
+        .map_err(|e| format!("kill -{sig} {pid}: {e}"))?;
+    st.success()
+        .then_some(())
+        .ok_or_else(|| format!("kill -{sig} {pid}: {st}"))
+}
+
+/// `kill -<sig> -- -<pgid>`: every process of a node agent's group.
+pub(crate) fn signal_group(pgid: u32, sig: &str) -> Result<()> {
+    let st = Command::new("kill")
+        .args([&format!("-{sig}"), "--", &format!("-{pgid}")])
+        .status()
+        .map_err(|e| format!("kill -{sig} -{pgid}: {e}"))?;
+    st.success()
+        .then_some(())
+        .ok_or_else(|| format!("kill -{sig} -{pgid}: {st}"))
+}
+
+unsafe extern "C" {
+    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+}
+const WNOHANG: i32 = 1;
+
+/// Wait until `pid`, killed with its agent, is gone. Its agent died with
+/// it, so it is this process's child now (the rig is PID 1 of the
+/// holder's PID namespace) and is reaped here; one the agent reaped first
+/// is simply gone.
+fn reap_orphan(pid: u32, what: &str) -> Result<()> {
+    let p = i32::try_from(pid).map_err(|e| format!("{what}: {e}"))?;
+    wait_until(&format!("{what} ({pid}) reaped"), || {
+        let mut st = 0;
+        // SAFETY: a plain syscall; `st` outlives it.
+        unsafe { waitpid(p, &mut st, WNOHANG) };
+        Ok(!Path::new(&format!("/proc/{pid}")).exists())
+    })
+}
+
 fn kill_and_reap(child: &mut Child, what: &str) -> Result<()> {
     child.kill().map_err(|e| format!("kill {what}: {e}"))?;
     child.wait().map_err(|e| format!("wait {what}: {e}"))?;

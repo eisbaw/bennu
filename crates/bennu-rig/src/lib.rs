@@ -28,6 +28,8 @@ pub mod journal;
 pub mod mapping;
 pub mod netem;
 pub mod netlink;
+pub mod node;
+pub mod nodes;
 pub mod oracle;
 pub mod pcap;
 pub mod pinger;
