@@ -1,0 +1,1 @@
+gate: LIGHT (implementer run) | 2026-12-16 | first exit=1 (own bug: journeys moved a queue.log no longer written; fixed 166db20), rerun exit=0, 467 s; fork a4a5f73eb67 on qemu-bennu; writer scan+copy 5.0-5.3 -> 1.8-2.0 ms; not re-run by orchestrator
