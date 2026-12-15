@@ -247,17 +247,21 @@ poc-c-production PASS
 # Witness and fence (TASK-0066, PRD milestone 4), on the shipping path
 # (as poc-c-production, without its fused-cut plant). A witness process
 # in the witness namespace holds the lease (term, holder), term 1 held by
-# the primary. The standby's detector, on lost heartbeats, takes its
-# apply lock (it acks nothing from then on), claims term 2 carrying term
-# 1, and promotes only once granted. The witness grants term T+1 only to
-# a claim carrying T, after its fence agent (in the switch namespace)
+# the primary. The primary's supervisor sends its heartbeats to the
+# witness too (PRD decision 15). The standby's detector, on lost
+# heartbeats, claims term 2 carrying term 1 while it still applies; the
+# witness grants term T+1 only to a claim carrying T, only if it has not
+# heard the holder itself for the 50 ms timeout, and only after its fence
+# agent (in the switch namespace)
 # cut the holder's switch ports and the rig logged `fence primary`; a
 # fence the agent does not confirm in time gets a refusal (fail closed).
-# The primary keeps running: the fence is the authority change, the
-# triggered `link-down` the fault. Each case declares its outcome in the
+# A refused claim leaves the standby applying. On the grant it stops
+# acking for good and promotes. The primary keeps running: the fence is
+# the authority change, the triggered `link-down` the fault. Each case declares its outcome in the
 # manifest (promoted standby, emitters standby, serving standby).
-# fence-partition: the replication link is cut on ack K; both nodes keep
-# their client links. The primary's gate gets no ack and holds its
+# fence-partition: the primary's replication and witness links are cut on
+# ack K, in one batch; both nodes keep their client links (a primary
+# that could serve, seen by neither the standby nor the witness). The primary's gate gets no ack and holds its
 # output; the standby is granted and promotes after the fence. Checked in
 # the run: the fence precedes the standby's RARP, the rig sent no
 # promotion command; then the witness is killed and restarted on its
@@ -323,12 +327,12 @@ fence-standby-killed-unprotected FAIL outcome-mismatch
 # fence-freeze-qemu, fence-freeze-supervisor (TASK-0072): a hung process
 # on a live primary. On ack K one of the primary's processes is frozen
 # (SIGSTOP, every thread seen stopped; rig log `freeze`, the fault); its
-# links stay up and its kernel answers the standby's probe. The heartbeat
+# links stay up. The heartbeat
 # reports how long QEMU has left a liveness query unanswered. QEMU
 # frozen: the supervisor keeps sending, the reported age passes the stall
 # bound and the standby detects (cause qemu-stalled). Supervisor frozen:
-# heartbeats stop, the probe is answered and refuses the claim until the
-# silent bound (cause silent-bound). Then claim, fence, grant, promote,
+# both heartbeats stop (one process sends them), so the standby and the
+# witness time out alike (cause silent). Then claim, fence, grant, promote,
 # as fence-partition. PASS. Checked in the run: the detection cause, fault
 # -> detected within the stated bound plus slack, and the fence before
 # the RARP.
@@ -338,7 +342,7 @@ fence-freeze-supervisor PASS
 # Partition matrix (TASK-0067), outside the gate except as noted. Each
 # case declares its outcome in the manifest before the run. Shipping path
 # with witness and fence, as the fence journeys. Cases not listed here:
-# replication link down is fence-partition, the standby killed is
+# replication and witness links down is fence-partition, the standby killed is
 # fence-standby-killed, a hung QEMU is fence-freeze-qemu.
 # partition-primary-killed: the primary's power pulled on ack K as a
 # detection run pulls it (QEMU frozen, kill stamped, links cut, QEMU
@@ -431,8 +435,9 @@ poc-taildrop-unbounded PASS
 #
 # Network weather on the replication link (TASK-0128, weather.rs), outside
 # the gate except weather-outage-20 and weather-loss-1. Shipping path with
-# witness and fence, the link shaped as two netem bands (heartbeats and
-# the probe in their own band, without the rate). Every step is a netem
+# witness and fence, the link shaped as two netem bands (heartbeats in
+# their own band, without the rate). The witness link is never shaped,
+# so the witness hears the primary throughout (PRD decision 15). Every step is a netem
 # change (an outage is loss 100 %, then cleared), each logged as `weather
 # primary-repl <label>`. Expectations declared before the runs.
 # weather-<case>: the schedule starts on ack K, its first step the fault,
@@ -441,8 +446,8 @@ poc-taildrop-unbounded PASS
 # to 10 Gbit, jitter (2 +- 2 ms), random loss 0.1/1/5 %, burst loss
 # (gemodel 1 % 30 % 100 % 0 %), reorder with duplicates, 5 % loss from
 # the primary only, a 20 ms outage, and ten 30 ms outages 100 ms apart.
-# Neither leaves the 50 ms detector a 50 ms silence with an unanswered
-# probe, so nobody claims.
+# A claim the standby makes is refused: the witness still hears the
+# primary.
 weather-clear PASS
 weather-rate-10m PASS
 weather-rate-100m PASS
@@ -454,7 +459,7 @@ weather-loss-1 PASS
 weather-loss-5 PASS
 weather-burst PASS
 # weather-burst-data (TASK-0148): the same burst loss on the data band
-# only, heartbeats and probe clear: the replication stream alone. A ride-out
+# only, heartbeats clear: the replication stream alone. A ride-out
 # (expectation declared before the runs).
 weather-burst-data PASS
 # weather-burst-t (TASK-0153): bursts bounded in time instead of netem's
@@ -463,22 +468,31 @@ weather-burst-data PASS
 # to the next one's start exponential with mean 180 ms (about one burst
 # per 200 ms), for 6 s; the client runs 400 transactions past the fault.
 # A ride-out (declared before the runs): no burst alone reaches the 50 ms
-# timeout plus the probe.
+# timeout. Measured (TASK-0153, before the witness confirmed): 5 of 8
+# failed over, each on two bursts 1-5 ms apart, one silence of 50-70 ms.
 weather-burst-t PASS
 weather-reorder PASS
 weather-oneway-loss PASS
 weather-outage-20 PASS
 weather-flap PASS
-# Outages of 50 ms or more: the detector times out 40-50 ms into the
-# outage (its last heartbeat came up to 10 ms before it), and the probe
-# that could refuse the claim crosses the same dead link, so it claims;
-# the witness fences the primary and grants; the standby serves
-# (declared promoted, emitters and serving standby). A spurious failover,
-# safe: never two servers.
+# Outages of 50 ms or more of the replication link alone: the detector
+# times out 40-50 ms into the outage and claims; the witness still hears
+# the primary and refuses, so the standby goes on applying and the
+# primary holds its output until the link returns (TASK-0150; until then
+# a spurious failover). Ride-outs, kept runs as above. 2 s is within the
+# client's 10 s reply timeout.
 weather-outage-50 PASS
 weather-outage-80 PASS
 weather-outage-200 PASS
 weather-outage-2000 PASS
+# weather-<case>-grant-on-claim: planted witness that grants on the claim
+# alone, without its own silence from the holder (TASK-0150). An outage of
+# 80 ms always times the standby out: fenced and failed over while the
+# primary was live: not the declared ride-out. Under the time-clocked
+# bursts it fails over in the runs where two bursts merge (5 of 8 before
+# the witness confirmed).
+weather-outage-80-grant-on-claim FAIL outcome-mismatch outcome-mismatch reply-not-via-promoted
+weather-burst-t-grant-on-claim FAIL outcome-mismatch outcome-mismatch reply-not-via-promoted
 # weather-<case>-kill: the steady condition starts on ack 2; the
 # primary's power is pulled on ack K as in partition-primary-killed.
 # Failover under the condition: PASS, declared standby.
