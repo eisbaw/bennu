@@ -1532,7 +1532,7 @@ fn stale_check(
         return Ok(());
     }
     let from_standby = standby_frames_after(seen, fault_t).len();
-    let ok = exit.is_some_and(|e| !e.success());
+    let ok = exit.is_some_and(|e| e.code() == Some(crate::receiver::RESYNC_EXIT.into()));
     let ms = refused.map(|t| t.saturating_sub(fault_t) / 1_000_000);
     write_new(
         &out.join("stale-timing"),

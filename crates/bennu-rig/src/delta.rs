@@ -797,6 +797,9 @@ pub fn parse_hello(line: &str) -> Option<Result<u64, String>> {
     Some(t.parse().map_err(|e| format!("hello term '{t}': {e}")))
 }
 
+/// What a refusal of a sender of a later term starts with.
+pub const STALE_STANDBY: &str = "stale-term standby";
+
 /// A receiver that knows term `mine` (`None`: none, it takes any) judges
 /// a sender's hello carrying `theirs`. Pure. Equal terms only: an older
 /// sender lost the lease (a fenced old primary); a newer one served on
@@ -809,7 +812,7 @@ pub fn judge_hello(mine: Option<u64>, theirs: u64) -> Result<u64, String> {
         Some(m) if theirs == m => Ok(m),
         Some(m) if theirs < m => Err(format!("stale-term sender {theirs}, receiver {m}")),
         Some(m) => Err(format!(
-            "stale-term standby {m}, sender {theirs}: resync needed"
+            "{STALE_STANDBY} {m}, sender {theirs}: resync needed"
         )),
     }
 }
