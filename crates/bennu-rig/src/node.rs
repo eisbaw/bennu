@@ -8,8 +8,8 @@
 //! picks its role ([`decide`]): primary only if the config says `role
 //! primary` and the lease names this node; otherwise standby.
 //!
-//! - primary: QEMU boots the guest (the node adds the gate, `filter-bennu`,
-//!   switched off), the node writes the gate log, and runs
+//! - primary: QEMU starts paused, the node adds the gate (`filter-bennu`,
+//!   holding unless the lease names this node) and lets it boot, writes the gate log, and runs
 //!   `bennu-rig supervise` under the lease's term. A supervisor that lost
 //!   the lease (exit [`supervisor::LOST_LEASE_EXIT`]) makes the node a
 //!   standby: its QEMU is stopped and the role chosen again.
@@ -17,13 +17,18 @@
 //!   (`-S -incoming defer`, `x-ignore-shared`, `announce-rounds 0`), a
 //!   fresh store, and `bennu-rig receive --term lease`. A receiver that
 //!   ends resync-needed (exit [`receiver::RESYNC_EXIT`]) is replaced by a
-//!   fresh standby. One that promoted (exit 0) leaves this node serving
-//!   its guest: status `role primary`, `protected no`.
+//!   fresh standby. One that promoted (exit 0, the witness granted this
+//!   node the next term) makes the node the primary of that term on the
+//!   QEMU it promoted (TASK-0138): a supervisor `--start sole`, which
+//!   serves unprotected and seeds the first standby that answers the
+//!   hello of its term, such as the old primary's node come back.
 //!
 //! The role's child inherits the node's stdin and stdout (a rig talks to
 //! it there); its stderr goes beside its log. Anything else that ends a
 //! child (QEMU exits, a role child fails) ends the node with an error,
-//! after it stopped what it started. Restarting the node is its
+//! after it stopped what it started. A node killed by a signal stops
+//! nothing: its children die with its process group (the rig kills the
+//! group; systemd would kill the cgroup). Restarting the node is its
 //! supervisor's job (systemd: TASK-0139), not the node's.
 //!
 //! Files: the node's own log `<dir>/node-<name>.log` (appended across
@@ -276,12 +281,13 @@ pub fn receive_args(cfg: &Config, store: &Path, logs: &Path) -> Vec<String> {
 }
 
 /// QEMU's command line for `role`: the configured one plus the pid file
-/// and, for a standby, `-S -incoming defer`. Pure.
+/// and `-S` (the node adds the gate before the guest runs) and, for a
+/// standby, `-incoming defer`. Pure.
 pub fn qemu_argv(cfg: &Config, role: Role) -> Vec<String> {
     let mut a = cfg.qemu.clone();
-    a.extend(["-pidfile".into(), PIDFILE.into()]);
+    a.extend(["-pidfile", PIDFILE, "-S"].map(String::from));
     if role == Role::Standby {
-        a.extend(["-S", "-incoming", "defer"].map(String::from));
+        a.extend(["-incoming", "defer"].map(String::from));
     }
     a
 }
@@ -328,6 +334,15 @@ pub fn roles(log: &str) -> Vec<(u64, String, u64, PathBuf)> {
         .collect()
 }
 
+/// The term of a receiver log's newest grant (`<t> granted <T> by
+/// <witness>`). Pure.
+pub fn granted_term(log: &str) -> Option<u64> {
+    log.lines().rev().find_map(|l| match l.split(' ').collect::<Vec<_>>()[..] {
+        [_, "granted", t, "by", _] => t.parse().ok(),
+        _ => None,
+    })
+}
+
 /// The pid of the newest `<what> pid <n>` line of a node log. Pure.
 pub fn last_pid(log: &str, what: &str) -> Option<u32> {
     log.lines().rev().find_map(|l| match l.split(' ').collect::<Vec<_>>()[..] {
@@ -363,22 +378,28 @@ pub fn run(cfg: &Config, config_path: &Path) -> Result<()> {
 /// starts (`supervise --check yes`), naming it.
 fn check_supervise(cfg: &Config) -> Result<()> {
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-    let mut args = supervise_args(cfg, 1, &cfg.dir);
-    args.extend(["--check".into(), "yes".into()]);
-    let out = Command::new(&exe)
-        .arg("supervise")
-        .args(&args)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("{}: {e}", exe.display()))?;
-    if out.status.success() {
-        return Ok(());
+    // Both ways this node runs a supervisor: booting, and promoted (sole).
+    for sole in [false, true] {
+        let mut args = supervise_args(cfg, 1, &cfg.dir);
+        if sole {
+            args.extend(["--start".into(), "sole".into()]);
+        }
+        args.extend(["--check".into(), "yes".into()]);
+        let out = Command::new(&exe)
+            .arg("supervise")
+            .args(&args)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("{}: {e}", exe.display()))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(format!(
+                "the supervisor refuses this config: {}",
+                err.trim().trim_start_matches("bennu-rig supervise: error: ")
+            ));
+        }
     }
-    let err = String::from_utf8_lossy(&out.stderr);
-    Err(format!(
-        "the supervisor refuses this config: {}",
-        err.trim().trim_start_matches("bennu-rig supervise: error: ")
-    ))
+    Ok(())
 }
 
 /// The witness's lease; while it cannot be reached, retried every
@@ -404,12 +425,10 @@ fn wait_lease(cfg: &Config, log: &mut NodeLog) -> Result<witness::Lease> {
 /// Boot the guest and protect it under the lease's term until the
 /// supervisor lost the lease (returns why, for the next role); anything
 /// else is an error. The gate holds from the start unless the lease names
-/// this node (review C3: only the planted ignore-lease start gets here
-/// otherwise, and its supervisor then refuses to serve).
+/// this node (only the planted ignore-lease start gets here otherwise,
+/// and its supervisor then refuses to serve).
 fn serve_primary(cfg: &Config, lease: &witness::Lease, log: &mut NodeLog) -> Result<String> {
     let term = lease.term;
-    let logs = role_dir(cfg, "supervisor.log")?;
-    log.line(&render_role(Role::Primary, term, &logs))?;
     let mut kids = Kids::default();
     kids.qemu = Some(start_qemu(cfg, Role::Primary, log)?);
     prepare(cfg, Role::Primary, lease.holder != cfg.name)?;
@@ -417,8 +436,21 @@ fn serve_primary(cfg: &Config, lease: &witness::Lease, log: &mut NodeLog) -> Res
         wait_booted(cfg, line, kids.qemu.as_mut().expect("started above"))?;
         log.line("booted")?;
     }
+    protect(cfg, term, false, kids, log)
+}
+
+/// Run the supervisor on this node's QEMU under `term` (`sole`: no standby
+/// yet, a promoted node's) until it lost the lease (returns why, for the
+/// next role); anything else is an error.
+fn protect(cfg: &Config, term: u64, sole: bool, mut kids: Kids, log: &mut NodeLog) -> Result<String> {
+    let logs = role_dir(cfg, &PRIMARY_FILES)?;
+    log.line(&render_role(Role::Primary, term, &logs))?;
     gate_io::Gate::queue_log(&cfg.name, gate::LIMIT_BYTES, &logs.join("gate.log"))?;
-    let sup = spawn_role(&mut kids, "supervise", &supervise_args(cfg, term, &logs), &logs, log)?;
+    let mut args = supervise_args(cfg, term, &logs);
+    if sole {
+        args.extend(["--start".into(), "sole".into()]);
+    }
+    let sup = spawn_role(&mut kids, "supervise", &args, &logs, log)?;
     match kids.wait()? {
         Ended::Role(st) if st.code() == Some(supervisor::LOST_LEASE_EXIT.into()) => {
             log.line(&format!("supervisor exited {st}: lost the lease"))?;
@@ -430,9 +462,9 @@ fn serve_primary(cfg: &Config, lease: &witness::Lease, log: &mut NodeLog) -> Res
 }
 
 /// A resident standby until its receiver asks for a resync (returns why);
-/// once it promoted, serve on unprotected for as long as QEMU runs.
+/// once it promoted, the primary of the granted term ([`protect`]).
 fn serve_standby(cfg: &Config, term: u64, log: &mut NodeLog) -> Result<String> {
-    let logs = role_dir(cfg, "receiver.log")?;
+    let logs = role_dir(cfg, &STANDBY_FILES)?;
     log.line(&render_role(Role::Standby, term, &logs))?;
     write_status(&cfg.status, &format!("role standby\nterm {term}\n"))?;
     let store = fresh_store(cfg)?;
@@ -449,31 +481,36 @@ fn serve_standby(cfg: &Config, term: u64, log: &mut NodeLog) -> Result<String> {
             Ok("resync-needed".into())
         }
         Ended::Role(st) if st.success() => {
-            // The receiver promotes only on the witness's grant to this node.
-            let lease = witness::lease_within(cfg.witness, Duration::from_secs(10))?;
-            if lease.holder != cfg.name {
-                let e = format!("the receiver ended {st} but the lease is {} {}", lease.term, lease.holder);
+            // The receiver promotes only on the witness's grant to this
+            // node; the term it was granted is in its own log.
+            let text = fs::read_to_string(logs.join("receiver.log"))
+                .map_err(|e| format!("{}/receiver.log: {e}", logs.display()))?;
+            let Some(term) = granted_term(&text) else {
+                let e = format!("the receiver ended {st} without a grant in its log");
                 let _ = log.line(&format!("end {e}"));
                 return Err(e);
-            }
-            log.line(&format!("promoted term {}", lease.term))?;
-            write_status(&cfg.status, &format!("role primary\nterm {}\nprotected no\n", lease.term))?;
-            let e = kids.wait()?;
-            Err(kids.fail(e, recv, log))
+            };
+            log.line(&format!("promoted term {term}"))?;
+            protect(cfg, term, true, kids, log)
         }
         e => Err(kids.fail(e, recv, log)),
     }
 }
 
-/// The first of `<dir>`, `<dir>/<name>-2`, ... that holds no `main` log
-/// (created).
-fn role_dir(cfg: &Config, main: &str) -> Result<PathBuf> {
+/// The files a role writes into its directory.
+const PRIMARY_FILES: [&str; 3] = ["supervisor.log", "supervisor.stderr", "gate.log"];
+const STANDBY_FILES: [&str; 2] = ["receiver.log", "receiver.stderr"];
+
+/// The first of `<dir>`, `<dir>/<name>-2`, ... that holds none of a role's
+/// `files` (created): a role that ended early (a supervisor refused
+/// before it opened its log) leaves its gate log and stderr behind.
+fn role_dir(cfg: &Config, files: &[&str]) -> Result<PathBuf> {
     let d = (1..)
         .map(|k| match k {
             1 => cfg.dir.clone(),
             k => cfg.dir.join(format!("{}-{k}", cfg.name)),
         })
-        .find(|d| !d.join(main).exists())
+        .find(|d| files.iter().all(|f| !d.join(f).exists()))
         .expect("an unused directory");
     fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
     Ok(d)
@@ -571,10 +608,11 @@ fn wait_booted(cfg: &Config, line: &str, qemu: &mut Child) -> Result<()> {
     }
 }
 
-/// QEMU just started for `role`: the output gate ([`gate_add`]); for a
-/// resident standby also RAM out of the stream it will load and no
-/// announce at its end (QEMU announces even while paused). Done on the
-/// supervisor's monitor, which the role's process takes over after.
+/// QEMU just started, paused, for `role`: the output gate ([`gate_add`]),
+/// then a primary runs; a resident standby gets RAM out of the stream it
+/// will load and no announce at its end (QEMU announces even while
+/// paused). Done on the supervisor's monitor, which the role's process
+/// takes over after.
 fn prepare(cfg: &Config, role: Role, holding: bool) -> Result<()> {
     let deadline = Instant::now() + QEMU_START;
     let transcript = cfg.vm_dir.join("qmp-node.log");
@@ -586,9 +624,13 @@ fn prepare(cfg: &Config, role: Role, holding: bool) -> Result<()> {
         }
     };
     q.execute(&gate_add(holding))?;
-    if role == Role::Standby {
-        q.execute(supervisor::X_IGNORE_SHARED)?;
-        q.execute(crate::poc::ANNOUNCE_OFF)?;
+    match role {
+        Role::Standby => {
+            q.execute(supervisor::X_IGNORE_SHARED)?;
+            q.execute(crate::poc::ANNOUNCE_OFF)?;
+        }
+        // Gated before its first instruction.
+        Role::Primary => drop(q.execute(r#"{"execute": "cont"}"#)?),
     }
     Ok(())
 }
@@ -767,8 +809,8 @@ supervise --live-seed 2
         let c = parse(CONFIG).unwrap();
         let (p, s) = (qemu_argv(&c, Role::Primary), qemu_argv(&c, Role::Standby));
         assert_eq!(s[..p.len()], p[..]);
-        assert_eq!(s[p.len()..], ["-S", "-incoming", "defer"]);
-        assert!(p.ends_with(&["-pidfile".to_string(), PIDFILE.to_string()]));
+        assert_eq!(s[p.len()..], ["-incoming", "defer"]);
+        assert!(p.ends_with(&["-pidfile".to_string(), PIDFILE.to_string(), "-S".to_string()]));
     }
 
     #[test]
@@ -789,6 +831,13 @@ supervise --live-seed 2
         assert!(gate_add(true).contains(r#""status": "on""#));
         assert!(gate_add(false).contains(r#""status": "off""#));
         assert!(gate_add(true).contains(GATE_ID));
+    }
+
+    #[test]
+    fn the_granted_term_is_the_receiver_log_s_newest_grant() {
+        let log = "1 claim-refused 1 holder-heard\n2 granted 2 by 10.0.2.3:4450\n3 self-promoted 9\n";
+        assert_eq!(granted_term(log), Some(2));
+        assert_eq!(granted_term("1 claim-failed 1 timeout\n"), None);
     }
 
     #[test]

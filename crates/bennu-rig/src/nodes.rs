@@ -101,3 +101,13 @@ pub(crate) fn log(out: &Path, node: &str) -> Result<String> {
     let p = out.join(node::log_name(node));
     fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))
 }
+
+/// The standby's QEMU command line is the primary's plus `-incoming
+/// defer` (both start paused): the same machine on both nodes.
+pub(crate) fn check_cmdlines(out: &Path) -> Result<()> {
+    let cmdline = |n: &str| crate::poc::read(out, &format!("vm-{n}/qemu.cmdline"));
+    let (p, s) = (cmdline(PRIMARY)?, cmdline(STANDBY)?);
+    crate::scenarios::ensure(s == p.replace('\n', " -incoming defer\n"), || {
+        format!("standby command line is not the primary's plus -incoming defer:\n{p}{s}")
+    })
+}

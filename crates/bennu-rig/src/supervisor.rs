@@ -163,7 +163,11 @@
 //! witness's lease) gets a new session: restart, seed, the gate held
 //! again before the first cut, the status file `protected yes`, stdout
 //! `reprotected <T> epoch <E> unprotected-ms <ms>`. `--plant stale-hello`:
-//! that hello carries the term before the sole grant.
+//! that hello carries the term before the sole grant. `--start sole`: a
+//! promoted node's supervisor (its node agent starts it on the promoted
+//! QEMU) begins there, unprotected under the term the witness granted
+//! its standby (`sole-start term <T>`, stdout `unprotected <T>`), and its
+//! first standby is a re-protection.
 //!
 //! `--keep-ram DIR` (cut): a plain copy of the whole RAM at each cut, taken
 //! while the guest is stopped, as `DIR/<epoch>.ram`; the newest two stay.
@@ -523,6 +527,12 @@ pub struct Config {
     pub seed_base: Option<PathBuf>,
     /// `--status FILE`: the status file (`None`: `status` beside `log`).
     pub status: Option<PathBuf>,
+    /// `--start sole` (TASK-0138): no standby at the start. A promoted
+    /// node's primary serves on under its term (status `protected no`,
+    /// stdout `unprotected <T>`) and seeds the first standby that answers
+    /// the hello of its term, as after a sole grant. Needs `serving`,
+    /// `reprotect` and the queue gate.
+    pub start_sole: bool,
 }
 
 /// PoC-F: the pre-ship rounds of the filling epoch (see `--preship`).
@@ -969,11 +979,17 @@ pub fn run(cfg: &Config) -> Result<()> {
         )?),
         _ => None,
     };
-    let mut link = connect_receiver(cfg.standby)?;
+    // TASK-0138, `--start sole`: a promoted node's primary has no standby
+    // yet; it serves on under its term until a standby answers.
+    let link = if cfg.start_sole { None } else { Some(connect_receiver(cfg.standby)?) };
     // TASK-0148: the queue's waterlevel, the in-flight batch's wait and the
     // replication socket's retransmission timer.
     let unacked: crate::waterlevel::Unacked = Default::default();
-    let link_fd: crate::waterlevel::Link = Arc::new(std::os::fd::AsRawFd::as_raw_fd(&link).into());
+    let link_fd: crate::waterlevel::Link = Arc::new(
+        link.as_ref()
+            .map_or(-1, std::os::fd::AsRawFd::as_raw_fd)
+            .into(),
+    );
     if gate.is_queue() {
         let log = cfg.log.with_file_name("queue.log");
         crate::waterlevel::start(&cfg.vm_dir, &log, Arc::clone(&unacked), Arc::clone(&link_fd))?;
@@ -993,10 +1009,6 @@ pub fn run(cfg: &Config) -> Result<()> {
         }
         None => Vec::new(),
     };
-    let mut acks = BufReader::new(link.try_clone().map_err(|e| e.to_string())?);
-    if let Some(s) = &cfg.serving {
-        hello(&mut link, &mut acks, s.term)?;
-    }
     let mut log = OpenOptions::new()
         .append(true)
         .create_new(true)
@@ -1030,6 +1042,30 @@ pub fn run(cfg: &Config) -> Result<()> {
     let mut serving = cfg.serving.clone();
     // TASK-0138: when this primary went unprotected, until re-protected.
     let mut unprotected_since: Option<u64> = None;
+    let (mut link, mut acks) = match link {
+        Some(mut l) => {
+            let mut a = BufReader::new(l.try_clone().map_err(|e| e.to_string())?);
+            if let Some(s) = &cfg.serving {
+                hello(&mut l, &mut a, s.term)?;
+            }
+            (l, a)
+        }
+        None => {
+            let (s, retry) = cfg
+                .serving
+                .as_ref()
+                .zip(cfg.reprotect)
+                .expect("check_config: --start sole has --term and --reprotect-ms");
+            write_status(cfg, s.term, false)?;
+            writeln!(log, "{} sole-start term {}", now_ns(), s.term)
+                .map_err(|e| format!("supervisor log: {e}"))?;
+            say(&format!("unprotected {}", s.term))?;
+            unprotected_since = Some(now_ns());
+            let (l, a) = wait_for_standby(cfg.standby, s.term, retry, &mut log)?;
+            link_fd.store(std::os::fd::AsRawFd::as_raw_fd(&l), Ordering::SeqCst);
+            (l, a)
+        }
+    };
     // One session per standby: the first, then one per re-protection.
     // A delta rejoin's base: the first session's only (its standby holds
     // the old primary's RAM; a later one starts all zero).
@@ -2309,6 +2345,11 @@ pub fn check_config(cfg: &Config) -> Result<()> {
             );
         }
     }
+    if cfg.start_sole
+        && !(fork && cfg.gate == GateKind::Queue && cfg.serving.is_some() && cfg.reprotect.is_some() && cfg.inflight == 1)
+    {
+        return Err("--start sole needs --capture cut, --gate queue, --term (with its witness), --reprotect-ms and --inflight 1".into());
+    }
     if cfg.live_seed > 0 && !fork {
         return Err("--live-seed N needs --capture cut or cut-checked".into());
     }
@@ -2875,8 +2916,8 @@ pub const LOST_LEASE: &str = "lost-lease";
 /// Exit status of a supervisor that ended with [`LOST_LEASE`].
 pub const LOST_LEASE_EXIT: u8 = 4;
 
-/// A supervisor serves only as the witness's holder of its term (review
-/// C3): a node started from a static config after another node took over
+/// A supervisor serves only as the witness's holder of its term: a
+/// node started from a static config after another node took over
 /// (a power-cycled old primary) must not protect, let alone release,
 /// anything. A lease naming another node, or another term, ends it with
 /// [`LOST_LEASE`] before it touches QEMU; a witness that cannot be asked

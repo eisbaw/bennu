@@ -1035,7 +1035,7 @@ fn fence_manifest(
 /// loss; on this host a ZFS fsync pair cost about 200 ms of takeover), its
 /// log `witness.log`. `suffix` names the stderr file of a restart. Returns
 /// once it listens.
-fn start_witness(
+pub(crate) fn start_witness(
     rig: &mut Rig,
     out: &Path,
     at: SocketAddr,
@@ -1777,7 +1777,7 @@ impl NodeOpts {
         let t0 = Instant::now();
         let mut sup = crate::nodes::start(rig, out, PRIMARY)?;
         let boot = rig.wait_booted(PRIMARY, GUEST_IP, knobs, t0)?;
-        crate::poc::check_target_cmdline(out)?;
+        crate::nodes::check_cmdlines(out)?;
         let first = sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
         Ok(Started {
             boot,
@@ -1973,7 +1973,7 @@ fn protection_expected(
 
 /// Log the witness's lease as its state file holds it now (`lease <term>
 /// <holder>`): the witness's own record, read by the rig.
-fn log_lease(rig: &mut Rig, out: &Path) -> Result<()> {
+pub(crate) fn log_lease(rig: &mut Rig, out: &Path) -> Result<()> {
     let l = read(out, "witness-state/lease").and_then(|t| witness::Lease::parse(&t))?;
     rig.event(|t| RigEvent::Lease {
         t,
