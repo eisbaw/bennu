@@ -26,6 +26,7 @@ pub mod gate_scenarios;
 pub mod holder;
 pub mod journal;
 pub mod mapping;
+pub mod netem;
 pub mod netlink;
 pub mod oracle;
 pub mod pcap;

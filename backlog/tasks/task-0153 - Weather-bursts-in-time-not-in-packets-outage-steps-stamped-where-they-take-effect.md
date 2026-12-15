@@ -3,9 +3,11 @@ id: TASK-0153
 title: >-
   Weather: bursts in time, not in packets; outage steps stamped where they take
   effect
-status: To Do
-assignee: []
+status: In Progress
+assignee:
+  - '@claude'
 created_date: '2026-12-14T23:27:22Z'
+updated_date: '2026-12-15T00:22:47Z'
 labels:
   - wave-5
   - eval
@@ -25,3 +27,9 @@ Fable review 2026-12-15 (code read of weather.rs case("burst"), Rig::weather and
 - [ ] #1 weather-burst-t: seeded outages of 1-40 ms at random gaps (mean one per 200 ms), both bands and both ends in one step, 8 runs; verdicts against a declared ride-out, beside the gemodel rows in eval/comparison.md, with a sentence on which TASK-0148 failure mode survives
 - [ ] #2 Each weather step is one netlink call or one tc batch covering both ends (netlink.rs exists), stamped before and after; outage-20 and outage-50 report their measured length, and the report flags a step whose apply took over 5 ms
 <!-- AC:END -->
+
+## Implementation Plan
+
+<!-- SECTION:PLAN:BEGIN -->
+1. Netem over netlink: persistent rtnetlink sockets opened in the node and switch namespaces (setns from a helper thread), a pure netem-args encoder matching tc; each weather step is one send of all qdisc changes (both bands, both ends), stamped before and after (rig.log weather line carries both). 2. weather-burst-t: seeded schedule of 100% loss outages 1-40 ms with exponential gaps (mean 200 ms), both bands and ends, declared ride-out. 3. weather-report: measured outage length and apply time, flag >5 ms. 4. Runs: burst-t x8, burst x8 (gemodel, re-run), outage-20/50 x3. 5. eval/comparison.md and the answer on TASK-0148/0150 burst failures.
+<!-- SECTION:PLAN:END -->

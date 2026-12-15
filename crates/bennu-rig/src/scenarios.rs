@@ -310,7 +310,7 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
                 Fence::PrimaryKilled
             } else {
                 Fence::Weather {
-                    failover: crate::weather::case(w)?.expect
+                    failover: crate::weather::case(w, 0)?.expect
                         == crate::weather::Expect::Failover,
                 }
             };
