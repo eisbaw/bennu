@@ -34,6 +34,9 @@ pub struct Step {
     /// netem arguments, e.g. `loss 1%`; empty clears the condition.
     pub netem: String,
     pub ends: Ends,
+    /// The data band only: heartbeats and the probe keep a clear band, so
+    /// the case shows the replication stream alone (TASK-0148).
+    pub data_only: bool,
 }
 
 /// What a case's manifest declares.
@@ -61,6 +64,7 @@ fn step(at_ms: u64, label: &str, netem: &str, ends: Ends) -> Step {
         label: label.into(),
         netem: netem.into(),
         ends,
+        data_only: false,
     }
 }
 
@@ -106,6 +110,15 @@ pub fn case(name: &str) -> Result<Case> {
         // Gilbert-Elliott: 1 % chance to enter the bad state, 30 % to
         // leave it (bursts of about 3 packets), everything lost in it.
         "burst" => steady("burst", "loss gemodel 1% 30% 100% 0%", both),
+        // The same bursts on the data band only: the replication stream
+        // stalls while heartbeats and the probe get through (TASK-0148).
+        "burst-data" => Case {
+            steps: vec![Step {
+                data_only: true,
+                ..step(0, "burst-data", "loss gemodel 1% 30% 100% 0%", both)
+            }],
+            expect: Expect::RideOut,
+        },
         "reorder" => steady("reorder", "delay 1ms reorder 25% 50% duplicate 1%", both),
         "oneway-loss" => steady("oneway-loss-5pct", "loss 5%", Ends::FromNode),
         // A lossy WAN: 25 ms each way and 1 % loss.
@@ -191,8 +204,10 @@ pub fn render(name: &str, c: &Case, trigger_ack: u64, kill: bool) -> String {
             &st.netem
         };
         s.push_str(&format!(
-            "step {} {} {ends} {netem}\n",
-            st.at_ms, st.label
+            "step {} {} {ends} {netem}{}\n",
+            st.at_ms,
+            st.label,
+            if st.data_only { " data-band-only" } else { "" }
         ));
     }
     s
@@ -215,6 +230,7 @@ mod tests {
             "loss-1",
             "loss-5",
             "burst",
+            "burst-data",
             "reorder",
             "oneway-loss",
             "wan-loss",
@@ -243,13 +259,22 @@ mod tests {
         assert_eq!(c.steps.last().unwrap().at_ms, 80);
         let f = case("flap").unwrap();
         assert_eq!(f.steps.len() as u64, 2 * FLAPS);
-        assert!(FLAP_DOWN_MS + 10 < 50, "a flap plus one heartbeat period stays under 50 ms");
+        assert!(
+            FLAP_DOWN_MS + 10 < 50,
+            "a flap plus one heartbeat period stays under 50 ms"
+        );
     }
 
     #[test]
     fn scenario_names_split() {
-        assert_eq!(parse_scenario("weather-loss-5").unwrap(), ("loss-5", false, false));
-        assert_eq!(parse_scenario("weather-loss-5-kill").unwrap(), ("loss-5", true, false));
+        assert_eq!(
+            parse_scenario("weather-loss-5").unwrap(),
+            ("loss-5", false, false)
+        );
+        assert_eq!(
+            parse_scenario("weather-loss-5-kill").unwrap(),
+            ("loss-5", true, false)
+        );
         assert_eq!(
             parse_scenario("weather-loss-5-kill-release-on-send").unwrap(),
             ("loss-5", true, true)
@@ -261,8 +286,14 @@ mod tests {
     #[test]
     fn heartbeat_band_drops_only_the_rate() {
         assert_eq!(heartbeat_band("rate 10mbit"), "");
-        assert_eq!(heartbeat_band("delay 2ms rate 1000mbit loss 1%"), "delay 2ms loss 1%");
-        assert_eq!(heartbeat_band("loss gemodel 1% 30% 100% 0%"), "loss gemodel 1% 30% 100% 0%");
+        assert_eq!(
+            heartbeat_band("delay 2ms rate 1000mbit loss 1%"),
+            "delay 2ms loss 1%"
+        );
+        assert_eq!(
+            heartbeat_band("loss gemodel 1% 30% 100% 0%"),
+            "loss gemodel 1% 30% 100% 0%"
+        );
     }
 }
 
@@ -286,10 +317,11 @@ pub fn verdict_codes(verdict: &str) -> String {
         .lines()
         .filter_map(|l| l.strip_prefix("verdict "))
         .collect();
-    out.extend(verdict.lines().filter_map(|l| {
-        l.strip_prefix("reason ")
-            .and_then(|r| r.split(' ').next())
-    }));
+    out.extend(
+        verdict
+            .lines()
+            .filter_map(|l| l.strip_prefix("reason ").and_then(|r| r.split(' ').next())),
+    );
     out.join(" ")
 }
 
@@ -338,7 +370,10 @@ pub fn table(runs: &[Run]) -> String {
             if w.is_empty() {
                 "-".into()
             } else {
-                w.iter().map(|p| p.unreleased.to_string()).collect::<Vec<_>>().join(" ")
+                w.iter()
+                    .map(|p| p.unreleased.to_string())
+                    .collect::<Vec<_>>()
+                    .join(" ")
             },
             range(rs.iter().filter_map(|r| r.to_promoted_ms)),
             range(rs.iter().filter_map(|r| r.to_reply_ms)),
@@ -355,7 +390,10 @@ mod report_tests {
     fn verdicts_and_timings_parse() {
         let v = "bennu-verdict 2\nverdict FAIL\nreason reply-timeout seq 13: x\nreason missing-id a:12\nacks 12\n";
         assert_eq!(verdict_codes(v), "FAIL reply-timeout missing-id");
-        assert_eq!(verdict_codes("bennu-verdict 2\nverdict PASS\nacks 3\n"), "PASS");
+        assert_eq!(
+            verdict_codes("bennu-verdict 2\nverdict PASS\nacks 3\n"),
+            "PASS"
+        );
         let t = "fault-to-promoted-rarp-ms 66.3\nfault-to-next-reply-ms 228.5\nfault-to-reemitted-ms none\n";
         assert_eq!(timing_ms(t, "fault-to-promoted-rarp-ms"), Some(66.3));
         assert_eq!(timing_ms(t, "fault-to-reemitted-ms"), None);

@@ -732,7 +732,11 @@ impl Rig {
         if step.ends == crate::weather::Ends::Both {
             ends.push((topo::SWITCH, link.to_string()));
         }
-        let hb = crate::weather::heartbeat_band(&step.netem);
+        let hb = if step.data_only {
+            String::new()
+        } else {
+            crate::weather::heartbeat_band(&step.netem)
+        };
         for (ns, dev) in ends {
             let batch = format!(
                 "qdisc change dev {dev} parent 1:1 handle 10: netem {hb} limit {NETEM_LIMIT_PKTS}\n\

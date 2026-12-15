@@ -223,7 +223,10 @@ pub fn kernel_cmdline(vm: &Vm) -> String {
         s.push_str(&format!(" bennu_kv={}:{}", k.ops, k.period_ms));
     }
     if let Some(u) = vm.udp {
-        s.push_str(&format!(" bennu_udp={}:{}:{}", u.count, u.bytes, u.period_ms));
+        s.push_str(&format!(
+            " bennu_udp={}:{}:{}",
+            u.count, u.bytes, u.period_ms
+        ));
     }
     if vm.marker {
         s.push_str(" bennu_marker=1");
@@ -295,6 +298,9 @@ pub fn guest_args(
         // The heartbeat's liveness query (`supervisor.rs`).
         "-qmp",
         &format!("unix:{},server=on,wait=off", crate::qmp::LIVENESS_SOCKET),
+        // The output queue's waterlevel (`waterlevel.rs`).
+        "-qmp",
+        &format!("unix:{},server=on,wait=off", crate::qmp::QUEUE_SOCKET),
     ]));
     if start == Start::Incoming {
         a.extend(strings(&["-S", "-incoming", "defer"]));
@@ -421,7 +427,8 @@ mod tests {
                 "unix:qmp.sock,server=on,wait=off",
                 "unix:supervisor.sock,server=on,wait=off",
                 "unix:gate.sock,server=on,wait=off",
-                "unix:liveness.sock,server=on,wait=off"
+                "unix:liveness.sock,server=on,wait=off",
+                "unix:queue.sock,server=on,wait=off"
             ]
         );
         assert_eq!(value_of(&a, "-chardev"), "file,id=console,path=console.log");
@@ -485,7 +492,8 @@ mod tests {
             kernel: Path::new("/g/bzImage"),
             initrd: Path::new("/g/initrd"),
         };
-        let shared = |s| guest_args(&image, &vm(), &Machine::default(), s, Ram::SharedFile).unwrap();
+        let shared =
+            |s| guest_args(&image, &vm(), &Machine::default(), s, Ram::SharedFile).unwrap();
         let (boot, target) = (shared(Start::Boot), shared(Start::Incoming));
         assert_eq!(
             value_of(&boot, "-machine"),
@@ -560,7 +568,14 @@ mod tests {
             kernel: Path::new("/g,x/bzImage"),
             initrd: Path::new("/g/initrd"),
         };
-        let e = guest_args(&image, &vm(), &Machine::default(), Start::Boot, Ram::Private).unwrap_err();
+        let e = guest_args(
+            &image,
+            &vm(),
+            &Machine::default(),
+            Start::Boot,
+            Ram::Private,
+        )
+        .unwrap_err();
         assert!(e.contains("must not contain ','"), "{e}");
     }
 

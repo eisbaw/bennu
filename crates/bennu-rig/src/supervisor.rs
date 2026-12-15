@@ -645,11 +645,18 @@ fn live_seed(
             let kept = file.with_extension("skipped");
             let le: Vec<u8> = idx.iter().flat_map(|p| p.to_le_bytes()).collect();
             std::fs::write(&kept, le).map_err(|e| format!("{}: {e}", kept.display()))?;
-            say(&format!("planted-skip-seed-pass {pass} pages {}", idx.len()))?;
+            say(&format!(
+                "planted-skip-seed-pass {pass} pages {}",
+                idx.len()
+            ))?;
         } else {
             for chunk in idx.chunks(SEED_CHUNK) {
-                let (h, payload) =
-                    delta::encode_loose(delta::Loose::Seed, u64::from(pass), chunk, f.live.as_slice());
+                let (h, payload) = delta::encode_loose(
+                    delta::Loose::Seed,
+                    u64::from(pass),
+                    chunk,
+                    f.live.as_slice(),
+                );
                 if let Some(sh) = f.shadow.as_mut() {
                     shadow_take(sh, chunk, &payload);
                 }
@@ -876,6 +883,14 @@ pub fn run(cfg: &Config) -> Result<()> {
         _ => None,
     };
     let mut link = connect_receiver(cfg.standby)?;
+    // TASK-0148: the queue's waterlevel, the in-flight batch's wait and the
+    // replication socket's retransmission timer.
+    let unacked: crate::waterlevel::Unacked = Default::default();
+    if gate.is_queue() {
+        let log = cfg.log.with_file_name("queue.log");
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&link);
+        crate::waterlevel::start(&cfg.vm_dir, &log, Arc::clone(&unacked), fd)?;
+    }
     let _heartbeat = match cfg.heartbeat {
         Some((to, period)) => Some(start_heartbeat(to, period, &cfg.vm_dir)?),
         None => None,
@@ -1114,9 +1129,11 @@ pub fn run(cfg: &Config) -> Result<()> {
                         gate.release(r.epoch)?;
                         say(&format!("planted-release-on-send {}", r.epoch))?;
                     }
+                    unacked.store(now_ns(), Ordering::SeqCst);
                     send_batch(
                         &mut link, &mut acks, &b.header, &b.payload, &mut r, stall, hold,
                     )?;
+                    unacked.store(0, Ordering::SeqCst);
                     f.parent = r.epoch;
                     f.older_dev = f.held_dev.replace(b.dev.clone());
                 }
@@ -2439,7 +2456,10 @@ impl Liveness {
     /// reads as 0, which never counts as progress.
     fn sample(&self) -> crate::detect::Progress {
         let read = |p: &Path, parse: fn(&str) -> Option<u64>| {
-            std::fs::read_to_string(p).ok().and_then(|t| parse(&t)).unwrap_or(0)
+            std::fs::read_to_string(p)
+                .ok()
+                .and_then(|t| parse(&t))
+                .unwrap_or(0)
         };
         let wait = crate::policy::parse_schedstat_wait;
         crate::detect::Progress {
@@ -2503,7 +2523,9 @@ fn retry_cut(qmp: &mut Qmp, epoch: u64, cmd: &str, first: &str) -> Result<(Strin
     // The fork's refusal of `resume` on a VM that is not running.
     let stopped_elsewhere = first.contains("the VM must be running (resume)");
     if stopped_elsewhere {
-        eprintln!("bennu-rig supervise: epoch {epoch}: the VM was stopped by someone else; cut, not resumed");
+        eprintln!(
+            "bennu-rig supervise: epoch {epoch}: the VM was stopped by someone else; cut, not resumed"
+        );
     }
     Ok((r, !stopped_elsewhere))
 }
@@ -2548,6 +2570,7 @@ fn connect_receiver(addr: SocketAddr) -> Result<TcpStream> {
         match TcpStream::connect(addr) {
             Ok(s) => {
                 s.set_nodelay(true).map_err(|e| e.to_string())?;
+                crate::tcpopt::tune_replication(std::os::fd::AsRawFd::as_raw_fd(&s))?;
                 return Ok(s);
             }
             Err(e) if Instant::now() > deadline => {
@@ -2689,7 +2712,9 @@ mod tests {
                     (Duration::ZERO, r#"{"return": {"pages": 1}}"#),
                 ],
             );
-            let e = q.execute(r#"{"execute": "x-bennu-cut", "arguments": {"resume": true}}"#).unwrap_err();
+            let e = q
+                .execute(r#"{"execute": "x-bennu-cut", "arguments": {"resume": true}}"#)
+                .unwrap_err();
             let (_, cont) = retry_cut(&mut q, 3, r#"{"execute": "x-bennu-cut"}"#, &e).unwrap();
             assert_eq!(cont, want_cont, "{first}");
         }
@@ -2699,14 +2724,20 @@ mod tests {
     fn a_slow_liveness_answer_keeps_the_questions_going() {
         let (mut q, asked) = qmp::fake(
             Duration::from_millis(50),
-            vec![(Duration::from_millis(300), r#"{"return": {"status": "running"}}"#)],
+            vec![(
+                Duration::from_millis(300),
+                r#"{"return": {"status": "running"}}"#,
+            )],
         );
         let sent = Arc::new(AtomicU64::new(0));
         let s = Arc::clone(&sent);
         thread::spawn(move || ask_liveness(&mut q, &s, Duration::from_millis(10)));
         thread::sleep(Duration::from_millis(700));
         let n = asked.try_iter().count();
-        assert!(n >= 3, "{n} question(s) asked, then the liveness thread gave up");
+        assert!(
+            n >= 3,
+            "{n} question(s) asked, then the liveness thread gave up"
+        );
     }
 
     #[test]

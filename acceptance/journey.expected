@@ -453,6 +453,10 @@ weather-loss-0.1 PASS
 weather-loss-1 PASS
 weather-loss-5 PASS
 weather-burst PASS
+# weather-burst-data (TASK-0148): the same burst loss on the data band
+# only, heartbeats and probe clear: the replication stream alone. A ride-out
+# (expectation declared before the runs).
+weather-burst-data PASS
 weather-reorder PASS
 weather-oneway-loss PASS
 weather-outage-20 PASS

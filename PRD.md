@@ -772,8 +772,20 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
    (gemodel, bursts of about 3 packets) failed over a live primary in 6
    of 8 runs, since one burst eats the heartbeats and the probe alike, and
    stalled the replication stream for 10 s or more in the other 2 with
-   heartbeats alive and nobody taking over (TASK-0148: a probe over a
-   second path, and detecting replication progress, are the candidates).
+   heartbeats alive and nobody taking over. The stall was the replication
+   socket's retransmission timer: 200 ms floor, doubling to 12.9 s over
+   six lost retransmissions of one segment (TASK-0148). Both ends now set
+   `TCP_RTO_MIN_US` 50 ms (above the peer's delayed ack; 10 ms gave
+   spurious retransmissions on a clear link), `TCP_RTO_MAX_MS` 1000 (the
+   kernel's smallest) and thin-stream linear timeouts (`tcpopt.rs`); no
+   user timeout, so a stall never ends the connection or changes a role.
+   Flapping's hold p99 fell from 0.47-1.29 s to 170 ms. With heartbeats
+   clear (`weather-burst-data`) 6 of 8 runs ride out (5 of 8 before);
+   the rest stalled 11-15 s, one lost retransmission per second, which
+   netem's per-packet burst model allows at any floor (TASK-0153). What
+   a stall should end in is TASK-0136 (unprotected with the witness's
+   grant), and the needless failovers of one burst eating heartbeats and
+   probe are TASK-0150.
 
 ## Direction after wave 2
 

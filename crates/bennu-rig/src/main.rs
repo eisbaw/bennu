@@ -620,9 +620,11 @@ fn cmd_receive(args: &[String]) -> Result<(), String> {
             .iter()
             .any(|k| o.contains_key(*k))
     {
-        return Err("--witness, --probe, --resave, --keep-generation and --track need \
+        return Err(
+            "--witness, --probe, --resave, --keep-generation and --track need \
                     --heartbeat: only the detector uses them"
-            .into());
+                .into(),
+        );
     }
     match o.get("ram") {
         None if plant
@@ -800,7 +802,6 @@ fn cmd_eval_report(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-
 /// The seed's pinger (`pinger.rs`), in the client's namespace.
 fn cmd_pinger(args: &[String]) -> Result<(), String> {
     let o = options(args, &["to", "interval-ms", "log"])?;
@@ -833,6 +834,7 @@ fn cmd_weather_report(args: &[String]) -> Result<(), String> {
         return Err("weather-report: give one or more weather-* run directories".into());
     }
     let mut runs = Vec::new();
+    let mut water = Vec::new();
     for a in args {
         let d = Path::new(a);
         let read = |f: &str| std::fs::read_to_string(d.join(f));
@@ -854,6 +856,19 @@ fn cmd_weather_report(args: &[String]) -> Result<(), String> {
             )?),
             Err(_) => None,
         };
+        // TASK-0148: runs recorded before queue.log existed have none.
+        if let Ok(q) = read("queue.log") {
+            let w = bennu_rig::waterlevel::water(
+                &q,
+                &need("supervisor.log")?,
+                &need("gate.log")?,
+                &need("frames")?,
+            )?;
+            let run = d
+                .file_name()
+                .map_or(String::new(), |n| n.to_string_lossy().into_owned());
+            water.push((run, bennu_rig::weather::verdict_codes(&need("verdict")?), w));
+        }
         let timing = read("fence-timing").unwrap_or_default();
         runs.push(bennu_rig::weather::Run {
             scenario: name,
@@ -864,5 +879,8 @@ fn cmd_weather_report(args: &[String]) -> Result<(), String> {
         });
     }
     print!("{}", bennu_rig::weather::table(&runs));
+    if !water.is_empty() {
+        print!("\n{}", bennu_rig::waterlevel::table(&water));
+    }
     Ok(())
 }
