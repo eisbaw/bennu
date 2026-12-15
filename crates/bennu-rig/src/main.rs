@@ -420,12 +420,13 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
         Some("skip-seed-pass") => bennu_rig::supervisor::Plant::SkipSeedPass,
         Some("release-on-send") => bennu_rig::supervisor::Plant::ReleaseOnSend,
         Some("late-hold") => bennu_rig::supervisor::Plant::LateHold,
+        Some("no-restart") => bennu_rig::supervisor::Plant::NoRestart,
         Some(p) => {
             return Err(format!(
                 "--plant {p}: known: early-release, drop-page, stall-mid-ship, clear-dirty-bit, \
                  blind-trigger, fail-after-clear, dev-field, release-ahead, dev-delta-base, \
                  fail-fused, xor-base, release-next, drop-vq, skip-seed-pass, release-on-send, \
-                 late-hold"
+                 late-hold, no-restart"
             ));
         }
     };

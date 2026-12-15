@@ -170,6 +170,14 @@ impl Gate {
         tc(node, &enter, &gate::install_argv(up, limit))?;
         tc(node, &enter, &gate::change_argv(up, "release_indefinite"))?;
         add_filters()?;
+        Gate::queue_log(node, limit, log)
+    }
+
+    /// A new `log` (header and install event) for the queue already on
+    /// `node`, and an observer handle: how [`Gate::install_queue`] ends,
+    /// and how a later supervisor of the same QEMU gets a log of its own
+    /// to attach to (TASK-0134). Returns the handle and the stamp.
+    pub fn queue_log(node: &str, limit: u64, log: &Path) -> Result<(Gate, u64)> {
         let mut g = Gate {
             node: node.to_string(),
             plug: Plug::default(),
@@ -188,8 +196,10 @@ impl Gate {
     }
 
     /// Take over an installed gate whose `log` holds only its install:
-    /// nobody has blocked or released yet. Anything else is refused.
-    pub fn attach(log: &Path, driver: Driver) -> Result<Gate> {
+    /// nobody has blocked or released yet. Anything else is refused. The
+    /// queue may have closed epochs for an earlier supervisor of the same
+    /// QEMU (TASK-0134): its filling epoch is adopted, not assumed 1.
+    pub fn attach(log: &Path, mut driver: Driver) -> Result<Gate> {
         let text = fs::read_to_string(log).map_err(|e| format!("{}: {e}", log.display()))?;
         let parsed = GateLog::parse(&text, &log.to_string_lossy()).map_err(|e| e.to_string())?;
         if !matches!(parsed.events.as_slice(), [(_, GateEvent::Install { .. })]) {
@@ -199,9 +209,15 @@ impl Gate {
                 parsed.events.len()
             ));
         }
+        let plug = match &mut driver {
+            Driver::Queue(q) => Plug::starting_at(
+                QueueState::parse(&q.execute(r#"{"execute": "x-bennu-queue"}"#)?)?.epoch,
+            ),
+            _ => Plug::default(),
+        };
         Ok(Gate {
             node: parsed.node,
-            plug: Plug::default(),
+            plug,
             log: OpenOptions::new()
                 .append(true)
                 .open(log)

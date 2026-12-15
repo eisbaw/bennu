@@ -451,6 +451,14 @@ pub fn selftest(out: &Path, seed: u64) -> Result<()> {
             Box::new(|| scenario(out, "poc-c-live-seed-skip-pass", seed)),
         ),
         (
+            "re-seed: a new standby and supervisor on a primary that already cut: standby equals primary at the first cut",
+            Box::new(|| scenario(out, "poc-c-reseed-oracle", seed)),
+        ),
+        (
+            "re-seed, planted without x-bennu-restart: the oracle finds pages the new standby never got",
+            Box::new(|| scenario(out, "poc-c-reseed-no-restart", seed)),
+        ),
+        (
             "PoC-C, planted dirty bit cleared before the copy (cross-check and oracle)",
             Box::new(|| scenario(out, "poc-c-clear-dirty-bit", seed)),
         ),

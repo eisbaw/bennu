@@ -51,6 +51,15 @@ impl Default for Plug {
 }
 
 impl Plug {
+    /// A plug whose filling epoch is `e`: a queue that closed epochs for
+    /// an earlier supervisor (TASK-0134).
+    pub fn starting_at(e: u64) -> Plug {
+        Plug {
+            filling: e.max(1),
+            ..Plug::default()
+        }
+    }
+
     /// Allow up to `k` closed epochs in flight (at least one).
     pub fn set_max(&mut self, k: usize) {
         self.max = k.max(1);
