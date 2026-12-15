@@ -29,11 +29,12 @@
 //!   late frames undelivered. `-no-fence`: the planted agent cuts nothing,
 //!   the late frames are delivered: FAIL `two-emitters primary standby`.
 //! - `fence-standby-killed`: the standby's power is pulled on ack K. The
-//!   primary has no unprotected mode: without acks it releases nothing
-//!   more and the client times out (an outage). A kept run (the primary
-//!   keeps authority): FAIL `reply-timeout`; the rig checks the outage too.
-//! - `fence-witness-unreachable`: the standby's witness link is cut, then
-//!   the replication link on ack K. The standby detects, cannot claim, and
+//!   primary holds its output until its batch waited `--unprotected-after`,
+//!   is granted term 2 as sole holder and serves on unprotected (PRD
+//!   decision 15). A kept run, primary serves: PASS; the rig checks no
+//!   output before the grant ([`sole_check`]).
+//! - `fence-witness-unreachable`: both witness links are cut, then
+//!   the replication link on ack K; the primary cannot go sole either. The standby detects, cannot claim, and
 //!   does not promote (it would go on applying, but nothing arrives); an outage, FAIL `reply-timeout`; the rig checks the
 //!   standby never emitted and never promoted.
 //! - `partition-*` (TASK-0067, the partition matrix): the primary killed,
@@ -118,6 +119,22 @@ pub enum Case {
     /// (SIGSTOP) on ack K, its links stay up and its kernel answers the
     /// probe. Detect by progress (`detect.rs`), fence, grant, promote.
     Freeze(Frozen),
+    /// TASK-0136: the data band of the replication link goes down on ack
+    /// [`WEATHER_EARLY_ACK`] (heartbeats pass, so the standby never
+    /// times out); the primary goes sole under term 2 and serves on; the
+    /// witness is restarted; the primary is killed on ack K. The stale
+    /// standby claims term 2 carrying 1, is refused stale-term and exits
+    /// non-zero: nobody serves (an outage). `adopt`: planted standby that
+    /// takes the lease's term instead (`--plant adopt-term`), granted and
+    /// promoted on its old generation.
+    StaleKilled {
+        adopt: bool,
+    },
+    /// TASK-0136: the replication link alone cut for good on ack K, both
+    /// nodes and the witness up: the standby's claims are refused (the
+    /// witness hears the primary), the primary goes sole and serves on,
+    /// and the standby's next claim is refused stale-term (it ends).
+    ReplCut,
 }
 
 /// What a case's manifest declares before the run.
@@ -134,12 +151,12 @@ enum Outcome {
 impl Case {
     fn outcome(self) -> Outcome {
         match self {
-            Case::StandbyKilled { .. } | Case::WitnessUnreachable | Case::ClientCut => {
-                Outcome::Outage
-            }
-            Case::WitnessKilled | Case::PrimaryWitnessCut | Case::Weather { failover: false } => {
-                Outcome::PrimaryServes
-            }
+            Case::WitnessUnreachable | Case::ClientCut | Case::StaleKilled { .. } => Outcome::Outage,
+            Case::StandbyKilled { .. }
+            | Case::ReplCut
+            | Case::WitnessKilled
+            | Case::PrimaryWitnessCut
+            | Case::Weather { failover: false } => Outcome::PrimaryServes,
             _ => Outcome::Promoted,
         }
     }
@@ -351,6 +368,12 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         if let Some(l) = opts.link {
             s.repl_netem = l;
         }
+        if matches!(case, Case::StaleKilled { .. }) {
+            // No drawn link blips: a witness link still cut when the data
+            // band goes down would keep the primary from going sole, and
+            // its restore waits for acks that never come.
+            s.faults.clear();
+        }
         if case == Case::OldPrimaryReturns {
             // The client runs on well past the heal, so a returning
             // primary that emits meets its traffic.
@@ -435,6 +458,13 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     if case == Case::PromoteBeforeGrant {
         receiver_args.extend(["--plant", "promote-before-grant"]);
     }
+    if case == (Case::StaleKilled { adopt: true }) {
+        receiver_args.extend(["--plant", "adopt-term"]);
+    }
+    let unprotected_after = weather
+        .as_ref()
+        .is_some_and(|w| w.3 == Some(crate::weather::Plant::Never))
+        .then(|| "never".to_string());
     let generation = standby_ram.join(crate::rejoin::GENERATION);
     let generation_arg = generation.to_string_lossy().into_owned();
     if opts.rejoin.is_some() {
@@ -487,6 +517,7 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         live_seed: opts.live_seed,
         swapped: None,
         seed_base: None,
+        unprotected_after: unprotected_after.as_deref(),
         background_ms: None,
     };
     let mut sup = start_supervisor(&mut rig, out, &primary_ram, &sup_args)?;
@@ -565,6 +596,9 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
             &out.join("weather"),
             &crate::weather::render(name, c, WEATHER_EARLY_ACK, true),
         )?;
+        if matches!(case, Case::StaleKilled { .. }) {
+            stale_setup(&mut rig, out, &mut sup, &mut wit, witness_at, agent)?;
+        }
     }
     let trigger = match wait_kill_ack(&mut rig, &mut client, out, &rest) {
         Ok(a) => a,
@@ -577,7 +611,9 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         | Case::GrantBeforeFence
         | Case::PromoteBeforeGrant
         | Case::OldPrimaryReturns => rig.cut_all_on_ack(&partition_links(), trigger.seq)?,
-        Case::PrimaryKilled => rig.kill_node_frozen(PRIMARY, Some(trigger.seq))?,
+        Case::PrimaryKilled | Case::StaleKilled { .. } => {
+            rig.kill_node_frozen(PRIMARY, Some(trigger.seq))?
+        }
         Case::Weather { .. } => {
             let (name, c, _, _) = weather
                 .as_ref()
@@ -590,6 +626,7 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         }
         Case::QemuDies => rig.kill_qemu_only(PRIMARY, trigger.seq)?,
         Case::ClientCut => rig.cut_on_ack("primary-up", trigger.seq)?,
+        Case::ReplCut => rig.cut_on_ack("primary-repl", trigger.seq)?,
         Case::PrimaryWitnessCut => rig.cut_on_ack("primary-wit", trigger.seq)?,
         Case::WitnessKilled => {
             let t = rig.event(|t| RigEvent::Kill {
@@ -616,7 +653,10 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
             rig.freeze_on_ack(&format!("{PRIMARY}-{}", what.word()), pid, trigger.seq)?
         }
         Case::WitnessUnreachable => {
+            // Neither node reaches the witness: the standby cannot claim,
+            // the primary cannot go sole (PRD decision 15: it holds).
             rig.cut("standby-wit")?;
+            rig.cut("primary-wit")?;
             rig.cut_on_ack("primary-repl", trigger.seq)?
         }
         Case::StandbyKilled { unprotected } => {
@@ -671,6 +711,17 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     }
     let status = client.wait().map_err(|e| format!("client wait: {e}"))?;
     say(&format!("{scenario}: client {status}"));
+    // The stale standby has claimed and ended by now (or, planted, promoted).
+    let recv_exit = if matches!(case, Case::StaleKilled { .. }) {
+        Some(wait_exit(&mut recv, STALE_EXIT_BOUND)?)
+    } else {
+        None
+    };
+    if case == (Case::StaleKilled { adopt: true }) {
+        // What the stale promoted standby holds, for the rig's own
+        // missing-ID count (the manifest declares no serving node).
+        crate::scenarios::query_node_to(&mut rig, &harness, &out.join("stale-query"), STANDBY, None)?;
+    }
     let serving = match case.outcome() {
         Outcome::Promoted => Some(STANDBY),
         Outcome::PrimaryServes => Some(PRIMARY),
@@ -765,16 +816,23 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         ));
     }
     match case {
-        Case::StandbyKilled { unprotected: false } => outage_check(out, &seen, fault_t)?,
-        Case::StandbyKilled { unprotected: true } => match outage_check(out, &seen, fault_t) {
-            Err(e) if e.contains("output without an ack") => {
-                say(&format!(
-                    "{scenario}: the outage check caught the plant: {e}"
-                ));
+        Case::StandbyKilled { unprotected: false } | Case::ReplCut => {
+            sole_check(out, &seen, fault_t)?
+        }
+        Case::StandbyKilled { unprotected: true } => match sole_check(out, &seen, fault_t) {
+            Err(e) if e.contains("output before the grant") => {
+                say(&format!("{scenario}: the sole check caught the plant: {e}"));
             }
-            r => return Err(format!("plant not caught by the outage check: {r:?}")),
+            r => return Err(format!("plant not caught by the sole check: {r:?}")),
         },
+        Case::StaleKilled { adopt } => stale_check(out, &seen, fault_t, recv_exit, adopt)?,
         Case::WitnessUnreachable => {
+            outage_check(out, &seen, fault_t)?;
+            let sup_log = read(out, "supervisor.log")?;
+            ensure(
+                !sup_log.contains(" unprotected ") && sup_log.contains(" sole-failed "),
+                || "the primary went sole without a witness, or never asked".into(),
+            )?;
             let log = read(out, "receiver.log")?;
             let promoted = log.lines().any(|l| l.contains(" self-promoted "));
             let granted = log.lines().any(|l| l.contains(" granted "));
@@ -849,6 +907,9 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         && c.expect == crate::weather::Expect::RideOut
     {
         weather_measure(out, fault_t)?;
+    }
+    if case.outcome() == Outcome::PrimaryServes {
+        protection_report(out, scenario, fault_t)?;
     }
     if case == Case::Partition {
         witness_restart(&mut rig, out, &mut wit, witness_at, agent)?;
@@ -1327,6 +1388,165 @@ fn primary_frames_after(seen: &[Seen], t: u64) -> usize {
         .count()
 }
 
+/// How long after the client ended a stale standby may still be running:
+/// it claims within the detection timeout plus the probe after the kill,
+/// well inside the client's outage timeout.
+const STALE_EXIT_BOUND: Duration = Duration::from_secs(2);
+
+/// [`Case::StaleKilled`], before ack K: once the primary went sole
+/// (`unprotected` on its stdout), restart the witness; it must restore
+/// the sole lease (term 2, the primary), so the stale standby's claim
+/// after the kill meets the restarted witness (TASK-0136 AC 6).
+fn stale_setup(
+    rig: &mut Rig,
+    out: &Path,
+    sup: &mut crate::poc::Supervisor,
+    wit: &mut (Child, String),
+    at: SocketAddr,
+    agent: SocketAddr,
+) -> Result<()> {
+    let u = sup.wait_line("unprotected", SUPERVISOR_TIMEOUT)?;
+    wit.0
+        .kill()
+        .and_then(|()| wit.0.wait().map(drop))
+        .map_err(|e| format!("kill witness: {e}"))?;
+    *wit = start_witness(rig, out, at, agent, None, "-restart")?;
+    let want = format!("term {} holder {PRIMARY} restored", FIRST_TERM + 1);
+    ensure(wit.1.ends_with(&want), || {
+        format!("the restarted witness lost the sole lease: '{}', want '{want}'", wit.1)
+    })?;
+    say(&format!("primary went sole ({u}); witness restarted: {}", wit.1));
+    Ok(())
+}
+
+/// Wait up to `bound` for `child` to end; its exit status.
+fn wait_exit(child: &mut Child, bound: Duration) -> Result<std::process::ExitStatus> {
+    let deadline = Instant::now() + bound;
+    loop {
+        if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
+            return Ok(st);
+        }
+        if Instant::now() > deadline {
+            return Err(format!("the receiver still runs {} ms after the client ended", bound.as_millis()));
+        }
+        thread::sleep(POLL);
+    }
+}
+
+/// The stamp of the first line of `log` whose second word is `word` and
+/// that contains `with`.
+fn stamp_of(log: &str, word: &str, with: &str) -> Option<u64> {
+    log.lines().find_map(|l| {
+        let mut w = l.split(' ');
+        let t = w.next()?.parse().ok()?;
+        (w.next() == Some(word) && l.contains(with)).then_some(t)
+    })
+}
+
+/// The standby lost: the primary held its output until the witness named
+/// it sole holder, then served on. Checked in this order (the planted
+/// early release fails the first): no guest frame of the primary after
+/// the fault plus [`OUTAGE_GRACE`] and before the witness's `sole` note;
+/// the witness's lease is term 2, the primary; the supervisor logged
+/// `unprotected term 2`; the client was served to the end.
+fn sole_check(out: &Path, seen: &[Seen], fault_t: u64) -> Result<()> {
+    let grace = u64::try_from(OUTAGE_GRACE.as_nanos()).map_err(|e| e.to_string())?;
+    let wlog = read(out, "witness.log")?;
+    let sole_t = stamp_of(&wlog, "sole", PRIMARY).unwrap_or(u64::MAX);
+    let early = seen
+        .iter()
+        .filter(|s| s.node == PRIMARY && s.headers.src_mac == GUEST_MAC)
+        .filter(|s| s.t >= fault_t + grace && s.t < sole_t)
+        .count();
+    ensure(early == 0, || {
+        format!("{early} guest frame(s) of {PRIMARY} after the fault and before the witness's sole grant: output before the grant")
+    })?;
+    let lease = read(out, "witness-state/lease").and_then(|t| witness::Lease::parse(&t))?;
+    let want = FIRST_TERM + 1;
+    let sup_log = read(out, "supervisor.log")?;
+    let end = crate::trigger::scan(&read(out, "client.log")?).end;
+    ensure(
+        lease.term == want
+            && lease.holder == PRIMARY
+            && sup_log.contains(&format!(" unprotected term {want} "))
+            && end.as_deref() == Some("done"),
+        || format!("not one sole term change: lease {lease:?}, client end {end:?}"),
+    )?;
+    say(&format!(
+        "sole: the primary held until the witness's grant {} ms after the fault, then served on \
+         (lease term {want} holder {PRIMARY})",
+        sole_t.saturating_sub(fault_t) / 1_000_000
+    ));
+    Ok(())
+}
+
+/// [`Case::StaleKilled`] after the kill. Honest: the standby's claim
+/// carrying term 1 was refused stale-term, it ended non-zero (`exit`)
+/// without promoting or emitting. Planted (`adopt`): it took the lease's
+/// term and promoted (the checker's outcome-mismatch is the verdict).
+/// Writes `stale-timing` (fault -> refusal).
+fn stale_check(
+    out: &Path,
+    seen: &[Seen],
+    fault_t: u64,
+    exit: Option<std::process::ExitStatus>,
+    adopt: bool,
+) -> Result<()> {
+    let log = read(out, "receiver.log")?;
+    let refused = stamp_of(&log, "claim-refused", &format!("{FIRST_TERM} stale-term "));
+    let promoted = log.lines().any(|l| l.contains(" self-promoted "));
+    if adopt {
+        ensure(promoted && log.contains(" planted-adopt-term "), || {
+            "plant void: the standby did not adopt the term and promote".into()
+        })?;
+        let client = bennu_harness::client_log::ClientLog::parse(&read(out, "client.log")?, "client.log")
+            .map_err(|e| e.to_string())?;
+        let q = bennu_harness::query::QueryResult::parse(&read(out, "stale-query")?, "stale-query")
+            .map_err(|e| e.to_string())?;
+        let records = match &q.outcome {
+            bennu_harness::query::QueryOutcome::Records(r) => r.clone(),
+            other => return Err(format!("stale-query: {other:?}")),
+        };
+        let missing: Vec<String> = bennu_harness::ids::compare(&client, &records)
+            .into_iter()
+            .filter(|d| matches!(d, bennu_harness::ids::Difference::Missing(_)))
+            .map(|d| d.line())
+            .collect();
+        write_new(&out.join("stale-missing"), &format!("{}\n", missing.join("\n")))?;
+        ensure(!missing.is_empty(), || "plant void: the promoted stale standby holds every acknowledged ID".into())?;
+        say(&format!(
+            "planted: the stale standby adopted the lease's term and promoted its old generation; \
+             {} acknowledged ID(s) missing on it, first: {}",
+            missing.len(),
+            missing[0]
+        ));
+        return Ok(());
+    }
+    let from_standby = standby_frames_after(seen, fault_t).len();
+    let ok = exit.is_some_and(|e| !e.success());
+    let ms = refused.map(|t| t.saturating_sub(fault_t) / 1_000_000);
+    write_new(
+        &out.join("stale-timing"),
+        &format!(
+            "fault-to-refused-ms {}\nreceiver-exit {}\n",
+            ms.map_or("none".into(), |m| m.to_string()),
+            exit.map_or("running".into(), |e| e.to_string())
+        ),
+    )?;
+    ensure(refused.is_some() && ok && !promoted && from_standby == 0, || {
+        format!(
+            "stale standby: refused stale-term at {refused:?}, exit {exit:?}, self-promoted \
+             {promoted}, {from_standby} guest frame(s) from {STANDBY}"
+        )
+    })?;
+    say(&format!(
+        "stale standby refused stale-term {} ms after the kill and ended ({}); never promoted",
+        ms.unwrap_or(0),
+        exit.map_or("?".into(), |e| e.to_string())
+    ));
+    Ok(())
+}
+
 /// The primary without acks releases nothing: no guest frame of the
 /// primary after the standby's kill plus [`OUTAGE_GRACE`] (an ack sent
 /// just before the kill may still release its epoch), and the client
@@ -1337,14 +1557,13 @@ fn outage_check(out: &Path, seen: &[Seen], kill_t: u64) -> Result<()> {
     let end = crate::trigger::scan(&read(out, "client.log")?).end;
     ensure(late == 0 && end.as_deref() == Some("timeout"), || {
         format!(
-            "after the standby's kill the primary emitted {late} guest frame(s) (beyond {} ms), \
+            "after the fault the primary emitted {late} guest frame(s) (beyond {} ms), \
              client end {end:?}: output without an ack",
             OUTAGE_GRACE.as_millis()
         )
     })?;
     say(&format!(
-        "outage, as wanted: no guest frame from {PRIMARY} after the standby's kill, client \
-         timed out"
+        "outage, as wanted: no guest frame from {PRIMARY} after the fault, client timed out"
     ));
     Ok(())
 }
@@ -1513,4 +1732,26 @@ mod tests {
         assert!(t.contains("fault-to-granted-ms 2.0\n"), "{t}");
         assert!(t.contains("fault-to-next-reply-ms none\n"), "{t}");
     }
+}
+
+/// A kept run's protection, written as `protection` (TASK-0136): the
+/// witness's lease at the end (a term past the first: the primary went
+/// sole), when the supervisor logged `unprotected`, and fault -> the
+/// client's next reply. Information; the verdict does not read it.
+fn protection_report(out: &Path, scenario: &str, fault_t: u64) -> Result<()> {
+    let lease = read(out, "witness-state/lease").and_then(|t| witness::Lease::parse(&t))?;
+    let sole_t = stamp_of(&read(out, "supervisor.log")?, "unprotected", "term");
+    let next = next_ack(out, fault_t)?;
+    let ms = |t: Option<u64>| t.map_or("none".to_string(), |t| format!("{:.1}", t.saturating_sub(fault_t) as f64 / 1e6));
+    let text = format!(
+        "lease-term {}\nlease-holder {}\nprotected {}\nfault-to-unprotected-ms {}\nfault-to-next-reply-ms {}\n",
+        lease.term,
+        lease.holder,
+        if lease.term == FIRST_TERM { "yes" } else { "no" },
+        ms(sole_t),
+        ms(next)
+    );
+    write_new(&out.join("protection"), &text)?;
+    say(&format!("{scenario}: {}", text.trim_end().replace('\n', "; ")));
+    Ok(())
 }

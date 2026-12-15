@@ -408,6 +408,13 @@ impl Gate {
     pub fn open(&mut self) -> Result<()> {
         self.plug.open();
         self.append(|t| GateEvent::Open { t })?;
+        if self.is_queue() {
+            // filter-bennu switched off: every held frame leaves, in
+            // order, and later output passes (unprotected, PRD decision 15).
+            return self.queue()?.execute(
+                r#"{"execute": "qom-set", "arguments": {"path": "/objects/bennu-gate", "property": "status", "value": "off"}}"#,
+            ).map(drop);
+        }
         self.change(PlugAction::ReleaseIndefinite)?;
         self.check_drops()
     }

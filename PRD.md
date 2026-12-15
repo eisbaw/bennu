@@ -66,9 +66,14 @@ relative to the standby's last ACK replaces a journal. If the guest writes `P=A`
 
 Every design choice and test traces back to one of these.
 
-1. **Output commit.** No packet leaves the primary, and no disk write is
-   acknowledged to the guest in a way a client can observe, before a standby has
-   committed a checkpoint covering the state that produced it.
+1. **Output commit.** While the primary is protected, no packet leaves it,
+   and no disk write is acknowledged to the guest in a way a client can
+   observe, before a standby has committed a checkpoint covering the state
+   that produced it. A primary that lost its standby may serve on
+   unprotected, but only under a witness term past that standby's
+   (decision 15), and **no standby whose generation predates released
+   output is ever promoted**: its claims carry the old term and are
+   refused.
 2. **Consistent cut.** RAM, CPU, device and disk state in a checkpoint come from
    one boundary.
 3. **Atomic publication.** A standby always holds one complete promotable
@@ -681,6 +686,30 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
     decides what a long one ends in). Both senders live in one process,
     so a hung supervisor silences both: a failover at the silent bound,
     as before (TASK-0110). Measured in `eval/comparison.md`.
+    **Built: run-unprotected (TASK-0136), on by default.** The trigger is
+    the age of the batch in flight (`unacked-ms`), not the oldest held
+    frame: it is what the supervisor waits on (a bounded send and ack
+    read, no query on the hot path), it leads the frame age by up to a
+    batch (TASK-0148: they agree within 0.1-1.2 s in stalls), and it
+    also sees a standby that stopped acking a silent guest. Past the
+    bound the supervisor claims the next term carrying its own; the
+    witness grants the holder at once and fences nobody (`Decision::Sole`:
+    a standby the witness can still hear is left to resync, and one it
+    cannot hear can never be granted anyway; there is no unfence). On the
+    grant the supervisor logs `unprotected term T`, switches the queue off
+    (`filter-bennu` releases everything held and passes; gate log `open`),
+    closes the replication stream, writes `status` (`role primary`, `term`,
+    `protected no`) and keeps heartbeating. The standby's next claim
+    carries the old term and is refused stale-term: it ends non-zero, to
+    be seeded again (a restarted witness restores the sole lease).
+    Witness unreachable: the primary keeps holding and asks again every
+    bound. A stale-term refusal of the primary's own claim (the standby
+    won the term) ends the supervisor, holding. A replication stream
+    carries the term in a hello (TASK-0143), so a newer sender is never
+    continued onto a stale standby. Limits: cut capture with one batch in
+    flight only (PoC-G pipelining never goes sole); unprotected stays
+    unprotected (re-protection is TASK-0134/TASK-0138); 2 s outage: fault
+    -> next reply 1.04-1.09 s against 2.70-2.73 s held.
 
 ## Open decisions
 
@@ -708,10 +737,10 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
    promotion on detection alone; in a kill run the fence of the dead
    primary is logged as a note, the kill staying the authority
    change); without one it retries and never promotes (an outage).
-   There is no unprotected mode: the primary releases epoch E only on
-   the standby's ack of E, so a primary
-   that lost its standby holds its output (Remus-style degrade is parked
-   for wave 4). The delayed-ack plant shows what the fence is for: an ack
+   While protected, the primary releases epoch E only on the standby's
+   ack of E; one that lost its standby holds its output until it is
+   granted sole holder of the next term (decision 15, TASK-0136), and
+   then serves on unprotected. The delayed-ack plant shows what the fence is for: an ack
    already queued toward the primary when the partition starts reaches it
    after the standby promoted, and the primary releases the reply; with
    the fence it is dropped at the cut port, without it the switch sees

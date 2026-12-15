@@ -67,15 +67,18 @@ internal (run by the rig inside its namespaces):
       [--victim GPA] [--keep-dev DIR] [--fuse yes|no] [--frames no|yes]
       [--pages raw|zlz4|xlz4] [--inflight K] [--preship R,K]
       [--keep-ram DIR] [--crash-point mid-cut|mid-transfer|after-ack]
-      [--heartbeat ADDR --heartbeat-ms N [--witness-heartbeat ADDR [--term T --node NAME]]]
+      [--heartbeat ADDR --heartbeat-ms N [--witness-heartbeat ADDR [--term T --node NAME
+        [--unprotected-after MS|never]]]]
       checkpoint supervisor, in the primary's namespace; --term: the witness
-      term it serves under as NAME, said in a hello before the first batch; --ram: PoC-A2
+      term it serves under as NAME, said in a hello before the first batch; a batch
+      unacked for MS (default 1000) asks the witness for the next term and, granted,
+      serves on unprotected (gate open, standby given up); --ram: PoC-A2
       delta batches from that shared RAM file (cut: PoC-C, the fork's
       x-bennu-cut; cut-checked: plus the page compare as a cross-check),
       else PoC-A full checkpoints
   bennu-rig receive --listen ADDR --dir DIR --log FILE [--ram FILE]
       [--archive DIR]
-      [--plant ack-before-publication|promote-before-grant|early-reemit|preship-apply-early]
+      [--plant ack-before-publication|promote-before-grant|adopt-term|early-reemit|preship-apply-early]
       [--crash-point after-commit|mid-apply|mid-preship]
       [--heartbeat ADDR --heartbeat-timeout-ms N --vm-dir DIR
        --witness ADDR --term T --node NAME [--journal yes [--inflight K]]
@@ -369,6 +372,7 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
             "witness-heartbeat",
             "term",
             "node",
+            "unprotected-after",
             "fuse",
             "frames",
             "pages",
@@ -469,6 +473,14 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
             }),
             _ => return Err("--term and --node go together, with --witness-heartbeat".into()),
         },
+        unprotected_after: match (o.get("unprotected-after").map(String::as_str), o.get("term")) {
+            (Some("never"), _) | (None, None) => None,
+            (None, Some(_)) => Some(bennu_rig::supervisor::UNPROTECTED_AFTER),
+            (Some(ms), Some(_)) => Some(Duration::from_millis(
+                ms.parse().map_err(|e| format!("--unprotected-after {ms}: {e} (want ms or never)"))?,
+            )),
+            (Some(_), None) => return Err("--unprotected-after needs --term (the witness grants it)".into()),
+        },
         fuse: match o.get("fuse").map(String::as_str) {
             None | Some("yes") => true,
             Some("no") => false,
@@ -553,13 +565,13 @@ fn cmd_receive(args: &[String]) -> Result<(), String> {
         absolute(&required(&o, "log")?)?,
     );
     let (plant, promote_first, early_reemit) = match o.get("plant").map(String::as_str) {
-        None | Some("preship-apply-early") => (false, false, false),
+        None | Some("preship-apply-early") | Some("adopt-term") => (false, false, false),
         Some("ack-before-publication") => (true, false, false),
         Some("promote-before-grant") => (false, true, false),
         Some("early-reemit") => (false, false, true),
         Some(p) => {
             return Err(format!(
-                "--plant {p}: known: ack-before-publication, promote-before-grant, \
+                "--plant {p}: known: ack-before-publication, promote-before-grant, adopt-term, \
                  early-reemit, preship-apply-early"
             ));
         }
@@ -608,6 +620,7 @@ fn cmd_receive(args: &[String]) -> Result<(), String> {
                 ),
                 vm_dir: absolute(vm)?,
                 plant_promote_first: promote_first,
+                plant_adopt_term: o.get("plant").is_some_and(|p| p == "adopt-term"),
                 witness,
                 journal,
                 plant_early_reemit: early_reemit,

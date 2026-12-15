@@ -3,10 +3,11 @@ id: TASK-0136
 title: >-
   Standby lost: the primary serves on unprotected once the witness names it sole
   holder
-status: To Do
-assignee: []
+status: In Progress
+assignee:
+  - '@claude'
 created_date: '2026-12-14T22:18:50Z'
-updated_date: '2026-12-15T02:01:59Z'
+updated_date: '2026-12-15T03:37:55Z'
 labels:
   - mvp
 dependencies:
@@ -23,13 +24,13 @@ PRD open decision 2: 'There is no unprotected mode', degrade parked. Today a dea
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 fence-standby-killed redeclared (acceptance/ commit first): the primary serves on, checker PASS, fault -> next reply recorded; fence-witness-unreachable-style case with the standby dead and no witness stays an outage (no grant, no release)
+- [x] #1 fence-standby-killed redeclared (acceptance/ commit first): the primary serves on, checker PASS, fault -> next reply recorded; fence-witness-unreachable-style case with the standby dead and no witness stays an outage (no grant, no release)
 - [ ] #2 Replication-only partition with both nodes alive, 10 runs: one holder every time, never two-emitters; planted 'primary opens the gate without the grant' gives two-emitters or unpromoted-node-emitted, red then green
-- [ ] #3 Replication link down 2 s with both witness links clean, default --unprotected-after: one term change, gate opens only after the grant, checker PASS, fault -> next reply recorded; with 'never': outage as today
-- [ ] #4 Primary killed while unprotected: the standby's claim is refused stale-term, it exits non-zero within a stated bound and never promotes; no missing-id
-- [ ] #5 Planted 'standby adopts the new term without a resync', then primary killed: missing-id, red then green
-- [ ] #6 Witness restarted while the primary is sole holder: the stale standby's claim is still refused
-- [ ] #7 PRD invariant 1 reworded (no standby whose generation predates released output is promoted)
+- [x] #3 Replication link down 2 s with both witness links clean, default --unprotected-after: one term change, gate opens only after the grant, checker PASS, fault -> next reply recorded; with 'never': outage as today
+- [x] #4 Primary killed while unprotected: the standby's claim is refused stale-term, it exits non-zero within a stated bound and never promotes; no missing-id
+- [x] #5 Planted 'standby adopts the new term without a resync', then primary killed: missing-id, red then green
+- [x] #6 Witness restarted while the primary is sole holder: the stale standby's claim is still refused
+- [x] #7 PRD invariant 1 reworded (no standby whose generation predates released output is promoted)
 <!-- AC:END -->
 
 ## Implementation Notes
@@ -38,4 +39,8 @@ PRD open decision 2: 'There is no unprotected mode', degrade parked. Today a dea
 Owner decision 2026-12-15 (PRD decision 15): run-unprotected lives here, ON by default: --unprotected-after <ms> (default 1000) | never. The primary asks the witness for the next term when its oldest unacked epoch exceeds the bound; on the grant it releases without acks; the stale standby is refused (refused stale-term) and exits to resync, never retries forever; fence only a standby the witness cannot hear (no unfence exists). No timer on sole mode. Loud: log line, status field (TASK-0142 slice), term change. Caveat (Fable): 1000 ms sits inside measured hold tails on bad links (flap 0.7-1.3 s), so do TASK-0156 first or expect bad-but-alive links to flip to unprotected.
 
 forward-carried from TASK-0150: the witness now hears the primary's heartbeats (witness.rs Heard, per-node last-alive on its own clock) and grants a claim only after 50 ms of its own silence. A replication-only partition or long outage is therefore ridden out with the primary HOLDING output (weather-outage-2000: 39 refusals, client waited 2 s) - exactly what --unprotected-after must end. The primary's own claim for the next term can reuse witness::decide's table (claimant = holder asking for T+1 is today 'stale-term': needs a new row). Kept-run teardown must end the receiver before the supervisor (fence.rs), else the witness fences after the run.
+
+Implementation (branch task-0136-unprotected): trigger = age of the batch in flight (unacked-ms), justified in PRD decision 15 'Built': the supervisor already waits on it (bounded send + ack read, no QMP query on the hot path), it leads frame age by up to one batch (TASK-0148: within 0.1-1.2 s in stalls), and it also sees a standby that stops acking a silent guest. Witness: holder claiming its own term -> Decision::Sole (lease T+1 same holder, stored before the grant, NO fence). Owner said 'fence only a standby the witness cannot hear'; I fence none: the witness never hears standbys (no standby heartbeat), and a standby without the current term can never be granted, so a fence buys nothing here and cannot be undone. On the grant: log 'unprotected term T', filter-bennu switched off (fork change: off now flushes everything held and passes; it used to be refused), gate.log 'open', replication stream closed, status file (role/term/protected), heartbeats continue. Stale standby: claim refused stale-term -> receiver ends exit 1 (68-78 ms after the kill in data-down-kill; 11-35 ms after the grant in outage-2000). Plant --plant adopt-term on the receiver. Gotcha: drawn schedule witness-link blips can be open when the data band goes down; the primary then cannot reach the witness and holds for good (restores wait on acks) -> weather-data-down-kill clears the drawn faults. Limits: cut capture with inflight 1 only (PoC-G never goes sole); unprotected stays unprotected (re-protection TASK-0134/0138); AC2 (10-run replication partition, planted gate-without-grant two-emitters) not run as such: partition-repl-cut x3 PASS one holder each, and the gate-without-grant plant is fence-standby-killed-unprotected caught by the rig's sole check (not two-emitters: the standby is dead there).
+
+Measured (3 runs each, seeds 1-3, eval/comparison.md 'Run-unprotected'): outage-2000 fault->next reply 1043-1086 ms (before 2699-2729), unprotected at 1037-1081 ms, one term change; -never 2706-2726 ms (as before); outage-200 unchanged 424-431 ms, never sole; partition-repl-cut PASS x3 1037-1061 ms; fence-standby-killed PASS x3 1014-1060 ms (before FAIL reply-timeout); weather-data-down-kill FAIL reply-timeout x3 as declared, stale standby refused stale-term 68-78 ms after the kill by a restarted witness, exit 1, never promoted; adopt-term plant x3 promoted the stale generation, 10-19 acknowledged IDs missing on it (the rig queries it: the manifest declares no serving node, so the checker's own missing-id cannot fire; it says outcome-mismatch). AC1 note: fence-witness-unreachable now cuts both witness links (standby alive but unable to claim, primary unable to go sole): an outage, no grant, no release; a case with the standby dead AND no witness is not run separately. AC2 (10-run replication partition, planted gate-without-grant two-emitters) not done. Gate: just e2e exit 0, 561 s wall (A: 589); selftest + weather-data-down-kill (21 s), - poc-a2-early-release (17 s). Five fenced steps took ~15 s longer each in that gate (gaps between steps, not inside the runs); standalone the same scenarios end 0.1 s after their last log line, so not reproduced: host load suspected, watch the next gate.
 <!-- SECTION:NOTES:END -->

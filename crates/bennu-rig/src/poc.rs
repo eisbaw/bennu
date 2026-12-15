@@ -602,6 +602,7 @@ fn run_with(
         live_seed: ship.live_seed,
         swapped: None,
         seed_base: None,
+        unprotected_after: None,
         background_ms: ship.background_ms,
     };
     let mut sup = start_supervisor(&mut rig, out, &primary_ram, &sup_args)?;
@@ -2300,6 +2301,7 @@ fn measure_run(out: &Path, seed: u64, scenario: &str, spec: &Spec) -> Result<()>
             live_seed: None,
             swapped: None,
             seed_base: None,
+            unprotected_after: None,
             background_ms: spec.background_ms,
         },
     )?;
@@ -2734,6 +2736,7 @@ fn oracle_with(
             live_seed,
             swapped: None,
             seed_base: None,
+            unprotected_after: None,
             background_ms: None,
         },
     )?;
@@ -2951,6 +2954,7 @@ pub fn dev_delta_base(out: &Path, scenario: &str, variant: Variant) -> Result<()
             live_seed: None,
             swapped: None,
             seed_base: None,
+            unprotected_after: None,
             background_ms: None,
         },
     )?;
@@ -3097,6 +3101,7 @@ pub fn tracking(out: &Path, scenario: &str, case: Tracking) -> Result<()> {
             live_seed: None,
             swapped: None,
             seed_base: None,
+            unprotected_after: None,
             background_ms: None,
         },
     )?;
@@ -3791,6 +3796,9 @@ pub(crate) struct SupArgs<'a> {
     /// `--seed-base FILE` (TASK-0116): page indices the first live seed
     /// pass adds to QEMU's dirty set (the old primary's).
     pub(crate) seed_base: Option<&'a Path>,
+    /// `--unprotected-after` (`None`: the supervisor's default, 1000 ms
+    /// with a witness).
+    pub(crate) unprotected_after: Option<&'a str>,
 }
 
 pub(crate) fn start_supervisor(
@@ -3890,6 +3898,9 @@ pub(crate) fn start_supervisor(
             &wit_to,
         ]);
         argv.extend(["--term", &term, "--node", node]);
+        if let Some(u) = a.unprotected_after {
+            argv.extend(["--unprotected-after", u]);
+        }
     }
     if !a.fuse {
         argv.extend(["--fuse", "no"]);
@@ -4655,6 +4666,7 @@ pub fn crash_point(
         live_seed: None,
         swapped: None,
         seed_base: None,
+        unprotected_after: None,
         background_ms: None,
     };
     let mut sup = start_supervisor(&mut rig, out, &primary_ram, &sup_args)?;

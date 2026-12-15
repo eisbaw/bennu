@@ -664,6 +664,10 @@ pub struct Detect {
     /// Planted: promote first and claim after, so the standby serves
     /// before the witness fenced the primary (`promote-before-grant`).
     pub plant_promote_first: bool,
+    /// Planted: on a stale-term refusal, take the lease's term and claim
+    /// on with it instead of ending (`adopt-term`): a stale generation
+    /// promoted once the primary dies (TASK-0136).
+    pub plant_adopt_term: bool,
     /// Promote only once this witness granted the next term
     /// (`witness.rs`): never on the detection alone (TASK-0092).
     pub witness: Witness,
@@ -793,6 +797,8 @@ fn run_detector(
     // itself, so `detected` names the true last one.
     let mut armed = 0u64;
     let mut probe_seq = 0u16;
+    // The term claims carry: the witness term this standby knows.
+    let mut term = d.witness.term;
     let (heard, cause) = loop {
         let now = now_ns();
         // A hung QEMU under a live supervisor. Judged only once a
@@ -855,11 +861,27 @@ fn run_detector(
         // Still applying: a refusal leaves the primary served exactly as
         // if no timeout had passed.
         append(log, &detect::render_suspected(&h, timeout_ms, cause))?;
-        match claim_once(&d.witness, log)? {
+        match claim_once(&d.witness, term, log)? {
             Asked::Granted => break (h, cause),
             Asked::Refused(age) => {
                 let age = age.map_or(0, |a| u64::try_from(a.as_nanos()).unwrap_or(u64::MAX));
                 armed = now_ns().saturating_sub(age);
+            }
+            Asked::Stale(lease) if d.plant_adopt_term => {
+                // Planted: carry the lease's term as if resynced, while the
+                // RAM file holds the old generation.
+                append(log, &format!("planted-adopt-term {lease}"))?;
+                term = lease;
+                armed = now_ns();
+            }
+            Asked::Stale(lease) => {
+                // The primary served on under a later term (or another
+                // node holds it): this generation predates released
+                // output. Never promote it; end, to be seeded again.
+                return Err(format!(
+                    "refused stale-term: this standby knows term {term}, the witness's lease is \
+                     at {lease}: resync needed"
+                ));
             }
             Asked::NoAnswer => armed = now_ns(),
         }
@@ -963,23 +985,29 @@ enum Asked {
     Granted,
     /// Refused; with the holder's last-heard age if the witness heard it.
     Refused(Option<Duration>),
+    /// Refused stale-term: the witness's lease is at this term, past the
+    /// one this standby knows.
+    Stale(u64),
     NoAnswer,
 }
 
 /// One claim of the next term, its answer logged (`granted`,
 /// `claim-refused`, `claim-failed`).
-fn claim_once(w: &Witness, log: &Path) -> Result<Asked> {
-    match crate::witness::claim(w.addr, w.term, &w.node, crate::witness::FENCE_TIMEOUT * 2) {
+fn claim_once(w: &Witness, term: u64, log: &Path) -> Result<Asked> {
+    match crate::witness::claim(w.addr, term, &w.node, crate::witness::FENCE_TIMEOUT * 2) {
         Ok(crate::witness::Reply::Granted(t)) => {
             append(log, &format!("granted {t} by {}", w.addr))?;
             Ok(Asked::Granted)
         }
         Ok(crate::witness::Reply::Refused(why)) => {
-            append(log, &format!("claim-refused {} {why}", w.term))?;
-            Ok(Asked::Refused(crate::witness::refused_age(&why)))
+            append(log, &format!("claim-refused {term} {why}"))?;
+            Ok(match crate::witness::stale_lease_term(&why) {
+                Some(lease) => Asked::Stale(lease),
+                None => Asked::Refused(crate::witness::refused_age(&why)),
+            })
         }
         Err(e) => {
-            append(log, &format!("claim-failed {} {e}", w.term))?;
+            append(log, &format!("claim-failed {term} {e}"))?;
             Ok(Asked::NoAnswer)
         }
     }
