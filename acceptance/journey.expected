@@ -470,6 +470,16 @@ partition-primary-witness-cut PASS
 # everything: it must not emit. Declared standby; a frame of the old
 # primary after the heal gives two-emitters and outcome-mismatch.
 partition-old-primary-returns PASS
+# partition-old-primary-returns-open-without-grant (TASK-0136 AC2): planted.
+# As partition-old-primary-returns, but the primary's supervisor opens its
+# gate without the witness's grant (--plant open-without-grant): where it
+# would claim the next term (its in-flight batch unacked past
+# --unprotected-after), it serves on unprotected as if granted. The fence
+# drops what it releases while cut; once its links are restored its guest's
+# frames are delivered after the promoted standby's: two-emitters. Checked
+# in the run: the supervisor logged the plant and the witness never named
+# it sole.
+partition-old-primary-returns-open-without-grant FAIL two-emitters outcome-mismatch
 # partition-old-primary-returns-late-ack (TASK-0158, H-f99f0c4f): as
 # fence-delayed-ack (the client's last reply's ack delayed toward the
 # primary, then the partition and the fence), and once the standby
