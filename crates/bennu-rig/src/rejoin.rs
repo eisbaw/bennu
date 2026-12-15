@@ -268,6 +268,7 @@ pub fn rejoin(
             live_seed: Some(PASSES),
             swapped: Some(&dir),
             seed_base: delta.then_some(base.as_path()),
+            unprotected_after: None,
             background_ms: None,
         },
     )?;

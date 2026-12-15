@@ -82,6 +82,10 @@ pub enum Decision {
     },
     /// The claimant already holds `term`: answer the grant again.
     Regrant(u64),
+    /// The holder itself asks for the next term: it serves on alone, its
+    /// standby lost (PRD decision 15). Nobody is fenced: the standby's
+    /// claims carry the old term from now on and are refused.
+    Sole(u64),
     Refuse(String),
 }
 
@@ -102,7 +106,10 @@ pub struct Claim {
 /// observers on two paths must agree. A witness that never heard the
 /// holder refuses (fail closed: its silence is no evidence). A retry of
 /// the claimant already granted is answered again whatever was heard: it
-/// confers nothing new.
+/// confers nothing new. The holder asking for the next term with the
+/// current one gets it at once, without a fence ([`Decision::Sole`]): it
+/// is alive, it asks, and a standby that missed the change can never be
+/// granted (its claims carry the old term).
 pub fn decide(
     lease: &Lease,
     claim: &Claim,
@@ -113,7 +120,10 @@ pub fn decide(
     if t + 1 == lease.term && node == lease.holder {
         return Decision::Regrant(lease.term);
     }
-    if t != lease.term || node == lease.holder {
+    if t == lease.term && node == lease.holder {
+        return Decision::Sole(lease.term + 1);
+    }
+    if t != lease.term {
         return Decision::Refuse(format!(
             "stale-term claim {t} {node}, lease term {} holder {}",
             lease.term, lease.holder
@@ -142,6 +152,15 @@ pub fn refused_age(reason: &str) -> Option<Duration> {
     let mut w = reason.split(' ');
     w.by_ref().find(|&k| k == HEARD_US)?;
     w.next()?.parse().ok().map(Duration::from_micros)
+}
+
+/// The witness's lease term a stale-term refusal names: the claimant is
+/// behind it (another node was granted, or the holder went sole). Pure.
+pub fn stale_lease_term(reason: &str) -> Option<u64> {
+    let rest = reason.strip_prefix("stale-term ")?;
+    let mut w = rest.split(' ');
+    w.by_ref().find(|&k| k == "term")?;
+    w.next()?.parse().ok()
 }
 
 impl Lease {
@@ -420,6 +439,18 @@ fn answer(
     match decide(lease, claim, age, cfg.holder_timeout) {
         Decision::Refuse(why) => format!("refused {why}"),
         Decision::Regrant(term) => format!("granted {term}"),
+        Decision::Sole(term) => {
+            let next = Lease {
+                term,
+                holder: node.to_string(),
+            };
+            if let Err(e) = store(&cfg.state, &next) {
+                return format!("refused store-failed {e}");
+            }
+            *lease = next;
+            note(&format!("sole {node} term {term}"));
+            format!("granted {term}")
+        }
         Decision::FenceThenGrant { holder, term } => {
             let next = Lease {
                 term,
@@ -649,9 +680,12 @@ mod tests {
                     Some(a) => assert_eq!(refused_age(&why), Some(a), "{why}"),
                 }
             }
-            // Stale, future, or the holder claiming its own term: refused
-            // whatever was heard, and never with an age.
-            for c in [claim(1, "standby"), claim(3, "standby"), claim(2, "primary")] {
+            // The holder asking with its own term: sole, no fence,
+            // whatever was heard (PRD decision 15).
+            assert_eq!(decide(&l, &claim(2, "primary"), h, TIMEOUT), Decision::Sole(3));
+            // Stale or future terms: refused whatever was heard, and
+            // never with an age.
+            for c in [claim(1, "standby"), claim(3, "standby"), claim(1, "primary"), claim(3, "primary")] {
                 let d = decide(&l, &c, h, TIMEOUT);
                 let Decision::Refuse(why) = d else {
                     panic!("{c:?} {h:?}: {d:?}")
@@ -668,6 +702,17 @@ mod tests {
             for c in [claim(2, "primary"), claim(2, "other")] {
                 assert!(matches!(decide(&g, &c, h, TIMEOUT), Decision::Refuse(_)), "{c:?}");
             }
+        }
+        // After the primary went sole at 3: its retry carrying 2 is granted
+        // again; the stale standby carrying 2 is refused stale-term
+        // whatever was heard (it never promotes on its old generation).
+        let s = lease(3, "primary");
+        for h in heard {
+            assert_eq!(decide(&s, &claim(2, "primary"), h, TIMEOUT), Decision::Regrant(3));
+            let Decision::Refuse(why) = decide(&s, &claim(2, "standby"), h, TIMEOUT) else {
+                panic!("stale standby granted")
+            };
+            assert!(why.starts_with("stale-term claim 2 standby"), "{why}");
         }
     }
 
@@ -793,5 +838,14 @@ mod tests {
         let mut r = restored;
         let again = answer(&cfg(agent_at), &mut r, &claim(1, "primary"), silent, &mut |_| ());
         assert!(again.starts_with("refused stale-term"), "{again}");
+        // The new holder goes sole (term 3, no fence asked: the silent
+        // agent would refuse); a restarted witness keeps that lease and
+        // refuses the old holder's claim of term 2.
+        let sole = answer(&cfg(silent_at), &mut r, &claim(2, "standby"), None, &mut |_| ());
+        assert_eq!(sole, "granted 3");
+        let (mut r, _) = load_or_init(&state, &lease(1, "primary")).unwrap();
+        assert_eq!(r, lease(3, "standby"));
+        let stale = answer(&cfg(agent_at), &mut r, &claim(2, "primary"), silent, &mut |_| ());
+        assert!(stale.starts_with("refused stale-term claim 2 primary"), "{stale}");
     }
 }

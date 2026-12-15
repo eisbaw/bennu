@@ -457,6 +457,11 @@ pub struct Config {
     /// The witness lease this primary serves under: said in the hello
     /// that opens the replication stream (TASK-0143).
     pub serving: Option<Serving>,
+    /// PRD decision 15: once a batch has waited this long for its ack,
+    /// ask the witness for the next term and, on the grant, serve on
+    /// unprotected (`None`: never, hold as long as it takes). Cut capture
+    /// with one batch in flight only; needs `serving`.
+    pub unprotected_after: Option<Duration>,
     /// Cut mode: fuse stop, cut and cont into one `x-bennu-cut` where
     /// nothing needs the guest held after the cut (`--fuse no`: never, for
     /// comparison).
@@ -1158,9 +1163,23 @@ pub fn run(cfg: &Config) -> Result<()> {
                         say(&format!("planted-release-on-send {}", r.epoch))?;
                     }
                     unacked.store(now_ns(), Ordering::SeqCst);
-                    send_batch(
-                        &mut link, &mut acks, &b.header, &b.payload, &mut r, stall, hold,
+                    let epoch = r.epoch;
+                    let mut granted = None;
+                    let mut ask = |waited: Duration| {
+                        let s = cfg.serving.as_ref().ok_or("unprotected-after without a lease")?;
+                        granted = ask_sole(s, epoch, waited, &mut log)?;
+                        Ok(granted.is_some())
+                    };
+                    let late = cfg.unprotected_after.map(|bound| Late {
+                        bound,
+                        ask: &mut ask,
+                    });
+                    let shipped = send_batch(
+                        &mut link, &mut acks, &b.header, &b.payload, &mut r, stall, hold, late,
                     )?;
+                    if let (Shipped::Sole, Some(term)) = (shipped, granted) {
+                        return serve_unprotected(&mut gate, &link, cfg, term);
+                    }
                     unacked.store(0, Ordering::SeqCst);
                     f.parent = r.epoch;
                     f.older_dev = f.held_dev.replace(b.dev.clone());
@@ -1225,6 +1244,9 @@ pub fn run(cfg: &Config) -> Result<()> {
                     &log,
                     cfg.plant == Plant::ReleaseNext,
                 )?);
+            }
+            if let Some(s) = &cfg.serving {
+                write_status(cfg, s.term, true)?;
             }
             say(&format!("ready {}", r.epoch))?;
         }
@@ -2258,14 +2280,35 @@ fn ship_delta(
     let (h, payload) = delta::encode(r.epoch, d.parent, pages, &d.shadow, blob);
     r.bytes = (h.line().len() + payload.len()) as u64;
     r.encoded_t = Some(now_ns());
-    send_batch(link, acks, &h, &payload, r, stall, None)?;
+    send_batch(link, acks, &h, &payload, r, stall, None, None)?;
     d.parent = r.epoch;
     Ok(())
 }
 
-/// Send one batch and wait until the standby applied it. `stall`, or
+/// What a batch's wait for its ack ended in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shipped {
+    Acked,
+    /// The standby was given up: the witness granted this primary the
+    /// next term ([`Late`]).
+    Sole,
+}
+
+/// The bound on a batch's wait for its ack (`--unprotected-after`), and
+/// what to do each time it passes: `ask` gets the time waited and says
+/// whether the witness granted this primary the next term (it serves on
+/// unprotected, PRD decision 15); if not, it waits another bound.
+struct Late<'a> {
+    bound: Duration,
+    ask: &'a mut dyn FnMut(Duration) -> Result<bool>,
+}
+
+/// Send one batch and wait until the standby committed it. `stall`, or
 /// `hold` at [`CrashPoint::MidTransfer`]: send half of it, say `stalled`
-/// (or `held`), and hang until killed.
+/// (or `held`), and hang until killed. `late`: from when the batch is
+/// handed to the socket, the send and the wait for the ack are bounded
+/// as [`Late`] says; without it they wait as long as it takes.
+#[allow(clippy::too_many_arguments)]
 fn send_batch(
     link: &mut TcpStream,
     acks: &mut BufReader<TcpStream>,
@@ -2274,7 +2317,11 @@ fn send_batch(
     r: &mut EpochRecord,
     stall: bool,
     hold: Option<CrashPoint>,
-) -> Result<()> {
+    late: Option<Late>,
+) -> Result<Shipped> {
+    if let Some(late) = late {
+        return send_batch_bounded(link, acks, h, payload, r, late);
+    }
     let line = h.line();
     let mid_transfer = hold == Some(CrashPoint::MidTransfer);
     if stall || mid_transfer {
@@ -2305,7 +2352,90 @@ fn send_batch(
         .map_err(|e| format!("ack of batch {}: {e}", r.epoch))?;
     delta::check_ack(&ack, r.epoch)?;
     r.acked_t = Some(now_ns());
-    Ok(())
+    Ok(Shipped::Acked)
+}
+
+/// [`send_batch`] with the send and the ack bounded by `late`: the
+/// socket's timeouts are set to what is left until the next deadline, and
+/// at each deadline the witness is asked. A partial write or ack line is
+/// kept and continued. The timeouts are cleared again before returning.
+fn send_batch_bounded(
+    link: &mut TcpStream,
+    acks: &mut BufReader<TcpStream>,
+    h: &delta::Header,
+    payload: &[u8],
+    r: &mut EpochRecord,
+    late: Late,
+) -> Result<Shipped> {
+    use std::io::{ErrorKind, Read as _};
+    let Late { bound, ask } = late;
+    let start = Instant::now();
+    let mut deadline = start + bound;
+    let timed_out = |e: &io::Error| matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut);
+    // Set the socket's timeouts to what is left until `deadline`; at the
+    // deadline, ask; Ok(true): the witness granted, give up the batch.
+    let mut wait = |link: &TcpStream, deadline: &mut Instant| -> Result<bool> {
+        let now = Instant::now();
+        if now >= *deadline {
+            if ask(now - start)? {
+                return Ok(true);
+            }
+            *deadline = Instant::now() + bound;
+        }
+        let left = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1));
+        link.set_write_timeout(Some(left))
+            .and_then(|()| link.set_read_timeout(Some(left)))
+            .map_err(|e| format!("replication socket timeouts: {e}"))?;
+        Ok(false)
+    };
+    let line = h.line();
+    let parts = [line.as_bytes(), payload];
+    let mut ack = Vec::new();
+    let gave_up = 'ship: {
+        for part in parts {
+            let mut off = 0;
+            while off < part.len() {
+                if wait(link, &mut deadline)? {
+                    break 'ship true;
+                }
+                match link.write(&part[off..]) {
+                    Ok(0) => return Err(format!("ship batch {}: connection closed", r.epoch)),
+                    Ok(n) => off += n,
+                    Err(e) if timed_out(&e) || e.kind() == ErrorKind::Interrupted => {}
+                    Err(e) => return Err(format!("ship batch {}: {e}", r.epoch)),
+                }
+            }
+        }
+        r.shipped_t = Some(now_ns());
+        loop {
+            if wait(link, &mut deadline)? {
+                break 'ship true;
+            }
+            let mut byte = [0u8; 64];
+            match acks.read(&mut byte) {
+                Ok(0) => return Err(format!("ack of batch {}: connection closed", r.epoch)),
+                Ok(n) => {
+                    ack.extend_from_slice(&byte[..n]);
+                    if ack.ends_with(b"\n") {
+                        break 'ship false;
+                    }
+                }
+                Err(e) if timed_out(&e) || e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(format!("ack of batch {}: {e}", r.epoch)),
+            }
+        }
+    };
+    if gave_up {
+        return Ok(Shipped::Sole);
+    }
+    link.set_write_timeout(None)
+        .and_then(|()| link.set_read_timeout(None))
+        .map_err(|e| format!("replication socket timeouts: {e}"))?;
+    delta::check_ack(&String::from_utf8_lossy(&ack), r.epoch)?;
+    r.acked_t = Some(now_ns());
+    Ok(Shipped::Acked)
 }
 
 fn file_len(p: &Path) -> Result<u64> {
@@ -2595,6 +2725,74 @@ fn pin_thread(cpu: usize) -> Result<()> {
     } else {
         Err(std::io::Error::last_os_error().to_string())
     }
+}
+
+/// `--unprotected-after` unless given (PRD decision 15).
+pub const UNPROTECTED_AFTER: Duration = Duration::from_millis(1000);
+
+/// The batch of `epoch` has waited `waited` for its ack: ask the witness
+/// for the term after the one this primary serves under. The granted
+/// term, logged `unprotected`; `None` if the witness refused for another
+/// reason than a lost lease, or could not be asked (logged
+/// `sole-refused` / `sole-failed`: the primary keeps holding and asks
+/// again a bound later). A stale-term refusal means the standby was
+/// granted the term (this primary is fenced): an error, the supervisor
+/// ends holding.
+fn ask_sole(s: &Serving, epoch: u64, waited: Duration, log: &mut File) -> Result<Option<u64>> {
+    let ms = waited.as_millis();
+    let r = crate::witness::claim(s.witness, s.term, &s.node, crate::witness::FENCE_TIMEOUT);
+    let (line, out) = match r {
+        Ok(crate::witness::Reply::Granted(t)) if t == s.term + 1 => (
+            format!("unprotected term {t} epoch {epoch} unacked-ms {ms}"),
+            Ok(Some(t)),
+        ),
+        Ok(crate::witness::Reply::Granted(t)) => (
+            format!("sole-granted-wrong-term {t} epoch {epoch}"),
+            Err(format!("asked for term {} after {}, granted {t}", s.term + 1, s.term)),
+        ),
+        Ok(crate::witness::Reply::Refused(why)) if why.starts_with("stale-term") => (
+            format!("sole-refused epoch {epoch} unacked-ms {ms} {why}"),
+            Err(format!("lost the lease of term {}: {why}", s.term)),
+        ),
+        Ok(crate::witness::Reply::Refused(why)) => (
+            format!("sole-refused epoch {epoch} unacked-ms {ms} {why}"),
+            Ok(None),
+        ),
+        Err(e) => (format!("sole-failed epoch {epoch} unacked-ms {ms} {e}"), Ok(None)),
+    };
+    eprintln!("bennu-rig supervise: {line}");
+    log.write_all(format!("{} {line}\n", now_ns()).as_bytes())
+        .and_then(|()| log.flush())
+        .map_err(|e| format!("supervisor log: {e}"))?;
+    out
+}
+
+/// The witness named this primary sole holder of `term`: open the gate
+/// for good (everything held leaves, later output passes), close the
+/// replication stream, say `unprotected <term>`, write the status file,
+/// and keep running (the heartbeats go on, so the witness keeps hearing
+/// the holder) until killed. Unprotected stays unprotected: nothing here
+/// seeds a standby again.
+fn serve_unprotected(gate: &mut Gate, link: &TcpStream, cfg: &Config, term: u64) -> Result<()> {
+    gate.open()?;
+    let _ = link.shutdown(std::net::Shutdown::Both);
+    write_status(cfg, term, false)?;
+    say(&format!("unprotected {term}"))?;
+    loop {
+        thread::park();
+    }
+}
+
+/// The status file beside `supervisor.log` (`status`), replaced whole:
+/// `role primary`, `term <T>`, `protected yes|no` (TASK-0142's first
+/// slice). `cat` reads it.
+fn write_status(cfg: &Config, term: u64, protected: bool) -> Result<()> {
+    let path = cfg.log.with_file_name("status");
+    let staging = cfg.log.with_file_name("status.staging");
+    let yes = if protected { "yes" } else { "no" };
+    std::fs::write(&staging, format!("role primary\nterm {term}\nprotected {yes}\n"))
+        .and_then(|()| std::fs::rename(&staging, &path))
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Open the replication stream with the term this primary serves under

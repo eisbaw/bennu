@@ -172,6 +172,16 @@ pub fn case(name: &str, seed: u64) -> Result<Case> {
         "outage-80" => outage(80, Expect::RideOut),
         "outage-200" => outage(200, Expect::RideOut),
         "outage-2000" => outage(2000, Expect::RideOut),
+        // The data band down for good, heartbeats clear (TASK-0136): the
+        // standby never times out while the primary goes sole.
+        "data-down" => Case {
+            steps: vec![Step {
+                data_only: true,
+                ..step(0, "data-down", DOWN, both)
+            }],
+            expect: Expect::RideOut,
+            transactions: None,
+        },
         "flap" => Case {
             steps: (0..FLAPS)
                 .flat_map(|i| {
@@ -198,6 +208,12 @@ pub enum Plant {
     /// The witness grants on the claim alone, without its own silence
     /// from the holder (ride-out cases only, TASK-0150).
     GrantOnClaim,
+    /// Planted: the stale standby takes the lease's term on a stale-term
+    /// refusal and claims on (`-kill` of `data-down` only, TASK-0136).
+    AdoptTerm,
+    /// Not a bug: the setting `--unprotected-after never`, the primary
+    /// holds its output as long as the link is down (ride-outs only).
+    Never,
 }
 
 /// `weather-<name>[-kill[-release-on-send]]` or
@@ -209,6 +225,10 @@ pub fn parse_scenario(scenario: &str) -> Result<(&str, bool, Option<Plant>)> {
         .ok_or_else(|| format!("{scenario}: not a weather scenario"))?;
     let (rest, plant) = if let Some(r) = rest.strip_suffix("-release-on-send") {
         (r, Some(Plant::ReleaseOnSend))
+    } else if let Some(r) = rest.strip_suffix("-adopt-term") {
+        (r, Some(Plant::AdoptTerm))
+    } else if let Some(r) = rest.strip_suffix("-never") {
+        (r, Some(Plant::Never))
     } else if let Some(r) = rest.strip_suffix("-grant-on-claim") {
         (r, Some(Plant::GrantOnClaim))
     } else {
@@ -222,7 +242,10 @@ pub fn parse_scenario(scenario: &str) -> Result<(&str, bool, Option<Plant>)> {
         (Some(Plant::ReleaseOnSend), false) => {
             return Err(format!("{scenario}: the release-on-send plant needs -kill"));
         }
-        (Some(Plant::GrantOnClaim), true) => {
+        (Some(Plant::AdoptTerm), _) if !kill || name != "data-down" => {
+            return Err(format!("{scenario}: the adopt-term plant is for data-down-kill"));
+        }
+        (Some(Plant::GrantOnClaim | Plant::Never), true) => {
             return Err(format!("{scenario}: the grant-on-claim plant is for ride-outs"));
         }
         _ => {}
@@ -305,6 +328,7 @@ mod tests {
             "outage-80",
             "outage-200",
             "outage-2000",
+            "data-down",
             "flap",
         ] {
             let c = case(n, 1).unwrap();

@@ -305,8 +305,12 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
             crate::fence::run(out, seed, name, Fence::OldPrimaryReturns)
         }
         n if n.starts_with("weather-") => {
-            let (w, kill, _) = crate::weather::parse_scenario(n)?;
-            let case = if kill {
+            let (w, kill, plant) = crate::weather::parse_scenario(n)?;
+            let case = if kill && w == "data-down" {
+                Fence::StaleKilled {
+                    adopt: plant == Some(crate::weather::Plant::AdoptTerm),
+                }
+            } else if kill {
                 Fence::PrimaryKilled
             } else {
                 Fence::Weather {

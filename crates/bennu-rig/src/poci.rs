@@ -153,6 +153,7 @@ pub fn pitr(out: &Path, scenario: &str, plant: bool) -> Result<()> {
             live_seed: None,
             swapped: None,
             seed_base: None,
+            unprotected_after: None,
             background_ms: None,
         },
     )?;
