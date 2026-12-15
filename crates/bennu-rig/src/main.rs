@@ -78,11 +78,12 @@ internal (run by the rig inside its namespaces):
       [--crash-point after-commit|mid-apply|mid-preship]
       [--heartbeat ADDR --heartbeat-timeout-ms N --vm-dir DIR
        --witness ADDR --term T --node NAME [--journal yes [--inflight K]]
-       [--resave yes]]
+       [--probe IP] [--resave yes]]
       checkpoint receiver, in the standby's namespace; --ram: PoC-A2, apply
       delta batches to that shared RAM file; --heartbeat: promote only once
       the witness granted term T+1; --journal: PoC-J, after the grant and
       promotion re-emit the promoted epoch's frames and inject the journaled ones;
+      --probe: one ICMP echo to IP on a timeout before asking the witness;
       --resave: save the loaded device state back at promotion (a compare follows);
       --archive: PoC-I, hard-link each committed record into DIR after its ACK
   bennu-rig witness --listen ADDR --state FILE --log FILE --fence-agent ADDR
@@ -519,6 +520,7 @@ fn cmd_receive(args: &[String]) -> Result<(), String> {
             "journal",
             "inflight",
             "archive",
+            "probe",
             "resave",
             "keep-generation",
             "track",
@@ -598,6 +600,14 @@ fn cmd_receive(args: &[String]) -> Result<(), String> {
                 journal,
                 plant_early_reemit: early_reemit,
                 inflight,
+                probe: o
+                    .get("probe")
+                    .map(|a| {
+                        a.parse::<std::net::Ipv4Addr>()
+                            .map_err(|e| format!("--probe {a}: {e}"))
+                            .and_then(bennu_rig::probe::Probe::open)
+                    })
+                    .transpose()?,
                 resave: match o.get("resave").map(String::as_str) {
                     None | Some("no") => false,
                     Some("yes") => true,
@@ -614,12 +624,12 @@ fn cmd_receive(args: &[String]) -> Result<(), String> {
         _ => return Err("--heartbeat, --heartbeat-timeout-ms and --vm-dir go together".into()),
     };
     if detect.is_none()
-        && ["witness", "resave", "keep-generation", "track"]
+        && ["witness", "probe", "resave", "keep-generation", "track"]
             .iter()
             .any(|k| o.contains_key(*k))
     {
         return Err(
-            "--witness, --resave, --keep-generation and --track need \
+            "--witness, --probe, --resave, --keep-generation and --track need \
                     --heartbeat: only the detector uses them"
                 .into(),
         );

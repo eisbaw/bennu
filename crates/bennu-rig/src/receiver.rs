@@ -621,6 +621,11 @@ pub struct Detect {
     /// PoC-G: batches the primary keeps in flight (the journal replays
     /// from the ack of the promoted epoch's K-th ancestor).
     pub inflight: u64,
+    /// Confirm a timeout with one ICMP echo to the primary before asking
+    /// the witness: an answer re-arms the timeout while the primary was
+    /// heard within [`detect::SILENT_BOUND`] (`probe.rs`), so a sender
+    /// stall that silenced both heartbeats is not put to the witness.
+    pub probe: Option<crate::probe::Probe>,
     /// Save the loaded device state back at promotion
     /// ([`promote::RESAVE`]): only where a device-state compare follows.
     pub resave: bool,
@@ -730,6 +735,7 @@ fn run_detector(
     // witness's own timeout can have passed. `last` keeps the heartbeat
     // itself, so `detected` names the true last one.
     let mut armed = 0u64;
+    let mut probe_seq = 0u16;
     let (heard, cause) = loop {
         let now = now_ns();
         // A hung QEMU under a live supervisor. Judged only once a
@@ -764,16 +770,23 @@ fn run_detector(
                         append(log, &detect::render_late(&h, &late))?;
                         last = Some(late);
                         None
-                    } else if held.load(Ordering::SeqCst) == 0 {
-                        // After the drain: a sender stall during the seed is
-                        // ridden out like any other, not taken for a death.
-                        return Err(format!(
-                            "no heartbeat since {} ({timeout_ms} ms) and no generation held: \
-                             nothing to promote",
-                            h.recv_t
-                        ));
                     } else {
-                        Some((h, detect::Cause::Silent))
+                        match probe_first(d, &h, &mut probe_seq, log)? {
+                            Probed::Answered => {
+                                armed = now_ns();
+                                None
+                            }
+                            // After the drain and the probe: a sender stall
+                            // during the seed is ridden out like any other.
+                            Probed::Suspect(_) if held.load(Ordering::SeqCst) == 0 => {
+                                return Err(format!(
+                                    "no heartbeat since {} ({timeout_ms} ms) and no generation \
+                                     held: nothing to promote",
+                                    h.recv_t
+                                ));
+                            }
+                            Probed::Suspect(cause) => Some((h, cause)),
+                        }
                     }
                 }
             }
@@ -854,6 +867,34 @@ fn wait_heartbeat(
         }
         Err(e) => Err(format!("heartbeat socket: {e}")),
     }
+}
+
+/// What the probe says about a timeout after heartbeat `h`.
+enum Probed {
+    /// The primary's kernel answered within the silent bound: not put to
+    /// the witness; the timeout re-arms.
+    Answered,
+    /// Put it to the witness, for this cause.
+    Suspect(detect::Cause),
+}
+
+/// The probe step of a timeout ([`Detect::probe`]), logged. Without a
+/// probe every timeout is put to the witness.
+fn probe_first(d: &Detect, h: &detect::Heard, seq: &mut u16, log: &Path) -> Result<Probed> {
+    let Some(p) = &d.probe else {
+        return Ok(Probed::Suspect(detect::Cause::Silent));
+    };
+    if !detect::may_refuse(h, now_ns()) {
+        return Ok(Probed::Suspect(detect::Cause::SilentBound));
+    }
+    *seq = seq.wrapping_add(1);
+    let rtt = p.echo(*seq, detect::PROBE_DEADLINE)?;
+    let us = rtt.map(|r| r.as_micros());
+    append(log, &detect::render_probe(h, *seq, us))?;
+    Ok(match rtt {
+        Some(_) => Probed::Answered,
+        None => Probed::Suspect(detect::Cause::Silent),
+    })
 }
 
 /// The witness's answer to one claim.

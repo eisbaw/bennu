@@ -508,6 +508,7 @@ fn run_with(
         }
     };
     let (hb_at, hb_timeout) = (heartbeat_addr(), DETECT_TIMEOUT_MS.to_string());
+    let probe_to = probe_addr();
     let standby_vm = out
         .join(format!("vm-{STANDBY}"))
         .to_string_lossy()
@@ -519,6 +520,9 @@ fn run_with(
         &hb_timeout,
         "--vm-dir",
         &standby_vm,
+        // Confirm a timeout with the primary kernel's answer (TASK-0113).
+        "--probe",
+        &probe_to,
     ];
     // A detector promotes only through the witness's grant (TASK-0092).
     let witness_args = if mode.detects() {
@@ -3673,6 +3677,14 @@ pub(crate) fn stop_seed_pinger((mut c, log): (Child, PathBuf), out: &Path) -> Re
     write_new(&out.join("seed-hold"), &hold)?;
     say(&format!("seed hold: {}", hold.replace('\n', "; ")));
     Ok(())
+}
+
+/// The primary's replication address: what the detector's liveness probe
+/// asks (TASK-0113).
+pub(crate) fn probe_addr() -> String {
+    topo::addr(PRIMARY, topo::Segment::Repl)
+        .expect("primary has a replication address")
+        .to_string()
 }
 
 pub(crate) fn heartbeat_addr() -> String {

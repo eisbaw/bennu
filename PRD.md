@@ -664,6 +664,23 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
     Planned switchover is an operator tool, not MVP. MVP storage is
     RAM-only; a read-only boot disk is later work. Tasks: TASK-0150,
     TASK-0136, TASK-0151, TASK-0144.
+    **Built: the second detector (TASK-0150).** The supervisor sends the
+    same heartbeats to the witness from a second thread and socket; the
+    witness keeps per node when it last knew it alive (arrival minus the
+    QEMU stall the heartbeat reports) and grants a claim only after 50 ms
+    of its own silence (`witness::decide`). The standby claims while it
+    still applies; a refusal carries the age and leaves it applying, and
+    it asks again when the witness's timeout can have passed. The ICMP
+    probe stays in front of the witness: dropped, a sender stall at load
+    ~85 with the primary's witness link cut failed a live primary over
+    (1 of 3 runs), since a witness that cannot hear the primary refuses
+    nothing; kept, it refuses the stalls and the witness refuses the
+    bursts that eat the probe too. A partition that lets the
+    witness hear the primary (a replication cut, a 2 s outage) is ridden
+    out: the primary holds its output until the link returns (TASK-0136
+    decides what a long one ends in). Both senders live in one process,
+    so a hung supervisor silences both: a failover at the silent bound,
+    as before (TASK-0110). Measured in `eval/comparison.md`.
 
 ## Open decisions
 
@@ -740,7 +757,8 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
    and 1 went unlogged. Pinning the two sides to separate sockets, or the sender alone
    to one CPU, did not help on this shared host (no CPU can be isolated
    without privileges), so it stays opt-in (`BENNU_PIN_*`).
-   **Confirm step (TASK-0113):** on a timeout the detector first sends
+   **Confirm step (TASK-0113; the witness follows it since TASK-0150):**
+   on a timeout the detector first sends
    one ICMP echo to the primary's replication address (10 ms deadline);
    an answer refuses the claim and re-arms the timeout (until TASK-0072
    at most 3 times in a row; now within the silent bound, below).

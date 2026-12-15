@@ -58,7 +58,7 @@ use crate::checkpoint::EpochRecord;
 use crate::poc::{
     DETECT_PROMOTE_TIMEOUT, DETECT_TIMEOUT_MS, POLL, RAM, SUPERVISOR_TIMEOUT, SupArgs,
     arm_receiver, detected_promotion, epoch_records, heartbeat_addr, install_gate, judge_gate,
-    observe_promotion, read, rig_did_not_promote, start_receiver, start_resident,
+    observe_promotion, probe_addr, read, rig_did_not_promote, start_receiver, start_resident,
     start_supervisor, wait_receiver_line,
 };
 use crate::rig::{Result, Rig, write_new};
@@ -151,9 +151,9 @@ pub enum Frozen {
     /// QEMU: the supervisor keeps sending heartbeats, which report QEMU's
     /// QEMU stalled on its liveness query (`detect::Cause::QemuStalled`).
     Qemu,
-    /// The supervisor: both heartbeats stop, so the standby times out
-    /// and the witness, which has not heard it either, grants
-    /// (`detect::Cause::Silent`).
+    /// The supervisor: both heartbeats stop while the kernel answers the
+    /// probe; at the silent bound the standby asks the witness, which has
+    /// not heard the primary either (`detect::Cause::SilentBound`).
     Supervisor,
 }
 
@@ -170,7 +170,7 @@ impl Frozen {
     /// what the detector adds on top (QEMU: a period until a liveness
     /// query is outstanding, one until the first sample without progress,
     /// one until the heartbeat that reports the stall; supervisor: the
-    /// timeout and a period of granularity).
+    /// timeout's granularity and the probe's deadline).
     fn expected(self) -> (crate::detect::Cause, Duration) {
         let period = Duration::from_millis(crate::poc::HEARTBEAT_MS);
         match self {
@@ -179,8 +179,10 @@ impl Frozen {
                 crate::detect::QEMU_STALL + period * 3,
             ),
             Frozen::Supervisor => (
-                crate::detect::Cause::Silent,
-                Duration::from_millis(DETECT_TIMEOUT_MS) + period,
+                crate::detect::Cause::SilentBound,
+                crate::detect::SILENT_BOUND
+                    + Duration::from_millis(DETECT_TIMEOUT_MS)
+                    + crate::detect::PROBE_DEADLINE,
             ),
         }
     }
@@ -392,6 +394,7 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     rig.mount_tmpfs("witness-state")?;
     let mut wit = start_witness(&mut rig, out, witness_at, agent, plant, "")?;
     let (hb_at, hb_timeout) = (heartbeat_addr(), DETECT_TIMEOUT_MS.to_string());
+    let probe_to = probe_addr();
     let standby_vm = out
         .join(format!("vm-{STANDBY}"))
         .to_string_lossy()
@@ -411,6 +414,9 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         &term,
         "--node",
         STANDBY,
+        // Confirm a timeout with the primary kernel's answer (TASK-0113).
+        "--probe",
+        &probe_to,
     ];
     if journal {
         // The receiver opens the journal link when it starts.
@@ -685,6 +691,14 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     } else {
         None
     };
+    // A detector still watching (a kept run) ends first: a supervisor
+    // ended under it is a silence the witness confirms, so a fence would
+    // follow the run into its rig log.
+    if recv.try_wait().map_err(|e| e.to_string())?.is_none() {
+        recv.kill()
+            .and_then(|()| recv.wait().map(drop))
+            .map_err(|e| format!("end receiver: {e}"))?;
+    }
     let st = sup.end()?;
     say(&format!("{scenario}: supervisor {st}"));
     let (gate_text, gate_exit) = judge_gate(&rig, &harness, out, &emitter, install_t)?;
