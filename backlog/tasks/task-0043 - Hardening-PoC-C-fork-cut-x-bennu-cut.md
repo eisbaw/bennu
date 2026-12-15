@@ -1,10 +1,10 @@
 ---
 id: TASK-0043
-title: 'Hardening: PoC-C fork cut (x-remus-cut)'
+title: 'Hardening: PoC-C fork cut (x-bennu-cut)'
 status: To Do
 assignee: []
 created_date: '2026-12-13T11:12:16Z'
-updated_date: '2026-12-14T22:20:47Z'
+updated_date: '2026-12-15T22:31:40Z'
 labels:
   - hardening
   - wave-1

@@ -4,14 +4,14 @@ title: Witness lease on stable storage; measure its sync cost
 status: To Do
 assignee: []
 created_date: '2026-12-13T23:53:06Z'
-updated_date: '2026-12-14T22:21:03Z'
+updated_date: '2026-12-15T22:31:42Z'
 labels:
   - hardening
   - wave-4
   - parked
   - mvp
 dependencies: []
-priority: medium
+priority: high
 ordinal: 93000
 ---
 
@@ -30,4 +30,6 @@ From TASK-0066. The rig keeps the witness's lease on a tmpfs: it survives a witn
 
 <!-- SECTION:NOTES:BEGIN -->
 Fable backlog refinement 2026-12-14: medium: a real witness restarts. Lean: the rig's ~200 ms was ZFS on the dev host; measure on the witness box's file system.
+
+COMPASS review 2026-12-16 (549de2d). Underrated: on the dev host's ZFS the lease fsync added about 200 ms between fence and grant; a hidden failover cliff once the witness leaves tmpfs. Measure now on a real fs.
 <!-- SECTION:NOTES:END -->

@@ -6,11 +6,11 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-14T23:03:10Z'
-updated_date: '2026-12-14T23:29:51Z'
+updated_date: '2026-12-15T22:31:41Z'
 labels:
   - availability
 dependencies: []
-priority: medium
+priority: low
 ordinal: 149000
 ---
 

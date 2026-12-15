@@ -4,12 +4,12 @@ title: 'SMP pause above 5 ms: per-vCPU run_on_cpu handoffs at the cut'
 status: To Do
 assignee: []
 created_date: '2026-12-14T19:24:36Z'
-updated_date: '2026-12-14T22:21:06Z'
+updated_date: '2026-12-15T22:31:41Z'
 labels:
   - perf
   - wave-5
 dependencies: []
-priority: medium
+priority: low
 ordinal: 124000
 ---
 
@@ -29,4 +29,6 @@ From TASK-0082 (eval/comparison.md 'Pause: the monitor's byte-at-a-time read'): 
 
 <!-- SECTION:NOTES:BEGIN -->
 Fable backlog refinement 2026-12-14: medium: the only open task on the pause itself; SMP guests are in the MVP (1-4 vCPUs).
+
+COMPASS review 2026-12-16 (549de2d). Out of MVP scope (PRD non-goal: more than one vCPU in v1; MVP checklist).
 <!-- SECTION:NOTES:END -->
