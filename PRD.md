@@ -710,7 +710,11 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
     closes the replication stream, writes `status` (`role primary`, `term`,
     `protected no`) and keeps heartbeating. The standby's next claim
     carries the old term and is refused stale-term: it ends non-zero, to
-    be seeded again (a restarted witness restores the sole lease).
+    be seeded again (a restarted witness restores the sole lease). Since
+    TASK-0093 it exits 3 (`resync-needed`), and a standby whose stream
+    ended while heartbeats still pass asks the witness's lease (`lease`)
+    every 250 ms and ends the same way once another node holds a later
+    term, instead of waiting for the primary to die.
     Witness unreachable: the primary keeps holding and asks again every
     bound. A stale-term refusal of the primary's own claim (the standby
     won the term) ends the supervisor, holding. A replication stream

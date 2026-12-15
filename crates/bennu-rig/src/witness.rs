@@ -27,6 +27,9 @@
 //!
 //! Wire (TCP, one request line, one reply line, then close):
 //! - witness: `claim <T> <node>` -> `granted <T'>` | `refused <reason>`;
+//!   `lease` -> `lease <T> <holder>` (TASK-0093: a standby whose stream
+//!   ended learns that its term is behind; a new standby takes the
+//!   current term for its hello, TASK-0143);
 //! - fence agent: `fence <node>` -> `fenced <node>` | `error <text>`.
 //!
 //! Unauthenticated, like the heartbeats (a rig stand-in, not a protocol
@@ -404,6 +407,7 @@ pub fn run(cfg: &Config) -> Result<()> {
             continue;
         }
         let reply = match parse_claim(&line) {
+            Err(_) if line.trim_end() == "lease" => format!("lease {} {}", lease.term, lease.holder),
             Err(e) => format!("refused bad-request {e}"),
             Ok(claim) => {
                 note(&format!("claim {} {} from {peer}", claim.term, claim.node));
@@ -517,6 +521,23 @@ pub fn request(to: SocketAddr, line: &str, timeout: Duration) -> Result<String> 
         return Err(format!("{to}: closed without a reply to '{line}'"));
     }
     Ok(reply)
+}
+
+/// The witness's lease now (`lease`), for a standby that must know the
+/// current term (TASK-0093, TASK-0143).
+pub fn lease(witness: SocketAddr, timeout: Duration) -> Result<Lease> {
+    parse_lease_reply(&request(witness, "lease", timeout)?)
+}
+
+/// The reply to `lease`. Pure.
+pub fn parse_lease_reply(line: &str) -> Result<Lease> {
+    match line.trim_end().split(' ').collect::<Vec<_>>()[..] {
+        ["lease", t, holder] => Ok(Lease {
+            term: t.parse().map_err(|e| format!("lease term '{t}': {e}"))?,
+            holder: bennu_harness::text::parse_name(holder)?,
+        }),
+        _ => Err(format!("not a lease reply: '{}'", line.trim_end())),
+    }
 }
 
 /// A standby's claim of the term after `term`.
@@ -768,6 +789,9 @@ mod tests {
             Reply::Refused("fence-failed x".into())
         );
         assert!(parse_reply("ok").is_err());
+        assert_eq!(parse_lease_reply("lease 3 primary\n").unwrap(), lease(3, "primary"));
+        assert!(parse_lease_reply("lease 3").is_err());
+        assert!(parse_lease_reply("granted 3").is_err());
         assert_eq!(
             parse_cut("cut primary primary-up primary-repl\n").unwrap(),
             (

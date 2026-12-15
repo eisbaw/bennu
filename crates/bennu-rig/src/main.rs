@@ -142,6 +142,10 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("bennu-rig {cmd}: error: {e}");
+            if e.starts_with(bennu_rig::receiver::RESYNC) {
+                // A standby behind released output: start a fresh one.
+                return ExitCode::from(bennu_rig::receiver::RESYNC_EXIT);
+            }
             ExitCode::FAILURE
         }
     }
