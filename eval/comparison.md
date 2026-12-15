@@ -1918,4 +1918,6 @@ Limits: local rig, one host, 128 MiB, 3 runs; the standby node's restart is
 done by the rig (a node agent restarting a receiver on exit 3 is not built);
 re-protection after a failover (the promoted standby re-seeding the old
 primary's node) is not built: the promoted node has no supervisor; one batch
-in flight only (PoC-G never goes sole).
+in flight only (PoC-G never goes sole). Since TASK-0137 both nodes are node
+agents (`bennu-rig node`): the rig only powers the standby node off and on,
+and a receiver ending on exit 3 is replaced by its own node agent.

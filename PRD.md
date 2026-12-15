@@ -103,6 +103,21 @@ Every design choice and test traces back to one of these.
   at promotion. Promotion needs no boot and no fetch (decision 12).
 - **Witness / supervisor**: external. Replica selection, promotion decisions,
   fencing. Capture and device handling stay inside QEMU on the primary.
+- **Node agent** (`bennu-rig node --config FILE`, `node.rs`, TASK-0137):
+  one per host, from one plain-text config. It takes its role from the
+  witness's lease (primary only if configured so and the lease names it),
+  starts QEMU, adds the output gate, and runs the supervisor or the
+  receiver as its child; a receiver that must resync (exit 3) is replaced
+  by a fresh standby, a supervisor that lost the lease (exit 4) makes the
+  node a standby. A supervisor serves only as the witness's holder of
+  its term (else exit 4 before it touches QEMU), a booting primary's gate
+  holds unless the lease names its node, and a receiver refuses a store
+  with an earlier receiver's records (MPED review C3, C4; the node gives
+  each standby a fresh all-zero RAM file, the receiver does not, since
+  the parked delta rejoin keeps the old one). Anything else ends the node, after it stopped its
+  children: restarting it is the host's job (TASK-0139). The fence journeys
+  start both nodes through it (`nodes.rs` writes the configs); the PoC
+  oracle journeys and the parked delta rejoin keep the rig's own assembly.
 
 ### Staged implementation
 

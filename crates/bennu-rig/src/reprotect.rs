@@ -1,19 +1,24 @@
 //! Re-protection driven by the nodes (TASK-0138, TASK-0093, TASK-0143):
 //! the cycles of a `reprotect-*` fence journey (`fence.rs`, [`Reprotect`]).
 //!
-//! A cycle: on an ack, the standby's power is pulled (links cut, QEMU and
-//! receiver killed: the rig's fault). The primary holds until its batch
-//! waited `--unprotected-after`, is granted the next term as sole holder
-//! and serves on (`unprotected <T>`). Then the standby node comes back as
-//! a node would boot: its links up, a fresh resident QEMU on an all-zero
-//! RAM file, a receiver that takes its term from the witness's lease
-//! (`--term lease`). Nothing tells the primary: its supervisor tries the
-//! standby's address every `--reprotect-ms` (default 1 s), says the hello
-//! of its term, and on the answer seeds the new standby (`x-bennu-restart`,
-//! a live seed if configured, the first cut at parent 0) and holds its
-//! output again (`reprotected <T> ...`). No rig promotion: a later failover
-//! is the standby's detector and the witness's grant, judged by the
-//! checker.
+//! A cycle: on an ack, the standby's power is pulled (links cut, its node
+//! agent with QEMU and receiver killed: the rig's fault). The primary
+//! holds until its batch waited `--unprotected-after`, is granted the next
+//! term as sole holder and serves on (`unprotected <T>`). Then the standby
+//! node comes back as a node would boot: its links up and its node agent
+//! (`node.rs`) started from the same config, which takes the term from
+//! the witness's lease and brings up a fresh resident QEMU on an all-zero
+//! RAM file and a receiver (logging into `standby-<k>/`). Nothing tells
+//! the primary: its supervisor tries the standby's address every
+//! `--reprotect-ms` (default 1 s), says the hello of its term, and on the
+//! answer seeds the new standby (`x-bennu-restart`, a live seed if
+//! configured, the first cut at parent 0) and holds its output again
+//! (`reprotected <T> ...`). No rig promotion: a later failover is the
+//! standby's detector and the witness's grant, judged by the checker.
+//!
+//! In a witness-return cycle the standby is not lost: its receiver ends
+//! resync-needed (exit 3) and its node agent starts the fresh standby by
+//! itself.
 //!
 //! Planted (`stale-hello`): the supervisor says the hello of the term
 //! before its sole grant, as an old primary that lost the lease would.
@@ -30,10 +35,10 @@ use std::time::{Duration, Instant};
 use bennu_harness::text::now_ns;
 
 use crate::capture::Seen;
-use crate::poc::{ANNOUNCE_OFF, POLL, Supervisor, read, start_receiver};
+use crate::poc::{POLL, Supervisor, read, read_receiver_log};
 use crate::rig::{Result, Rig, write_new};
 use crate::scenarios::{ensure, say};
-use crate::topology::{self as topo, GUEST_IP, GUEST_MAC, PRIMARY, STANDBY};
+use crate::topology::{self as topo, GUEST_MAC, PRIMARY, STANDBY};
 
 /// What a `reprotect-*` journey does besides the fence journey's case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,18 +83,9 @@ pub struct Cycle {
     pub unprotected_ms: u64,
 }
 
-/// The standby node's parts a cycle replaces.
-pub struct StandbyNode<'a> {
-    pub ram_dir: &'a Path,
-    pub ram_file: &'a Path,
-    pub knobs: crate::qemu::Knobs,
-    /// The receiver's arguments, `--term` as given: [`restart_standby`]
-    /// asks the lease instead.
-    pub args: &'a [&'a str],
-}
-
 /// Run `r.cycles` cycles (see the module doc), the first on ack `first`.
-/// `recv` is replaced by each new receiver. With the stale-hello plant one
+/// `recv` (the standby's node agent) is replaced by each new one;
+/// `ram_file` is the standby's guest RAM. With the stale-hello plant one
 /// cycle runs and ends after the refusal (checked here).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run(
@@ -97,8 +93,8 @@ pub(crate) fn run(
     out: &Path,
     client: &mut Child,
     sup: &mut Supervisor,
-    recv: &mut Child,
-    node: &StandbyNode,
+    recv: &mut Supervisor,
+    ram_file: &Path,
     r: Reprotect,
     first: u64,
 ) -> Result<Vec<Cycle>> {
@@ -107,7 +103,7 @@ pub(crate) fn run(
     for i in 1..=r.cycles {
         let ack = wait_acks(out, client, at)?;
         let (kill_t, line) = if r.witness_return {
-            witness_return(rig, out, sup, recv, ack)?
+            witness_return(rig, out, sup, ack)?
         } else {
             // Power pulled as kill_node does it, but noted, not a `kill`
             // line: the rig log has one kill per node, the primary's last.
@@ -117,9 +113,7 @@ pub(crate) fn run(
                 text: format!("standby power pulled on ack {ack} (re-protection cycle {i})"),
             })?;
             rig.remove_guest(STANDBY)?;
-            recv.kill()
-                .and_then(|()| recv.wait().map(drop))
-                .map_err(|e| format!("kill receiver: {e}"))?;
+            crate::rig::stop_tree(recv.child()).map_err(|e| format!("standby node: {e}"))?;
             let line = sup
                 .wait_line("unprotected", UNPROTECTED_BOUND)
                 .map_err(|e| format!("cycle {i}: {e}"))?;
@@ -128,10 +122,16 @@ pub(crate) fn run(
         let term: u64 = word_after(&line, "unprotected")?;
         say(&format!("reprotect cycle {i}: standby killed on ack {ack}; {line}"));
         let node_back_t = now_ns();
-        *recv = restart_standby(rig, out, i, node, !r.witness_return)?;
+        if r.witness_return {
+            // Its agent started a fresh standby on the resync by itself.
+            recv.wait_line("listening", REPROTECTED_BOUND)
+                .map_err(|e| format!("cycle {i}: {STANDBY} node: {e}"))?;
+        } else {
+            *recv = restart_standby(rig, out)?;
+        }
         let listening_t = now_ns();
         if r.stale_hello {
-            stale_hello_check(out, recv, node.ram_file, term)?;
+            stale_hello_check(out, recv, ram_file, term)?;
             return Ok(cycles);
         }
         let line = sup
@@ -140,7 +140,7 @@ pub(crate) fn run(
         let reprotected_seen_t = now_ns();
         let (t, ms) = (word_after(&line, "reprotected")?, word_after(&line, "unprotected-ms")?);
         ensure(t == term, || format!("cycle {i}: unprotected under {term}, '{line}'"))?;
-        let status = read(out, "status")?;
+        let status = read(out, &format!("status-{PRIMARY}"))?;
         ensure(
             status == format!("role primary\nterm {term}\nprotected yes\n"),
             || format!("cycle {i}: status after '{line}':\n{status}"),
@@ -174,17 +174,11 @@ const WITNESS_HEARS_FIRST: Duration = Duration::from_millis(200);
 /// cannot claim; the primary cannot go sole and holds. After
 /// [`WITNESS_DOWN`] the witness comes back (the primary's link first): the
 /// primary's next sole claim is granted and it serves on; the standby's
-/// claims are refused (holder heard, then stale-term) and it ends with
-/// exit 3, resync needed. Then the replication link returns and the node
-/// starts a fresh standby, as for a lost one. Returns the cut's stamp and
-/// the supervisor's `unprotected` line.
-fn witness_return(
-    rig: &mut Rig,
-    out: &Path,
-    sup: &mut Supervisor,
-    recv: &mut Child,
-    ack: u64,
-) -> Result<(u64, String)> {
+/// claims are refused (holder heard, then stale-term) and its receiver
+/// ends with exit 3, resync needed: its node agent starts a fresh
+/// standby, which the replication link, restored now, lets the primary
+/// seed. Returns the cut's stamp and the supervisor's `unprotected` line.
+fn witness_return(rig: &mut Rig, out: &Path, sup: &mut Supervisor, ack: u64) -> Result<(u64, String)> {
     rig.cut_all(&["primary-wit".to_string(), "standby-wit".to_string()])?;
     let cut_t = rig.cut_all(&["primary-repl".to_string()])?;
     rig.event(|t| bennu_harness::rig_log::RigEvent::Note {
@@ -201,26 +195,18 @@ fn witness_return(
     thread::sleep(WITNESS_HEARS_FIRST);
     rig.restore("standby-wit")?;
     let line = sup.wait_line("unprotected", UNPROTECTED_BOUND)?;
-    let deadline = Instant::now() + UNPROTECTED_BOUND;
-    let st = loop {
-        if let Some(st) = recv.try_wait().map_err(|e| e.to_string())? {
-            break st;
-        }
-        ensure(Instant::now() < deadline, || "the cut-off standby did not end after the sole grant".into())?;
-        thread::sleep(POLL);
-    };
-    let log = read(out, "receiver.log")?;
+    let ended = crate::fence::wait_resync(out, UNPROTECTED_BOUND)?;
+    let log = read_receiver_log(out)?;
     ensure(
-        st.code() == Some(crate::receiver::RESYNC_EXIT.into())
+        ended.contains(&format!("exit status: {}", crate::receiver::RESYNC_EXIT))
             && log.contains(crate::receiver::RESYNC)
             && !log.contains(" granted ")
             && !log.contains(" self-promoted "),
-        || format!("the cut-off standby: exit {st}, want {} ({}), never granted:
+        || format!("the cut-off standby: '{ended}', want exit {} ({}), never granted:
 {log}", crate::receiver::RESYNC_EXIT, crate::receiver::RESYNC),
     )?;
-    say(&format!("witness back: {line}; the cut-off standby ended {st} ({})", crate::receiver::RESYNC));
+    say(&format!("witness back: {line}; the cut-off standby's {ended}"));
     rig.restore("primary-repl")?;
-    rig.remove_guest(STANDBY)?;
     Ok((cut_t, line))
 }
 
@@ -266,57 +252,42 @@ fn word_after(line: &str, key: &str) -> Result<u64> {
         .ok_or_else(|| format!("no number after '{key}' in '{line}'"))
 }
 
-/// The standby node boots again (cycle `i`): its links restored if down, the old
-/// receiver's logs moved to `standby-<i>/`, a fresh all-zero RAM file, a
-/// resident QEMU on it and a receiver of a fresh store that takes its term
-/// from the witness's lease. Returns that receiver once it listens.
-pub(crate) fn restart_standby(
-    rig: &mut Rig,
-    out: &Path,
-    i: u32,
-    node: &StandbyNode,
-    links_down: bool,
-) -> Result<Child> {
-    if links_down {
-        for l in topo::links_of(STANDBY) {
-            rig.restore(&l)?;
-        }
+/// The standby node boots again: its links restored, its agent started
+/// from its config (it takes the current term from the witness's lease
+/// and comes up as a fresh standby, logging into the first unused
+/// `standby-<k>/`). Returns the agent once its receiver listens.
+pub(crate) fn restart_standby(rig: &mut Rig, out: &Path) -> Result<Supervisor> {
+    for l in topo::links_of(STANDBY) {
+        rig.restore(&l)?;
     }
-    let old = out.join(format!("standby-{i}"));
-    fs::create_dir(&old).map_err(|e| format!("{}: {e}", old.display()))?;
-    for f in ["receiver.log", "receiver.stderr"] {
-        fs::rename(out.join(f), old.join(f)).map_err(|e| format!("{f}: {e}"))?;
-    }
-    fs::File::create(node.ram_file)
-        .and_then(|f| f.set_len(node.knobs.machine.ram_bytes()))
-        .map_err(|e| format!("{}: {e}", node.ram_file.display()))?;
-    rig.restart_incoming(STANDBY, GUEST_IP, GUEST_MAC, node.knobs, node.ram_file)?;
-    rig.qmp(STANDBY, crate::supervisor::X_IGNORE_SHARED)?;
-    rig.qmp(STANDBY, ANNOUNCE_OFF)?;
-    let store: PathBuf = node.ram_dir.join(format!("store-{}", i + 1));
-    fs::create_dir(&store).map_err(|e| format!("{}: {e}", store.display()))?;
-    let mut args: Vec<&str> = node.args.to_vec();
-    let at = args
-        .iter()
-        .position(|a| *a == "--term")
-        .ok_or("the standby's arguments have no --term")?;
-    args[at + 1] = "lease";
-    start_receiver(rig, out, &store, Some(node.ram_file), &args)
+    let mut node = crate::nodes::start(rig, out, STANDBY)?;
+    node.wait_line("listening", REPROTECTED_BOUND)
+        .map_err(|e| format!("{STANDBY} node: {e}"))?;
+    Ok(node)
+}
+
+/// The receiver log of `node`'s newest role, by its node log.
+pub(crate) fn latest_logs(out: &Path, node: &str) -> Result<PathBuf> {
+    crate::node::roles(&crate::nodes::log(out, node)?)
+        .pop()
+        .map(|(_, _, _, d)| d)
+        .ok_or_else(|| format!("node-{node}.log: no role yet"))
 }
 
 /// The planted stale hello: the new standby, at `term` from the lease,
-/// refused the hello of `term - 1` naming both terms and ended non-zero;
-/// its RAM file is still all zero.
-fn stale_hello_check(out: &Path, recv: &mut Child, ram: &Path, term: u64) -> Result<()> {
+/// refused the hello of `term - 1` naming both terms, and its receiver
+/// (and so its node agent) ended non-zero; its RAM file is still all zero.
+fn stale_hello_check(out: &Path, recv: &mut Supervisor, ram: &Path, term: u64) -> Result<()> {
     let deadline = Instant::now() + REPROTECTED_BOUND;
     let st = loop {
-        if let Some(st) = recv.try_wait().map_err(|e| e.to_string())? {
+        if let Some(st) = recv.child().try_wait().map_err(|e| e.to_string())? {
             break st;
         }
         ensure(Instant::now() < deadline, || "the standby did not end on the stale hello".into())?;
         thread::sleep(POLL);
     };
-    let log = read(out, "receiver.log")?;
+    let log = fs::read_to_string(latest_logs(out, STANDBY)?.join("receiver.log"))
+        .map_err(|e| format!("the new standby's receiver.log: {e}"))?;
     let want = format!("hello-refused stale-term sender {}, receiver {term}", term - 1);
     let mut zero = true;
     let mut f = fs::File::open(ram).map_err(|e| format!("{}: {e}", ram.display()))?;
@@ -334,7 +305,7 @@ fn stale_hello_check(out: &Path, recv: &mut Child, ram: &Path, term: u64) -> Res
              file; exit {st}, RAM all zero {zero}:\n{log}"
         )
     })?;
-    say(&format!("planted stale hello: the new standby (term {term}) refused it: {want}; exit {st}; RAM file untouched"));
+    say(&format!("planted stale hello: the new standby (term {term}) refused it: {want}; node {st}; RAM file untouched"));
     Ok(())
 }
 

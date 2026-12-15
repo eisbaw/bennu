@@ -205,6 +205,7 @@ pub fn run_delta(
     if crash_point.is_some_and(|p| p.side() != crashpoint::Side::Receiver) {
         return Err("--crash-point: that point is the supervisor's".into());
     }
+    fresh_store(dir)?;
     // The apply lock, held by the main loop from commit to applied, and
     // whether acks stopped: set once by the detector ([`stop_acks`]), never
     // cleared, so no ack follows a detection whatever the lock's holders.
@@ -708,6 +709,25 @@ fn rebuild_dev(h: &delta::Header, blob: &[u8], base: &[u8]) -> Result<Vec<u8>> {
         ));
     }
     Ok(dev)
+}
+
+/// A receiver starts on a store without records (review C4): a committed
+/// batch left by an earlier receiver would look current under a new
+/// term. The name of the first one found is the error. Files other than
+/// records (the RAM file on the same tmpfs) are no concern of the store.
+fn fresh_store(dir: &Path) -> Result<()> {
+    let rd = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for e in rd {
+        let name = e.map_err(|e| format!("{}: {e}", dir.display()))?.file_name();
+        let name = name.to_string_lossy();
+        if delta::epoch_of_batch_name(name.trim_end_matches(".staging")).is_some() || name == CURRENT {
+            return Err(format!(
+                "{}: holds '{name}' of an earlier receiver; a standby starts on an empty store",
+                dir.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Failure detection on the standby (`bennu-rig receive --heartbeat`).
@@ -1512,6 +1532,16 @@ mod tests {
         ));
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn a_store_with_records_is_refused_naming_one() {
+        let d = scratch("fresh-store");
+        fs::write(d.join("guest.ram"), b"").unwrap();
+        fresh_store(&d).unwrap();
+        fs::write(d.join(delta::batch_name(7)), b"").unwrap();
+        let e = fresh_store(&d).unwrap_err();
+        assert!(e.contains("batch-7"), "{e}");
     }
 
     #[test]

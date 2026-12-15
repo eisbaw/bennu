@@ -1,0 +1,806 @@
+//! The node agent (`bennu-rig node --config FILE`, TASK-0137): one process
+//! per host that brings up this host's part of the shipping path from one
+//! plain-text config and keeps it up.
+//!
+//! At start, and again whenever its role ends, the node asks the witness
+//! for its lease (retrying every [`LEASE_RETRY`] while the witness cannot
+//! be reached: a fenced node waits there until the fence is lifted) and
+//! picks its role ([`decide`]): primary only if the config says `role
+//! primary` and the lease names this node; otherwise standby.
+//!
+//! - primary: QEMU boots the guest (the node adds the gate, `filter-bennu`,
+//!   switched off), the node writes the gate log, and runs
+//!   `bennu-rig supervise` under the lease's term. A supervisor that lost
+//!   the lease (exit [`supervisor::LOST_LEASE_EXIT`]) makes the node a
+//!   standby: its QEMU is stopped and the role chosen again.
+//! - standby: a fresh all-zero RAM file, QEMU resident and paused on it
+//!   (`-S -incoming defer`, `x-ignore-shared`, `announce-rounds 0`), a
+//!   fresh store, and `bennu-rig receive --term lease`. A receiver that
+//!   ends resync-needed (exit [`receiver::RESYNC_EXIT`]) is replaced by a
+//!   fresh standby. One that promoted (exit 0) leaves this node serving
+//!   its guest: status `role primary`, `protected no`.
+//!
+//! The role's child inherits the node's stdin and stdout (a rig talks to
+//! it there); its stderr goes beside its log. Anything else that ends a
+//! child (QEMU exits, a role child fails) ends the node with an error,
+//! after it stopped what it started. Restarting the node is its
+//! supervisor's job (systemd: TASK-0139), not the node's.
+//!
+//! Files: the node's own log `<dir>/node-<name>.log` (appended across
+//! restarts, one line per event, [`render_role`] and friends); each role
+//! logs into `<dir>` if its log is not there yet, else into the first
+//! unused `<dir>/<name>-<k>` (k from 2), so no evidence is overwritten; the
+//! status file at `status` (`role`, `term`, and for a primary `protected
+//! yes|no`), replaced whole.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use bennu_harness::text::now_ns;
+
+use crate::rig::Result;
+use crate::{gate, gate_io, qemu, qmp, receiver, supervisor, witness};
+
+/// The role a node serves in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Primary,
+    Standby,
+}
+
+impl Role {
+    pub fn word(self) -> &'static str {
+        match self {
+            Role::Primary => "primary",
+            Role::Standby => "standby",
+        }
+    }
+}
+
+/// A node's config (see [`parse`] for the file).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    /// This node's name in the witness's lease.
+    pub name: String,
+    /// The role it starts in if the lease agrees ([`decide`]).
+    pub role: Role,
+    /// Where the role logs and the node log go.
+    pub dir: PathBuf,
+    /// QEMU's working directory; an earlier one is moved to `<vm-dir>-old`,
+    /// `-old2`, ... before each start.
+    pub vm_dir: PathBuf,
+    /// The QEMU binary and its arguments (one `qemu-arg` per argument),
+    /// without the gate, `-pidfile` and `-S -incoming defer`, which the
+    /// node adds. Guest RAM is `qemu::RAM_FILE` in the VM directory.
+    pub qemu: Vec<String>,
+    /// The shared RAM file (on a tmpfs), recreated all zero per QEMU start.
+    pub ram_file: PathBuf,
+    pub ram_bytes: u64,
+    /// The receivers' stores (`standby-<k>`) and the supervisor's cut file.
+    pub store: PathBuf,
+    pub status: PathBuf,
+    /// This node's receiver address, and the peer's.
+    pub listen: SocketAddr,
+    pub peer: SocketAddr,
+    /// Where this node's detector hears heartbeats, and the peer's.
+    pub heartbeat: SocketAddr,
+    pub peer_heartbeat: SocketAddr,
+    /// The peer's kernel, asked once before the witness (TASK-0113).
+    pub probe: Option<Ipv4Addr>,
+    pub witness: SocketAddr,
+    pub heartbeat_ms: u64,
+    pub detect_timeout_ms: u64,
+    /// `--unprotected-after` and `--reprotect-ms` (`None`: the supervisor's).
+    pub unprotected_after: Option<String>,
+    pub reprotect_ms: Option<String>,
+    /// More `bennu-rig supervise` / `receive` options (the shipping-path
+    /// settings, and in a rig the plants), split at spaces.
+    pub supervise: Vec<String>,
+    pub receive: Vec<String>,
+    /// Planted (TASK-0138 AC 2): start in `role` whatever the lease says.
+    pub plant_ignore_lease: bool,
+    /// A booting primary protects its guest once QEMU's console (`console.log`
+    /// in the VM directory) shows a line starting with this: the seed must
+    /// follow the firmware, whose ROM blocks are read-only after it
+    /// (TASK-0056). `None`: at once.
+    pub boot_line: Option<String>,
+}
+
+/// Retry period of the lease while the witness cannot be reached.
+pub const LEASE_RETRY: Duration = Duration::from_secs(1);
+/// Child poll period.
+const POLL: Duration = Duration::from_millis(20);
+/// Bounds QEMU's start up to its monitor answering.
+const QEMU_START: Duration = Duration::from_secs(10);
+
+/// Parse a config file: one `<key> <value>` per line, `#` comments and
+/// empty lines ignored. Keys: `name`, `role primary|standby`, `dir`,
+/// `vm-dir`, `ram-file`, `ram-bytes`, `store`, `status`, `listen`, `peer`,
+/// `heartbeat`, `peer-heartbeat`, `witness` (required); `probe`,
+/// `heartbeat-ms`, `detect-timeout-ms`, `unprotected-after`,
+/// `reprotect-ms`, `boot-line`, `plant ignore-lease` (at most once); `qemu-arg <arg>`
+/// (one argument verbatim, in order; the first is the binary),
+/// `supervise <options>` and `receive <options>` (repeatable). Unknown
+/// keys and repeats are refused, naming the line. Pure.
+pub fn parse(text: &str) -> Result<Config> {
+    let mut one: std::collections::BTreeMap<&str, &str> = Default::default();
+    let (mut qemu, mut sup, mut recv) = (Vec::new(), Vec::new(), Vec::new());
+    for (i, line) in text.lines().enumerate() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        let bad = |why: &str| format!("config line {}: {why}: '{line}'", i + 1);
+        let (k, v) = l.split_once(' ').map(|(k, v)| (k, v.trim())).ok_or_else(|| bad("want <key> <value>"))?;
+        match k {
+            "qemu-arg" => qemu.push(v.to_string()),
+            "supervise" => sup.extend(v.split_whitespace().map(String::from)),
+            "receive" => recv.extend(v.split_whitespace().map(String::from)),
+            "name" | "role" | "dir" | "vm-dir" | "ram-file" | "ram-bytes" | "store" | "status"
+            | "listen" | "peer" | "heartbeat" | "peer-heartbeat" | "witness" | "probe"
+            | "heartbeat-ms" | "detect-timeout-ms" | "unprotected-after" | "reprotect-ms"
+            | "plant" | "boot-line" => {
+                if one.insert(k, v).is_some() {
+                    return Err(bad("given twice"));
+                }
+            }
+            _ => return Err(bad("unknown key")),
+        }
+    }
+    let req = |k: &str| one.get(k).copied().ok_or_else(|| format!("config: '{k}' is required"));
+    let sock = |k: &str| -> Result<SocketAddr> {
+        let v = req(k)?;
+        v.parse().map_err(|e| format!("config: {k} {v}: {e}"))
+    };
+    let num = |k: &str, default: u64| -> Result<u64> {
+        one.get(k).map_or(Ok(default), |v| v.parse().map_err(|e| format!("config: {k} {v}: {e}")))
+    };
+    if qemu.is_empty() {
+        return Err("config: no qemu-arg (the binary first)".into());
+    }
+    Ok(Config {
+        name: bennu_harness::text::parse_name(req("name")?)?,
+        role: match req("role")? {
+            "primary" => Role::Primary,
+            "standby" => Role::Standby,
+            r => return Err(format!("config: role {r}: want primary or standby")),
+        },
+        dir: PathBuf::from(req("dir")?),
+        vm_dir: PathBuf::from(req("vm-dir")?),
+        qemu,
+        ram_file: PathBuf::from(req("ram-file")?),
+        ram_bytes: num("ram-bytes", 0).and_then(|n| match n {
+            0 => Err("config: 'ram-bytes' is required (non-zero)".to_string()),
+            n => Ok(n),
+        })?,
+        store: PathBuf::from(req("store")?),
+        status: PathBuf::from(req("status")?),
+        listen: sock("listen")?,
+        peer: sock("peer")?,
+        heartbeat: sock("heartbeat")?,
+        peer_heartbeat: sock("peer-heartbeat")?,
+        probe: one
+            .get("probe")
+            .map(|v| v.parse().map_err(|e| format!("config: probe {v}: {e}")))
+            .transpose()?,
+        witness: sock("witness")?,
+        heartbeat_ms: num("heartbeat-ms", crate::poc::HEARTBEAT_MS)?,
+        detect_timeout_ms: num("detect-timeout-ms", crate::poc::DETECT_TIMEOUT_MS)?,
+        unprotected_after: one.get("unprotected-after").map(|s| s.to_string()),
+        reprotect_ms: one.get("reprotect-ms").map(|s| s.to_string()),
+        supervise: sup,
+        receive: recv,
+        plant_ignore_lease: match one.get("plant").copied() {
+            None => false,
+            Some("ignore-lease") => true,
+            Some(p) => return Err(format!("config: plant {p}: known: ignore-lease")),
+        },
+        boot_line: one.get("boot-line").map(|s| s.to_string()),
+    })
+}
+
+/// The role a node takes under `lease`: primary only if configured so and
+/// the lease names it (a node another took over from comes back as a
+/// standby; a standby never boots a guest of its own). Planted
+/// `ignore_lease`: the node's `first` role is the configured one (it starts
+/// as primary whatever the lease says). Pure.
+pub fn decide(cfg: &Config, lease: &witness::Lease, first: bool) -> Role {
+    match cfg.role {
+        Role::Primary if (first && cfg.plant_ignore_lease) || lease.holder == cfg.name => Role::Primary,
+        _ => Role::Standby,
+    }
+}
+
+/// The supervisor's arguments (after the subcommand) for a primary
+/// under `term`, logging into `logs`. Pure.
+pub fn supervise_args(cfg: &Config, term: u64, logs: &Path) -> Vec<String> {
+    let p = |p: &Path| p.to_string_lossy().into_owned();
+    let mut a: Vec<String> = [
+        "--vm-dir", &p(&cfg.vm_dir),
+        "--gate-log", &p(&logs.join("gate.log")),
+        "--standby", &cfg.peer.to_string(),
+        "--file", &p(&cfg.store.join("cut")),
+        "--log", &p(&logs.join("supervisor.log")),
+        "--ram", &p(&cfg.ram_file),
+        "--capture", "cut",
+        "--gate", "queue",
+        "--heartbeat", &cfg.peer_heartbeat.to_string(),
+        "--heartbeat-ms", &cfg.heartbeat_ms.to_string(),
+        "--witness-heartbeat", &cfg.witness.to_string(),
+        "--term", &term.to_string(),
+        "--node", &cfg.name,
+        "--status", &p(&cfg.status),
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    if let Some(u) = &cfg.unprotected_after {
+        a.extend(["--unprotected-after".into(), u.clone()]);
+    }
+    if let Some(r) = &cfg.reprotect_ms {
+        a.extend(["--reprotect-ms".into(), r.clone()]);
+    }
+    a.extend(cfg.supervise.iter().cloned());
+    a
+}
+
+/// The receiver's arguments for a standby storing into `store`, logging
+/// into `logs`; it takes its term from the witness's lease. Pure.
+pub fn receive_args(cfg: &Config, store: &Path, logs: &Path) -> Vec<String> {
+    let p = |p: &Path| p.to_string_lossy().into_owned();
+    let mut a: Vec<String> = [
+        "--listen", &cfg.listen.to_string(),
+        "--dir", &p(store),
+        "--log", &p(&logs.join("receiver.log")),
+        "--ram", &p(&cfg.ram_file),
+        "--heartbeat", &cfg.heartbeat.to_string(),
+        "--heartbeat-timeout-ms", &cfg.detect_timeout_ms.to_string(),
+        "--vm-dir", &p(&cfg.vm_dir),
+        "--witness", &cfg.witness.to_string(),
+        "--term", "lease",
+        "--node", &cfg.name,
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    if let Some(ip) = cfg.probe {
+        a.extend(["--probe".into(), ip.to_string()]);
+    }
+    a.extend(cfg.receive.iter().cloned());
+    a
+}
+
+/// QEMU's command line for `role`: the configured one plus the pid file
+/// and, for a standby, `-S -incoming defer`. Pure.
+pub fn qemu_argv(cfg: &Config, role: Role) -> Vec<String> {
+    let mut a = cfg.qemu.clone();
+    a.extend(["-pidfile".into(), PIDFILE.into()]);
+    if role == Role::Standby {
+        a.extend(["-S", "-incoming", "defer"].map(String::from));
+    }
+    a
+}
+
+/// The output gate, added at QEMU's start (`-object` creates only QEMU's
+/// own filter types after the netdevs): `filter-bennu` at the head of the
+/// guest's netdev. Switched off (`holding` false) it passes output until
+/// the supervisor holds before its first cut; on, it holds everything.
+/// The supervisor's gate driver names it [`GATE_ID`]. Pure.
+pub fn gate_add(holding: bool) -> String {
+    let status = if holding { "on" } else { "off" };
+    format!(
+        r#"{{"execute": "object-add", "arguments": {{"qom-type": "filter-bennu", "id": "{GATE_ID}", "netdev": "net0", "queue": "rx", "position": "head", "status": "{status}"}}}}"#
+    )
+}
+
+/// `filter-bennu`'s object id (the supervisor's gate driver names it).
+pub const GATE_ID: &str = "bennu-gate";
+/// QEMU's pid file, in its VM directory.
+pub const PIDFILE: &str = "qemu.pid";
+
+/// The node log's name in `dir`.
+pub fn log_name(name: &str) -> String {
+    format!("node-{name}.log")
+}
+
+/// The node-log line of a role start. Pure.
+pub fn render_role(role: Role, term: u64, logs: &Path) -> String {
+    format!("role {} term {term} logs {}", role.word(), logs.display())
+}
+
+/// The role starts in a node log, in order: (stamp, role, term, logs). Pure.
+pub fn roles(log: &str) -> Vec<(u64, String, u64, PathBuf)> {
+    log.lines()
+        .filter_map(|l| match l.split(' ').collect::<Vec<_>>()[..] {
+            [t, "role", r, "term", term, "logs", ref rest @ ..] => Some((
+                t.parse().ok()?,
+                r.to_string(),
+                term.parse().ok()?,
+                PathBuf::from(rest.join(" ")),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The pid of the newest `<what> pid <n>` line of a node log. Pure.
+pub fn last_pid(log: &str, what: &str) -> Option<u32> {
+    log.lines().rev().find_map(|l| match l.split(' ').collect::<Vec<_>>()[..] {
+        [_, w, "pid", n] if w == what => n.parse().ok(),
+        _ => None,
+    })
+}
+
+/// Run the node until something it does not handle ends it (see the
+/// module doc). Never returns `Ok` while it serves.
+pub fn run(cfg: &Config, config_path: &Path) -> Result<()> {
+    fs::create_dir_all(&cfg.dir).map_err(|e| format!("{}: {e}", cfg.dir.display()))?;
+    let mut log = NodeLog::open(&cfg.dir.join(log_name(&cfg.name)))?;
+    log.line(&format!("start config {}", config_path.display()))?;
+    check_supervise(cfg)?;
+    let mut first = true;
+    loop {
+        let lease = wait_lease(cfg, &mut log)?;
+        let role = decide(cfg, &lease, first);
+        first = false;
+        if cfg.plant_ignore_lease && role == Role::Primary && lease.holder != cfg.name {
+            log.line(&format!("planted-ignore-lease holder {}", lease.holder))?;
+        }
+        let next = match role {
+            Role::Primary => serve_primary(cfg, &lease, &mut log)?,
+            Role::Standby => serve_standby(cfg, lease.term, &mut log)?,
+        };
+        log.line(&format!("again {next}"))?;
+    }
+}
+
+/// Refuse a supervisor setting the shipping path refuses before anything
+/// starts (`supervise --check yes`), naming it.
+fn check_supervise(cfg: &Config) -> Result<()> {
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let mut args = supervise_args(cfg, 1, &cfg.dir);
+    args.extend(["--check".into(), "yes".into()]);
+    let out = Command::new(&exe)
+        .arg("supervise")
+        .args(&args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("{}: {e}", exe.display()))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    Err(format!(
+        "the supervisor refuses this config: {}",
+        err.trim().trim_start_matches("bennu-rig supervise: error: ")
+    ))
+}
+
+/// The witness's lease; while it cannot be reached, retried every
+/// [`LEASE_RETRY`] (logged once per stretch).
+fn wait_lease(cfg: &Config, log: &mut NodeLog) -> Result<witness::Lease> {
+    let mut said = false;
+    loop {
+        match witness::lease(cfg.witness, Duration::from_millis(500)) {
+            Ok(l) => {
+                log.line(&format!("lease {} {}", l.term, l.holder))?;
+                return Ok(l);
+            }
+            Err(e) if !said => {
+                log.line(&format!("lease-unreachable {e}"))?;
+                said = true;
+            }
+            Err(_) => {}
+        }
+        thread::sleep(LEASE_RETRY);
+    }
+}
+
+/// Boot the guest and protect it under the lease's term until the
+/// supervisor lost the lease (returns why, for the next role); anything
+/// else is an error. The gate holds from the start unless the lease names
+/// this node (review C3: only the planted ignore-lease start gets here
+/// otherwise, and its supervisor then refuses to serve).
+fn serve_primary(cfg: &Config, lease: &witness::Lease, log: &mut NodeLog) -> Result<String> {
+    let term = lease.term;
+    let logs = role_dir(cfg, "supervisor.log")?;
+    log.line(&render_role(Role::Primary, term, &logs))?;
+    let mut kids = Kids::default();
+    kids.qemu = Some(start_qemu(cfg, Role::Primary, log)?);
+    prepare(cfg, Role::Primary, lease.holder != cfg.name)?;
+    if let Some(line) = &cfg.boot_line {
+        wait_booted(cfg, line, kids.qemu.as_mut().expect("started above"))?;
+        log.line("booted")?;
+    }
+    gate_io::Gate::queue_log(&cfg.name, gate::LIMIT_BYTES, &logs.join("gate.log"))?;
+    let sup = spawn_role(&mut kids, "supervise", &supervise_args(cfg, term, &logs), &logs, log)?;
+    match kids.wait()? {
+        Ended::Role(st) if st.code() == Some(supervisor::LOST_LEASE_EXIT.into()) => {
+            log.line(&format!("supervisor exited {st}: lost the lease"))?;
+            kids.stop()?;
+            Ok("lost-lease".into())
+        }
+        e => Err(kids.fail(e, sup, log)),
+    }
+}
+
+/// A resident standby until its receiver asks for a resync (returns why);
+/// once it promoted, serve on unprotected for as long as QEMU runs.
+fn serve_standby(cfg: &Config, term: u64, log: &mut NodeLog) -> Result<String> {
+    let logs = role_dir(cfg, "receiver.log")?;
+    log.line(&render_role(Role::Standby, term, &logs))?;
+    write_status(&cfg.status, &format!("role standby\nterm {term}\n"))?;
+    let store = fresh_store(cfg)?;
+    let mut kids = Kids::default();
+    kids.qemu = Some(start_qemu(cfg, Role::Standby, log)?);
+    // Paused until promoted, and promoted only on the witness's grant to
+    // this node: its output may pass from then on.
+    prepare(cfg, Role::Standby, false)?;
+    let recv = spawn_role(&mut kids, "receive", &receive_args(cfg, &store, &logs), &logs, log)?;
+    match kids.wait()? {
+        Ended::Role(st) if st.code() == Some(receiver::RESYNC_EXIT.into()) => {
+            log.line(&format!("receiver exited {st}: resync-needed"))?;
+            kids.stop()?;
+            Ok("resync-needed".into())
+        }
+        Ended::Role(st) if st.success() => {
+            // The receiver promotes only on the witness's grant to this node.
+            let lease = witness::lease_within(cfg.witness, Duration::from_secs(10))?;
+            if lease.holder != cfg.name {
+                let e = format!("the receiver ended {st} but the lease is {} {}", lease.term, lease.holder);
+                let _ = log.line(&format!("end {e}"));
+                return Err(e);
+            }
+            log.line(&format!("promoted term {}", lease.term))?;
+            write_status(&cfg.status, &format!("role primary\nterm {}\nprotected no\n", lease.term))?;
+            let e = kids.wait()?;
+            Err(kids.fail(e, recv, log))
+        }
+        e => Err(kids.fail(e, recv, log)),
+    }
+}
+
+/// The first of `<dir>`, `<dir>/<name>-2`, ... that holds no `main` log
+/// (created).
+fn role_dir(cfg: &Config, main: &str) -> Result<PathBuf> {
+    let d = (1..)
+        .map(|k| match k {
+            1 => cfg.dir.clone(),
+            k => cfg.dir.join(format!("{}-{k}", cfg.name)),
+        })
+        .find(|d| !d.join(main).exists())
+        .expect("an unused directory");
+    fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+    Ok(d)
+}
+
+/// The first unused `<store>/standby-<k>` (created, empty).
+fn fresh_store(cfg: &Config) -> Result<PathBuf> {
+    let d = (1..)
+        .map(|k| cfg.store.join(format!("standby-{k}")))
+        .find(|d| !d.exists())
+        .expect("an unused directory");
+    fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+    Ok(d)
+}
+
+/// Start QEMU for `role` in a fresh VM directory on a fresh all-zero RAM
+/// file; returns once its pid file names it.
+fn start_qemu(cfg: &Config, role: Role, log: &mut NodeLog) -> Result<Child> {
+    let dir = &cfg.vm_dir;
+    if dir.exists() {
+        let old = (1..)
+            .map(|n| match n {
+                1 => PathBuf::from(format!("{}-old", dir.display())),
+                n => PathBuf::from(format!("{}-old{n}", dir.display())),
+            })
+            .find(|p| !p.exists())
+            .expect("an unused name");
+        fs::rename(dir, &old).map_err(|e| format!("{} -> {}: {e}", dir.display(), old.display()))?;
+    }
+    fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    // Truncated first: a standby's RAM starts as generation 0, all zero.
+    File::create(&cfg.ram_file)
+        .and_then(|f| f.set_len(cfg.ram_bytes))
+        .map_err(|e| format!("{}: {e}", cfg.ram_file.display()))?;
+    std::os::unix::fs::symlink(&cfg.ram_file, dir.join(qemu::RAM_FILE))
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    let argv = qemu_argv(cfg, role);
+    fs::write(dir.join("qemu.cmdline"), qemu::render(&argv))
+        .map_err(|e| format!("{}/qemu.cmdline: {e}", dir.display()))?;
+    let err = dir.join("qemu.stderr");
+    let f = File::create(&err).map_err(|e| format!("{}: {e}", err.display()))?;
+    let f2 = f.try_clone().map_err(|e| format!("{}: {e}", err.display()))?;
+    let mut child = Command::new(&argv[0])
+        .args(&argv[1..])
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(f)
+        .stderr(f2)
+        .spawn()
+        .map_err(|e| format!("{}: {e}", argv[0]))?;
+    let deadline = Instant::now() + QEMU_START;
+    let pid = loop {
+        if let Ok(t) = fs::read_to_string(dir.join(PIDFILE))
+            && let Ok(p) = t.trim().parse::<u32>()
+        {
+            break p;
+        }
+        if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
+            return Err(format!("QEMU exited {st}: {}", fs::read_to_string(&err).unwrap_or_default()));
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("QEMU wrote no {PIDFILE} within {QEMU_START:?}"));
+        }
+        thread::sleep(POLL);
+    };
+    if pid != child.id() {
+        return Err(format!("{PIDFILE} says {pid}, QEMU is {}", child.id()));
+    }
+    log.line(&format!("qemu pid {pid}"))?;
+    Ok(child)
+}
+
+/// Bounds a guest's boot up to its [`Config::boot_line`].
+const BOOT: Duration = Duration::from_secs(60);
+
+/// Wait until the console shows a line starting with `line`; fails if
+/// QEMU ends first or after [`BOOT`].
+fn wait_booted(cfg: &Config, line: &str, qemu: &mut Child) -> Result<()> {
+    let console = cfg.vm_dir.join(qemu::CONSOLE);
+    let deadline = Instant::now() + BOOT;
+    loop {
+        let text = fs::read_to_string(&console).unwrap_or_default();
+        if text.lines().any(|l| l.starts_with(line)) {
+            return Ok(());
+        }
+        if let Some(st) = qemu.try_wait().map_err(|e| e.to_string())? {
+            return Err(format!("QEMU exited {st} before the guest booted"));
+        }
+        if Instant::now() > deadline {
+            return Err(format!("no console line '{line}' within {BOOT:?} ({})", console.display()));
+        }
+        thread::sleep(POLL);
+    }
+}
+
+/// QEMU just started for `role`: the output gate ([`gate_add`]); for a
+/// resident standby also RAM out of the stream it will load and no
+/// announce at its end (QEMU announces even while paused). Done on the
+/// supervisor's monitor, which the role's process takes over after.
+fn prepare(cfg: &Config, role: Role, holding: bool) -> Result<()> {
+    let deadline = Instant::now() + QEMU_START;
+    let transcript = cfg.vm_dir.join("qmp-node.log");
+    let mut q = loop {
+        match qmp::Qmp::connect(&cfg.vm_dir, qmp::SUPERVISOR_SOCKET, &transcript, "QEMU (node)") {
+            Ok(q) => break q,
+            Err(e) if Instant::now() > deadline => return Err(e),
+            Err(_) => thread::sleep(POLL),
+        }
+    };
+    q.execute(&gate_add(holding))?;
+    if role == Role::Standby {
+        q.execute(supervisor::X_IGNORE_SHARED)?;
+        q.execute(crate::poc::ANNOUNCE_OFF)?;
+    }
+    Ok(())
+}
+
+/// Start `bennu-rig <sub> <args>` with this node's stdin and stdout, its
+/// stderr in `<logs>/<role>.stderr`; returns its name for messages.
+fn spawn_role(kids: &mut Kids, sub: &str, args: &[String], logs: &Path, log: &mut NodeLog) -> Result<&'static str> {
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let name = if sub == "supervise" { "supervisor" } else { "receiver" };
+    let err = logs.join(format!("{name}.stderr"));
+    let f = File::create(&err).map_err(|e| format!("{}: {e}", err.display()))?;
+    let child = Command::new(&exe)
+        .arg(sub)
+        .args(args)
+        .stderr(f)
+        .spawn()
+        .map_err(|e| format!("{} {sub}: {e}", exe.display()))?;
+    log.line(&format!("{name} pid {}", child.id()))?;
+    kids.role = Some((child, err));
+    Ok(name)
+}
+
+/// What ended first.
+#[derive(Debug)]
+enum Ended {
+    Role(ExitStatus),
+    Qemu(ExitStatus),
+}
+
+/// The node's children: QEMU and the role's process (with its stderr
+/// file). Dropped, whatever still runs is killed.
+#[derive(Default)]
+struct Kids {
+    qemu: Option<Child>,
+    role: Option<(Child, PathBuf)>,
+}
+
+impl Kids {
+    /// Wait until QEMU or the role's process ends.
+    fn wait(&mut self) -> Result<Ended> {
+        loop {
+            if let Some((c, _)) = self.role.as_mut()
+                && let Some(st) = c.try_wait().map_err(|e| e.to_string())?
+            {
+                self.role.take();
+                return Ok(Ended::Role(st));
+            }
+            if let Some(c) = self.qemu.as_mut()
+                && let Some(st) = c.try_wait().map_err(|e| e.to_string())?
+            {
+                self.qemu.take();
+                return Ok(Ended::Qemu(st));
+            }
+            thread::sleep(POLL);
+        }
+    }
+
+    /// Kill and reap whatever still runs.
+    fn stop(&mut self) -> Result<()> {
+        let role = self.role.take().map(|(c, _)| c);
+        for mut c in [role, self.qemu.take()].into_iter().flatten() {
+            c.kill().and_then(|()| c.wait().map(drop)).map_err(|e| format!("stop child: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// The node's end on `e`: logged, children stopped, the error.
+    fn fail(&mut self, e: Ended, role: &str, log: &mut NodeLog) -> String {
+        let what = match e {
+            Ended::Role(st) => format!("{role} exited {st}"),
+            Ended::Qemu(st) => format!("QEMU exited {st}"),
+        };
+        let _ = log.line(&format!("end {what}"));
+        let _ = self.stop();
+        what
+    }
+}
+
+impl Drop for Kids {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+/// Replace the status file whole (staged, renamed).
+fn write_status(path: &Path, text: &str) -> Result<()> {
+    let staging = path.with_extension("staging");
+    fs::write(&staging, text)
+        .and_then(|()| fs::rename(&staging, path))
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The node log: appended one whole line at a time, stamped, also on stderr.
+struct NodeLog(File);
+
+impl NodeLog {
+    fn open(path: &Path) -> Result<NodeLog> {
+        OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)
+            .map(NodeLog)
+            .map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    fn line(&mut self, text: &str) -> Result<()> {
+        let line = format!("{} {text}\n", now_ns());
+        eprint!("bennu-rig node: {line}");
+        self.0.write_all(line.as_bytes()).map_err(|e| format!("node log: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CONFIG: &str = "\
+# a node
+name primary
+role primary
+dir /run/out
+vm-dir /run/out/vm-primary
+ram-file /run/ram/guest.ram
+ram-bytes 134217728
+store /run/ram
+status /run/out/status-primary
+listen 10.0.1.1:4445
+peer 10.0.1.2:4445
+heartbeat 10.0.1.1:4446
+peer-heartbeat 10.0.1.2:4446
+witness 10.0.3.3:4450
+qemu-arg /bin/qemu
+qemu-arg -append
+qemu-arg console=ttyS0 quiet
+supervise --pages xlz4
+supervise --live-seed 2
+";
+
+    fn lease(term: u64, holder: &str) -> witness::Lease {
+        witness::Lease { term, holder: holder.into() }
+    }
+
+    #[test]
+    fn parses_a_config_keeping_qemu_arguments_whole() {
+        let c = parse(CONFIG).unwrap();
+        assert_eq!(c.qemu, ["/bin/qemu", "-append", "console=ttyS0 quiet"]);
+        assert_eq!(c.supervise, ["--pages", "xlz4", "--live-seed", "2"]);
+        assert_eq!(c.heartbeat_ms, crate::poc::HEARTBEAT_MS);
+        assert_eq!(c.probe, None);
+    }
+
+    #[test]
+    fn refuses_unknown_repeated_and_missing_keys_naming_them() {
+        let e = parse(&format!("{CONFIG}inflight 2\n")).unwrap_err();
+        assert!(e.contains("unknown key") && e.contains("inflight 2"), "{e}");
+        let e = parse(&format!("{CONFIG}name standby\n")).unwrap_err();
+        assert!(e.contains("given twice"), "{e}");
+        let e = parse(&CONFIG.replace("witness 10.0.3.3:4450\n", "")).unwrap_err();
+        assert!(e.contains("'witness' is required"), "{e}");
+    }
+
+    #[test]
+    fn primary_only_with_the_lease() {
+        let c = parse(CONFIG).unwrap();
+        assert_eq!(decide(&c, &lease(1, "primary"), true), Role::Primary);
+        assert_eq!(decide(&c, &lease(2, "standby"), true), Role::Standby);
+        let s = Config { role: Role::Standby, ..c.clone() };
+        assert_eq!(decide(&s, &lease(3, "primary"), true), Role::Standby);
+        let planted = Config { plant_ignore_lease: true, ..c };
+        assert_eq!(decide(&planted, &lease(2, "standby"), true), Role::Primary);
+        assert_eq!(decide(&planted, &lease(2, "standby"), false), Role::Standby);
+    }
+
+    #[test]
+    fn standby_qemu_is_the_primary_s_plus_incoming() {
+        let c = parse(CONFIG).unwrap();
+        let (p, s) = (qemu_argv(&c, Role::Primary), qemu_argv(&c, Role::Standby));
+        assert_eq!(s[..p.len()], p[..]);
+        assert_eq!(s[p.len()..], ["-S", "-incoming", "defer"]);
+        assert!(p.ends_with(&["-pidfile".to_string(), PIDFILE.to_string()]));
+    }
+
+    #[test]
+    fn arguments_carry_the_term_and_the_extras_last() {
+        let c = parse(CONFIG).unwrap();
+        let a = supervise_args(&c, 3, Path::new("/run/out/primary-2"));
+        let at = a.iter().position(|x| x == "--term").unwrap();
+        assert_eq!(a[at + 1], "3");
+        assert_eq!(a[a.len() - 4..], ["--pages", "xlz4", "--live-seed", "2"]);
+        assert!(a.contains(&"/run/out/primary-2/gate.log".to_string()));
+        let r = receive_args(&c, Path::new("/run/ram/standby-1"), Path::new("/run/out"));
+        let at = r.iter().position(|x| x == "--term").unwrap();
+        assert_eq!(r[at + 1], "lease");
+    }
+
+    #[test]
+    fn the_gate_holds_unless_the_lease_names_the_node() {
+        assert!(gate_add(true).contains(r#""status": "on""#));
+        assert!(gate_add(false).contains(r#""status": "off""#));
+        assert!(gate_add(true).contains(GATE_ID));
+    }
+
+    #[test]
+    fn reads_roles_and_pids_from_the_node_log() {
+        let log = "1 start config /c\n2 lease 1 primary\n3 role standby term 1 logs /out\n\
+                   4 qemu pid 10\n5 receiver pid 11\n6 again resync-needed\n\
+                   7 role standby term 2 logs /out/standby-2\n8 qemu pid 12\n";
+        let r = roles(log);
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[1], (7, "standby".into(), 2, PathBuf::from("/out/standby-2")));
+        assert_eq!(last_pid(log, "qemu"), Some(12));
+        assert_eq!(last_pid(log, "receiver"), Some(11));
+        assert_eq!(last_pid(log, "supervisor"), None);
+    }
+}

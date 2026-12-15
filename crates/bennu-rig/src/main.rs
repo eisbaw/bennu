@@ -45,6 +45,11 @@ usage:
   bennu-rig weather-report DIR...
       network weather impact (markdown): verdicts, MB/s, KB per cut, hold p50/p99,
       pause, fault -> promoted and -> next reply per weather-* scenario (dirs <scenario>-<tag>)
+  bennu-rig node --config FILE
+      the node agent: one per host; from a plain-text config (node.rs) it takes
+      its role from the witness's lease, starts QEMU with the output gate and
+      the supervisor (primary) or the resident standby and its receiver, and
+      replaces a standby that must resync
   bennu-rig ram-diff A B [--limit N]
       full-state oracle, RAM: every differing page of two RAM images by
       guest physical address (q35, RAM below 4 GiB); exit 1 if any differ
@@ -123,6 +128,7 @@ fn main() -> ExitCode {
         "witness" => cmd_witness(rest),
         "fence-agent" => cmd_fence_agent(rest),
         "claim" => cmd_claim(rest),
+        "node" => cmd_node(rest),
         "pinger" => cmd_pinger(rest),
         "poc-report" => cmd_poc_report(rest),
         "policy-report" => cmd_policy_report(rest),
@@ -146,6 +152,10 @@ fn main() -> ExitCode {
             if e.starts_with(bennu_rig::receiver::RESYNC) {
                 // A standby behind released output: start a fresh one.
                 return ExitCode::from(bennu_rig::receiver::RESYNC_EXIT);
+            }
+            if e.starts_with(bennu_rig::supervisor::LOST_LEASE) {
+                // A primary another node took over from: come back as standby.
+                return ExitCode::from(bennu_rig::supervisor::LOST_LEASE_EXIT);
             }
             ExitCode::FAILURE
         }
@@ -386,6 +396,8 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
             "preship",
             "live-seed",
             "seed-base",
+            "status",
+            "check",
         ],
     )?;
     let ms = |k: &str| -> Result<Option<Duration>, String> {
@@ -443,7 +455,12 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
         .get("epochs")
         .map(|s| s.parse().map_err(|e| format!("--epochs {s}: {e}")))
         .transpose()?;
-    let run = bennu_rig::supervisor::run(&bennu_rig::supervisor::Config {
+    let check = match o.get("check").map(String::as_str) {
+        None | Some("no") => false,
+        Some("yes") => true,
+        Some(v) => return Err(format!("--check {v}: want yes or no")),
+    };
+    let cfg = bennu_rig::supervisor::Config {
         vm_dir: absolute(&required(&o, "vm-dir")?)?,
         gate_log: absolute(&required(&o, "gate-log")?)?,
         standby: addr(&required(&o, "standby")?)?,
@@ -528,8 +545,13 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
             s.parse().map_err(|e| format!("--live-seed {s}: {e}"))
         })?,
         seed_base: o.get("seed-base").map(|p| absolute(p)).transpose()?,
-    });
-    match run {
+        status: o.get("status").map(|p| absolute(p)).transpose()?,
+    };
+    if check {
+        // The node agent's start: refuse what `run` would refuse, touch nothing.
+        return bennu_rig::supervisor::check_config(&cfg);
+    }
+    match bennu_rig::supervisor::run(&cfg) {
         // Every monitor the supervisor holds is the primary's QEMU: one
         // closing is the primary's end (the rig killed it), not an error.
         Err(e) if bennu_rig::qmp::is_closed(&e) => {
@@ -961,4 +983,13 @@ fn cmd_weather_report(args: &[String]) -> Result<(), String> {
         print!("\n{}", bennu_rig::waterlevel::table(&water));
     }
     Ok(())
+}
+
+/// The node agent (see `node.rs`).
+fn cmd_node(args: &[String]) -> Result<(), String> {
+    let o = options(args, &["config"])?;
+    let path = absolute(&required(&o, "config")?)?;
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let cfg = bennu_rig::node::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    bennu_rig::node::run(&cfg, &path)
 }
