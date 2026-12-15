@@ -1026,10 +1026,13 @@ pub fn run(cfg: &Config) -> Result<()> {
     // TASK-0138: when this primary went unprotected, until re-protected.
     let mut unprotected_since: Option<u64> = None;
     // One session per standby: the first, then one per re-protection.
+    // A delta rejoin's base: the first session's only (its standby holds
+    // the old primary's RAM; a later one starts all zero).
+    let mut seed_base = cfg.seed_base.as_deref();
     'session: loop {
         // TASK-0134: the QEMU may have cut for an earlier standby (this one's
         // file starts all zero). A delta rejoin keeps its tracked set instead.
-        if fork.is_some() && cfg.seed_base.is_none() {
+        if fork.is_some() && seed_base.is_none() {
             if cfg.plant == Plant::NoRestart {
                 say("planted-no-restart")?;
             } else {
@@ -1040,11 +1043,7 @@ pub fn run(cfg: &Config) -> Result<()> {
             && cfg.live_seed > 0
         {
             let ram = File::open(ram).map_err(|e| format!("{}: {e}", ram.display()))?;
-            let base = cfg
-                .seed_base
-                .as_deref()
-                .map(crate::poc::read_index)
-                .transpose()?;
+            let base = seed_base.map(crate::poc::read_index).transpose()?;
             live_seed(
                 &mut qmp,
                 &mut link,
@@ -1249,8 +1248,9 @@ pub fn run(cfg: &Config) -> Result<()> {
                             granted = ask_sole(s, epoch, waited, &mut log)?;
                             Ok(granted.is_some())
                         };
+                        let seed_bytes = if f.parent == 0 { b.payload.len() } else { 0 };
                         let late = cfg.unprotected_after.map(|bound| Late {
-                            bound,
+                            bound: bound + seed_allowance(seed_bytes),
                             ask: &mut ask,
                         });
                         let shipped = send_batch(
@@ -1261,7 +1261,8 @@ pub fn run(cfg: &Config) -> Result<()> {
                             unacked.store(0, Ordering::SeqCst);
                             link_fd.store(-1, Ordering::SeqCst);
                             unprotected_since = Some(now_ns());
-                            let Some(retry) = cfg.reprotect else {
+                            // sch_plug gates hold one session: a queue only.
+                            let Some(retry) = cfg.reprotect.filter(|_| gate.is_queue()) else {
                                 // Unprotected for good: heartbeats go on.
                                 loop {
                                     thread::park();
@@ -1278,6 +1279,7 @@ pub fn run(cfg: &Config) -> Result<()> {
                             (link, acks) = wait_for_standby(cfg.standby, hello_term, retry, &mut log)?;
                             link_fd.store(std::os::fd::AsRawFd::as_raw_fd(&link), Ordering::SeqCst);
                             f.new_session();
+                            seed_base = None;
                             continue 'session;
                         }
                         unacked.store(0, Ordering::SeqCst);
@@ -2844,6 +2846,17 @@ fn pin_thread(cpu: usize) -> Result<()> {
     } else {
         Err(std::io::Error::last_os_error().to_string())
     }
+}
+
+/// A seed batch (parent 0) without a live seed carries all of RAM: its
+/// wait for the ack may take `--unprotected-after` plus its size at this
+/// floor rate before the primary goes sole, so a large stopped seed does
+/// not end every re-protection in another sole claim.
+const SEED_FLOOR_BYTES_PER_S: u64 = 100_000_000;
+
+/// The extra wait [`SEED_FLOOR_BYTES_PER_S`] allows `bytes` of seed.
+fn seed_allowance(bytes: usize) -> Duration {
+    Duration::from_millis(bytes as u64 * 1000 / SEED_FLOOR_BYTES_PER_S)
 }
 
 /// `--unprotected-after` unless given (PRD decision 15).
