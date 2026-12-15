@@ -1,0 +1,1 @@
+gate: LIGHT (implementer run) | 2026-12-15 | exit=0, 607 s wall, selftest 510/600 s at load 60-100; not re-run by orchestrator; burst-t: needless failovers are real (two close bursts make a 50-70 ms silence), multi-second stalls were the gemodel
