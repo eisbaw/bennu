@@ -1,0 +1,2 @@
+gate: LIGHT (implementer run) | 2026-12-15 | run 1 exit=1 (934 s): own wrong expectation (fixed), migration control load abort, partition-old-primary-returns one late reply after restore (hyp H-f99f0c4f); rerun exit=0, 503 s
+skipped: lint; not re-run by orchestrator
