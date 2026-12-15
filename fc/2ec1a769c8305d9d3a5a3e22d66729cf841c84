@@ -1,0 +1,1 @@
+gate: LIGHT (implementer run) | 2026-12-16 | exit=0, 483 s; not re-run by orchestrator; standby commit in memory (semantic change, PRD decision 2), commit stage 0.39->0.07 ms txn, 3.46->0.69 writer; redo at promotion skipped
