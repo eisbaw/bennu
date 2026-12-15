@@ -1,0 +1,4 @@
+gate: LIGHT (implementer run) | 2026-12-15 | first exit=101 (unit test pinned QMP socket list; updated); rerun exit=0, 594 s at load 69-136 (near budget)
+fix: replication socket rto_min 50 ms, rto_max 1 s, thin-stream linear timeouts; no USER_TIMEOUT
+eval: weather-flap hold p99 0.47-1.29 s -> 170 ms; burst-data rides out 5/8 -> 6/8 (n.s.); clear p99 unchanged
+skipped: lint; not re-run by orchestrator
