@@ -449,6 +449,21 @@ partition-primary-witness-cut PASS
 # everything: it must not emit. Declared standby; a frame of the old
 # primary after the heal gives two-emitters and outcome-mismatch.
 partition-old-primary-returns PASS
+# partition-old-primary-returns-late-ack (TASK-0158, H-f99f0c4f): as
+# fence-delayed-ack (the client's last reply's ack delayed toward the
+# primary, then the partition and the fence), and once the standby
+# promoted every link of the fenced old primary is restored, before the
+# delayed ack arrives; its own sole claim is held off past it
+# (--unprotected-after 6000). The ack waited far past the witness's holder
+# timeout, so the old primary reads the lease before releasing: term 2
+# held by the standby, it ends lost-lease and releases nothing. Declared
+# standby: PASS. Checked in the run: the supervisor logged lease-lost for
+# that epoch and never released it, the fence before the RARP.
+partition-old-primary-returns-late-ack PASS
+# partition-old-primary-returns-late-ack-any: planted. As above, but the
+# supervisor releases on any ack (--plant release-on-any-ack): the late
+# reply leaves the restored uplink after the standby's frames.
+partition-old-primary-returns-late-ack-any FAIL two-emitters outcome-mismatch
 # partition-repl-cut (TASK-0136): the replication link alone cut for good
 # on ack K; both nodes and the witness up. The standby claims and is
 # refused (the witness hears the primary); after --unprotected-after the
