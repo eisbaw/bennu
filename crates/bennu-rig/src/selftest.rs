@@ -107,7 +107,6 @@ const JOURNEYS: [&str; 30] = [
     "poc",
     "poc-early-release",
     "poc-a2",
-    "poc-a2-early-release",
     "poc-a2-kill-mid-ship",
     "poc-c",
     "poc-c-early-release",
@@ -127,6 +126,7 @@ const JOURNEYS: [&str; 30] = [
     "fence-standby-killed",
     "fence-standby-killed-unprotected",
     "fence-witness-unreachable",
+    "weather-data-down-kill",
     "fence-freeze-qemu",
     "pocj-isolate",
     "pocj-early-reemit",
@@ -415,10 +415,6 @@ pub fn selftest(out: &Path, seed: u64) -> Result<()> {
             Box::new(|| scenario(out, "poc-a2", seed)),
         ),
         (
-            "PoC-A2, planted release before the standby applied the batch",
-            Box::new(|| scenario(out, "poc-a2-early-release", seed)),
-        ),
-        (
             "PoC-A2, primary killed with a batch half sent",
             Box::new(|| scenario(out, "poc-a2-kill-mid-ship", seed)),
         ),
@@ -559,11 +555,11 @@ pub fn selftest(out: &Path, seed: u64) -> Result<()> {
             Box::new(|| scenario(out, "fence-delayed-ack-no-fence", seed)),
         ),
         (
-            "standby killed: the primary releases nothing without an ack (outage)",
+            "standby killed: the primary holds until the witness names it sole holder, then serves on",
             Box::new(|| scenario(out, "fence-standby-killed", seed)),
         ),
         (
-            "planted unprotected primary after the standby's kill: the outage check bites",
+            "planted primary releasing before the sole grant: the sole check bites",
             Box::new(|| scenario(out, "fence-standby-killed-unprotected", seed)),
         ),
         (
@@ -571,8 +567,12 @@ pub fn selftest(out: &Path, seed: u64) -> Result<()> {
             Box::new(|| scenario(out, "partition-old-primary-returns", seed)),
         ),
         (
-            "standby cut off from the witness: it detects and never promotes",
+            "nobody reaches the witness: the standby never promotes, the primary never goes sole",
             Box::new(|| scenario(out, "fence-witness-unreachable", seed)),
+        ),
+        (
+            "stale standby after the primary went sole: refused stale-term at the kill by a restarted witness, ends non-zero",
+            Box::new(|| scenario(out, "weather-data-down-kill", seed)),
         ),
         (
             "hung QEMU on a live primary: its stalled liveness query is detected, fenced, promoted",

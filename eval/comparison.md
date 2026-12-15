@@ -1743,3 +1743,51 @@ Reading notes.
   the standby claimed and the witness, hearing nothing, fenced the
   primary 0.5-1.3 s after the run (6 of 8 burst-t runs, one judged
   INVALID). The journey now ends the standby's receiver first.
+
+## Run-unprotected: the primary serves on as sole holder (TASK-0136)
+
+PRD decision 15. A batch unacked for `--unprotected-after` (default
+1000 ms) makes the supervisor claim the next term carrying its own; the
+witness grants the holder without a fence; the supervisor opens the gate
+(`filter-bennu` switched off releases everything held) and serves on
+unprotected. The stale standby's next claim is refused stale-term and it
+ends non-zero. Shipping path, txn client, 128 MiB, seeds 1-3, one run
+each, master `b325711` (before) against the branch (after), alternated
+by scenario on one host.
+
+| scenario | before: verdict, fault -> next reply | after: verdict, fault -> next reply | after: fault -> unprotected | protected at end |
+|---|---|---|---|---|
+| weather-outage-200 | PASS x3, 423-428 ms | PASS x3, 424-431 ms | never | yes |
+| weather-outage-2000 | PASS x3, 2699-2729 ms (held) | PASS x3, 1043-1086 ms | 1037-1081 ms | no (term 2) |
+| weather-outage-2000-never | - | PASS x3, 2706-2726 ms (held, as before) | never | yes |
+| partition-repl-cut (replication link cut for good) | no such case; the primary held until the link returned: an outage | PASS x3, 1037-1061 ms | 1036-1061 ms | no |
+| fence-standby-killed | FAIL reply-timeout x3 (declared outage) | PASS x3, 1014-1060 ms | 1014-1060 ms | no |
+| weather-data-down-kill (stale standby, primary killed) | - | FAIL reply-timeout x3, as declared; standby refused stale-term 68-78 ms after the kill, exit 1, never promoted | - | - |
+| weather-data-down-kill-adopt-term (plant) | - | FAIL reply-timeout outcome-mismatch x2 x3, as declared; 10-19 acknowledged IDs missing on the promoted stale standby | - | - |
+| fence-standby-killed-unprotected (plant: release without the grant) | FAIL outcome-mismatch | PASS (outcome holds); the rig's sole check names 124 frames before the grant (1 run) | - | - |
+| fence-witness-unreachable (both witness links cut) | FAIL reply-timeout | FAIL reply-timeout (1 run): sole-failed, held | never | yes |
+
+Reading notes.
+
+- **Unprotected costs the bound plus one claim.** fault -> unprotected is
+  the 1000 ms bound plus 14-81 ms (the batch was handed to the socket
+  shortly before the fault, the claim's round trip, the queue switch).
+  The next reply follows within 0-6 ms of the grant.
+- **The stale standby ends promptly.** In outage-2000 it was already
+  claiming (refused holder-heard) and its next claim, 11-35 ms after the
+  grant, was refused stale-term. In data-down-kill heartbeats passed, so
+  it waited until the primary's kill and was refused 68-78 ms after it,
+  by a witness restarted in between (lease term 2 holder primary,
+  restored from its state file).
+- **Seeded witness-link blips can block the sole claim.** The journey
+  schedule cuts and restores witness links on acks; a cut still open
+  when the data band went down left the primary unable to reach the
+  witness, and its restore waited for acks that never came: the primary
+  held for good (as designed for an unreachable witness). The
+  data-down-kill case clears the drawn faults; any other case whose
+  outage overlaps a drawn witness cut would show the same.
+- **Trigger: batch-ack age, not frame age.** See PRD decision 15
+  "Built: run-unprotected".
+
+Limits: one run per seed, one host; PoC-G (`--inflight` above 1) never
+goes sole; re-protection after going sole is TASK-0134/TASK-0138.

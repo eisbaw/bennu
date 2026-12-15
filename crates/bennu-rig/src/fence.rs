@@ -29,11 +29,12 @@
 //!   late frames undelivered. `-no-fence`: the planted agent cuts nothing,
 //!   the late frames are delivered: FAIL `two-emitters primary standby`.
 //! - `fence-standby-killed`: the standby's power is pulled on ack K. The
-//!   primary has no unprotected mode: without acks it releases nothing
-//!   more and the client times out (an outage). A kept run (the primary
-//!   keeps authority): FAIL `reply-timeout`; the rig checks the outage too.
-//! - `fence-witness-unreachable`: the standby's witness link is cut, then
-//!   the replication link on ack K. The standby detects, cannot claim, and
+//!   primary holds its output until its batch waited `--unprotected-after`,
+//!   is granted term 2 as sole holder and serves on unprotected (PRD
+//!   decision 15). A kept run, primary serves: PASS; the rig checks no
+//!   output before the grant ([`sole_check`]).
+//! - `fence-witness-unreachable`: both witness links are cut, then
+//!   the replication link on ack K; the primary cannot go sole either. The standby detects, cannot claim, and
 //!   does not promote (it would go on applying, but nothing arrives); an outage, FAIL `reply-timeout`; the rig checks the
 //!   standby never emitted and never promoted.
 //! - `partition-*` (TASK-0067, the partition matrix): the primary killed,
@@ -1571,8 +1572,7 @@ fn outage_check(out: &Path, seen: &[Seen], kill_t: u64) -> Result<()> {
         )
     })?;
     say(&format!(
-        "outage, as wanted: no guest frame from {PRIMARY} after the standby's kill, client \
-         timed out"
+        "outage, as wanted: no guest frame from {PRIMARY} after the fault, client timed out"
     ));
     Ok(())
 }
