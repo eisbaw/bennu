@@ -1,0 +1,1 @@
+gate: LIGHT (implementer run) | 2026-12-15 | exit=0, 437 s, first try; AC1 unmet at 8 GiB (seed pass holds main loop 111-135 ms -> TASK-0152); not re-run by orchestrator
