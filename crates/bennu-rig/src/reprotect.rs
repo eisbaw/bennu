@@ -91,6 +91,7 @@ pub struct StandbyNode<'a> {
 /// Run `r.cycles` cycles (see the module doc), the first on ack `first`.
 /// `recv` is replaced by each new receiver. With the stale-hello plant one
 /// cycle runs and ends after the refusal (checked here).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run(
     rig: &mut Rig,
     out: &Path,
