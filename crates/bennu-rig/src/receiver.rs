@@ -875,6 +875,9 @@ fn run_detector(
     // itself, so `detected` names the true last one.
     let mut armed = 0u64;
     let mut probe_seq = 0u16;
+    // The probe sent ahead of this timeout's expiry (TASK-0159): its
+    // answer, or its absence, is known when the timeout passes.
+    let mut early: Option<Early> = None;
     // The term claims carry: the witness term this standby knows.
     let mut term = d.witness.term;
     let (heard, cause) = loop {
@@ -892,12 +895,25 @@ fn run_detector(
                 recv_t: h.recv_t.max(armed),
                 ..h
             });
+            let window = timed.map(|h| h.recv_t);
             match detect::next(timed, now, timeout_ns) {
                 detect::Next::WaitFirst => {
                     wait_heartbeat(d, None, &mut buf, &mut last, &mut gaps, log)?;
                     None
                 }
                 detect::Next::Wait(ns) => {
+                    let lead = u64::try_from(detect::PROBE_DEADLINE.as_nanos()).unwrap_or(u64::MAX);
+                    let ns = match (&d.probe, window) {
+                        // Wake when the probe is due.
+                        (Some(_), _) if ns > lead => ns - lead,
+                        (Some(p), Some(w)) if early.is_none_or(|e| e.window != w) => {
+                            probe_seq = probe_seq.wrapping_add(1);
+                            let sent = p.send(probe_seq)?;
+                            early = Some(Early { window: w, seq: probe_seq, sent });
+                            ns
+                        }
+                        _ => ns,
+                    };
                     let wait = Some(Duration::from_nanos(ns));
                     wait_heartbeat(d, wait, &mut buf, &mut last, &mut gaps, log)?;
                     None
@@ -912,7 +928,8 @@ fn run_detector(
                         last = Some(late);
                         None
                     } else {
-                        match probe_first(d, &h, &mut probe_seq, log)? {
+                        let sent = early.take().filter(|e| Some(e.window) == window);
+                        match probe_first(d, &h, sent, &mut probe_seq, log)? {
                             Probed::Answered => {
                                 armed = now_ns();
                                 None
@@ -1040,17 +1057,43 @@ enum Probed {
     Suspect(detect::Cause),
 }
 
+/// A probe sent [`detect::PROBE_DEADLINE`] before the timeout of the
+/// window starting at `window` (the last heartbeat's or the re-arm's
+/// stamp) expires.
+#[derive(Debug, Clone, Copy)]
+struct Early {
+    window: u64,
+    seq: u16,
+    sent: std::time::Instant,
+}
+
 /// The probe step of a timeout ([`Detect::probe`]), logged. Without a
-/// probe every timeout is put to the witness.
-fn probe_first(d: &Detect, h: &detect::Heard, seq: &mut u16, log: &Path) -> Result<Probed> {
+/// probe every timeout is put to the witness. `early`: the probe already
+/// sent ahead of the expiry (TASK-0159), so its answer is known now
+/// instead of a deadline later; else one is sent now.
+fn probe_first(
+    d: &Detect,
+    h: &detect::Heard,
+    early: Option<Early>,
+    seq: &mut u16,
+    log: &Path,
+) -> Result<Probed> {
     let Some(p) = &d.probe else {
         return Ok(Probed::Suspect(detect::Cause::Silent));
     };
     if !detect::may_refuse(h, now_ns()) {
         return Ok(Probed::Suspect(detect::Cause::SilentBound));
     }
-    *seq = seq.wrapping_add(1);
-    let rtt = p.echo(*seq, detect::PROBE_DEADLINE)?;
+    let rtt = match early {
+        Some(e) => {
+            *seq = e.seq;
+            p.reply(e.seq, e.sent, detect::PROBE_DEADLINE)?
+        }
+        None => {
+            *seq = seq.wrapping_add(1);
+            p.echo(*seq, detect::PROBE_DEADLINE)?
+        }
+    };
     let us = rtt.map(|r| r.as_micros());
     append(log, &detect::render_probe(h, *seq, us))?;
     Ok(match rtt {

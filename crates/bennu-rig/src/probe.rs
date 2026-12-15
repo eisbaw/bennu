@@ -103,19 +103,33 @@ impl Probe {
     }
 
     /// Send echo request `seq`; the round trip if its reply came within
-    /// `deadline`, `None` if not. Past the deadline the replies already
-    /// queued still count: then the kernel answered and this thread was
-    /// the late one (the round trip returned is then over the deadline).
-    /// Replies to earlier requests are skipped: give each call a new `seq`.
+    /// `deadline`, `None` if not ([`Probe::send`] then [`Probe::reply`]).
     pub fn echo(&self, seq: u16, deadline: Duration) -> Result<Option<Duration>> {
-        let err = |what: &str, e: io::Error| format!("probe {}: {what}: {e}", self.to);
-        self.sock
-            .set_nonblocking(false)
-            .map_err(|e| err("socket", e))?;
+        let sent = self.send(seq)?;
+        self.reply(seq, sent, deadline)
+    }
+
+    /// Send echo request `seq`; when it left.
+    pub fn send(&self, seq: u16) -> Result<Instant> {
         let start = Instant::now();
         self.sock
             .send_to(&echo_request(self.id, seq), SocketAddrV4::new(self.to, 0))
-            .map_err(|e| err("send", e))?;
+            .map_err(|e| format!("probe {}: send: {e}", self.to))?;
+        Ok(start)
+    }
+
+    /// The round trip of request `seq`, sent at `start`, if its reply came
+    /// by `start + deadline` (waiting until then at most), `None` if not.
+    /// Past the deadline the replies already queued still count: then the
+    /// kernel answered and this thread was the late one (the round trip
+    /// returned is then over the deadline). Replies to earlier requests
+    /// are skipped: give each request a new `seq`.
+    pub fn reply(&self, seq: u16, start: Instant, deadline: Duration) -> Result<Option<Duration>> {
+        let err = |what: &str, e: io::Error| format!("probe {}: {what}: {e}", self.to);
+        // A call past its deadline leaves the socket non-blocking.
+        self.sock
+            .set_nonblocking(false)
+            .map_err(|e| err("socket", e))?;
         let mut buf = [0u8; 1500];
         loop {
             let left = deadline.saturating_sub(start.elapsed());
