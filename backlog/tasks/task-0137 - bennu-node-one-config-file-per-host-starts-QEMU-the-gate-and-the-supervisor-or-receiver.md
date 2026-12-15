@@ -6,6 +6,7 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-14T22:18:52Z'
+updated_date: '2026-12-15T05:21:21Z'
 labels:
   - mvp
 dependencies: []
@@ -24,3 +25,9 @@ The shipping path is started by rig code (poc.rs start_supervisor / start_receiv
 - [ ] #1 pocj-isolate and fence-partition pass with both nodes started through the node entry point from config files written by the rig; the rig's own start functions for the shipping path are gone or call it
 - [ ] #2 A config that names a setting the shipping path refuses (e.g. --inflight 2 with rejoin, pre-ship with xlz4) fails at start naming the setting
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+forward-carried from TASK-0138/TASK-0093: what the node must do for re-protection, so far done by the rig in reprotect.rs: (1) a receiver that exits 3 (resync-needed) is restarted as a fresh standby: a fresh all-zero RAM file of the guest's size, a fresh resident QEMU on it (-S -incoming defer, x-ignore-shared, announce-rounds 0), a fresh store dir, and 'receive --term lease' (the term from the witness's lease); (2) after power-on the same start, no state carried; (3) the supervisor needs nothing: it retries the standby's address every --reprotect-ms and re-seeds whoever answers the hello of its term. Not built: re-protection after a failover (the promoted standby has no supervisor and its QEMU no filter-bennu; the old primary's node is fenced and must be lifted by the fence owner on the witness's word).
+<!-- SECTION:NOTES:END -->
