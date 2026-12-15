@@ -1,0 +1,1 @@
+gate: LIGHT (implementer run) | 2026-12-15 | first exit=137 (selftest hit its 10-min budget at load 54-97, 63/63 reached checks passed); rerun unchanged exit=0, 757 s at load 80-125, 69 checks; not re-run by orchestrator
