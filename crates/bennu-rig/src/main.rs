@@ -876,9 +876,14 @@ fn cmd_weather_report(args: &[String]) -> Result<(), String> {
             window,
             to_promoted_ms: bennu_rig::weather::timing_ms(&timing, "fault-to-promoted-rarp-ms"),
             to_reply_ms: bennu_rig::weather::timing_ms(&timing, "fault-to-next-reply-ms"),
+            steps: bennu_rig::weather::applied(&read("rig.log").unwrap_or_default()),
         });
     }
     print!("{}", bennu_rig::weather::table(&runs));
+    let steps = bennu_rig::weather::steps_table(&runs);
+    if !steps.is_empty() {
+        print!("\n{steps}");
+    }
     if !water.is_empty() {
         print!("\n{}", bennu_rig::waterlevel::table(&water));
     }

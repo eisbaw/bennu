@@ -782,7 +782,12 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
    Flapping's hold p99 fell from 0.47-1.29 s to 170 ms. With heartbeats
    clear (`weather-burst-data`) 6 of 8 runs ride out (5 of 8 before);
    the rest stalled 11-15 s, one lost retransmission per second, which
-   netem's per-packet burst model allows at any floor (TASK-0153). What
+   netem's per-packet burst model allows at any floor. Bursts bounded in
+   time (TASK-0153: whole-link outages of 1-40 ms, about one per 200 ms,
+   each step one netlink call stamped to 0.5 ms) stall nothing past
+   372 ms in 8 runs: the long stalls are the model. The needless
+   failovers are not: 5 of 8 runs failed over, each on two bursts 1-5 ms
+   apart (a 50-70 ms silence); no single burst of up to 40 ms did. What
    a stall should end in is TASK-0136 (unprotected with the witness's
    grant), and the needless failovers of one burst eating heartbeats and
    probe are TASK-0150.

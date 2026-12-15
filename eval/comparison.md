@@ -1625,3 +1625,62 @@ of the runs above:
   210-380 KB against 250-290 KB per cut on a clear link. A stall does not
   grow the next batch much, because the guest's work waits on the same
   synchronous client.
+
+## Weather in time, not packets; steps stamped where they take effect (TASK-0153)
+
+**Steps.** A weather step is now one netlink datagram per veth end, both
+netem bands in it, on sockets opened once per run in the node's and the
+switch's namespace (`netem.rs`, `Rig::weather`), instead of two spawned
+`tc` batches (13-73 ms each on a loaded host). The kernel applies a qdisc
+change inside `send`, so a step took effect between the two stamps of
+its `weather-step <label> before-t B after-t A` rig note.
+`weather-report` adds a step table. Over the runs below (host load
+46-105): 500 steps, slowest apply 0.46 ms, none over 5 ms.
+
+**Time-clocked bursts.** `weather-burst-t`: seeded outages of the whole
+replication link, both bands and both ends in one step, 1-40 ms each
+(uniform), the gap from one's end to the next one's start exponential
+with mean 180 ms (about one burst per 200 ms), for 6 s; the client runs
+400 transactions past the fault. Declared a ride-out before the runs.
+Seeds 1-8 (one schedule each), probe still the confirm step (this is
+master before TASK-0150).
+
+| scenario | runs | verdicts | outage ms (measured) | hold p99 ms (ride-outs) | longest ship -> ack ms |
+|---|---|---|---|---|---|
+| weather-outage-20 | 3 | PASS x3 (ride-out) | 20.0-20.2 | 8.4-17.3 | 97-99 |
+| weather-outage-50 | 3 | PASS x3 (declared failover; fault -> promoted 67.8-72.5) | 50.0-50.2 | - | - |
+| weather-burst (gemodel, both bands) | 8 | needless failover x5, PASS x3 | - | 146-4465 | 9.7-4681 |
+| weather-burst-t (time, both bands) | 8 | needless failover x5, PASS x3 | 0.4-40.1 (240 bursts) | 111-166 | 97-372 |
+
+Every one of the 5 burst-t failovers was two bursts 1-5 ms apart: the
+link silent for 50-70 ms with no heartbeat between (one every 10 ms),
+the standby's timeout passed, and its probe fell into the second burst.
+No single burst of up to 40.1 ms led to a claim (240 bursts). The
+exponential gap is below 10 ms for about 5 % of bursts, so a 6 s run
+has one or two such pairs.
+
+**What this answers (TASK-0148 / TASK-0150).**
+
+- **Failure mode 1 (needless failover) is real, not a model artefact.**
+  It needs a silence of the replication link of about 50 ms, and two
+  short bursts close together make one as surely as a single 50 ms
+  outage does (outage-50: 3 of 3 fail over, 50.0-50.2 ms measured). The
+  per-packet model inflates how often it happens, not whether. The
+  confirm step on the same link cannot tell such a silence from a dead
+  primary: that is TASK-0150 (the witness on a path of its own).
+- **Failure mode 2 (multi-second replication stalls) is the model.**
+  Under time-clocked bursts the longest batch ship -> ack was 372 ms in
+  8 runs; under gemodel in the same batch it reached 1.7 s in three runs
+  and 4.7 s in one, with heartbeats getting through. A stalled stream's
+  only packets are retransmissions, one per RTO, and the per-packet
+  chain stays bad across them; a burst bounded in time ends whatever the
+  backoff.
+- **The 20/50 boundary.** With steps accurate to 0.2 ms: 20 ms rides
+  out (3/3), 50 ms fails over (3/3), and no burst of up to 40 ms alone
+  failed over in 240. The boundary is the 50 ms timeout less the
+  heartbeat phase (0-10 ms) as stated; outage-50 r1's earlier ride-out
+  (TASK-0148) was the old step timing (42 ms logged).
+
+Limits: one kernel, 8 runs per burst cell, one burst model (uniform
+lengths, exponential gaps); a real link's bursts may cluster more or
+less than this.

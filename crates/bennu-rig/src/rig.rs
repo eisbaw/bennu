@@ -105,6 +105,15 @@ pub struct Rig {
     /// Its log; a second gate (the rejoin's, on the new primary) gets its
     /// own ([`Rig::set_gate_log`]).
     gate_log: PathBuf,
+    /// The netlink sockets of the link weather steps change, once opened.
+    weather_nl: Option<WeatherLink>,
+}
+
+/// Netlink sockets on both veth ends of one link ([`Rig::weather_ready`]).
+struct WeatherLink {
+    link: String,
+    node: crate::netlink::Rtnl,
+    switch: crate::netlink::Rtnl,
 }
 
 impl Rig {
@@ -127,6 +136,7 @@ impl Rig {
             captured: BTreeMap::new(),
             capture_stop: None,
             gate: None,
+            weather_nl: None,
             gate_log: out.join("gate.log"),
         };
         for ns in topo::NAMESPACES {
@@ -717,40 +727,70 @@ impl Rig {
         self.event(|t| RigEvent::Note { t, text }).map(drop)
     }
 
+    /// Open the netlink sockets that weather steps on `link` use: one in
+    /// the node's namespace, one in the switch's (both veth ends). Once
+    /// per run, before the first step, so a step costs no spawn.
+    pub fn weather_ready(&mut self, link: &str) -> Result<()> {
+        let l = topo::link(link).ok_or_else(|| format!("weather: unknown link '{link}'"))?;
+        let node = crate::netlink::Rtnl::open_in(self.pid(l.node)?, l.segment.name())
+            .map_err(|e| format!("weather {link}, {} end: {e}", l.node))?;
+        let switch = crate::netlink::Rtnl::open_in(self.pid(topo::SWITCH)?, link)
+            .map_err(|e| format!("weather {link}, switch end: {e}"))?;
+        self.weather_nl = Some(WeatherLink {
+            link: link.to_string(),
+            node,
+            switch,
+        });
+        Ok(())
+    }
+
     /// Apply one weather step to `link` (TASK-0128): change both netem
     /// bands that [`Rig::shape`] installed (it must have run), the
-    /// heartbeat band without the step's rate. Logged once `tc` returned:
-    /// `weather <link> <label>`, carrying `after_ack` if it is the fault.
+    /// heartbeat band without the step's rate, over netlink
+    /// ([`Rig::weather_ready`]): one datagram per end, both bands in it,
+    /// the node's end first. The kernel applies a change inside `send`, so
+    /// the step took effect between the two stamps (TASK-0153). Logged:
+    /// `weather <link> <label>` stamped after, carrying `after_ack` if it
+    /// is the fault, and a note `weather-step <label> before-t <t>
+    /// apply-us <us>`. Returns the `weather` line's stamp.
     pub fn weather(
         &mut self,
         link: &str,
         step: &crate::weather::Step,
         after_ack: Option<u64>,
     ) -> Result<u64> {
-        let l = topo::link(link).ok_or_else(|| format!("weather: unknown link '{link}'"))?;
-        let mut ends = vec![(l.node, l.segment.name().to_string())];
-        if step.ends == crate::weather::Ends::Both {
-            ends.push((topo::SWITCH, link.to_string()));
+        if self.weather_nl.as_ref().is_none_or(|w| w.link != link) {
+            self.weather_ready(link)?;
         }
         let hb = if step.data_only {
             String::new()
         } else {
             crate::weather::heartbeat_band(&step.netem)
         };
-        for (ns, dev) in ends {
-            let batch = format!(
-                "qdisc change dev {dev} parent 1:1 handle 10: netem {hb} limit {NETEM_LIMIT_PKTS}\n\
-                 qdisc change dev {dev} parent 1:2 handle 20: netem {} limit {NETEM_LIMIT_PKTS}\n",
-                step.netem
-            );
-            self.run_stdin(ns, &["tc", "-batch", "-"], &batch)?;
+        let (hb, data) = (crate::netem::parse(&hb)?, crate::netem::parse(&step.netem)?);
+        let bands = [
+            (crate::netem::handle(1, 1), crate::netem::handle(0x10, 0), hb),
+            (crate::netem::handle(1, 2), crate::netem::handle(0x20, 0), data),
+        ];
+        let w = self.weather_nl.as_mut().expect("opened above");
+        let before = now_ns();
+        w.node
+            .netem(&bands, NETEM_LIMIT_PKTS)
+            .map_err(|e| format!("weather {link} {}: node end: {e}", step.label))?;
+        if step.ends == crate::weather::Ends::Both {
+            w.switch
+                .netem(&bands, NETEM_LIMIT_PKTS)
+                .map_err(|e| format!("weather {link} {}: switch end: {e}", step.label))?;
         }
-        self.event(|t| RigEvent::Weather {
+        let t = self.event(|t| RigEvent::Weather {
             t,
             link: link.to_string(),
             label: step.label.clone(),
             after_ack,
-        })
+        })?;
+        let text = crate::weather::render_step_note(&step.label, before, t);
+        self.event(|t| RigEvent::Note { t, text })?;
+        Ok(t)
     }
 
     /// Delay only what `link` carries away from its node: netem on the

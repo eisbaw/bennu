@@ -78,10 +78,10 @@ pub struct Schedule {
 
 /// splitmix64: tiny, well-mixed, and stable across platforms and Rust
 /// versions (std's hashers are not guaranteed to be).
-struct SplitMix64(u64);
+pub(crate) struct SplitMix64(pub(crate) u64);
 
 impl SplitMix64 {
-    fn next(&mut self) -> u64 {
+    pub(crate) fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -90,8 +90,13 @@ impl SplitMix64 {
     }
 
     /// Uniform enough in `lo..=hi`; the modulo bias is irrelevant here.
-    fn range(&mut self, (lo, hi): (u64, u64)) -> u64 {
+    pub(crate) fn range(&mut self, (lo, hi): (u64, u64)) -> u64 {
         lo + self.next() % (hi - lo + 1)
+    }
+
+    /// Uniform in [0, 1): the top 53 bits.
+    pub(crate) fn unit(&mut self) -> f64 {
+        (self.next() >> 11) as f64 / (1u64 << 53) as f64
     }
 }
 

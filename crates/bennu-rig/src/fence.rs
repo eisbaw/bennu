@@ -322,16 +322,16 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     let weather = match scenario.strip_prefix("weather-") {
         Some(_) => {
             let (name, kill, plant) = crate::weather::parse_scenario(scenario)?;
-            Some((name, crate::weather::case(name)?, kill, plant))
+            Some((name, crate::weather::case(name, seed)?, kill, plant))
         }
         None => None,
     };
     let sched = journey_setup_with(out, seed, scenario, reply_timeout_ms, hold, |s| {
-        if let Some((_, _, kill, _)) = &weather {
+        if let Some((_, c, kill, _)) = &weather {
             // The schedule shapes the link from clear: no drawn delay.
             s.repl_netem = crate::schedule::Netem::default();
             if !kill {
-                s.transactions = s.kill_after_ack + WEATHER_TRANSACTIONS;
+                s.transactions = s.kill_after_ack + c.transactions.unwrap_or(WEATHER_TRANSACTIONS);
             }
         }
         if delayed {
@@ -371,6 +371,7 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     if weather.is_some() {
         // Both bands installed, clear, for the steps to change.
         rig.shape(crate::weather::LINK, sched.repl_netem)?;
+        rig.weather_ready(crate::weather::LINK)?;
     } else if sched.repl_netem.rate_mbit.is_some() {
         rig.shape("primary-repl", sched.repl_netem)?;
     } else if sched.repl_netem.delay_us > 0 {

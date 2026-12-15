@@ -457,6 +457,14 @@ weather-burst PASS
 # only, heartbeats and probe clear: the replication stream alone. A ride-out
 # (expectation declared before the runs).
 weather-burst-data PASS
+# weather-burst-t (TASK-0153): bursts bounded in time instead of netem's
+# per-packet chain. Seeded outages of the whole link (both bands, both
+# ends, one netlink step each), each 1-40 ms long, the gap from one's end
+# to the next one's start exponential with mean 180 ms (about one burst
+# per 200 ms), for 6 s; the client runs 400 transactions past the fault.
+# A ride-out (declared before the runs): no burst alone reaches the 50 ms
+# timeout plus the probe.
+weather-burst-t PASS
 weather-reorder PASS
 weather-oneway-loss PASS
 weather-outage-20 PASS

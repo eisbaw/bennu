@@ -28,16 +28,18 @@ const AF_NETLINK: i32 = 16;
 const SOCK_RAW: i32 = 3;
 const SOCK_CLOEXEC: i32 = 0o2_000_000;
 const NETLINK_ROUTE: i32 = 0;
-const NLM_F_REQUEST: u16 = 1;
-const NLM_F_ACK: u16 = 4;
+/// `<sched.h>`.
+const CLONE_NEWNET: i32 = 0x4000_0000;
+pub(crate) const NLM_F_REQUEST: u16 = 1;
+pub(crate) const NLM_F_ACK: u16 = 4;
 const NLM_F_DUMP: u16 = 0x300;
 const NLMSG_ERROR: u16 = 2;
 const NLMSG_DONE: u16 = 3;
-const RTM_NEWQDISC: u16 = 36;
+pub(crate) const RTM_NEWQDISC: u16 = 36;
 const RTM_GETQDISC: u16 = 38;
 const TC_H_ROOT: u32 = 0xFFFF_FFFF;
-const TCA_KIND: u16 = 1;
-const TCA_OPTIONS: u16 = 2;
+pub(crate) const TCA_KIND: u16 = 1;
+pub(crate) const TCA_OPTIONS: u16 = 2;
 const TCA_STATS2: u16 = 7;
 const TCA_STATS_BASIC: u16 = 1;
 const TCA_STATS_QUEUE: u16 = 3;
@@ -58,7 +60,7 @@ fn align4(n: usize) -> usize {
     (n + 3) & !3
 }
 
-fn push_attr(buf: &mut Vec<u8>, kind: u16, data: &[u8]) {
+pub(crate) fn push_attr(buf: &mut Vec<u8>, kind: u16, data: &[u8]) {
     let len = 4 + data.len();
     buf.extend_from_slice(&(len as u16).to_ne_bytes());
     buf.extend_from_slice(&kind.to_ne_bytes());
@@ -66,8 +68,17 @@ fn push_attr(buf: &mut Vec<u8>, kind: u16, data: &[u8]) {
     buf.resize(align4(buf.len()), 0);
 }
 
-/// A qdisc request on the root of `ifindex`; `attrs` after the tcmsg.
-fn qdisc_msg(kind: u16, flags: u16, seq: u32, ifindex: u32, parent: u32, attrs: &[u8]) -> Vec<u8> {
+/// A qdisc request on `ifindex` under `parent` (handle 0: whatever qdisc
+/// sits there); `attrs` after the tcmsg.
+pub(crate) fn qdisc_msg(
+    kind: u16,
+    flags: u16,
+    seq: u32,
+    ifindex: u32,
+    parent: u32,
+    handle: u32,
+    attrs: &[u8],
+) -> Vec<u8> {
     let mut m = Vec::with_capacity(NLMSG_HDR + TCMSG + attrs.len());
     let len = (NLMSG_HDR + TCMSG + attrs.len()) as u32;
     m.extend_from_slice(&len.to_ne_bytes());
@@ -75,10 +86,10 @@ fn qdisc_msg(kind: u16, flags: u16, seq: u32, ifindex: u32, parent: u32, attrs: 
     m.extend_from_slice(&flags.to_ne_bytes());
     m.extend_from_slice(&seq.to_ne_bytes());
     m.extend_from_slice(&0u32.to_ne_bytes()); // pid: the kernel
-    // tcmsg: family AF_UNSPEC, pads, ifindex, handle 0, parent, info 0
+    // tcmsg: family AF_UNSPEC, pads, ifindex, handle, parent, info 0
     m.extend_from_slice(&[0, 0, 0, 0]);
     m.extend_from_slice(&(ifindex as i32).to_ne_bytes());
-    m.extend_from_slice(&0u32.to_ne_bytes());
+    m.extend_from_slice(&handle.to_ne_bytes());
     m.extend_from_slice(&parent.to_ne_bytes());
     m.extend_from_slice(&0u32.to_ne_bytes());
     m.extend_from_slice(attrs);
@@ -99,6 +110,7 @@ pub fn plug_change_msg(seq: u32, ifindex: u32, action: PlugAction) -> Vec<u8> {
         seq,
         ifindex,
         TC_H_ROOT,
+        0,
         &attrs,
     )
 }
@@ -110,6 +122,7 @@ pub fn dump_msg(seq: u32, ifindex: u32) -> Vec<u8> {
         NLM_F_REQUEST | NLM_F_DUMP,
         seq,
         ifindex,
+        0,
         0,
         &[],
     )
@@ -261,6 +274,7 @@ unsafe extern "C" {
     fn send(fd: i32, buf: *const u8, len: usize, flags: i32) -> isize;
     fn recv(fd: i32, buf: *mut u8, len: usize, flags: i32) -> isize;
     fn if_nametoindex(name: *const std::ffi::c_char) -> u32;
+    fn setns(fd: i32, nstype: i32) -> i32;
 }
 
 /// One rtnetlink socket driving the plug on one device.
@@ -338,6 +352,77 @@ impl Rtnl {
     pub fn stats(&mut self) -> Result<Stats, String> {
         let (seq, n) = self.roundtrip(dump_msg, reply_done)?;
         parse_stats(&self.buf[..n], seq, self.ifindex)
+    }
+
+    /// Open a socket for device `dev` in the network namespace of process
+    /// `pid` (a rig namespace holder): a helper thread enters that
+    /// namespace, opens the socket and looks `dev` up there, and ends. A
+    /// socket stays in the namespace it was opened in.
+    pub fn open_in(pid: u32, dev: &str) -> Result<Rtnl, String> {
+        let name = dev.to_string();
+        std::thread::spawn(move || {
+            let path = format!("/proc/{pid}/ns/net");
+            let ns = std::fs::File::open(&path).map_err(|e| format!("{path}: {e}"))?;
+            // SAFETY: setns(2) on an open namespace fd; affects this
+            // thread only, which ends right after.
+            if unsafe { setns(ns.as_raw_fd(), CLONE_NEWNET) } != 0 {
+                return Err(format!("setns {path}: {}", io::Error::last_os_error()));
+            }
+            Rtnl::open(&name)
+        })
+        .join()
+        .map_err(|_| format!("open netlink for {dev} in {pid}: thread panicked"))?
+    }
+
+    /// Change the netem qdiscs `(parent, handle, netem)` of this device,
+    /// all in one datagram; returns once each is acked. The kernel applies
+    /// a request inside `send`, so the change has taken effect when this
+    /// returns.
+    pub fn netem(
+        &mut self,
+        changes: &[(u32, u32, crate::netem::Netem)],
+        limit: u32,
+    ) -> Result<(), String> {
+        let mut msg = Vec::new();
+        let mut seqs = Vec::new();
+        for (parent, handle, n) in changes {
+            self.seq = self.seq.wrapping_add(1);
+            seqs.push(self.seq);
+            msg.extend(crate::netem::change_msg(
+                self.seq,
+                self.ifindex,
+                *parent,
+                *handle,
+                n,
+                limit,
+            ));
+        }
+        let fd = self.fd.as_raw_fd();
+        // SAFETY: `msg` is valid for its length.
+        let n = unsafe { send(fd, msg.as_ptr(), msg.len(), 0) };
+        if n != msg.len() as isize {
+            return Err(format!("netlink send: {}", io::Error::last_os_error()));
+        }
+        // One ack per request; they may come in one datagram or several.
+        let mut len = 0;
+        while !seqs.iter().all(|&s| {
+            messages(&self.buf[..len]).is_ok_and(|m| m.iter().any(|(_, q, _)| *q == s))
+        }) {
+            let room = &mut self.buf[len..];
+            if room.is_empty() {
+                return Err("netlink: acks larger than the buffer".into());
+            }
+            // SAFETY: `room` is valid and writable for its length.
+            let n = unsafe { recv(fd, room.as_mut_ptr(), room.len(), 0) };
+            if n < 0 {
+                return Err(format!("netlink recv: {}", io::Error::last_os_error()));
+            }
+            len += n as usize;
+        }
+        for s in seqs {
+            parse_ack(&self.buf[..len], s).map_err(|e| format!("netem change: {e}"))?;
+        }
+        Ok(())
     }
 }
 
