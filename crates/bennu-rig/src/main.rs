@@ -73,7 +73,7 @@ internal (run by the rig inside its namespaces):
       [--plant early-release|drop-page|stall-mid-ship|clear-dirty-bit|blind-trigger
                |fail-after-clear|dev-field|release-ahead|dev-delta-base|fail-fused
                |xor-base|release-next]
-      [--victim GPA] [--keep-dev DIR] [--fuse yes|no] [--frames no|yes]
+      [--victim GPA] [--keep-dev DIR] [--fuse yes|no] [--frames no|yes] [--waterlevel no|yes]
       [--pages raw|zlz4|xlz4] [--inflight K] [--preship R,K]
       [--keep-ram DIR] [--crash-point mid-cut|mid-transfer|after-ack]
       [--heartbeat ADDR --heartbeat-ms N [--witness-heartbeat ADDR [--term T --node NAME
@@ -400,6 +400,7 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
             "reprotect-ms",
             "fuse",
             "frames",
+            "waterlevel",
             "pages",
             "inflight",
             "preship",
@@ -530,6 +531,11 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
             None | Some("yes") => true,
             Some("no") => false,
             Some(v) => return Err(format!("--fuse {v}: want yes or no")),
+        },
+        waterlevel: match o.get("waterlevel").map(String::as_str) {
+            None | Some("no") => false,
+            Some("yes") => true,
+            Some(v) => return Err(format!("--waterlevel {v}: want yes or no")),
         },
         frames: match o.get("frames").map(String::as_str) {
             None | Some("no") => false,

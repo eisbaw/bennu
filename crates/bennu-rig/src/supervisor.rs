@@ -201,7 +201,7 @@
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
@@ -517,6 +517,10 @@ pub struct Config {
     /// Cut mode (PoC-J, `--frames yes`): each batch carries the guest frames
     /// the gate holds for its epoch, which a promoted standby re-emits.
     pub frames: bool,
+    /// `--waterlevel yes`: sample the queue (`waterlevel.rs`, `queue.log`)
+    /// on a monitor of its own; for eval runs (weather), off the shipping
+    /// path otherwise.
+    pub waterlevel: bool,
     /// Cut mode (PoC-H, `--pages`): how a batch carries its page data.
     pub pages: delta::Encoding,
     /// PoC-G, `--inflight`: batches shipped and not yet acknowledged at
@@ -836,6 +840,8 @@ struct Fork {
     /// Live seed passes wrote the standby's RAM file: the first cut must
     /// not skip zero pages.
     live_seeded: bool,
+    /// The buffer the next cut is read into (the last raw batch's).
+    buf: Vec<u8>,
 }
 
 impl Fork {
@@ -985,6 +991,7 @@ pub fn run(cfg: &Config) -> Result<()> {
                 fuse: cfg.fuse,
                 frames: cfg.frames,
                 live_seeded: false,
+                buf: Vec::new(),
             })
         }
         _ => None,
@@ -1018,7 +1025,7 @@ pub fn run(cfg: &Config) -> Result<()> {
             .map_or(-1, std::os::fd::AsRawFd::as_raw_fd)
             .into(),
     );
-    if gate.is_queue() {
+    if gate.is_queue() && cfg.waterlevel {
         let log = cfg.log.with_file_name("queue.log");
         crate::waterlevel::start(&cfg.vm_dir, &log, Arc::clone(&unacked), Arc::clone(&link_fd))?;
     }
@@ -1232,7 +1239,7 @@ pub fn run(cfg: &Config) -> Result<()> {
             let fail_fused =
                 cfg.plant == Plant::FailFused && !failed_fused && planted.load(Ordering::SeqCst);
             failed_fused |= fail_fused;
-            let (mut r, mut pages, batch) = match fork.as_mut() {
+            let (mut r, mut pages, mut batch) = match fork.as_mut() {
                 None => {
                     let (r, p) = cut(&mut qmp, &mut gate, &uri, delta.as_mut(), reference)?;
                     (r, p, None)
@@ -1276,7 +1283,7 @@ pub fn run(cfg: &Config) -> Result<()> {
                     .ok_or("plant void: the last batch has no changed page to drop")?;
                 say(&format!("dropped-page {:#x}", p * delta::PAGE as u64))?;
             }
-            if let (Some(p), Some(f), Some(b)) = (pipe.as_mut(), fork.as_mut(), &batch) {
+            if let (Some(p), Some(f), Some(b)) = (pipe.as_mut(), fork.as_mut(), &mut batch) {
                 // PoC-G: ship and go on; the ack releases it later.
                 r.bytes = (b.header.line().len() + b.payload.len()) as u64;
                 r.encoded_t = Some(now_ns());
@@ -1285,7 +1292,8 @@ pub fn run(cfg: &Config) -> Result<()> {
                     .map_err(|e| format!("ship batch {}: {e}", r.epoch))?;
                 r.shipped_t = Some(now_ns());
                 f.parent = r.epoch;
-                f.older_dev = f.held_dev.replace(b.dev.clone());
+                f.older_dev = f.held_dev.replace(std::mem::take(&mut b.dev));
+                f.buf = std::mem::take(&mut b.payload);
                 // The supervisor's own CPU for the cut, encode and send; the
                 // release comes later, on the ack.
                 r.cpu_us = Some(thread_cpu_ns()?.saturating_sub(cpu0) / 1000);
@@ -1308,7 +1316,7 @@ pub fn run(cfg: &Config) -> Result<()> {
                 gate.release(r.epoch)?;
                 last_release = Instant::now();
             } else {
-                match (delta.as_mut(), fork.as_mut(), &batch) {
+                match (delta.as_mut(), fork.as_mut(), &mut batch) {
                     (Some(d), _, _) => {
                         let blob = std::fs::read(&cfg.file)
                             .map_err(|e| format!("{}: {e}", cfg.file.display()))?;
@@ -1354,7 +1362,8 @@ pub fn run(cfg: &Config) -> Result<()> {
                         }
                         unacked.store(0, Ordering::SeqCst);
                         f.parent = r.epoch;
-                        f.older_dev = f.held_dev.replace(b.dev.clone());
+                        f.older_dev = f.held_dev.replace(std::mem::take(&mut b.dev));
+                        f.buf = std::mem::take(&mut b.payload);
                     }
                     _ => ship(&mut link, &mut acks, &cfg.file, &mut r)?,
                 }
@@ -2113,11 +2122,16 @@ fn cut_fork(
     let n = |k: &str| qmp::field_u64(&reply, k);
     // QEMU stamps these only on a cut that stopped and resumed the VM.
     let stamp = |k: &str| resumed.then(|| n(k)).transpose();
-    let mut payload = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
-    let blob_at = usize::try_from(n("blob")?)
-        .ok()
-        .and_then(|b| payload.len().checked_sub(b))
-        .ok_or("x-bennu-cut: payload shorter than its device state")?;
+    // The cut is the file's first bytes, as long as the reply's sizes say
+    // (QEMU writes it from offset 0 and leaves a longer file's tail),
+    // read into the buffer of the batch before.
+    let size = |k: &str| n(k).and_then(|v| usize::try_from(v).map_err(|e| e.to_string()));
+    let blob_at = size("pages")? * (8 + delta::PAGE) + size("blocks")? + size("frames")?;
+    let mut payload = std::mem::take(&mut f.buf);
+    payload.resize(blob_at + size("blob")?, 0);
+    File::open(file)
+        .and_then(|mut c| c.read_exact(&mut payload))
+        .map_err(|e| format!("{}: {} bytes: {e}", file.display(), payload.len()))?;
     let dev = payload.split_off(blob_at);
     keep_dev_state(keep.dev, epoch, &dev)?;
     let mut dev = dev;

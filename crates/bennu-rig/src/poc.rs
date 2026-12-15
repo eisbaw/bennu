@@ -2798,7 +2798,11 @@ fn first_session(
     )?;
     let done = sup.wait_line("done", SUPERVISOR_TIMEOUT)?;
     let st = sup.end()?;
+    // queue.log only with --waterlevel yes.
     for f in ["supervisor.log", "supervisor.stderr", "queue.log"] {
+        if f == "queue.log" && !out.join(f).exists() {
+            continue;
+        }
         fs::rename(out.join(f), first.join(f)).map_err(|e| format!("{f}: {e}"))?;
     }
     stop_receiver(&mut recv)?;

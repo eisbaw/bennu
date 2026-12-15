@@ -1560,13 +1560,25 @@ fn apply_file(batch: &delta::Batch, ram: &File) -> Result<()> {
     apply_writes(batch, ram, batch.pages.len())
 }
 
-/// Write the first `n` pages of `batch` into the RAM file.
+/// Write the first `n` pages of `batch` into the RAM file, a run of
+/// adjacent pages in one write (their data is adjacent in the batch too).
 fn apply_writes(batch: &delta::Batch, ram: &File, n: usize) -> Result<()> {
     use std::os::unix::fs::FileExt;
     fits(batch, ram)?;
-    for (off, data) in batch.writes().take(n) {
-        ram.write_all_at(data, off)
+    if batch.header.enc != delta::Encoding::Raw {
+        return Err(format!("batch {}: apply of encoded page data", batch.header.epoch));
+    }
+    let pages = &batch.pages[..n];
+    let mut i = 0;
+    while i < pages.len() {
+        let mut j = i + 1;
+        while j < pages.len() && pages[j] == pages[j - 1] + 1 {
+            j += 1;
+        }
+        let off = pages[i] * delta::PAGE as u64;
+        ram.write_all_at(&batch.data[i * delta::PAGE..j * delta::PAGE], off)
             .map_err(|e| format!("batch {}: write {off:#x}: {e}", batch.header.epoch))?;
+        i = j;
     }
     Ok(())
 }

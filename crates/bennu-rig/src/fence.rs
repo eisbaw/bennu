@@ -474,7 +474,11 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         rig.start_journal_mirror()?;
     }
     let generation = standby_ram.join(crate::rejoin::GENERATION);
-    let nodes = NodeOpts::of(case, &opts, weather.as_ref().and_then(|w| w.3));
+    let mut nodes = NodeOpts::of(case, &opts, weather.as_ref().and_then(|w| w.3));
+    if weather.is_some() {
+        // The weather report reads the queue's waterlevel (queue.log).
+        nodes.supervise.extend(["--waterlevel".into(), "yes".into()]);
+    }
     let started = match opts.rejoin {
         Some(mode) => start_legacy(&mut rig, out, (&primary_ram, &standby_ram), knobs, mode, &generation)?,
         None => nodes.start(&mut rig, out, (&primary_ram, &standby_ram), knobs)?,
