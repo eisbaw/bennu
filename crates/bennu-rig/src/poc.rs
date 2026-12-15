@@ -1737,7 +1737,7 @@ pub fn parse_eval(scenario: &str) -> Result<Ship> {
     let want = || {
         format!(
             "{scenario}: want eval-<fused|unfused|periodic|pocj|fenced|zlz4|xlz4>-<txn|writer|kv>\
-             [-rto5][-zlz4|-xlz4][-1g|-1g5|-1g20][-k<N>][-tau<ms>][-b<s>][-log][-a<N>]\
+             [-rto5][-zlz4|-xlz4][-clear|-1g|-1g5|-1g20][-k<N>][-tau<ms>][-b<s>][-log][-a<N>]\
              [-m<MiB>][-v<N>][-ring][-ls<N>]"
         )
     };
@@ -1807,6 +1807,8 @@ pub fn parse_eval(scenario: &str) -> Result<Ship> {
             "zlz4" | "xlz4" if pages.is_none() => {
                 pages = Some(if m == "zlz4" { "zlz4" } else { "xlz4" });
             }
+            // The replication link without the schedule's drawn delay.
+            "clear" if link.is_none() => link = Some(crate::schedule::Netem::default()),
             _ if link.is_none() && shaped_link(m).is_some() => link = shaped_link(m),
             _ if inflight.is_none() && m.starts_with('k') => {
                 let k: u64 = m[1..].parse().map_err(|_| want())?;

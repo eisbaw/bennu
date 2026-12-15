@@ -35,6 +35,7 @@ pub mod oracle;
 pub mod pcap;
 pub mod pinger;
 pub mod poc;
+pub mod hold_split;
 pub mod poc_report;
 pub mod poci;
 pub mod policy;

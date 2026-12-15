@@ -42,6 +42,10 @@ usage:
   bennu-rig eval-report DIR...
       the candidate comparison table (markdown): pause, hold, kill -> next reply,
       MB/s, txn/s and guest work rate per candidate and workload over eval-* run dirs
+  bennu-rig hold-split DIR...
+      each held frame's hold split over the stages of its cycle (event, cut,
+      pause, seal, send, standby commit, ack, release) and the share held
+      across two cuts, over eval-* run dirs
   bennu-rig weather-report DIR...
       network weather impact (markdown): verdicts, MB/s, KB per cut, hold p50/p99,
       pause, fault -> promoted and -> next reply per weather-* scenario (dirs <scenario>-<tag>)
@@ -138,6 +142,7 @@ fn main() -> ExitCode {
         "policy-report" => cmd_policy_report(rest),
         "silence-report" => cmd_silence_report(rest),
         "eval-report" => cmd_eval_report(rest),
+        "hold-split" => cmd_hold_split(rest),
         "weather-report" => cmd_weather_report(rest),
         "ram-diff" => cmd_ram_diff(rest),
         "dev-diff" => cmd_dev_diff(rest),
@@ -906,6 +911,16 @@ fn cmd_eval_report(args: &[String]) -> Result<(), String> {
     }
     let dirs: Vec<&Path> = args.iter().map(Path::new).collect();
     print!("{}", bennu_rig::poc_report::eval_report(&dirs)?);
+    Ok(())
+}
+
+/// Per-frame hold split (see `hold_split.rs`).
+fn cmd_hold_split(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err("hold-split: give one or more eval- run directories".into());
+    }
+    let dirs: Vec<&Path> = args.iter().map(Path::new).collect();
+    print!("{}", bennu_rig::hold_split::report(&dirs)?);
     Ok(())
 }
 

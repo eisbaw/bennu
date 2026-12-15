@@ -554,6 +554,13 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
    then the ACK also waited for the apply). The device state in it is
    kept, not loaded, until promotion. Loading
    each checkpoint inside QEMU is not required (PoC-B not needed).
+   Since TASK-0146 a receiver promoted by its own detector (the shipping
+   path) keeps the record in its process memory instead of a tmpfs file
+   (create, fsync, rename per batch: 0.25-0.33 ms of txn and kv hold,
+   2.3 ms of the writer's), and its promotion skips the redo once the
+   apply finished (TASK-0170: 1-10 ms). A receiver that dies loses the
+   standby, as its host's loss would; crash points, the archive and
+   rig-driven promotions keep the file commit.
    Simultaneous power loss of both hosts can lose acknowledged state, as in
    Cully et al. Persisting before ACK is out of scope for v1.
 3. **Guest: x86-64 on `q35`.** A versioned machine type (`pc-q35-X.Y`, not the

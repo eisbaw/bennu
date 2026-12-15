@@ -97,13 +97,14 @@ pub fn resident<M: Monitor>(
     start: (&'static str, u64),
     mark: impl FnOnce(&mut M) -> Result<u64>,
 ) -> Result<Promotion> {
-    let l = prepare_resident(m, store, ram, log, blocks, snapshot, false, resave, start)?;
+    let l = prepare_resident(m, store, None, ram, log, blocks, snapshot, false, resave, start)?;
     cont(m, l, mark)
 }
 
 /// Make the resident standby ready for `cont`, once nothing commits to
 /// `store` any more: redo the newest committed batch into the RAM file
-/// `ram` (finishing an apply a kill interrupted; idempotent; the activated
+/// `ram` (finishing an apply a kill interrupted; idempotent; skipped for a
+/// `held` memory commit whose apply finished; the activated
 /// generation goes to the receiver's `log`), with `blocks` load the
 /// non-shared RAM blocks the seed shipped, then [`load`] its device state.
 /// With `snapshot`, the RAM file right after the redo is copied there (a
@@ -118,6 +119,7 @@ pub fn resident<M: Monitor>(
 pub fn prepare_resident<M: Monitor>(
     m: &mut M,
     store: &Path,
+    held: Option<&receiver::Held>,
     ram: &Path,
     log: &Path,
     blocks: bool,
@@ -126,9 +128,17 @@ pub fn prepare_resident<M: Monitor>(
     resave: bool,
     start: (&'static str, u64),
 ) -> Result<Loaded> {
-    let (epoch, dev) = receiver::activate(store, ram, log, true)?;
+    let (epoch, dev, bytes) = match held {
+        Some(h) => {
+            let (e, d) = receiver::activate_held(h, store, ram, log)?;
+            (e, d, h.bytes())
+        }
+        None => {
+            let (e, d) = receiver::activate(store, ram, log, true)?;
+            (e, d, file_len(&store.join(crate::delta::batch_name(e)))?)
+        }
+    };
     let redone = now_ns();
-    let bytes = file_len(&store.join(crate::delta::batch_name(epoch)))?;
     let mut prepare = vec![start, ("split-redo-ms", redone)];
     if let Some(s) = snapshot {
         // Before the device-state load, which writes the kvmclock page.

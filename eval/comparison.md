@@ -1972,3 +1972,83 @@ Limits: local rig, one host, 128 MiB, 3 runs; the rig lifts the fence (on the
 witness's lease); the round windows judge everything from each round's start
 (after the previous query) to its query, nothing before the first; one batch
 in flight only.
+
+## Hold outside the pause, per frame; the standby's commit in memory (TASK-0146, TASK-0170)
+
+`bennu-rig hold-split DIR...` splits every held frame's hold (tap ->
+switch) over the stages of the cycle that released it, from stamps the
+runs already write (supervisor epoch records, the standby's `committed`
+line, the frame captures); each stage counts from the frame's emission
+on, so a frame's stages add up to its hold. Eval cells take `-clear`:
+the replication link without the schedule's drawn delay (seeds 1-3
+draw 1.0-1.3 ms each way, which is the whole "to standby" and "ack
+back" of a plain `eval-fused-*` run, about 2.6 ms of its hold).
+
+Runs: `eval-fused-{txn,kv,writer}-clear`, seeds 1..3, old and new
+binaries interleaved per seed and cell (a scratch A/B loop over
+`bennu-rig scenario`), rig b495d30 plus the split (before) against the
+memory commit (after), qemu dad9e740b3e9. Host load 8-24 (1 min), 48
+CPUs, shared.
+
+**The split, before** (frames of the 3 runs pooled, ms; txn 447 frames):
+
+| stage | txn p50 | txn p99 | kv p50 | writer p50 |
+|---|---|---|---|---|
+| hold | 3.40 | 10.92 | 3.87 | 14.48 |
+| behind the previous cycle | 0 | 0 | 0 | 0 |
+| event (held -> trigger read) | 0.18 | 0.27 | 0.19 | 0.20 |
+| trigger -> cut sent | 0.06 | 0.10 | 0.06 | 0.06 |
+| pause (cut sent -> reply read) | 2.03 | 9.45 | 2.26 | 5.26 |
+| seal (read file, delta, CRC) | 0.24 | 0.34 | 0.32 | 2.15 |
+| send (written to the socket) | 0.24 | 0.38 | 0.32 | 3.03 |
+| to standby (payload read) | 0.02 | 0.07 | 0.01 | 0.02 |
+| standby commit | 0.30 | 0.45 | 0.42 | 3.02 |
+| ack back | 0.07 | 0.09 | 0.07 | 0.08 |
+| release decision | 0.03 | 0.06 | 0.03 | 0.05 |
+| release call (frame out) | 0.27 | 0.37 | 0.27 | 0.41 |
+
+- **No frame waits two cycles** (0 of 1341 frames over the three
+  workloads): the guest sends one frame per transaction, the reply with
+  its ACK piggybacked, so the guessed bare-ACK-then-reply split never
+  happens with this client. The 200-300 us coalescing wait would only
+  add to every hold; not built.
+- **The largest part outside the pause is the standby's commit**, and
+  of it the record file (create, write, fsync, rename, directory
+  fsync): 0.25 / 0.33 / 2.33 ms p50 of 0.30 / 0.42 / 3.0 (new
+  `checked-t` stamp; the rest is the CRC check and the device-state
+  rebuild). The release call is QEMU's: the frame is at the switch
+  before the reply is read, so a release without waiting for the reply
+  would not move it.
+
+**The change:** a receiver promoted by its own detector keeps the
+record in memory (`receiver::Held`; the receive buffer is reused across
+batches) and its promotion redoes the pages only if the apply had not
+finished. File commit stays for crash points, the archive and
+rig-driven promotions (`commit memory|file` in `receiver.log`).
+
+| cell | build | hold p50 ms (runs) | hold p99 ms (runs) | pause p50 ms | standby commit p50 | seal p50 | send p50 | sup CPU ms/cut | standby apply ms |
+|---|---|---|---|---|---|---|---|---|---|
+| txn | before | 2.91..6.37 | 7.41..15.10 | 1.789..3.849 | 0.39 | 0.32 | 0.32 | 0.966..2.145 | 0.214..0.457 |
+| txn | after | 2.58..5.27 | 3.42..11.22 | 1.733..3.668 | 0.07 | 0.25 | 0.23 | 0.917..1.680 | 0.148..0.303 |
+| kv | before | 3.61..7.07 | 7.83..10.22 | 2.130..4.126 | 0.60 | 0.44 | 0.48 | 1.189..2.483 | 0.354..0.643 |
+| kv | after | 4.05..5.07 | 7.55..10.87 | 2.629..3.442 | 0.10 | 0.40 | 0.43 | 1.390..1.818 | 0.296..0.375 |
+| writer | before | 14.12..22.27 | 19.08..43.76 | 5.428..9.014 | 3.46 | 2.33 | 3.37 | 5.479..7.329 | 2.420..4.232 |
+| writer | after | 10.12..12.40 | 14.80..20.63 | 4.852..5.777 | 0.69 | 2.03 | 2.19 | 4.685..5.731 | 1.723..2.462 |
+
+Promotion (same runs): `split-redo-ms` 0.6-1.2 (txn), 1.0-1.8 (kv),
+6.2-9.7 (writer) before against 0.13-0.50 after (the device state's
+file only; `activated <E> redo-skipped` in every run); kill ->
+promoted 62.5-81.0 ms before, 61.6-84.2 after: inside the detection's
+own spread (54-68 ms).
+
+Reading notes.
+
+- The stage moves cleanly (txn 0.39 -> 0.07 ms, kv 0.60 -> 0.10, writer
+  3.46 -> 0.69). The per-run hold p50 ranges of txn and kv overlap: the
+  host's load moved 8 -> 24 during the runs and the pause's spread (up
+  to 2 ms) is larger than the 0.3-0.5 ms taken out. The writer's do not
+  overlap (14.1-22.3 -> 10.1-12.4 ms). Kept on the stage evidence.
+- Limits: a receiver process that dies now loses the committed record
+  with it (there is no promotion from the store after its death on the
+  detector path anyway); the rig's crash points still test the file
+  commit, not this one.
