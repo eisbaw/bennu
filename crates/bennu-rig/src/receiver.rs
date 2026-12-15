@@ -621,10 +621,6 @@ pub struct Detect {
     /// PoC-G: batches the primary keeps in flight (the journal replays
     /// from the ack of the promoted epoch's K-th ancestor).
     pub inflight: u64,
-    /// Confirm a timeout with one ICMP echo to the primary before
-    /// stopping acks: an answer refuses the claim and re-arms the timeout
-    /// while the primary was heard within [`detect::SILENT_BOUND`] (`probe.rs`).
-    pub probe: Option<crate::probe::Probe>,
     /// Save the loaded device state back at promotion
     /// ([`promote::RESAVE`]): only where a device-state compare follows.
     pub resave: bool,
@@ -649,10 +645,8 @@ pub struct Witness {
 /// Pause between two claims the witness did not grant.
 const CLAIM_RETRY: Duration = Duration::from_millis(100);
 
-/// Ask `w` for the next term until it grants it, logging every answer.
-/// Never gives up: a standby without a grant must not promote, and its
-/// caller stopped acks before (the primary then holds its output: an
-/// outage, not a second server).
+/// Ask `w` for the next term until it grants it, logging every answer
+/// (the promote-before-grant plant, which claims after promoting).
 fn claim_until_granted(w: &Witness, log: &Path) -> Result<u64> {
     loop {
         let r = crate::witness::claim(w.addr, w.term, &w.node, crate::witness::FENCE_TIMEOUT * 2);
@@ -707,12 +701,16 @@ fn start_detector(
 }
 
 /// Wait until the primary stops making progress while a generation is
-/// held (`detect.rs`: heartbeats stop and the probe or the silent bound
-/// says so, or a heartbeat reports QEMU hung), then stop acks for good
-/// ([`stop_acks`]), log `detected`, prepare the promotion while claiming
-/// ([`promote::prepare_resident`]), `cont` once granted, with
-/// a journal re-emit and inject ([`after_promotion`]), and log
-/// `self-promoted`.
+/// held (`detect.rs`: heartbeats stop, or a heartbeat reports QEMU hung),
+/// then ask the witness for the next term while still applying (PRD
+/// decision 15): the witness grants only if it has not heard the primary
+/// either. A refusal or no answer leaves this standby applying and acking
+/// as if no timeout had passed; after a refusal it asks again once the
+/// witness's own timeout can have run out, unless a heartbeat came. On
+/// the grant (the primary is fenced by then): stop acks for good
+/// ([`stop_acks`]), log `detected`, prepare the promotion
+/// ([`promote::prepare_resident`]), `cont`, with a journal re-emit and
+/// inject ([`after_promotion`]), and log `self-promoted`.
 fn run_detector(
     d: &Detect,
     mut qmp: Qmp,
@@ -726,88 +724,74 @@ fn run_detector(
     let mut gaps = detect::Gaps::default();
     let mut buf = [0u8; 128];
     let timeout_ms = u64::try_from(d.timeout.as_millis()).map_err(|e| e.to_string())?;
-    // An answered probe re-arms the timeout from its answer (`armed`) and
-    // counts a refusal; a heard heartbeat clears the count. `last` keeps
-    // the heartbeat itself, so `detected` names the true last one and the
-    // silent bound runs from it.
-    let (mut armed, mut refusals, mut probe_seq) = (0u64, 0u32, 0u16);
+    let timeout_ns = timeout_ms * 1_000_000;
+    // A refused claim re-arms the timeout (`armed`): from when the
+    // witness last heard the primary, so the next ask comes when the
+    // witness's own timeout can have passed. `last` keeps the heartbeat
+    // itself, so `detected` names the true last one.
+    let mut armed = 0u64;
     let (heard, cause) = loop {
+        let now = now_ns();
         // A hung QEMU under a live supervisor. Judged only once a
         // generation is held: the seed's cut holds QEMU's main loop for
         // as long as it copies all of RAM.
-        if let Some(h) = last.filter(|h| detect::qemu_stalled(h))
-            && held.load(Ordering::SeqCst) > 0
-        {
-            break (h, detect::Cause::QemuStalled);
-        }
-        let timed = last.map(|h| detect::Heard {
-            recv_t: h.recv_t.max(armed),
-            ..h
+        let stalled = last.filter(|h| detect::qemu_stalled(h)).filter(|_| {
+            held.load(Ordering::SeqCst) > 0 && now >= armed.saturating_add(timeout_ns)
         });
-        let wait = match detect::next(timed, now_ns(), timeout_ms * 1_000_000) {
-            detect::Next::WaitFirst => None,
-            detect::Next::Wait(ns) => Some(Duration::from_nanos(ns)),
-            detect::Next::Expired => {
-                let h = last.expect("expired after a heartbeat");
-                // Heartbeats that arrived while this thread waited for a
-                // CPU are still in the socket: the primary was heard, the
-                // detector was late. Expire only on an empty socket.
-                if let Some(late) = drain_heartbeats(&d.sock, &mut buf)? {
-                    append(log, &detect::render_late(&h, &late))?;
-                    last = Some(late);
-                    refusals = 0;
-                    continue;
+        let ask = if let Some(h) = stalled {
+            Some((h, detect::Cause::QemuStalled))
+        } else {
+            let timed = last.map(|h| detect::Heard {
+                recv_t: h.recv_t.max(armed),
+                ..h
+            });
+            match detect::next(timed, now, timeout_ns) {
+                detect::Next::WaitFirst => {
+                    wait_heartbeat(d, None, &mut buf, &mut last, &mut gaps, log)?;
+                    None
                 }
-                // Before acks stop: a refused claim leaves the primary
-                // served exactly as if no timeout had passed.
-                let mut cause = detect::Cause::Silent;
-                if let Some(p) = &d.probe {
-                    if detect::may_refuse(&h, now_ns()) {
-                        probe_seq = probe_seq.wrapping_add(1);
-                        let rtt = p.echo(probe_seq, detect::PROBE_DEADLINE)?;
-                        if rtt.is_some() {
-                            refusals += 1;
-                        }
-                        let us = rtt.map(|r| r.as_micros());
-                        append(log, &detect::render_probe(&h, probe_seq, us, refusals))?;
-                        if rtt.is_some() {
-                            armed = now_ns();
-                            continue;
-                        }
+                detect::Next::Wait(ns) => {
+                    let wait = Some(Duration::from_nanos(ns));
+                    wait_heartbeat(d, wait, &mut buf, &mut last, &mut gaps, log)?;
+                    None
+                }
+                detect::Next::Expired => {
+                    let h = last.expect("expired after a heartbeat");
+                    // Heartbeats that arrived while this thread waited for
+                    // a CPU are still in the socket: the primary was heard,
+                    // the detector was late. Expire only on an empty socket.
+                    if let Some(late) = drain_heartbeats(&d.sock, &mut buf)? {
+                        append(log, &detect::render_late(&h, &late))?;
+                        last = Some(late);
+                        None
+                    } else if held.load(Ordering::SeqCst) == 0 {
+                        // After the drain: a sender stall during the seed is
+                        // ridden out like any other, not taken for a death.
+                        return Err(format!(
+                            "no heartbeat since {} ({timeout_ms} ms) and no generation held: \
+                             nothing to promote",
+                            h.recv_t
+                        ));
                     } else {
-                        cause = detect::Cause::SilentBound;
+                        Some((h, detect::Cause::Silent))
                     }
                 }
-                // After the drain and the probe: a sender stall during the
-                // seed is ridden out like any other, not taken for a death.
-                if held.load(Ordering::SeqCst) == 0 {
-                    return Err(format!(
-                        "no heartbeat since {} ({timeout_ms} ms) and no generation held: \
-                         nothing to promote",
-                        h.recv_t
-                    ));
-                }
-                break (h, cause);
             }
         };
-        d.sock
-            .set_read_timeout(wait)
-            .map_err(|e| format!("heartbeat socket: {e}"))?;
-        match d.sock.recv(&mut buf) {
-            Ok(n) => {
-                let Some(h) = heard(&buf[..n]) else { continue };
-                if let Some(line) = last.and_then(|p| gaps.add(&p, &h)) {
-                    append(log, &line)?;
-                }
-                last = Some(h);
-                refusals = 0;
+        let Some((h, cause)) = ask else { continue };
+        if d.plant_promote_first {
+            break (h, cause);
+        }
+        // Still applying: a refusal leaves the primary served exactly as
+        // if no timeout had passed.
+        append(log, &detect::render_suspected(&h, timeout_ms, cause))?;
+        match claim_once(&d.witness, log)? {
+            Asked::Granted => break (h, cause),
+            Asked::Refused(age) => {
+                let age = age.map_or(0, |a| u64::try_from(a.as_nanos()).unwrap_or(u64::MAX));
+                armed = now_ns().saturating_sub(age);
             }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) => {}
-            Err(e) => return Err(format!("heartbeat socket: {e}")),
+            Asked::NoAnswer => armed = now_ns(),
         }
     };
     let commits = stop_acks(apply)?;
@@ -816,33 +800,16 @@ fn run_detector(
     let (keep, track) = (d.keep_generation.as_deref(), d.track);
     let start = ("split-detect-ms", detected_t);
     let p = std::thread::scope(|s| {
-        // PoC-J: the re-emit is read and parsed while the claim and the
-        // promotion run, off the path to the first frame.
+        // PoC-J: the re-emit is read and parsed while the promotion runs,
+        // off the path to the first frame.
         let reemit = ring
             .is_some()
             .then(|| s.spawn(move || prepare_reemit(dir, &commits, inflight)));
-        let loaded = if d.plant_promote_first {
-            promote::prepare_resident(&mut qmp, dir, ram, log, true, keep, track, resave, start)?
-        } else {
-            // Acks stopped, so the newest committed batch is final: redo,
-            // ROM blocks and the device-state load run while the claim is
-            // out, and only `cont`, the first step anyone outside sees,
-            // waits for the grant. Nothing of this ran before the probe
-            // confirmed: a refused claim leaves the standby applying.
-            let prep = s.spawn(move || {
-                let r = promote::prepare_resident(
-                    &mut qmp, dir, ram, log, true, keep, track, resave, start,
-                );
-                (qmp, r)
-            });
-            // Acks stopped before the claim: nothing this standby acks
-            // from here on can let the old primary release.
-            let granted = claim_until_granted(&d.witness, log);
-            let (q, loaded) = prep.join().map_err(|_| "promotion preparation panicked")?;
-            qmp = q;
-            granted?;
-            loaded?
-        };
+        // Acks stopped after the grant, so the newest committed batch is
+        // final. Planted: prepared and continued before any claim.
+        let loaded = promote::prepare_resident(
+            &mut qmp, dir, ram, log, true, keep, track, resave, start,
+        )?;
         let p = promote::cont(&mut qmp, loaded, |_| Ok(now_ns()))?;
         if let (Some(ring), Some(r)) = (&ring, reemit) {
             let r = r.join().map_err(|_| "re-emit preparation panicked")??;
@@ -856,6 +823,64 @@ fn run_detector(
         claim_until_granted(&d.witness, log)?;
     }
     Ok(())
+}
+
+/// Wait up to `wait` (`None`: for good) for a heartbeat; a heard one
+/// becomes `last`, with the gaps logged once per window.
+fn wait_heartbeat(
+    d: &Detect,
+    wait: Option<Duration>,
+    buf: &mut [u8],
+    last: &mut Option<detect::Heard>,
+    gaps: &mut detect::Gaps,
+    log: &Path,
+) -> Result<()> {
+    d.sock
+        .set_read_timeout(wait)
+        .map_err(|e| format!("heartbeat socket: {e}"))?;
+    match d.sock.recv(buf) {
+        Ok(n) => {
+            let Some(h) = heard(&buf[..n]) else {
+                return Ok(());
+            };
+            if let Some(line) = last.and_then(|p| gaps.add(&p, &h)) {
+                append(log, &line)?;
+            }
+            *last = Some(h);
+            Ok(())
+        }
+        Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+            Ok(())
+        }
+        Err(e) => Err(format!("heartbeat socket: {e}")),
+    }
+}
+
+/// The witness's answer to one claim.
+enum Asked {
+    Granted,
+    /// Refused; with the holder's last-heard age if the witness heard it.
+    Refused(Option<Duration>),
+    NoAnswer,
+}
+
+/// One claim of the next term, its answer logged (`granted`,
+/// `claim-refused`, `claim-failed`).
+fn claim_once(w: &Witness, log: &Path) -> Result<Asked> {
+    match crate::witness::claim(w.addr, w.term, &w.node, crate::witness::FENCE_TIMEOUT * 2) {
+        Ok(crate::witness::Reply::Granted(t)) => {
+            append(log, &format!("granted {t} by {}", w.addr))?;
+            Ok(Asked::Granted)
+        }
+        Ok(crate::witness::Reply::Refused(why)) => {
+            append(log, &format!("claim-refused {} {why}", w.term))?;
+            Ok(Asked::Refused(crate::witness::refused_age(&why)))
+        }
+        Err(e) => {
+            append(log, &format!("claim-failed {} {e}", w.term))?;
+            Ok(Asked::NoAnswer)
+        }
+    }
 }
 
 /// The heartbeat in `datagram`, heard now; anything else that reaches the

@@ -10,12 +10,15 @@
 //! has not answered went without QEMU making progress, on the sender's
 //! clock. QEMU's main loop answers whether or not the guest is busy, so
 //! an idle guest is not hung; one that runs or waits for a CPU is busy or
-//! starved, not hung. The primary counts as dead when either stops:
-//! - heartbeats stop for the timeout and the primary's kernel does not
-//!   answer the probe, or stays silent for [`SILENT_BOUND`] although it
-//!   answers (a hung supervisor);
+//! starved, not hung. The standby suspects the primary when either stops:
+//! - heartbeats stop for the timeout (a dead host, a hung supervisor, or
+//!   a lost replication link);
 //! - a heartbeat reports QEMU stalled for [`QEMU_STALL`] (a hung QEMU
 //!   under a live supervisor).
+//!
+//! A suspicion is only a claim: the witness, which hears the same
+//! heartbeats on its own path, grants it only if it has not heard the
+//! primary for the timeout either (`witness::decide`, PRD decision 15).
 //!
 //! The receiver logs `<t> detected ...` and `<t> self-promoted ...`
 //! ([`render_self_promoted`]): the standby's own report, kept for the
@@ -125,37 +128,22 @@ impl Stall {
 }
 
 /// A heartbeat reporting QEMU stalled this long ([`Stall`]) means a hung
-/// QEMU: detected at once, without the probe (the sender's own kernel is
-/// alive, so the probe could only refuse). The same as [`SILENT_BOUND`]:
-/// the primary may make no progress for this long, by either sign.
-pub const QEMU_STALL: Duration = SILENT_BOUND;
-
-/// How long a primary whose kernel answers the probe may stay silent
-/// before the standby claims anyway. A hung supervisor and a heartbeat
-/// thread that waits for a CPU look the same from here (no heartbeat, a
-/// kernel that answers), so only time tells them apart: this sits above
-/// the longest sender stall measured under host load (130 ms,
-/// TASK-0114). It bounds failover for a hung supervisor.
-pub const SILENT_BOUND: Duration = Duration::from_millis(200);
+/// QEMU under a live supervisor: the standby claims at once, and the
+/// witness counts the heartbeat from before the stall (`witness::record`),
+/// so it has not heard the holder either. It sits above the longest
+/// sender stall measured under host load (130 ms, TASK-0114).
+pub const QEMU_STALL: Duration = Duration::from_millis(200);
 
 /// Whether heartbeat `h` reports a hung QEMU ([`QEMU_STALL`]). Pure.
 pub fn qemu_stalled(h: &Heard) -> bool {
     u128::from(h.qemu_stall_us) >= QEMU_STALL.as_micros()
 }
 
-/// Whether an answered probe at `now` may still refuse the claim: the
-/// primary was heard (`h`) less than [`SILENT_BOUND`] ago. Pure.
-pub fn may_refuse(h: &Heard, now: u64) -> bool {
-    u128::from(now.saturating_sub(h.recv_t)) < SILENT_BOUND.as_nanos()
-}
-
 /// Why the detector declared the primary dead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cause {
-    /// Heartbeats stopped and the probe went unanswered (or no probe).
+    /// Heartbeats stopped for the timeout.
     Silent,
-    /// Heartbeats stopped for [`SILENT_BOUND`] while the kernel answered.
-    SilentBound,
     /// A heartbeat reported QEMU unanswered for [`QEMU_STALL`].
     QemuStalled,
 }
@@ -164,7 +152,6 @@ impl Cause {
     pub fn word(self) -> &'static str {
         match self {
             Cause::Silent => "silent",
-            Cause::SilentBound => "silent-bound",
             Cause::QemuStalled => "qemu-stalled",
         }
     }
@@ -193,27 +180,11 @@ pub fn next(last: Option<Heard>, now: u64, timeout_ns: u64) -> Next {
     }
 }
 
-/// How long the detector waits for the primary's kernel to answer its
-/// liveness probe (`probe.rs`) once the timeout passed. It adds to every
-/// true failover.
-pub const PROBE_DEADLINE: Duration = Duration::from_millis(10);
 
-/// The `receiver.log` line of a probe after heartbeat `h` timed out:
-/// answered after `rtt_us` (the claim refused, `refusals` in a row now),
-/// or not within the deadline. Pure.
-pub fn render_probe(h: &Heard, seq: u16, rtt_us: Option<u128>, refusals: u32) -> String {
-    match rtt_us {
-        Some(us) => format!(
-            "probe-answered {seq} rtt-us {us} refusals {refusals} after-heartbeat {} recv-t {}",
-            h.seq, h.recv_t
-        ),
-        None => format!(
-            "probe-unanswered {seq} deadline-ms {} after-heartbeat {} recv-t {}",
-            PROBE_DEADLINE.as_millis(),
-            h.seq,
-            h.recv_t
-        ),
-    }
+/// The `receiver.log` line of a timeout about to be put to the witness
+/// (the same fields as `detected`). Pure.
+pub fn render_suspected(h: &Heard, timeout_ms: u64, cause: Cause) -> String {
+    render_detected(h, timeout_ms, cause).replacen("detected", "suspected", 1)
 }
 
 /// The detection line of `receiver.log`, after the stamp.
@@ -430,17 +401,6 @@ mod tests {
         // A counter read as 0 (thread gone) never counts as progress.
         assert_eq!(s.step(140 * ms, true, p(0, 0, 0)), 0);
         assert_eq!(s.step(150 * ms, true, p(0, 0, 0)), 10_000);
-    }
-
-    #[test]
-    fn an_answered_probe_refuses_only_within_the_silent_bound() {
-        let bound = u64::try_from(SILENT_BOUND.as_nanos()).unwrap();
-        let h = heard(1, 0, 1_000, 0);
-        assert!(may_refuse(&h, 1_000));
-        assert!(may_refuse(&h, 1_000 + bound - 1));
-        assert!(!may_refuse(&h, 1_000 + bound));
-        // A clock read before the arrival stamp is no silence at all.
-        assert!(may_refuse(&h, 0));
     }
 
     #[test]

@@ -1,17 +1,7 @@
-//! A liveness probe answered by the primary's kernel (TASK-0113): one
-//! ICMP echo over the replication link, sent by the standby's detector
-//! when the heartbeat timeout passed, before it stops acks and claims.
-//! No userspace thread on the primary has to win a CPU to answer, so an
-//! isolated stall of the heartbeat sender (hyp H-28268fb8) becomes a
-//! refused claim instead of a failover.
-//!
-//! What an answer proves is only that the path and a kernel behind the
-//! primary's address are up, not that QEMU or the supervisor are: a hung
-//! QEMU is caught by the QEMU age the heartbeats carry, and a hung
-//! supervisor by [`crate::detect::SILENT_BOUND`]: the detector refuses
-//! claims only while the primary was heard within it. On the single-host rig both
-//! nodes share one kernel, so there an answer says only that the link is
-//! not cut.
+//! An ICMP echo answered by a kernel, sent by the `pinger` tool. The
+//! standby's detector does not confirm a timeout this way: a burst that
+//! eats the heartbeats eats an echo on the same link. The witness, which
+//! hears the primary on a path of its own, confirms instead.
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};

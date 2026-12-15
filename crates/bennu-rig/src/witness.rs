@@ -34,7 +34,9 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::sync::{Arc, Mutex};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -56,6 +58,9 @@ pub const FENCE_TIMEOUT: Duration = Duration::from_millis(2000);
 /// The planted grant-before-fence: how long after the grant the fence
 /// follows, so the grantee's promotion lands before it.
 pub const PLANT_FENCE_DELAY: Duration = Duration::from_millis(500);
+/// How long the witness must not have heard the holder before it grants
+/// a claim: the standby's detection timeout (`poc::DETECT_TIMEOUT_MS`).
+pub const HOLDER_TIMEOUT: Duration = Duration::from_millis(50);
 
 const STATE_MAGIC: &str = "bennu-witness-state 1";
 
@@ -80,21 +85,63 @@ pub enum Decision {
     Refuse(String),
 }
 
-/// The witness's answer to `claim <claim_term> <node>` under `lease`. Pure.
-pub fn decide(lease: &Lease, claim_term: u64, node: &str) -> Decision {
-    if claim_term == lease.term && node != lease.holder {
-        return Decision::FenceThenGrant {
-            holder: lease.holder.clone(),
-            term: lease.term + 1,
-        };
-    }
-    if claim_term + 1 == lease.term && node == lease.holder {
+/// A claim: the term the claimant knows, and its name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Claim {
+    pub term: u64,
+    pub node: String,
+}
+
+/// The witness's answer to `claim` under `lease`, given how long ago the
+/// witness itself last heard the holder alive (`None`: never, since it
+/// started) and the timeout after which it takes that silence for
+/// failure (PRD decision 15). Pure.
+///
+/// The next term goes only to a non-holder carrying the current term,
+/// and only once the witness has not heard the holder for `timeout`: two
+/// observers on two paths must agree. A witness that never heard the
+/// holder refuses (fail closed: its silence is no evidence). A retry of
+/// the claimant already granted is answered again whatever was heard: it
+/// confers nothing new.
+pub fn decide(
+    lease: &Lease,
+    claim: &Claim,
+    holder_heard_age: Option<Duration>,
+    timeout: Duration,
+) -> Decision {
+    let (t, node) = (claim.term, claim.node.as_str());
+    if t + 1 == lease.term && node == lease.holder {
         return Decision::Regrant(lease.term);
     }
-    Decision::Refuse(format!(
-        "stale-term claim {claim_term} {node}, lease term {} holder {}",
-        lease.term, lease.holder
-    ))
+    if t != lease.term || node == lease.holder {
+        return Decision::Refuse(format!(
+            "stale-term claim {t} {node}, lease term {} holder {}",
+            lease.term, lease.holder
+        ));
+    }
+    match holder_heard_age {
+        None => Decision::Refuse(format!("holder-never-heard {}", lease.holder)),
+        Some(age) if age < timeout => Decision::Refuse(format!(
+            "holder-heard {} {HEARD_US} {}",
+            lease.holder,
+            age.as_micros()
+        )),
+        Some(_) => Decision::FenceThenGrant {
+            holder: lease.holder.clone(),
+            term: lease.term + 1,
+        },
+    }
+}
+
+/// The key before the holder's last-heard age in a refusal.
+pub const HEARD_US: &str = "age-us";
+
+/// The holder's last-heard age a refusal carries, if any: a claimant
+/// waits until the witness's own timeout can have passed. Pure.
+pub fn refused_age(reason: &str) -> Option<Duration> {
+    let mut w = reason.split(' ');
+    w.by_ref().find(|&k| k == HEARD_US)?;
+    w.next()?.parse().ok().map(Duration::from_micros)
 }
 
 impl Lease {
@@ -133,12 +180,12 @@ impl Lease {
 }
 
 /// A claim request line. Pure.
-pub fn parse_claim(line: &str) -> Result<(u64, String)> {
+pub fn parse_claim(line: &str) -> Result<Claim> {
     match line.trim_end().split(' ').collect::<Vec<_>>()[..] {
-        ["claim", t, node] => Ok((
-            t.parse().map_err(|e| format!("claim term '{t}': {e}"))?,
-            bennu_harness::text::parse_name(node)?,
-        )),
+        ["claim", t, node] => Ok(Claim {
+            term: t.parse().map_err(|e| format!("claim term '{t}': {e}"))?,
+            node: bennu_harness::text::parse_name(node)?,
+        }),
         _ => Err(format!("not a claim: '{}'", line.trim_end())),
     }
 }
@@ -175,6 +222,11 @@ pub struct Config {
     pub fence_timeout: Duration,
     /// Planted: grant first, fence [`PLANT_FENCE_DELAY`] later.
     pub plant_grant_before_fence: bool,
+    /// How long the witness must not have heard the holder before it
+    /// grants a claim ([`decide`]).
+    pub holder_timeout: Duration,
+    /// Planted: grant on the claim alone, whatever was heard.
+    pub plant_grant_on_claim: bool,
 }
 
 /// The lease from `path`, or, if there is none, `init` written there.
@@ -204,6 +256,83 @@ fn store(path: &Path, lease: &Lease) -> Result<()> {
         .map_err(|e| format!("{}: fsync: {e}", dir.display()))
 }
 
+/// When the witness last knew each node alive, on its own clock (PRD
+/// decision 15): the primary's supervisor sends its heartbeats here too
+/// (UDP, on the witness's address and port). A heartbeat counts from its
+/// arrival minus the QEMU stall it reports ([`crate::detect::Stall`]), so
+/// a supervisor that keeps sending for a hung QEMU does not keep it
+/// alive. The node is the one whose link has the sender's address. In
+/// memory only: a restarted witness has heard nobody.
+#[derive(Debug, Clone, Default)]
+pub struct Heard(Arc<Mutex<BTreeMap<String, u64>>>);
+
+/// Record heartbeat `datagram` from `from`, read at `now`, in `alive`:
+/// returns the node and whether it was its first. Pure.
+pub fn record(
+    alive: &mut BTreeMap<String, u64>,
+    datagram: &[u8],
+    from: IpAddr,
+    now: u64,
+) -> Result<(String, bool)> {
+    let (_, _, stall_us) = crate::detect::parse(datagram)?;
+    let node = match from {
+        IpAddr::V4(ip) => topo::node_at(ip),
+        IpAddr::V6(_) => None,
+    }
+    .ok_or_else(|| format!("heartbeat from {from}: no node has that address"))?;
+    let t = now.saturating_sub(stall_us.saturating_mul(1000));
+    let first = !alive.contains_key(node);
+    let e = alive.entry(node.to_string()).or_insert(t);
+    *e = (*e).max(t);
+    Ok((node.to_string(), first))
+}
+
+impl Heard {
+    /// Listen for heartbeats on `listen` (UDP) from a thread of its own;
+    /// a node's first heartbeat and every datagram that is not one are
+    /// logged to `log`.
+    fn start(listen: SocketAddr, log: &Path) -> Result<Heard> {
+        let sock = UdpSocket::bind(listen).map_err(|e| format!("bind udp {listen}: {e}"))?;
+        let mut log = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(log)
+            .map_err(|e| format!("{}: {e}", log.display()))?;
+        let heard = Heard::default();
+        let alive = Arc::clone(&heard.0);
+        thread::spawn(move || {
+            let mut buf = [0u8; 128];
+            loop {
+                let line = match sock.recv_from(&mut buf) {
+                    Ok((n, from)) => {
+                        let now = now_ns();
+                        let mut a = alive.lock().unwrap_or_else(|e| e.into_inner());
+                        match record(&mut a, &buf[..n], from.ip(), now) {
+                            Ok((node, true)) => Some(format!("heard {node} first from {from}")),
+                            Ok(_) => None,
+                            Err(e) => Some(format!("heartbeat-ignored {e}")),
+                        }
+                    }
+                    Err(e) => Some(format!("heartbeat-recv-error {e}")),
+                };
+                if let Some(l) = line
+                    && let Err(e) = log.write_all(format!("{} {l}\n", now_ns()).as_bytes())
+                {
+                    eprintln!("bennu-rig witness: log: {e}");
+                }
+            }
+        });
+        Ok(heard)
+    }
+
+    /// How long ago `node` was last known alive (`None`: never heard).
+    pub fn age(&self, node: &str, now: u64) -> Option<Duration> {
+        let a = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        a.get(node)
+            .map(|&t| Duration::from_nanos(now.saturating_sub(t)))
+    }
+}
+
 /// Serve claims one at a time, forever. Prints `listening <addr> term <T>
 /// holder <h> restored|new` on stdout once bound.
 pub fn run(cfg: &Config) -> Result<()> {
@@ -225,6 +354,7 @@ pub fn run(cfg: &Config) -> Result<()> {
     };
     let listener =
         TcpListener::bind(cfg.listen).map_err(|e| format!("bind {}: {e}", cfg.listen))?;
+    let heard = Heard::start(cfg.listen, &cfg.log)?;
     let how = if restored { "restored" } else { "new" };
     note(&format!(
         "start term {} holder {} {how}",
@@ -256,9 +386,10 @@ pub fn run(cfg: &Config) -> Result<()> {
         }
         let reply = match parse_claim(&line) {
             Err(e) => format!("refused bad-request {e}"),
-            Ok((t, node)) => {
-                note(&format!("claim {t} {node} from {peer}"));
-                answer(cfg, &mut lease, t, &node, &mut note)
+            Ok(claim) => {
+                note(&format!("claim {} {} from {peer}", claim.term, claim.node));
+                let age = heard.age(&lease.holder, now_ns());
+                answer(cfg, &mut lease, &claim, age, &mut note)
             }
         };
         note(&format!("reply {reply}"));
@@ -275,11 +406,18 @@ pub fn run(cfg: &Config) -> Result<()> {
 fn answer(
     cfg: &Config,
     lease: &mut Lease,
-    t: u64,
-    node: &str,
+    claim: &Claim,
+    holder_heard_age: Option<Duration>,
     note: &mut impl FnMut(&str),
 ) -> String {
-    match decide(lease, t, node) {
+    let node = claim.node.as_str();
+    // Planted: the witness's own silence is not asked.
+    let age = if cfg.plant_grant_on_claim {
+        Some(Duration::MAX)
+    } else {
+        holder_heard_age
+    };
+    match decide(lease, claim, age, cfg.holder_timeout) {
         Decision::Refuse(why) => format!("refused {why}"),
         Decision::Regrant(term) => format!("granted {term}"),
         Decision::FenceThenGrant { holder, term } => {
@@ -475,30 +613,90 @@ mod tests {
         }
     }
 
+    fn claim(term: u64, node: &str) -> Claim {
+        Claim {
+            term,
+            node: node.into(),
+        }
+    }
+
+    const TIMEOUT: Duration = Duration::from_millis(50);
+
+    /// Every row of the table: claim term (current, older, newer, the
+    /// grantee's retry) x claimant (holder, other) x heard (never, within
+    /// the timeout, at it, long after).
     #[test]
-    fn grants_the_next_term_only_to_a_claim_carrying_the_current_one() {
-        let l = lease(1, "primary");
-        assert_eq!(
-            decide(&l, 1, "standby"),
-            Decision::FenceThenGrant {
-                holder: "primary".into(),
-                term: 2
+    fn decides_the_full_table() {
+        let ms = Duration::from_millis;
+        let heard = [None, Some(ms(0)), Some(ms(49)), Some(TIMEOUT), Some(ms(10_000))];
+        let l = lease(2, "primary");
+        for h in heard {
+            let silent = h.is_some_and(|a| a >= TIMEOUT);
+            // The current term from a non-holder: granted only on silence.
+            let d = decide(&l, &claim(2, "standby"), h, TIMEOUT);
+            if silent {
+                let want = Decision::FenceThenGrant {
+                    holder: "primary".into(),
+                    term: 3,
+                };
+                assert_eq!(d, want, "{h:?}");
+            } else {
+                let Decision::Refuse(why) = d else {
+                    panic!("{h:?}: {d:?}")
+                };
+                match h {
+                    None => assert_eq!(why, "holder-never-heard primary"),
+                    Some(a) => assert_eq!(refused_age(&why), Some(a), "{why}"),
+                }
             }
-        );
-        // An older or a future term, or the holder claiming its own term.
-        for (t, n) in [(0, "standby"), (2, "standby"), (1, "primary")] {
-            assert!(matches!(decide(&l, t, n), Decision::Refuse(_)), "{t} {n}");
+            // Stale, future, or the holder claiming its own term: refused
+            // whatever was heard, and never with an age.
+            for c in [claim(1, "standby"), claim(3, "standby"), claim(2, "primary")] {
+                let d = decide(&l, &c, h, TIMEOUT);
+                let Decision::Refuse(why) = d else {
+                    panic!("{c:?} {h:?}: {d:?}")
+                };
+                assert!(why.starts_with("stale-term") && refused_age(&why).is_none(), "{why}");
+            }
+        }
+        // After granting 3 to the standby: its retry carrying 2 gets the
+        // same grant whatever was heard; the old primary carrying 2 and
+        // a third node are refused.
+        let g = lease(3, "standby");
+        for h in heard {
+            assert_eq!(decide(&g, &claim(2, "standby"), h, TIMEOUT), Decision::Regrant(3));
+            for c in [claim(2, "primary"), claim(2, "other")] {
+                assert!(matches!(decide(&g, &c, h, TIMEOUT), Decision::Refuse(_)), "{c:?}");
+            }
         }
     }
 
     #[test]
-    fn a_granted_term_is_never_granted_to_another_node() {
-        // After granting 2 to the standby: its retry gets the same grant,
-        // anyone else claiming 1 (the old primary) is refused.
-        let l = lease(2, "standby");
-        assert_eq!(decide(&l, 1, "standby"), Decision::Regrant(2));
-        assert!(matches!(decide(&l, 1, "primary"), Decision::Refuse(_)));
-        assert!(matches!(decide(&l, 1, "other"), Decision::Refuse(_)));
+    fn heartbeats_count_from_arrival_minus_the_qemu_stall() {
+        let mut a = BTreeMap::new();
+        let primary: IpAddr = topo::addr("primary", topo::Segment::Wit).unwrap().into();
+        let beat = |stall_us| crate::detect::render(1, 0, stall_us);
+        let ms = 1_000_000;
+        assert_eq!(
+            record(&mut a, beat(0).as_bytes(), primary, 100 * ms).unwrap(),
+            ("primary".into(), true)
+        );
+        assert_eq!(a["primary"], 100 * ms);
+        // A hung QEMU's supervisor keeps sending: alive 250 ms before.
+        record(&mut a, beat(250_000).as_bytes(), primary, 300 * ms).unwrap();
+        assert_eq!(a["primary"], 100 * ms);
+        record(&mut a, beat(0).as_bytes(), primary, 310 * ms).unwrap();
+        assert_eq!(a["primary"], 310 * ms);
+        // Late datagrams never move the time back; junk and strangers
+        // are errors, and change nothing.
+        record(&mut a, beat(20_000).as_bytes(), primary, 320 * ms).unwrap();
+        assert_eq!(a["primary"], 310 * ms);
+        assert!(record(&mut a, b"hello", primary, 400 * ms).is_err());
+        assert!(record(&mut a, beat(0).as_bytes(), "10.9.9.9".parse().unwrap(), 400 * ms).is_err());
+        assert_eq!(a.len(), 1);
+        let h = Heard(Arc::new(Mutex::new(a)));
+        assert_eq!(h.age("primary", 360 * ms), Some(Duration::from_millis(50)));
+        assert_eq!(h.age("standby", 360 * ms), None);
     }
 
     #[test]
@@ -516,7 +714,7 @@ mod tests {
     fn wire_lines_parse() {
         assert_eq!(
             parse_claim("claim 3 standby\n").unwrap(),
-            (3, "standby".into())
+            claim(3, "standby")
         );
         assert!(parse_claim("claim standby 3").is_err());
         assert_eq!(parse_reply("granted 4\n").unwrap(), Reply::Granted(4));
@@ -565,9 +763,12 @@ mod tests {
             init_holder: "primary".into(),
             fence_timeout: Duration::from_millis(200),
             plant_grant_before_fence: false,
+            holder_timeout: TIMEOUT,
+            plant_grant_on_claim: false,
         };
+        let silent = Some(Duration::from_secs(1));
         let mut l = load_or_init(&state, &lease(1, "primary")).unwrap().0;
-        let reply = answer(&cfg(silent_at), &mut l, 1, "standby", &mut |_| ());
+        let reply = answer(&cfg(silent_at), &mut l, &claim(1, "standby"), silent, &mut |_| ());
         assert!(reply.starts_with("refused fence-failed primary"), "{reply}");
         assert_eq!(l, lease(1, "primary"));
         assert_eq!(load_or_init(&state, &lease(9, "x")).unwrap().0, l);
@@ -583,14 +784,14 @@ mod tests {
                 c.write_all(format!("fenced {node}\n").as_bytes()).unwrap();
             }
         });
-        let reply = answer(&cfg(agent_at), &mut l, 1, "standby", &mut |_| ());
+        let reply = answer(&cfg(agent_at), &mut l, &claim(1, "standby"), silent, &mut |_| ());
         assert_eq!(reply, "granted 2");
         // Restart: the stored lease, not the initial one.
         let (restored, was) = load_or_init(&state, &lease(1, "primary")).unwrap();
         assert!(was);
         assert_eq!(restored, lease(2, "standby"));
         let mut r = restored;
-        let again = answer(&cfg(agent_at), &mut r, 1, "primary", &mut |_| ());
+        let again = answer(&cfg(agent_at), &mut r, &claim(1, "primary"), silent, &mut |_| ());
         assert!(again.starts_with("refused stale-term"), "{again}");
     }
 }

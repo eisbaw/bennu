@@ -2,13 +2,15 @@
 //! node serves under a partition. The shipping path (`poc-c-production`:
 //! fused cuts, delta device state, the standby's detector), plus a witness
 //! (`witness.rs`) in the witness namespace and a fence agent in the switch
-//! namespace. The standby's detector, on lost heartbeats, stops acking,
-//! claims term 2 from the witness carrying term 1, and promotes only once
-//! granted; the witness grants only after the fence agent cut the
-//! primary's switch ports. The primary keeps running: the authority change
+//! namespace. The standby's detector, on lost heartbeats, claims term 2
+//! from the witness carrying term 1 while it still applies; the witness,
+//! which hears the primary's heartbeats too, grants only if it has not
+//! heard the primary for the timeout either, and only after the fence
+//! agent cut the primary's switch ports. On the grant the standby stops
+//! acking for good and promotes. The primary keeps running: the authority change
 //! is the `fence primary` line, the fault the triggered `link-down`.
 //!
-//! - `fence-partition`: the replication link is cut on ack K. Detect,
+//! - `fence-partition`: the replication and witness links are cut on ack K. Detect,
 //!   fence, grant, promote; PASS. Then the witness is restarted and must
 //!   refuse a second term 2 (`witness-restart`).
 //! - `fence-grant-before-fence`: planted witness, grants first and fences
@@ -32,7 +34,7 @@
 //!   keeps authority): FAIL `reply-timeout`; the rig checks the outage too.
 //! - `fence-witness-unreachable`: the standby's witness link is cut, then
 //!   the replication link on ack K. The standby detects, cannot claim, and
-//!   does not promote; an outage, FAIL `reply-timeout`; the rig checks the
+//!   does not promote (it would go on applying, but nothing arrives); an outage, FAIL `reply-timeout`; the rig checks the
 //!   standby never emitted and never promoted.
 //! - `partition-*` (TASK-0067, the partition matrix): the primary killed,
 //!   its QEMU dead under a live supervisor, its client link cut, the
@@ -56,7 +58,7 @@ use crate::checkpoint::EpochRecord;
 use crate::poc::{
     DETECT_PROMOTE_TIMEOUT, DETECT_TIMEOUT_MS, POLL, RAM, SUPERVISOR_TIMEOUT, SupArgs,
     arm_receiver, detected_promotion, epoch_records, heartbeat_addr, install_gate, judge_gate,
-    observe_promotion, probe_addr, read, rig_did_not_promote, start_receiver, start_resident,
+    observe_promotion, read, rig_did_not_promote, start_receiver, start_resident,
     start_supervisor, wait_receiver_line,
 };
 use crate::rig::{Result, Rig, write_new};
@@ -149,8 +151,9 @@ pub enum Frozen {
     /// QEMU: the supervisor keeps sending heartbeats, which report QEMU's
     /// QEMU stalled on its liveness query (`detect::Cause::QemuStalled`).
     Qemu,
-    /// The supervisor: heartbeats stop while the kernel answers the probe
-    /// (`detect::Cause::SilentBound`).
+    /// The supervisor: both heartbeats stop, so the standby times out
+    /// and the witness, which has not heard it either, grants
+    /// (`detect::Cause::Silent`).
     Supervisor,
 }
 
@@ -167,7 +170,7 @@ impl Frozen {
     /// what the detector adds on top (QEMU: a period until a liveness
     /// query is outstanding, one until the first sample without progress,
     /// one until the heartbeat that reports the stall; supervisor: the
-    /// timeout's granularity and the probe's deadline).
+    /// timeout and a period of granularity).
     fn expected(self) -> (crate::detect::Cause, Duration) {
         let period = Duration::from_millis(crate::poc::HEARTBEAT_MS);
         match self {
@@ -176,10 +179,8 @@ impl Frozen {
                 crate::detect::QEMU_STALL + period * 3,
             ),
             Frozen::Supervisor => (
-                crate::detect::Cause::SilentBound,
-                crate::detect::SILENT_BOUND
-                    + Duration::from_millis(DETECT_TIMEOUT_MS)
-                    + crate::detect::PROBE_DEADLINE,
+                crate::detect::Cause::Silent,
+                Duration::from_millis(DETECT_TIMEOUT_MS) + period,
             ),
         }
     }
@@ -225,11 +226,12 @@ pub struct Opts {
     pub link: Option<crate::schedule::Netem>,
     /// PoC-G: `--inflight` of the supervisor and the journal's replay bound.
     pub inflight: Option<u64>,
-    /// Before the fault, on ack ceil(K/2): stall the primary's supervisor
-    /// for [`STALL`], so the standby's timeout passes, the probe is
-    /// answered and the claim refused; the standby must go on applying
-    /// and later promote a newer generation (TASK-0112).
-    pub stall_first: bool,
+    /// Before the fault, on ack ceil(K/2): cut the replication link for
+    /// [`BLIP`], so the standby's timeout passes while the witness still
+    /// hears the primary and refuses the claim; the standby must go on
+    /// applying and later promote a newer generation (TASK-0112,
+    /// TASK-0150: the refusal comes before acks stop).
+    pub blip_first: bool,
     /// `--live-seed N` (TASK-0127; `None`: the first cut reads all RAM).
     pub live_seed: Option<u8>,
     /// TASK-0116: after the journey, the old primary rejoins
@@ -237,9 +239,9 @@ pub struct Opts {
     pub rejoin: Option<crate::rejoin::Mode>,
 }
 
-/// The supervisor stall of [`Opts::stall_first`]: past the 50 ms
-/// detection timeout, well inside `detect::SILENT_BOUND`.
-const STALL: Duration = Duration::from_millis(100);
+/// The replication outage of [`Opts::blip_first`]: past the 50 ms
+/// detection timeout.
+const BLIP: Duration = Duration::from_millis(100);
 
 /// `pocj-*` scenarios: PoC-J on the isolated primary. Pure.
 pub fn parse_pocj(scenario: &str) -> Result<Opts> {
@@ -257,7 +259,7 @@ pub fn parse_pocj(scenario: &str) -> Result<Opts> {
             "pocj-isolate"
         }),
         client_rto_min_ms: scenario.ends_with("-rto5").then_some(RTO_MIN_CONTROL_MS),
-        stall_first: scenario == "pocj-refused-isolate",
+        blip_first: scenario == "pocj-refused-isolate",
         ..Opts::default()
     })
 }
@@ -379,15 +381,17 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     }
     let resident_t = start_resident(&mut rig, out, &standby_file, knobs)?;
     let agent = rig.start_fence_agent(case == Case::DelayedAck { fence: false })?;
-    let witness_at = SocketAddr::from((
-        topo::addr(WITNESS, topo::Segment::Wit).expect("the witness has an address"),
-        WITNESS_PORT,
-    ));
-    let plant = (case == Case::GrantBeforeFence).then_some("grant-before-fence");
+    let witness_at = witness_addr();
+    let plant = if case == Case::GrantBeforeFence {
+        Some("grant-before-fence")
+    } else if weather.as_ref().is_some_and(|w| w.3 == Some(crate::weather::Plant::GrantOnClaim)) {
+        Some("grant-on-claim")
+    } else {
+        None
+    };
     rig.mount_tmpfs("witness-state")?;
     let mut wit = start_witness(&mut rig, out, witness_at, agent, plant, "")?;
     let (hb_at, hb_timeout) = (heartbeat_addr(), DETECT_TIMEOUT_MS.to_string());
-    let probe_to = probe_addr();
     let standby_vm = out
         .join(format!("vm-{STANDBY}"))
         .to_string_lossy()
@@ -407,9 +411,6 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         &term,
         "--node",
         STANDBY,
-        // Confirm a timeout with the primary kernel's answer (TASK-0113).
-        "--probe",
-        &probe_to,
     ];
     if journal {
         // The receiver opens the journal link when it starts.
@@ -449,7 +450,9 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         capture: Some("cut"),
         plant: if case == (Case::StandbyKilled { unprotected: true }) {
             Some("early-release")
-        } else if weather.as_ref().is_some_and(|w| w.3) {
+        } else if weather
+            .as_ref()
+            .is_some_and(|w| w.3 == Some(crate::weather::Plant::ReleaseOnSend)) {
             Some("release-on-send")
         } else {
             None
@@ -513,23 +516,19 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
             pre.kill_after_ack
         ));
     }
-    let stalled_t = if opts.stall_first {
+    let blip_t = if opts.blip_first {
         let mut pre = sched.clone();
         pre.kill_after_ack = sched.kill_after_ack.div_ceil(2);
         if let Err(e) = wait_kill_ack(&mut rig, &mut client, out, &pre) {
             return Err(sup.explain(e));
         }
         rest.faults.retain(|f| f.after_ack > pre.kill_after_ack);
-        let (t, _) = rig.stall(
-            &format!("{PRIMARY}-supervisor"),
-            sup.pid(),
-            STALL,
-            STALL,
-            &mut |_| Ok(()),
-        )?;
+        let t = rig.cut("primary-repl")?;
+        thread::sleep(BLIP);
+        rig.restore("primary-repl")?;
         say(&format!(
-            "{scenario}: supervisor stalled {} ms after ack {}",
-            STALL.as_millis(),
+            "{scenario}: replication link cut {} ms after ack {}",
+            BLIP.as_millis(),
             pre.kill_after_ack
         ));
         Some(t)
@@ -567,7 +566,7 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         Case::Partition
         | Case::GrantBeforeFence
         | Case::PromoteBeforeGrant
-        | Case::OldPrimaryReturns => rig.cut_on_ack("primary-repl", trigger.seq)?,
+        | Case::OldPrimaryReturns => rig.cut_all_on_ack(&partition_links(), trigger.seq)?,
         Case::PrimaryKilled => rig.kill_node_frozen(PRIMARY, Some(trigger.seq))?,
         Case::Weather { .. } => {
             let (name, c, _, _) = weather
@@ -780,7 +779,7 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     if let Case::Freeze(what) = case {
         freeze_check(out, scenario, what, fault_t)?;
     }
-    if let Some(t) = stalled_t {
+    if let Some(t) = blip_t {
         refused_then_promoted(out, scenario, t, fault_t)?;
     }
     // The standby's first guest frame after the fault: its RARP, or a
@@ -903,23 +902,24 @@ fn freeze_check(out: &Path, scenario: &str, what: Frozen, fault_t: u64) -> Resul
     )
 }
 
-/// [`Opts::stall_first`]: between the stall (at `stalled_t`) and the fault
-/// the standby refused at least one claim on an answered probe, committed
+/// [`Opts::blip_first`]: between the outage (at `blip_t`) and the fault
+/// the witness refused at least one claim (it heard the primary), committed
 /// a batch after its last refusal (it went on applying), and then
 /// promoted that batch or a newer one, by `receiver.log`.
-fn refused_then_promoted(out: &Path, scenario: &str, stalled_t: u64, fault_t: u64) -> Result<()> {
+fn refused_then_promoted(out: &Path, scenario: &str, blip_t: u64, fault_t: u64) -> Result<()> {
     let log = read(out, "receiver.log")?;
     let stamped = |l: &str| l.split(' ').next().and_then(|t| t.parse::<u64>().ok());
     let word = |l: &str, i: usize| l.split(' ').nth(i).map(str::to_string);
     let refused: Vec<u64> = log
         .lines()
-        .filter(|l| word(l, 1).as_deref() == Some("probe-answered"))
+        .filter(|l| word(l, 1).as_deref() == Some("claim-refused") && l.contains(" holder-heard "))
         .filter_map(stamped)
-        .filter(|&t| t >= stalled_t && t < fault_t)
+        .filter(|&t| t >= blip_t && t < fault_t)
         .collect();
     let last_refusal = *refused.last().ok_or_else(|| {
         format!(
-            "no claim refused on an answered probe between the stall at {stalled_t} and the fault"
+            "no claim refused by a witness that heard the primary between the outage at {blip_t} \
+             and the fault"
         )
     })?;
     let committed_after = log
@@ -935,7 +935,7 @@ fn refused_then_promoted(out: &Path, scenario: &str, stalled_t: u64, fault_t: u6
         .and_then(|l| word(l, 2)?.parse::<u64>().ok())
         .ok_or("receiver.log: no self-promoted line")?;
     say(&format!(
-        "{scenario}: {} claim(s) refused after the stall; batch {committed_after} committed after \
+        "{scenario}: {} claim(s) refused after the outage; batch {committed_after} committed after \
          the last; promoted {promoted}",
         refused.len()
     ));
@@ -1008,6 +1008,7 @@ fn start_witness(
         s(&out.join("witness.log")),
         agent.to_string(),
     );
+    let holder_timeout = DETECT_TIMEOUT_MS.to_string();
     let mut argv = vec![
         exe.as_str(),
         "witness",
@@ -1021,6 +1022,8 @@ fn start_witness(
         &agent,
         "--init-holder",
         PRIMARY,
+        "--holder-timeout-ms",
+        &holder_timeout,
     ];
     if let Some(p) = plant {
         argv.extend(["--plant", p]);
@@ -1047,15 +1050,20 @@ fn start_witness(
 /// standby promotes only on a grant): starts both, the primary holding
 /// term [`FIRST_TERM`]. Returns the witness and the receiver's arguments
 /// that name it.
+/// The witness's address: claims over TCP, heartbeats over UDP.
+pub(crate) fn witness_addr() -> SocketAddr {
+    SocketAddr::from((
+        topo::addr(WITNESS, topo::Segment::Wit).expect("the witness has an address"),
+        WITNESS_PORT,
+    ))
+}
+
 pub(crate) fn start_witness_for_detector(
     rig: &mut Rig,
     out: &Path,
 ) -> Result<(Child, Vec<String>)> {
     let agent = rig.start_fence_agent(false)?;
-    let at = SocketAddr::from((
-        topo::addr(WITNESS, topo::Segment::Wit).expect("the witness has an address"),
-        WITNESS_PORT,
-    ));
+    let at = witness_addr();
     rig.mount_tmpfs("witness-state")?;
     let (child, _) = start_witness(rig, out, at, agent, None, "")?;
     let args = [
@@ -1069,6 +1077,15 @@ pub(crate) fn start_witness_for_detector(
     .map(String::from)
     .to_vec();
     Ok((child, args))
+}
+
+/// What a partition cuts: the primary's replication and witness links,
+/// in one batch. Its client link stays up, so it could serve; the
+/// witness hears it no more and grants the standby (PRD decision 15). A
+/// replication link cut alone is ridden out: the witness still hears the
+/// primary.
+fn partition_links() -> Vec<String> {
+    vec!["primary-repl".into(), "primary-wit".into()]
 }
 
 /// The delayed-ack plant, from the client's hold after ack K: delay what
@@ -1105,7 +1122,7 @@ fn delay_then_partition(rig: &mut Rig, out: &Path, release: &Path, k: u64) -> Re
         t,
         text: format!("standby committed epoch {e}; its ack is in the delay"),
     })?;
-    Ok((e, rig.cut_on_ack("primary-repl", k)?))
+    Ok((e, rig.cut_all_on_ack(&partition_links(), k)?))
 }
 
 /// Epochs of the `committed` lines of a receiver log, in order. Pure.

@@ -508,7 +508,6 @@ fn run_with(
         }
     };
     let (hb_at, hb_timeout) = (heartbeat_addr(), DETECT_TIMEOUT_MS.to_string());
-    let probe_to = probe_addr();
     let standby_vm = out
         .join(format!("vm-{STANDBY}"))
         .to_string_lossy()
@@ -520,9 +519,6 @@ fn run_with(
         &hb_timeout,
         "--vm-dir",
         &standby_vm,
-        // Confirm a timeout with the primary kernel's answer (TASK-0113).
-        "--probe",
-        &probe_to,
     ];
     // A detector promotes only through the witness's grant (TASK-0092).
     let witness_args = if mode.detects() {
@@ -1684,7 +1680,7 @@ pub fn eval(out: &Path, seed: u64, scenario: &str) -> Result<()> {
             pages: ship.pages,
             link: ship.link,
             inflight: ship.inflight,
-            stall_first: false,
+            blip_first: false,
             live_seed: ship.live_seed,
             rejoin: None,
         };
@@ -3679,14 +3675,6 @@ pub(crate) fn stop_seed_pinger((mut c, log): (Child, PathBuf), out: &Path) -> Re
     Ok(())
 }
 
-/// The primary's replication address: what the detector's liveness probe
-/// asks (TASK-0113).
-pub(crate) fn probe_addr() -> String {
-    topo::addr(PRIMARY, topo::Segment::Repl)
-        .expect("primary has a replication address")
-        .to_string()
-}
-
 pub(crate) fn heartbeat_addr() -> String {
     format!("{}:{}", repl_addr(), topo::HEARTBEAT_PORT)
 }
@@ -3841,8 +3829,10 @@ pub(crate) fn start_supervisor(
         argv.extend(["--crash-point", p]);
     }
     let (hb_to, hb_ms) = (heartbeat_addr(), HEARTBEAT_MS.to_string());
+    // The same heartbeats to the witness (PRD decision 15).
+    let wit_to = crate::fence::witness_addr().to_string();
     if a.heartbeat {
-        argv.extend(["--heartbeat", &hb_to, "--heartbeat-ms", &hb_ms]);
+        argv.extend(["--heartbeat", &hb_to, "--heartbeat-ms", &hb_ms, "--witness-heartbeat", &wit_to]);
     }
     if !a.fuse {
         argv.extend(["--fuse", "no"]);
