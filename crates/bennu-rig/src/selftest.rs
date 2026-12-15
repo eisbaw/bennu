@@ -472,8 +472,8 @@ pub fn selftest(out: &Path, seed: u64) -> Result<()> {
             Box::new(|| scenario(out, "poc-c-migrate-refused", seed)),
         ),
         (
-            "PoC-C, promoted guest reboots from the shipped ROMs and serves a fresh client",
-            Box::new(|| scenario(out, "poc-c-reboot", seed)),
+            "PoC-C, protected guest reboots (blocks shipped again), failover; the promoted guest reboots from the shipped ROMs",
+            Box::new(|| scenario(out, "poc-c-reboot-protected", seed)),
         ),
         (
             "PoC-C, planted device field changed before the seal (device-state compare at promotion)",

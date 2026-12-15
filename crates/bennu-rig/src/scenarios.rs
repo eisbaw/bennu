@@ -28,7 +28,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 106] = [
+pub const NAMES: [&str; 108] = [
     "gate-kernel",
     "gate",
     "gate-early-release",
@@ -63,6 +63,8 @@ pub const NAMES: [&str; 106] = [
     "poc-c-fail-after-clear",
     "poc-c-migrate-refused",
     "poc-c-reboot",
+    "poc-c-reboot-protected",
+    "poc-c-reship-rom-byte",
     "poc-c-dev-field",
     "poc-c-drop-vq",
     "poc-c-late-hold",
@@ -179,6 +181,12 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
         "poc-c-fail-after-clear" => crate::poc::tracking(out, name, Tracking::FailAfterClear),
         "poc-c-migrate-refused" => crate::poc::tracking(out, name, Tracking::MigrateRefused),
         "poc-c-reboot" => crate::poc::run(out, seed, name, Mode::Reboot, C_CHECKED),
+        "poc-c-reboot-protected" => {
+            crate::poc::run(out, seed, name, Mode::RebootProtected { plant_rom: false }, C_CHECKED)
+        }
+        "poc-c-reship-rom-byte" => {
+            crate::poc::run(out, seed, name, Mode::RebootProtected { plant_rom: true }, C_CHECKED)
+        }
         "poc-c-dev-field" => crate::poc::run(out, seed, name, Mode::DevField, C_CHECKED),
         "poc-c-drop-vq" => crate::poc::run(out, seed, name, Mode::DropVq, C_CHECKED),
         "poc-c-late-hold" => crate::poc::late_hold(out, seed, name),

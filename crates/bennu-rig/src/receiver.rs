@@ -619,7 +619,10 @@ fn serve(
             );
         }
         if !batch.blocks.is_empty() {
-            // Shipped once (the seed); kept for promotion, never dropped.
+            // The seed's, or all of them again after a guest reset rewrote
+            // them; the newest kept for promotion. Replaced before the
+            // commit: a primary lost in between leaves E-1 with E's blocks
+            // (equal unless something other than a reset rewrote them).
             write_whole(dir, BLOCKS, &[batch.blocks])?;
         }
         // Memory commit (the detector's path): the record is this batch,
