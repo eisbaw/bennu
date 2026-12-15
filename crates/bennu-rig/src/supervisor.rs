@@ -2975,11 +2975,7 @@ fn holds_lease(s: &Serving) -> Result<()> {
     ))
 }
 
-/// `--unprotected-after` unless given (PRD decision 15).
-pub const UNPROTECTED_AFTER: Duration = Duration::from_millis(1000);
-/// `--reprotect-ms` unless given (TASK-0138): a standby node that comes
-/// back waits at most this for its seed to start.
-pub const REPROTECT_RETRY: Duration = Duration::from_millis(1000);
+pub use crate::timers::{REPROTECT_RETRY, UNPROTECTED_AFTER};
 
 /// The batch of `epoch` has waited `waited` for its ack: ask the witness
 /// for the term after the one this primary serves under. The granted
@@ -2991,7 +2987,7 @@ pub const REPROTECT_RETRY: Duration = Duration::from_millis(1000);
 /// ends holding.
 fn ask_sole(s: &Serving, epoch: u64, waited: Duration, log: &mut File) -> Result<Option<u64>> {
     let ms = waited.as_millis();
-    let r = crate::witness::claim(s.witness, s.term, &s.node, crate::witness::FENCE_TIMEOUT);
+    let r = crate::witness::claim(s.witness, s.term, &s.node, crate::timers::SOLE_CLAIM);
     let (line, out) = match r {
         Ok(crate::witness::Reply::Granted(t)) if t == s.term + 1 => (
             format!("unprotected term {t} epoch {epoch} unacked-ms {ms}"),
@@ -3052,7 +3048,7 @@ fn still_holder(s: &Serving, epoch: u64, waited: Duration, cfg: &Config, log: &m
     }
     let ms = waited.as_millis();
     loop {
-        let (line, out) = match crate::witness::lease_within(s.witness, crate::witness::FENCE_TIMEOUT) {
+        let (line, out) = match crate::witness::lease(s.witness, crate::timers::SOLE_CLAIM) {
             Ok(l) if l.term == s.term && l.holder == s.node => {
                 (format!("lease-checked epoch {epoch} acked-ms {ms}"), Some(Ok(())))
             }
@@ -3146,11 +3142,7 @@ fn go_sole(
     Ok((l, a))
 }
 
-/// Bounds one connection attempt to a standby while unprotected: its node
-/// may be down, and a connect to a dead address waits for the SYN timeout.
-const REPROTECT_CONNECT: Duration = Duration::from_millis(200);
-/// Bounds the hello's answer on a re-protection attempt.
-const REPROTECT_HELLO: Duration = Duration::from_secs(2);
+use crate::timers::{REPROTECT_CONNECT, REPROTECT_HELLO};
 
 /// TASK-0138: while unprotected, try the standby's address every `retry`
 /// until a receiver there answers the hello of `term` (a node that came

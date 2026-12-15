@@ -315,8 +315,7 @@ pub fn run_delta(
 pub const RESYNC: &str = "resync-needed";
 /// Exit status of a receiver that ended with [`RESYNC`].
 pub const RESYNC_EXIT: u8 = 3;
-/// How often a standby whose stream ended asks the witness for its lease.
-const LEASE_POLL: Duration = Duration::from_millis(250);
+use crate::timers::LEASE_POLL;
 
 /// Whether a standby of `term` named `node` is behind `lease`: another
 /// node holds a later term. Its own later term is its grant. Pure.

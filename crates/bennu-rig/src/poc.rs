@@ -102,8 +102,8 @@ pub(crate) const RECEIVER_PORT: u16 = 4445;
 /// timeout, both below the client's 200 ms RTO floor, and the liveness
 /// bound on last heartbeat -> promoted (the standby's first RARP) that each
 /// detection journey asserts.
-pub const HEARTBEAT_MS: u64 = 10;
-pub const DETECT_TIMEOUT_MS: u64 = 50;
+pub const HEARTBEAT_MS: u64 = crate::timers::HEARTBEAT.as_millis() as u64;
+pub const DETECT_TIMEOUT_MS: u64 = crate::timers::HOLDER_TIMEOUT.as_millis() as u64;
 pub const PROMOTED_BOUND_MS: u64 = 250;
 /// Bounds the supervisor's start up to its first stored checkpoint, and
 /// the wait for the planted epoch.
