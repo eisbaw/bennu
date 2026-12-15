@@ -7,7 +7,7 @@ status: In Progress
 assignee:
   - '@claude'
 created_date: '2026-12-14T23:27:22Z'
-updated_date: '2026-12-15T00:22:47Z'
+updated_date: '2026-12-15T01:12:29Z'
 labels:
   - wave-5
   - eval
@@ -33,3 +33,9 @@ Fable review 2026-12-15 (code read of weather.rs case("burst"), Rig::weather and
 <!-- SECTION:PLAN:BEGIN -->
 1. Netem over netlink: persistent rtnetlink sockets opened in the node and switch namespaces (setns from a helper thread), a pure netem-args encoder matching tc; each weather step is one send of all qdisc changes (both bands, both ends), stamped before and after (rig.log weather line carries both). 2. weather-burst-t: seeded schedule of 100% loss outages 1-40 ms with exponential gaps (mean 200 ms), both bands and ends, declared ride-out. 3. weather-report: measured outage length and apply time, flag >5 ms. 4. Runs: burst-t x8, burst x8 (gemodel, re-run), outage-20/50 x3. 5. eval/comparison.md and the answer on TASK-0148/0150 burst failures.
 <!-- SECTION:PLAN:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Steps: netlink (netem.rs) per veth end, both bands per datagram, sockets opened once (setns helper thread). tc qdisc change keeps an earlier netem rate when a step names none (seen in the live check); our steps always carry the rate. Handles are hex in tc (20: = 0x20): first netlink attempt used decimal and got EEXIST. Results (eval/comparison.md TASK-0153 section): 500 steps, apply max 0.46 ms, none over 5 ms; outage-20 measured 20.0-20.2 (3/3 ride-out), outage-50 50.0-50.2 (3/3 failover). burst-t 8 runs (seeds 1-8): 5 needless failovers, each two bursts 1-5 ms apart (50-70 ms silence), probe lost in the second; 3 PASS; no single burst <=40 ms failed over (240 bursts); longest ship->ack 372 ms. gemodel burst same batch: 5 failovers, 3 PASS, stalls up to 4.7 s. Answer: mode 1 real (any ~50 ms silence), mode 2 (multi-second stalls) a gemodel artefact. AC#1 declared ride-out NOT as declared (5/8 failovers) under the probe; TASK-0150's witness is the fix. Pre-existing flake fixed in passing: netlink-check's plug test caught IPv6 link-up chatter (1 in 4-5 runs); IPv6 now disabled on its device.
+<!-- SECTION:NOTES:END -->
