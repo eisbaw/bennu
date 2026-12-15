@@ -7,6 +7,16 @@
 //!
 //! The IO is in `supervisor.rs` (primary) and `receiver.rs` (standby).
 //!
+//! Lineage on the link (TASK-0143, PRD invariant 6): a supervisor that
+//! serves under a witness term opens the connection with a hello, before
+//! any seed or batch; the receiver judges it against the term it knows
+//! ([`judge_hello`]) and answers, and only then reads on:
+//!
+//! ```text
+//! -> hello <term>\n
+//! <- hello <term>\n | refused <reason>\n
+//! ```
+//!
 //! Batch on the replication link, one at a time:
 //!
 //! ```text
@@ -723,7 +733,10 @@ pub fn merge_staged(
     staged: &std::collections::BTreeMap<u64, Vec<u8>>,
 ) -> Result<(Header, Vec<u8>), String> {
     if h.enc != Encoding::Raw {
-        return Err(format!("batch {}: merging staged pages into encoded pages", h.epoch));
+        return Err(format!(
+            "batch {}: merging staged pages into encoded pages",
+            h.epoch
+        ));
     }
     let b = layout(h, payload)?;
     let mut pages: std::collections::BTreeMap<u64, &[u8]> =
@@ -738,7 +751,11 @@ pub fn merge_staged(
     }
     for d in pages.values() {
         if d.len() != PAGE {
-            return Err(format!("batch {}: a staged page of {} bytes", h.epoch, d.len()));
+            return Err(format!(
+                "batch {}: a staged page of {} bytes",
+                h.epoch,
+                d.len()
+            ));
         }
         out.extend_from_slice(d);
     }
@@ -766,6 +783,46 @@ pub fn check_ack(line: &str, epoch: u64) -> Result<(), String> {
             "batch ack: want 'committed {epoch}', got '{}'",
             line.trim_end()
         ))
+    }
+}
+
+/// The supervisor's hello: the witness term it serves under.
+pub fn hello(term: u64) -> String {
+    format!("hello {term}\n")
+}
+
+/// The term of a hello line; `None` if the line is not one. Pure.
+pub fn parse_hello(line: &str) -> Option<Result<u64, String>> {
+    let t = line.trim_end().strip_prefix("hello ")?;
+    Some(t.parse().map_err(|e| format!("hello term '{t}': {e}")))
+}
+
+/// A receiver that knows term `mine` (`None`: none, it takes any) judges
+/// a sender's hello carrying `theirs`. Pure. Equal terms only: an older
+/// sender lost the lease (a fenced old primary); a newer one served on
+/// past this standby (it went sole holder, PRD decision 15), so this
+/// standby's generation predates output already released and must be
+/// seeded again, not continued.
+pub fn judge_hello(mine: Option<u64>, theirs: u64) -> Result<u64, String> {
+    match mine {
+        None => Ok(theirs),
+        Some(m) if theirs == m => Ok(m),
+        Some(m) if theirs < m => Err(format!("stale-term sender {theirs}, receiver {m}")),
+        Some(m) => Err(format!(
+            "stale-term standby {m}, sender {theirs}: resync needed"
+        )),
+    }
+}
+
+/// The supervisor reads the receiver's answer to its hello of `term`:
+/// anything but the same term back is a refusal. Pure.
+pub fn check_hello_reply(line: &str, term: u64) -> Result<(), String> {
+    match parse_hello(line) {
+        Some(Ok(t)) if t == term => Ok(()),
+        _ => Err(format!(
+            "hello {term}: the receiver answered '{}'",
+            line.trim_end()
+        )),
     }
 }
 
@@ -1112,7 +1169,10 @@ mod tests {
         assert_eq!(b.blob, b"dev");
         let mut standby = vec![0u8; ram.len()];
         b.apply(&mut standby).unwrap();
-        assert_eq!(standby, ram, "staged pages under the batch give the state at the cut");
+        assert_eq!(
+            standby, ram,
+            "staged pages under the batch give the state at the cut"
+        );
         // Nothing staged: the same batch.
         let (eh, ep) = merge_staged(&h, &payload, &Default::default()).unwrap();
         assert_eq!((eh, ep), (h, payload));

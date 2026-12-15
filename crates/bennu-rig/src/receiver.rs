@@ -251,6 +251,7 @@ pub fn run_delta(
         ram.display()
     )
     .map_err(|e| format!("receiver log: {e}"))?;
+    let term = detect.as_ref().map(|d| d.witness.term);
     let detector = detect
         .map(|d| {
             let shared = (Arc::clone(&apply), Arc::clone(&held), ring.clone());
@@ -275,10 +276,16 @@ pub fn run_delta(
         &apply,
         &held,
         archive,
+        term,
     );
     let Some(detector) = detector else {
         return served;
     };
+    if let Err(e) = &served
+        && e.starts_with(HELLO_REFUSED)
+    {
+        return served;
+    }
     // The replication stream ended (the primary died, or a protocol error):
     // the detector alone decides now, and ends the process.
     let why = served.as_ref().err().map_or("closed", String::as_str);
@@ -288,6 +295,47 @@ pub fn run_delta(
     }
     let _ = detector.join();
     Err("the detector ended without promoting".into())
+}
+
+/// What a refused hello's error starts with: it ends the receiver at once,
+/// detector or not (a stale standby resyncs; it never waits on).
+pub const HELLO_REFUSED: &str = "hello-refused";
+
+/// The connection's first line: a hello judged against `term`
+/// ([`delta::judge_hello`]), answered and logged (`hello <T> from <peer>`
+/// or `hello-refused <why>`). A receiver without a term also takes a
+/// stream that opens without one: that first line is returned, unread
+/// by anything else. With a term, no hello is a refusal too.
+fn greet(
+    input: &mut impl BufRead,
+    reply: &mut impl Write,
+    term: Option<u64>,
+    log: &mut File,
+) -> Result<Option<String>> {
+    let mut line = String::new();
+    input
+        .read_line(&mut line)
+        .map_err(|e| format!("read hello: {e}"))?;
+    let judged = match delta::parse_hello(&line) {
+        None if term.is_none() => return Ok(Some(line)),
+        None => Err(format!("no hello, first line '{}'", line.trim_end())),
+        Some(t) => t.and_then(|t| delta::judge_hello(term, t)),
+    };
+    match judged {
+        Ok(t) => {
+            reply
+                .write_all(delta::hello(t).as_bytes())
+                .map_err(|e| format!("hello reply: {e}"))?;
+            log_line!(log, "{} hello {t}", now_ns()).map_err(|e| e.to_string())?;
+            Ok(None)
+        }
+        Err(why) => {
+            // Best effort: the sender may be gone already.
+            let _ = reply.write_all(format!("refused {why}\n").as_bytes());
+            log_line!(log, "{} {HELLO_REFUSED} {why}", now_ns()).map_err(|e| e.to_string())?;
+            Err(format!("{HELLO_REFUSED} {why}"))
+        }
+    }
 }
 
 /// Serve one supervisor connection of delta batches (see [`run_delta`]).
@@ -306,12 +354,15 @@ fn serve(
     apply: &Mutex<Acks>,
     held_gen: &AtomicU64,
     archive: Option<&Path>,
+    term: Option<u64>,
 ) -> Result<()> {
     let (plant, crash_point, armed) = plants;
     let (stream, peer) = listener.accept().map_err(|e| format!("accept: {e}"))?;
     crate::tcpopt::tune_replication(std::os::fd::AsRawFd::as_raw_fd(&stream))?;
     let mut reply = stream.try_clone().map_err(|e| format!("{peer}: {e}"))?;
     let mut input = BufReader::new(stream);
+    // Before anything reaches the RAM file or the store.
+    let mut pending = greet(&mut input, &mut reply, term, log)?;
     let mut held = 0u64;
     // The device state of generation `held`: the base of the next delta.
     let mut held_dev: Vec<u8> = Vec::new();
@@ -320,11 +371,17 @@ fn serve(
     let mut pre: std::collections::BTreeMap<u64, Vec<u8>> = Default::default();
     let mut staged_for = 0u64;
     loop {
-        let mut line = String::new();
-        let n = input
-            .read_line(&mut line)
-            .map_err(|e| format!("{peer}: read header: {e}"))?;
-        if n == 0 {
+        let line = match pending.take() {
+            Some(l) => l,
+            None => {
+                let mut line = String::new();
+                input
+                    .read_line(&mut line)
+                    .map_err(|e| format!("{peer}: read header: {e}"))?;
+                line
+            }
+        };
+        if line.is_empty() {
             log_line!(log, "{} closed {peer}", now_ns()).map_err(|e| e.to_string())?;
             return Ok(());
         }
@@ -741,9 +798,9 @@ fn run_detector(
         // A hung QEMU under a live supervisor. Judged only once a
         // generation is held: the seed's cut holds QEMU's main loop for
         // as long as it copies all of RAM.
-        let stalled = last.filter(|h| detect::qemu_stalled(h)).filter(|_| {
-            held.load(Ordering::SeqCst) > 0 && now >= armed.saturating_add(timeout_ns)
-        });
+        let stalled = last
+            .filter(|h| detect::qemu_stalled(h))
+            .filter(|_| held.load(Ordering::SeqCst) > 0 && now >= armed.saturating_add(timeout_ns));
         let ask = if let Some(h) = stalled {
             Some((h, detect::Cause::QemuStalled))
         } else {
@@ -820,9 +877,8 @@ fn run_detector(
             .then(|| s.spawn(move || prepare_reemit(dir, &commits, inflight)));
         // Acks stopped after the grant, so the newest committed batch is
         // final. Planted: prepared and continued before any claim.
-        let loaded = promote::prepare_resident(
-            &mut qmp, dir, ram, log, true, keep, track, resave, start,
-        )?;
+        let loaded =
+            promote::prepare_resident(&mut qmp, dir, ram, log, true, keep, track, resave, start)?;
         let p = promote::cont(&mut qmp, loaded, |_| Ok(now_ns()))?;
         if let (Some(ring), Some(r)) = (&ring, reemit) {
             let r = r.join().map_err(|_| "re-emit preparation panicked")??;
@@ -862,7 +918,12 @@ fn wait_heartbeat(
             *last = Some(h);
             Ok(())
         }
-        Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) =>
+        {
             Ok(())
         }
         Err(e) => Err(format!("heartbeat socket: {e}")),
@@ -1552,6 +1613,7 @@ mod tests {
                     &apply,
                     &held,
                     None,
+                    None,
                 )
             });
             let mut up = TcpStream::connect(at).unwrap();
@@ -1573,5 +1635,94 @@ mod tests {
         let e = served.unwrap_err();
         assert!(e.contains("batch 2") && e.contains("acks stopped"), "{e}");
         assert_eq!(held.load(Ordering::SeqCst), 1);
+    }
+
+    /// TASK-0143: a receiver of term 2 refuses the old primary's stream
+    /// (term 1, it lost the lease) and a newer primary's (term 3, it
+    /// served on past this standby) before anything reaches the RAM file
+    /// or the store, though a batch follows the hello; term 2 is served.
+    #[test]
+    fn a_hello_of_another_term_is_refused_before_any_write() {
+        use crate::delta::PAGE;
+        use std::net::TcpStream;
+        let live = vec![5u8; 2 * PAGE];
+        let (h, payload) = delta::encode(1, 0, &[1], &live, b"dev");
+        let batch = [h.line().into_bytes(), payload].concat();
+        // One connection: hello `sent`, then the batch; the answers to
+        // both, the serve result, the generation held, the RAM and store.
+        let run = |name: &str, sent: u64| {
+            let d = scratch(name);
+            let ram_path = d.join("guest.ram");
+            fs::write(&ram_path, vec![0u8; 2 * PAGE]).unwrap();
+            let ram = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&ram_path)
+                .unwrap();
+            let mut log = File::create(d.join("receiver.log")).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let at = listener.local_addr().unwrap();
+            let apply = Mutex::new(Acks::new(1));
+            let (held, off) = (AtomicU64::new(0), AtomicBool::new(false));
+            let (answers, served) = std::thread::scope(|s| {
+                let server = s.spawn(|| {
+                    let plants = (false, None, &off);
+                    let (apply, held) = (&apply, &held);
+                    serve(
+                        &listener,
+                        &d,
+                        &ram,
+                        &mut log,
+                        plants,
+                        false,
+                        &off,
+                        apply,
+                        held,
+                        None,
+                        Some(2),
+                    )
+                });
+                let mut up = TcpStream::connect(at).unwrap();
+                up.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut acks = BufReader::new(up.try_clone().unwrap());
+                up.write_all(delta::hello(sent).as_bytes()).unwrap();
+                let _ = up.write_all(&batch);
+                let mut answers = String::new();
+                while acks.read_line(&mut answers).is_ok_and(|n| n > 0)
+                    && !answers.contains("committed")
+                {}
+                drop((up, acks));
+                (answers, server.join().unwrap())
+            });
+            let ram_now = fs::read(&ram_path).unwrap();
+            let stored = committed(&d).unwrap();
+            (
+                answers,
+                served,
+                held.load(Ordering::SeqCst),
+                ram_now,
+                stored,
+            )
+        };
+        for (sent, want) in [
+            (1, "stale-term sender 1, receiver 2"),
+            (3, "stale-term standby 2, sender 3: resync needed"),
+        ] {
+            let (answers, served, held, ram, stored) = run(&format!("hello-{sent}"), sent);
+            assert_eq!(answers, format!("refused {want}\n"));
+            assert_eq!(served.unwrap_err(), format!("{HELLO_REFUSED} {want}"));
+            assert!(delta::check_hello_reply(&answers, sent).is_err());
+            assert_eq!((held, stored.len()), (0, 0), "hello {sent}: a batch got in");
+            assert!(
+                ram.iter().all(|&b| b == 0),
+                "hello {sent}: RAM file written"
+            );
+        }
+        let (answers, served, held, ram, stored) = run("hello-2", 2);
+        assert_eq!(answers, format!("hello 2\n{}", delta::ack(1)));
+        assert!(delta::check_hello_reply(answers.lines().next().unwrap(), 2).is_ok());
+        assert!(served.is_ok(), "{served:?}");
+        assert_eq!((held, stored), (1, vec![1]));
+        assert_eq!(&ram[PAGE..], &live[PAGE..]);
     }
 }
