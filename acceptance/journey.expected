@@ -281,8 +281,11 @@ fence-grant-before-fence FAIL promoted-before-kill
 # nothing: exactly promoted-before-kill. What the grant is for: without
 # it a false detection is a second server.
 fence-promote-without-grant FAIL promoted-before-kill
-# fence-delayed-ack: what the fence is for (PRD open decision 2). Cut
-# policy output (pinned: one cut per reply, no background batch whose ack
+# fence-delayed-ack: what the fence is for (PRD open decision 2), judged
+# alone: the supervisor runs without the lease read before a late release
+# (--plant release-on-any-ack; TASK-0158 would otherwise end it
+# lost-lease on the late ack, see partition-old-primary-returns-late-ack).
+# Cut policy output (pinned: one cut per reply, no background batch whose ack
 # would be the delayed one). The client holds after ack K; everything the
 # replication link carries toward the primary is delayed 1.5 s (netem on
 # the switch-side port, far above the 50 ms detection timeout); the
