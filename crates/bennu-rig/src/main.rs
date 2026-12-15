@@ -67,8 +67,9 @@ internal (run by the rig inside its namespaces):
       [--victim GPA] [--keep-dev DIR] [--fuse yes|no] [--frames no|yes]
       [--pages raw|zlz4|xlz4] [--inflight K] [--preship R,K]
       [--keep-ram DIR] [--crash-point mid-cut|mid-transfer|after-ack]
-      [--heartbeat ADDR --heartbeat-ms N [--witness-heartbeat ADDR]]
-      checkpoint supervisor, in the primary's namespace; --ram: PoC-A2
+      [--heartbeat ADDR --heartbeat-ms N [--witness-heartbeat ADDR [--term T --node NAME]]]
+      checkpoint supervisor, in the primary's namespace; --term: the witness
+      term it serves under as NAME, said in a hello before the first batch; --ram: PoC-A2
       delta batches from that shared RAM file (cut: PoC-C, the fork's
       x-bennu-cut; cut-checked: plus the page compare as a cross-check),
       else PoC-A full checkpoints
@@ -366,6 +367,8 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
             "heartbeat",
             "heartbeat-ms",
             "witness-heartbeat",
+            "term",
+            "node",
             "fuse",
             "frames",
             "pages",
@@ -456,6 +459,15 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
             (None, _) => None,
             (Some(w), Some(_)) => Some(addr(w)?),
             (Some(_), None) => return Err("--witness-heartbeat needs --heartbeat".into()),
+        },
+        serving: match (o.get("term"), o.get("node"), o.get("witness-heartbeat")) {
+            (None, None, _) => None,
+            (Some(t), Some(n), Some(w)) => Some(bennu_rig::supervisor::Serving {
+                witness: addr(w)?,
+                term: t.parse().map_err(|e| format!("--term {t}: {e}"))?,
+                node: bennu_harness::text::parse_name(n)?,
+            }),
+            _ => return Err("--term and --node go together, with --witness-heartbeat".into()),
         },
         fuse: match o.get("fuse").map(String::as_str) {
             None | Some("yes") => true,
@@ -692,7 +704,9 @@ fn cmd_witness(args: &[String]) -> Result<(), String> {
     };
     let plant = o.get("plant").map(String::as_str);
     if let Some(p) = plant.filter(|p| !["grant-before-fence", "grant-on-claim"].contains(p)) {
-        return Err(format!("--plant {p}: known: grant-before-fence, grant-on-claim"));
+        return Err(format!(
+            "--plant {p}: known: grant-before-fence, grant-on-claim"
+        ));
     }
     bennu_rig::witness::run(&bennu_rig::witness::Config {
         listen: addr(&required(&o, "listen")?)?,

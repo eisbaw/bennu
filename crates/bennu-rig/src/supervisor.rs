@@ -402,6 +402,14 @@ pub enum Capture {
     Cut { ram: PathBuf, cross_check: bool },
 }
 
+/// Who this primary is at the witness, and under which term it serves.
+#[derive(Debug, Clone)]
+pub struct Serving {
+    pub witness: SocketAddr,
+    pub term: u64,
+    pub node: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     /// The primary VM's directory (its `supervisor.sock`).
@@ -446,6 +454,9 @@ pub struct Config {
     /// The witness's address: the same heartbeats go there too, from a
     /// second sender (PRD decision 15). Only with `heartbeat`.
     pub witness_heartbeat: Option<SocketAddr>,
+    /// The witness lease this primary serves under: said in the hello
+    /// that opens the replication stream (TASK-0143).
+    pub serving: Option<Serving>,
     /// Cut mode: fuse stop, cut and cont into one `x-bennu-cut` where
     /// nothing needs the guest held after the cut (`--fuse no`: never, for
     /// comparison).
@@ -910,6 +921,9 @@ pub fn run(cfg: &Config) -> Result<()> {
         None => Vec::new(),
     };
     let mut acks = BufReader::new(link.try_clone().map_err(|e| e.to_string())?);
+    if let Some(s) = &cfg.serving {
+        hello(&mut link, &mut acks, s.term)?;
+    }
     let mut log = OpenOptions::new()
         .append(true)
         .create_new(true)
@@ -2581,6 +2595,22 @@ fn pin_thread(cpu: usize) -> Result<()> {
     } else {
         Err(std::io::Error::last_os_error().to_string())
     }
+}
+
+/// Open the replication stream with the term this primary serves under
+/// (TASK-0143); anything but the same term back ends the supervisor.
+fn hello(link: &mut TcpStream, acks: &mut BufReader<TcpStream>, term: u64) -> Result<()> {
+    link.write_all(delta::hello(term).as_bytes())
+        .map_err(|e| format!("hello {term}: {e}"))?;
+    link.set_read_timeout(Some(CONNECT_TIMEOUT))
+        .map_err(|e| e.to_string())?;
+    let mut reply = String::new();
+    let read = acks
+        .read_line(&mut reply)
+        .map_err(|e| format!("hello {term}: no answer: {e}"));
+    link.set_read_timeout(None).map_err(|e| e.to_string())?;
+    read?;
+    delta::check_hello_reply(&reply, term)
 }
 
 fn connect_receiver(addr: SocketAddr) -> Result<TcpStream> {

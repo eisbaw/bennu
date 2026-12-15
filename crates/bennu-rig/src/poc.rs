@@ -676,7 +676,8 @@ fn run_with(
     // TASK-0061: the standby stalls while the guest's UDP stream fills the
     // queue; the run goes on to the kill once the acks resume.
     let taildrop = match ship.taildrop {
-        Some(td) => match stall_standby(&mut rig, &mut client, out, &rest, recv.id(), &release, td) {
+        Some(td) => match stall_standby(&mut rig, &mut client, out, &rest, recv.id(), &release, td)
+        {
             Ok(seen) => Some(seen),
             Err(e) => return Err(sup.explain(e)),
         },
@@ -1491,9 +1492,9 @@ fn missing_frames(gate_verdict: &str) -> Result<u64> {
             .map_err(|e| format!("gate-verdict: {k}: {e}"))
     };
     let (emitted, at_switch, held) = (n("emitted")?, n("at-switch")?, n("held")?);
-    emitted
-        .checked_sub(at_switch + held)
-        .ok_or_else(|| format!("gate-verdict: {at_switch} at the switch + {held} held > {emitted} emitted"))
+    emitted.checked_sub(at_switch + held).ok_or_else(|| {
+        format!("gate-verdict: {at_switch} at the switch + {held} held > {emitted} emitted")
+    })
 }
 
 /// The bound held (or, planted, was named as broken), the filter dropped,
@@ -1522,7 +1523,10 @@ fn judge_taildrop(
         seen.max_held_bytes,
         seen.dropped_during,
         recovery_ms.map_or("none".to_string(), |m| format!("{m:.1}")),
-        next.map_or("none".to_string(), |t| format!("{:.1}", (t - seen.released_t) as f64 / 1e6)),
+        next.map_or("none".to_string(), |t| format!(
+            "{:.1}",
+            (t - seen.released_t) as f64 / 1e6
+        )),
     );
     write_new(&out.join("taildrop"), &text)?;
     // Counts, not frames: a frame lost without being counted (or released
@@ -1530,7 +1534,9 @@ fn judge_taildrop(
     // the kill would count as held, not missing, and break it the other way;
     // the queue is far from full by then.
     ensure(missing == dropped_total, || {
-        format!("{missing} frame(s) missing at the switch, the filter dropped {dropped_total}\n{text}")
+        format!(
+            "{missing} frame(s) missing at the switch, the filter dropped {dropped_total}\n{text}"
+        )
     })?;
     let over = seen.max_held_bytes > TAILDROP_BOUND;
     if td.plant_unbounded {
@@ -2753,7 +2759,10 @@ fn oracle_with(
     // The seed cut reads all RAM (zero pages skipped) and, with the
     // cross-check, every cut compares all of it: allow for big guests.
     let ram_gib = u64::from(knobs.machine.ram_mib.div_ceil(1024));
-    let done = sup.wait_line("done", SUPERVISOR_TIMEOUT + Duration::from_secs(15 * ram_gib))?;
+    let done = sup.wait_line(
+        "done",
+        SUPERVISOR_TIMEOUT + Duration::from_secs(15 * ram_gib),
+    )?;
     // An ack means committed; the apply follows. Killing the receiver
     // before it left part of the last batch unapplied (found with a
     // writing guest, whose last batch is large).
@@ -3129,7 +3138,14 @@ pub fn tracking(out: &Path, scenario: &str, case: Tracking) -> Result<()> {
     // batch is the last; let its apply finish (see `wait_applied`).
     let last = read(out, "receiver.log")?
         .lines()
-        .filter_map(|l| l.split(" committed ").nth(1)?.split(' ').next()?.parse::<u64>().ok())
+        .filter_map(|l| {
+            l.split(" committed ")
+                .nth(1)?
+                .split(' ')
+                .next()?
+                .parse::<u64>()
+                .ok()
+        })
         .max()
         .ok_or("receiver.log: nothing committed")?;
     wait_applied(out, last)?;
@@ -3470,7 +3486,9 @@ fn later_fork_cut(rig: &mut Rig, cut: &Path, dev: &Path) -> Result<()> {
 /// `ram_size` RAM block). Pure.
 fn skipped_outcome(d: &[oracle::PageDiff], skipped: &[u64], ram_size: u64) -> String {
     let page = |g| oracle::offset(g, ram_size) / crate::delta::PAGE as u64;
-    let all_skipped = d.iter().all(|p| skipped.binary_search(&page(p.gpa)).is_ok());
+    let all_skipped = d
+        .iter()
+        .all(|p| skipped.binary_search(&page(p.gpa)).is_ok());
     match d {
         [] => "equal".into(),
         _ if all_skipped => "names-skipped-pass".into(),
@@ -3651,10 +3669,25 @@ fn check_target_cmdline(out: &Path) -> Result<()> {
 /// protected (`pinger.rs`); [`stop_seed_pinger`] once its first cut is
 /// acknowledged.
 pub(crate) fn start_seed_pinger(rig: &mut Rig, out: &Path) -> Result<(Child, PathBuf)> {
-    let (exe, log) = (rig.exe().to_string_lossy().into_owned(), out.join("seed-pings"));
+    let (exe, log) = (
+        rig.exe().to_string_lossy().into_owned(),
+        out.join("seed-pings"),
+    );
     let (to, l) = (GUEST_IP.to_string(), log.to_string_lossy().into_owned());
-    let argv = [exe.as_str(), "pinger", "--to", &to, "--interval-ms", "10", "--log", &l];
-    Ok((rig.spawn_logged(CLIENT, &argv, &out.join("pinger.stderr"))?, log))
+    let argv = [
+        exe.as_str(),
+        "pinger",
+        "--to",
+        &to,
+        "--interval-ms",
+        "10",
+        "--log",
+        &l,
+    ];
+    Ok((
+        rig.spawn_logged(CLIENT, &argv, &out.join("pinger.stderr"))?,
+        log,
+    ))
 }
 
 /// Kill the pinger and write `seed-hold` from its log: the longest the
@@ -3667,7 +3700,9 @@ pub(crate) fn stop_seed_pinger((mut c, log): (Child, PathBuf), out: &Path) -> Re
     c.wait().map_err(|e| format!("pinger: {e}"))?;
     let text = fs::read_to_string(&log).map_err(|e| format!("{}: {e}", log.display()))?;
     let s = crate::pinger::summary(&text)?;
-    ensure(s.echoes > 0, || "seed pinger: no echo answered or lost".to_string())?;
+    ensure(s.echoes > 0, || {
+        "seed pinger: no echo answered or lost".to_string()
+    })?;
     let hold = format!(
         "bennu-seed-hold 1\nechoes {}\nlost {}\nmax-rtt-ms {:.1}\n",
         s.echoes,
@@ -3843,8 +3878,18 @@ pub(crate) fn start_supervisor(
     let (hb_to, hb_ms) = (heartbeat_addr(), HEARTBEAT_MS.to_string());
     // The same heartbeats to the witness (PRD decision 15).
     let wit_to = crate::fence::witness_addr().to_string();
+    // The witness's initial lease: this node holds term 1.
+    let term = crate::fence::FIRST_TERM.to_string();
     if a.heartbeat {
-        argv.extend(["--heartbeat", &hb_to, "--heartbeat-ms", &hb_ms, "--witness-heartbeat", &wit_to]);
+        argv.extend([
+            "--heartbeat",
+            &hb_to,
+            "--heartbeat-ms",
+            &hb_ms,
+            "--witness-heartbeat",
+            &wit_to,
+        ]);
+        argv.extend(["--term", &term, "--node", node]);
     }
     if !a.fuse {
         argv.extend(["--fuse", "no"]);
@@ -5197,7 +5242,8 @@ mod tests {
 
     #[test]
     fn taildrop_accounting_reads_the_gate_files() {
-        let v = "bennu-gate-verdict 1\nverdict FAIL\ncommitted 3\nemitted 10\nat-switch 6\nheld 1\n";
+        let v =
+            "bennu-gate-verdict 1\nverdict FAIL\ncommitted 3\nemitted 10\nat-switch 6\nheld 1\n";
         assert_eq!(missing_frames(v), Ok(3));
         assert!(missing_frames("emitted 1\nat-switch 2\nheld 0\n").is_err());
         assert!(missing_frames("emitted 1\n").is_err());
@@ -5252,7 +5298,10 @@ mod tests {
         );
         assert_eq!(parse_eval("eval-pocj-kv").unwrap().link, None);
         let s = parse_eval("eval-fused-kv-m8192-ls2").unwrap();
-        assert_eq!((s.eval, s.live_seed), (Some(("fused m8192 v1 ls2", "kv")), Some(2)));
+        assert_eq!(
+            (s.eval, s.live_seed),
+            (Some(("fused m8192 v1 ls2", "kv")), Some(2))
+        );
         assert_eq!(parse_eval("eval-fused-kv").unwrap().live_seed, None);
         assert!(parse_eval("eval-fused-kv-ls0").is_err());
         assert!(parse_eval("eval-fused-kv-ls1-ls2").is_err());
@@ -5284,15 +5333,37 @@ mod tests {
         );
         assert_eq!(s.eval.unwrap().0, "fused m8192 v4 ring");
         assert!(s.link.is_some());
-        assert_eq!(parse_eval("eval-fused-kv-v2").unwrap().eval.unwrap().0, "fused m128 v2");
-        assert_eq!(parse_eval("eval-fused-kv").unwrap().knobs.machine, Default::default());
-        for bad in ["eval-fused-kv-m0", "eval-fused-kv-v2-v4", "eval-fused-kv-ring-ring"] {
+        assert_eq!(
+            parse_eval("eval-fused-kv-v2").unwrap().eval.unwrap().0,
+            "fused m128 v2"
+        );
+        assert_eq!(
+            parse_eval("eval-fused-kv").unwrap().knobs.machine,
+            Default::default()
+        );
+        for bad in [
+            "eval-fused-kv-m0",
+            "eval-fused-kv-v2-v4",
+            "eval-fused-kv-ring-ring",
+        ] {
             assert!(parse_eval(bad).is_err(), "{bad}");
         }
         let m = parse_scale_oracle("scale-oracle-m8192-v4-ring").unwrap();
-        assert_eq!((m.ram_mib, m.vcpus, m.dirty_ring), (8192, 4, Some(DIRTY_RING)));
-        assert_eq!(parse_scale_oracle("scale-oracle-m128-v1").unwrap().dirty_ring, None);
-        for bad in ["scale-oracle-v4", "scale-oracle-m1-v1-x", "scale-oracle-m1-v0"] {
+        assert_eq!(
+            (m.ram_mib, m.vcpus, m.dirty_ring),
+            (8192, 4, Some(DIRTY_RING))
+        );
+        assert_eq!(
+            parse_scale_oracle("scale-oracle-m128-v1")
+                .unwrap()
+                .dirty_ring,
+            None
+        );
+        for bad in [
+            "scale-oracle-v4",
+            "scale-oracle-m1-v1-x",
+            "scale-oracle-m1-v0",
+        ] {
             assert!(parse_scale_oracle(bad).is_err(), "{bad}");
         }
         // PoC-F: retention and background interval.

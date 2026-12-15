@@ -137,9 +137,9 @@ impl Case {
             Case::StandbyKilled { .. } | Case::WitnessUnreachable | Case::ClientCut => {
                 Outcome::Outage
             }
-            Case::WitnessKilled
-            | Case::PrimaryWitnessCut
-            | Case::Weather { failover: false } => Outcome::PrimaryServes,
+            Case::WitnessKilled | Case::PrimaryWitnessCut | Case::Weather { failover: false } => {
+                Outcome::PrimaryServes
+            }
             _ => Outcome::Promoted,
         }
     }
@@ -295,7 +295,7 @@ const WEATHER_EARLY_ACK: u64 = 2;
 const RETURN_TRANSACTIONS: u64 = 60;
 /// The term the primary serves under from the start (the witness's
 /// initial lease).
-const FIRST_TERM: u64 = 1;
+pub(crate) const FIRST_TERM: u64 = 1;
 
 pub fn run(out: &Path, seed: u64, scenario: &str, case: Case) -> Result<()> {
     run_with(out, seed, scenario, case, Opts::default())
@@ -386,7 +386,10 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     let witness_at = witness_addr();
     let plant = if case == Case::GrantBeforeFence {
         Some("grant-before-fence")
-    } else if weather.as_ref().is_some_and(|w| w.3 == Some(crate::weather::Plant::GrantOnClaim)) {
+    } else if weather
+        .as_ref()
+        .is_some_and(|w| w.3 == Some(crate::weather::Plant::GrantOnClaim))
+    {
         Some("grant-on-claim")
     } else {
         None
@@ -458,7 +461,8 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
             Some("early-release")
         } else if weather
             .as_ref()
-            .is_some_and(|w| w.3 == Some(crate::weather::Plant::ReleaseOnSend)) {
+            .is_some_and(|w| w.3 == Some(crate::weather::Plant::ReleaseOnSend))
+        {
             Some("release-on-send")
         } else {
             None
