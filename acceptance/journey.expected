@@ -249,7 +249,8 @@ poc-c-production PASS
 # in the witness namespace holds the lease (term, holder), term 1 held by
 # the primary. The primary's supervisor sends its heartbeats to the
 # witness too (PRD decision 15). The standby's detector, on lost
-# heartbeats, claims term 2 carrying term 1 while it still applies; the
+# heartbeats and an unanswered probe (or past the silent bound), claims
+# term 2 carrying term 1 while it still applies; the
 # witness grants term T+1 only to a claim carrying T, only if it has not
 # heard the holder itself for the 50 ms timeout, and only after its fence
 # agent (in the switch namespace)
@@ -327,12 +328,13 @@ fence-standby-killed-unprotected FAIL outcome-mismatch
 # fence-freeze-qemu, fence-freeze-supervisor (TASK-0072): a hung process
 # on a live primary. On ack K one of the primary's processes is frozen
 # (SIGSTOP, every thread seen stopped; rig log `freeze`, the fault); its
-# links stay up. The heartbeat
+# links stay up and its kernel answers the standby's probe. The heartbeat
 # reports how long QEMU has left a liveness query unanswered. QEMU
 # frozen: the supervisor keeps sending, the reported age passes the stall
 # bound and the standby detects (cause qemu-stalled). Supervisor frozen:
-# both heartbeats stop (one process sends them), so the standby and the
-# witness time out alike (cause silent). Then claim, fence, grant, promote,
+# both heartbeats stop (one process sends them); the probe is answered
+# until the silent bound (cause silent-bound), then the witness, which has
+# not heard the primary either, grants. Then claim, fence, grant, promote,
 # as fence-partition. PASS. Checked in the run: the detection cause, fault
 # -> detected within the stated bound plus slack, and the fence before
 # the RARP.
