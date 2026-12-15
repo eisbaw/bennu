@@ -18,6 +18,14 @@
 //!   (the rig's policy): the first failed write ends the supervisor, the
 //!   gate holds, and the run must not pass; the error must name the full
 //!   file system.
+//!
+//! A silent witness client (TASK-0165): `witness-silent-client`. Just
+//! before the kill the rig opens a TCP connection to the witness from the
+//! standby's namespace and never sends on it. The standby's claim follows
+//! within the detection timeout; kill -> promoted must stay within
+//! [`SILENT_BOUND`] and the checker must say PASS. A witness that serves
+//! one connection at a time waits out its read timeout on the silent one
+//! first (1 s before this task).
 
 use std::fs;
 use std::io::Write;
@@ -45,15 +53,19 @@ const AFTER_KILL: u64 = 30;
 const LOG_TMPFS: &str = "8m";
 /// Bounds kill -> the standby's QEMU running.
 const PROMOTED_BOUND: Duration = Duration::from_secs(10);
+/// `witness-silent-client`: kill -> promoted at most this (seen running by
+/// the rig's poll; detection alone is 50 ms, a loaded host adds to it).
+const SILENT_BOUND: Duration = Duration::from_millis(500);
 /// What a failed log write says ([`crate::evlog`]'s report, or a
 /// supervisor's error under the complete policy).
 const NO_SPACE: &str = "No space left on device";
 
 pub fn run(out: &Path, seed: u64, scenario: &str) -> Result<()> {
-    let complete = match scenario {
-        "node-log-full" => false,
-        "node-log-full-complete" => true,
-        _ => return Err(format!("{scenario}: not a node-log-full journey")),
+    let (fill_logs, complete) = match scenario {
+        "node-log-full" => (true, false),
+        "node-log-full-complete" => (true, true),
+        "witness-silent-client" => (false, false),
+        _ => return Err(format!("{scenario}: not a nodefault journey")),
     };
     let sched = journey_setup_with(out, seed, scenario, POSITIVE_REPLY_TIMEOUT_MS, HoldAt::None, |s| {
         s.faults.clear();
@@ -67,7 +79,11 @@ pub fn run(out: &Path, seed: u64, scenario: &str) -> Result<()> {
     let mut logs = Vec::new();
     for node in [PRIMARY, STANDBY] {
         let ram = rig.mount_tmpfs_sized(&format!("{node}-ram"), &tmpfs)?;
-        let dir = rig.mount_tmpfs_sized(&format!("{node}-logs"), LOG_TMPFS)?;
+        let dir = if fill_logs {
+            Some(rig.mount_tmpfs_sized(&format!("{node}-logs"), LOG_TMPFS)?)
+        } else {
+            None
+        };
         let spec = nodes::Spec {
             node,
             role: if node == PRIMARY { crate::node::Role::Primary } else { crate::node::Role::Standby },
@@ -76,10 +92,10 @@ pub fn run(out: &Path, seed: u64, scenario: &str) -> Result<()> {
             supervise: Vec::new(),
             receive: Vec::new(),
             extra: if complete { vec!["logs complete".into()] } else { Vec::new() },
-            log_dir: Some(&dir),
+            log_dir: dir.as_deref(),
         };
         nodes::write(&rig, out, &spec)?;
-        logs.push(dir);
+        logs.extend(dir);
     }
     let agent = rig.start_fence_agent(false)?;
     rig.mount_tmpfs("witness-state")?;
@@ -132,6 +148,7 @@ pub fn run(out: &Path, seed: u64, scenario: &str) -> Result<()> {
         }
         Err(e) => return Err(e),
     };
+    let silent = if fill_logs { None } else { Some(silent_client(&mut rig, out)?) };
     let mut observed = Vec::new();
     observe(&mut rig, STANDBY, &mut observed)?;
     let kill_t = rig.kill_node_frozen(PRIMARY, Some(trigger.seq))?;
@@ -156,6 +173,18 @@ pub fn run(out: &Path, seed: u64, scenario: &str) -> Result<()> {
     crate::rig::stop_tree(standby.child())?;
     no_rig_promotion(out)?;
     say(&format!("{scenario}: exit {exit:?}\n{text}"));
+    if let Some(mut c) = silent {
+        let _ = c.kill();
+        let _ = c.wait();
+        let ms = (promoted_t - kill_t) / 1_000_000;
+        write_new(&out.join("silent-client"), &format!("kill-to-promoted-ms {ms}\nbound-ms {}\n", SILENT_BOUND.as_millis()))?;
+        ensure(exit == Some(0), || format!("silent witness client: not PASS (exit {exit:?}):\n{text}"))?;
+        ensure(ms <= SILENT_BOUND.as_millis() as u64, || {
+            format!("silent witness client: kill -> promoted {ms} ms, over {SILENT_BOUND:?}")
+        })?;
+        say(&format!("{scenario}: a silent witness connection open at the kill; kill -> promoted {ms} ms (bound {SILENT_BOUND:?})"));
+        return Ok(());
+    }
     if complete {
         ensure(exit != Some(0), || format!("complete logs on a full file system passed:\n{text}"))?;
         return Ok(());
@@ -195,6 +224,23 @@ fn fill_up(dir: &Path) -> Result<u64> {
         n += 1;
     }
     Ok(n)
+}
+
+/// A TCP connection to the witness from the standby's namespace that
+/// sends nothing; returns once it is open (the process holds it).
+fn silent_client(rig: &mut Rig, out: &Path) -> Result<std::process::Child> {
+    use std::io::BufRead;
+    let w = crate::fence::witness_addr();
+    let script = format!("exec 3<>/dev/tcp/{}/{} && echo open && exec sleep 60", w.ip(), w.port());
+    let mut c = rig.spawn_logged(STANDBY, &["bash", "-c", &script], &out.join("silent-client.stderr"))?;
+    let mut line = String::new();
+    std::io::BufReader::new(c.stdout.take().expect("piped"))
+        .read_line(&mut line)
+        .map_err(|e| format!("silent client: {e}"))?;
+    ensure(line.trim() == "open", || {
+        format!("silent client: no connection to {w}: '{}' {}", line.trim(), crate::poc::read(out, "silent-client.stderr").unwrap_or_default())
+    })?;
+    Ok(c)
 }
 
 /// The node agent's stderr in the run directory (its roles' stderr lines

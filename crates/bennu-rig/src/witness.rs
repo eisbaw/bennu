@@ -10,8 +10,11 @@
 //! agent's confirmation. No confirmation within the fence timeout: it
 //! refuses and keeps the lease (fail closed). The lease is written to the
 //! state file (staged, fsynced, renamed) before the grant is answered, so
-//! a restarted witness never grants the same term twice. Claims are
-//! served one at a time, so two claims never race.
+//! a restarted witness never grants the same term twice. Each connection
+//! is served on a thread of its own with a short read timeout
+//! ([`REQUEST_TIMEOUT`]), so a silent client delays nobody; claims are
+//! decided one at a time, so two claims never race, and a `lease` read
+//! never waits for a claim's fence (TASK-0165).
 //!
 //! A claim from the node that already holds `T+1`, carrying `T`, is
 //! answered with the same grant again: a standby whose reply was lost
@@ -228,6 +231,7 @@ pub fn parse_reply(line: &str) -> Result<Reply> {
 // ---- witness IO -----------------------------------------------------------
 
 /// Witness options (`bennu-rig witness`).
+#[derive(Debug, Clone)]
 pub struct Config {
     pub listen: SocketAddr,
     pub state: PathBuf,
@@ -349,30 +353,95 @@ impl Heard {
     }
 }
 
-/// Serve claims one at a time, forever. Prints `listening <addr> term <T>
-/// holder <h> restored|new` on stdout once bound.
+/// How long a connection may take to send its request line. Clients send
+/// it right after connecting; this only bounds a silent one's thread.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// What the connection threads share.
+struct Shared {
+    cfg: Config,
+    /// The lease, locked only to read or replace it: a `lease` request
+    /// never waits behind a claim's fence.
+    lease: Mutex<Lease>,
+    /// Held for a claim's whole decision: claims never race.
+    claims: Mutex<()>,
+    log: Mutex<File>,
+    heard: Heard,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Shared {
+    fn note(&self, line: &str) {
+        // One write per line: a restarted witness appends to the same log.
+        if let Err(e) = lock(&self.log).write_all(format!("{} {line}\n", now_ns()).as_bytes()) {
+            eprintln!("bennu-rig witness: {}: {e}", self.cfg.log.display());
+        }
+    }
+
+    /// One connection: one request line, one reply line.
+    fn serve(&self, mut conn: TcpStream) {
+        let peer = conn
+            .peer_addr()
+            .map_or_else(|_| "?".to_string(), |a| a.to_string());
+        let mut line = String::new();
+        let read = conn
+            .set_read_timeout(Some(REQUEST_TIMEOUT))
+            .and_then(|()| BufReader::new(&conn).read_line(&mut line));
+        if let Err(e) = read {
+            self.note(&format!("read-error {peer} {e}"));
+            return;
+        }
+        let reply = match parse_claim(&line) {
+            Err(_) if line.trim_end() == "lease" => {
+                let l = lock(&self.lease);
+                format!("lease {} {}", l.term, l.holder)
+            }
+            Err(e) => format!("refused bad-request {e}"),
+            Ok(claim) => {
+                let _one = lock(&self.claims);
+                self.note(&format!("claim {} {} from {peer}", claim.term, claim.node));
+                let mut lease = lock(&self.lease).clone();
+                let age = self.heard.age(&lease.holder, now_ns());
+                let r = answer(&self.cfg, &mut lease, &claim, age, &mut |l: &str| self.note(l));
+                *lock(&self.lease) = lease;
+                r
+            }
+        };
+        self.note(&format!("reply {reply}"));
+        if let Err(e) = conn.write_all(format!("{reply}\n").as_bytes()) {
+            self.note(&format!("write-error {peer} {e}"));
+        }
+    }
+}
+
+/// Serve requests forever, each connection on its own thread. Prints
+/// `listening <addr> term <T> holder <h> restored|new` on stdout once bound.
 pub fn run(cfg: &Config) -> Result<()> {
     let init = Lease {
         term: 1,
         holder: cfg.init_holder.clone(),
     };
-    let (mut lease, restored) = load_or_init(&cfg.state, &init)?;
-    let mut log = OpenOptions::new()
+    let (lease, restored) = load_or_init(&cfg.state, &init)?;
+    let log = OpenOptions::new()
         .append(true)
         .create(true)
         .open(&cfg.log)
         .map_err(|e| format!("{}: {e}", cfg.log.display()))?;
-    let mut note = |line: &str| {
-        // One write per line: a restarted witness appends to the same log.
-        if let Err(e) = log.write_all(format!("{} {line}\n", now_ns()).as_bytes()) {
-            eprintln!("bennu-rig witness: {}: {e}", cfg.log.display());
-        }
-    };
     let listener =
         TcpListener::bind(cfg.listen).map_err(|e| format!("bind {}: {e}", cfg.listen))?;
     let heard = Heard::start(cfg.listen, &cfg.log)?;
     let how = if restored { "restored" } else { "new" };
-    note(&format!(
+    let shared = Arc::new(Shared {
+        cfg: cfg.clone(),
+        lease: Mutex::new(lease.clone()),
+        claims: Mutex::new(()),
+        log: Mutex::new(log),
+        heard,
+    });
+    shared.note(&format!(
         "start term {} holder {} {how}",
         lease.term, lease.holder
     ));
@@ -382,36 +451,12 @@ pub fn run(cfg: &Config) -> Result<()> {
     );
     io::stdout().flush().map_err(|e| e.to_string())?;
     for conn in listener.incoming() {
-        let mut conn = match conn {
-            Ok(c) => c,
-            Err(e) => {
-                note(&format!("accept-error {e}"));
-                continue;
+        match conn {
+            Ok(c) => {
+                let s = Arc::clone(&shared);
+                thread::spawn(move || s.serve(c));
             }
-        };
-        let peer = conn
-            .peer_addr()
-            .map_or_else(|_| "?".to_string(), |a| a.to_string());
-        let mut line = String::new();
-        let read = conn
-            .set_read_timeout(Some(Duration::from_secs(1)))
-            .and_then(|()| BufReader::new(&conn).read_line(&mut line));
-        if let Err(e) = read {
-            note(&format!("read-error {peer} {e}"));
-            continue;
-        }
-        let reply = match parse_claim(&line) {
-            Err(_) if line.trim_end() == "lease" => format!("lease {} {}", lease.term, lease.holder),
-            Err(e) => format!("refused bad-request {e}"),
-            Ok(claim) => {
-                note(&format!("claim {} {} from {peer}", claim.term, claim.node));
-                let age = heard.age(&lease.holder, now_ns());
-                answer(cfg, &mut lease, &claim, age, &mut note)
-            }
-        };
-        note(&format!("reply {reply}"));
-        if let Err(e) = conn.write_all(format!("{reply}\n").as_bytes()) {
-            note(&format!("write-error {peer} {e}"));
+            Err(e) => shared.note(&format!("accept-error {e}")),
         }
     }
     Err("witness: listener ended".into())

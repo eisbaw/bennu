@@ -512,7 +512,8 @@ weather-short seed="1": qemu-bin guest
 # then the per-cycle timing rows (`reprotect` files); failover-cycles (three failovers, each old
 # primary back as standby and re-protected by the nodes, one checker run per kill) and its plant
 # (the returning node starts as primary against the lease: FAIL promoted-before-kill), with the
-# per-round timing (`failover-cycles` files)
+# per-round timing (`failover-cycles` files); failover-cycles-5 (ten role changes, then each node
+# must hold at most one store, one old VM directory and ROLE_DIRS_KEPT role directories: `dirs`)
 reprotect n="3": qemu-bin guest
     #!/usr/bin/env bash
     set -euo pipefail
@@ -521,7 +522,7 @@ reprotect n="3": qemu-bin guest
     mkdir -p "$dir"
     bad=0
     for r in $(seq 1 {{ n }}); do
-        for s in poc-c-reseed-oracle poc-c-reseed-skip-pass poc-c-reseed-no-restart reprotect-cycles reprotect-witness-return reprotect-stale-hello failover-cycles failover-cycles-ignore-lease; do
+        for s in poc-c-reseed-oracle poc-c-reseed-skip-pass poc-c-reseed-no-restart reprotect-cycles reprotect-witness-return reprotect-stale-hello failover-cycles failover-cycles-5 failover-cycles-ignore-lease; do
             if target/debug/bennu-rig scenario "$s" --out "$dir/$s-r$r" --seed "$r" >"$dir/$s-r$r.log" 2>&1; then
                 echo "$s run $r: $(grep -hE '^(outcome|verdict)' "$dir/$s-r$r/oracle" "$dir/$s-r$r/verdict" 2>/dev/null | tr '\n' ' ')"
             else
@@ -634,6 +635,27 @@ log-full n="3": qemu-bin guest
                 echo "$s run $r: failed, see $dir/$s-r$r.log" >&2
             fi
         done
+    done
+    echo "runs in $dir; $bad failed"
+    [ "$bad" -eq 0 ]
+
+# TASK-0165, outside the e2e budget: a silent TCP connection to the witness open at the kill, N
+# runs; each must PASS with kill -> promoted within 500 ms (the serial witness took about 1 s)
+witness-silent n="3": qemu-bin guest
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build --workspace --locked
+    dir="target/witness-silent/$(date +%Y%m%dT%H%M%S)-$$"
+    mkdir -p "$dir"
+    bad=0
+    for r in $(seq 1 {{ n }}); do
+        s=witness-silent-client
+        if target/debug/bennu-rig scenario "$s" --out "$dir/$s-r$r" --seed "$r" >"$dir/$s-r$r.log" 2>&1; then
+            echo "$s run $r: $(head -1 "$dir/$s-r$r/silent-client")"
+        else
+            bad=$((bad + 1))
+            echo "$s run $r: failed, see $dir/$s-r$r.log" >&2
+        fi
     done
     echo "runs in $dir; $bad failed"
     [ "$bad" -eq 0 ]

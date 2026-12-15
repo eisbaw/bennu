@@ -4,16 +4,18 @@
 //!   write error is the caller's error, as it always was: a judge that
 //!   reads a log with a hole would judge wrong.
 //! - bounded (`--logs bounded`, set by the node agent for itself and its
-//!   children): a file that would grow past [`CAP`] is copied to
-//!   `<name>.1` (replacing the older copy) and emptied, and a failed open
-//!   or write is reported on stderr and dropped. A full or read-only file
+//!   children): a file that would grow past [`CAP`] is renamed to
+//!   `<name>.1` (replacing the older one) and a new one started, and a
+//!   failed open or write is reported on stderr and dropped. A full or read-only file
 //!   system costs evidence, never the supervisor or the receiver: nothing
 //!   decides by reading these logs.
 //!
-//! Rotation empties the file in place (`set_len(0)`): every handle is
-//! `O_APPEND`, so other handles of the same file (the receiver's threads)
-//! write at the new end. A line racing the copy may be lost; a bounded log
-//! is evidence, not a record.
+//! Rotation renames, never copies: a copy of the old file blocked for
+//! seconds on a loaded ZFS host, and the supervisor writes its logs on
+//! the cut path. Every write checks that the path still names this
+//! handle's file; another handle of the same log (the receiver's threads)
+//! that rotated it, or a file that could not be opened before, makes it
+//! reopen the path. A bounded log is evidence, not a record.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -103,15 +105,7 @@ impl Sink {
     /// Bounded: rotate if `len` more bytes would pass the cap, then write
     /// them all; any error is reported once per streak and dropped.
     fn write_bounded(&mut self, buf: &[u8]) {
-        let Some(f) = self.file.as_mut() else { return };
-        let r = f.metadata().and_then(|m| {
-            if m.len() > 0 && m.len() + buf.len() as u64 > self.cap {
-                // The older copy is best effort; emptying is what bounds.
-                let _ = fs::copy(&self.path, rotated(&self.path));
-                f.set_len(0)?;
-            }
-            f.write_all(buf)
-        });
+        let r = self.current(buf.len() as u64).and_then(|f| f.write_all(buf));
         match r {
             Ok(()) if self.failing => {
                 self.failing = false;
@@ -124,6 +118,31 @@ impl Sink {
             }
             Err(_) => {}
         }
+    }
+}
+
+impl Sink {
+    /// Bounded: the file `more` bytes go to. The path is followed: reopened
+    /// if it names another file (rotated by another handle) or none was
+    /// open; renamed to [`rotated`] and started again if `more` would pass
+    /// the cap.
+    fn current(&mut self, more: u64) -> io::Result<&mut File> {
+        use std::os::unix::fs::MetadataExt;
+        let at_path = fs::metadata(&self.path).ok().map(|m| (m.dev(), m.ino()));
+        let ours = match &self.file {
+            Some(f) => Some(f.metadata()?),
+            None => None,
+        };
+        match ours {
+            Some(m) if Some((m.dev(), m.ino())) == at_path => {
+                if m.len() > 0 && m.len() + more > self.cap {
+                    fs::rename(&self.path, rotated(&self.path))?;
+                    self.file = Some(OpenOptions::new().append(true).create(true).open(&self.path)?);
+                }
+            }
+            _ => self.file = Some(OpenOptions::new().append(true).create(true).open(&self.path)?),
+        }
+        Ok(self.file.as_mut().expect("opened above"))
     }
 }
 

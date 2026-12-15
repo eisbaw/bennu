@@ -28,7 +28,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 110] = [
+pub const NAMES: [&str; 112] = [
     "gate-kernel",
     "gate",
     "gate-early-release",
@@ -112,8 +112,10 @@ pub const NAMES: [&str; 110] = [
     "reprotect-stale-hello",
     "reprotect-witness-return",
     "failover-cycles",
+    "failover-cycles-5",
     "node-log-full",
     "node-log-full-complete",
+    "witness-silent-client",
     "failover-cycles-ignore-lease",
     "fence-witness-unreachable",
     "fence-freeze-qemu",
@@ -317,8 +319,12 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
         "fence-standby-killed-unprotected" => {
             crate::fence::run(out, seed, name, Fence::StandbyKilled { unprotected: true })
         }
-        "failover-cycles" | "failover-cycles-ignore-lease" => crate::cycles::run(out, seed, name),
-        "node-log-full" | "node-log-full-complete" => crate::nodefault::run(out, seed, name),
+        "failover-cycles" | "failover-cycles-5" | "failover-cycles-ignore-lease" => {
+            crate::cycles::run(out, seed, name)
+        }
+        "node-log-full" | "node-log-full-complete" | "witness-silent-client" => {
+            crate::nodefault::run(out, seed, name)
+        }
         "partition-old-primary-returns-late-ack" => {
             crate::fence::run(out, seed, name, Fence::ReturnsLateAck { any: false })
         }
