@@ -637,3 +637,24 @@ log-full n="3": qemu-bin guest
     done
     echo "runs in $dir; $bad failed"
     [ "$bad" -eq 0 ]
+
+# TASK-0165, outside the e2e budget: a silent TCP connection to the witness open at the kill, N
+# runs; each must PASS with kill -> promoted within 500 ms (the serial witness took about 1 s)
+witness-silent n="3": qemu-bin guest
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build --workspace --locked
+    dir="target/witness-silent/$(date +%Y%m%dT%H%M%S)-$$"
+    mkdir -p "$dir"
+    bad=0
+    for r in $(seq 1 {{ n }}); do
+        s=witness-silent-client
+        if target/debug/bennu-rig scenario "$s" --out "$dir/$s-r$r" --seed "$r" >"$dir/$s-r$r.log" 2>&1; then
+            echo "$s run $r: $(head -1 "$dir/$s-r$r/silent-client")"
+        else
+            bad=$((bad + 1))
+            echo "$s run $r: failed, see $dir/$s-r$r.log" >&2
+        fi
+    done
+    echo "runs in $dir; $bad failed"
+    [ "$bad" -eq 0 ]
