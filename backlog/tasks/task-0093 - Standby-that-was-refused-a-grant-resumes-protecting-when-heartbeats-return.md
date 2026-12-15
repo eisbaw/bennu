@@ -1,10 +1,11 @@
 ---
 id: TASK-0093
 title: Standby that was refused a grant resumes protecting when heartbeats return
-status: To Do
-assignee: []
+status: In Progress
+assignee:
+  - '@claude'
 created_date: '2026-12-13T23:53:05Z'
-updated_date: '2026-12-15T02:02:06Z'
+updated_date: '2026-12-15T05:19:33Z'
 labels:
   - hardening
   - wave-4
@@ -38,4 +39,6 @@ Fable backlog refinement 2 (2026-12-15): high, mvp. receiver.rs run_detector: on
 forward-carried from TASK-0150: part (1) is done: the standby asks the witness BEFORE stop_acks; a refusal or an unreachable witness leaves it applying and acking (pocj-refused-isolate: refused, committed newer batches, promoted later). stop_acks now only follows a grant, so a refused claim no longer costs a standby. What remains here is a standby that was granted but... (cannot happen without promotion) - re-check whether this task is now only TASK-0134/0138's reseed.
 
 Clarification of the note above: after TASK-0150 acks stop only on a grant, and a grant always leads to promotion, so the 'refused after stop_acks' dead standby no longer arises. What this task still covers is a standby that lost its stream for other reasons and needs a reseed (TASK-0134/0138).
+
+Part landed (merge a665c18, gate e2e exit 0 at 421 s on the branch tip): witness 'lease' request; a receiver whose stream ended asks the lease every 250 ms and ends resync-needed when another node holds a later term (its own later term is its grant); every resync path (stale-term claim, that lease, a hello of a later term) exits 3. weather-data-down-kill now asks for exit 3 (seen: refused stale-term 57 ms after the kill, exit 3). After TASK-0150 a refused/unanswered claim leaves the standby applying, so the only ways out are: back to applying (refusal, or heartbeats return before the primary goes sole: its in-flight batch is acked) or exit 3 to be re-seeded. AC1's journey (reprotect-witness-return) lands with TASK-0138, whose re-seed it needs. Known gap: a grant followed by a failed promotion (redo/load/cont error) ends the detector exit 1 with the primary fenced: an outage needing an operator; not addressed (the grant made it the authority).
 <!-- SECTION:NOTES:END -->

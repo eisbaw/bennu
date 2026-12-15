@@ -4,7 +4,7 @@ title: 'Re-protection at real size: seed MB/s and the standby QEMU start'
 status: To Do
 assignee: []
 created_date: '2026-12-14T22:19:53Z'
-updated_date: '2026-12-14T23:28:07Z'
+updated_date: '2026-12-15T05:21:22Z'
 labels:
   - perf
   - fable-review
@@ -29,4 +29,6 @@ TASK-0116/0127 numbers are for a guest that wrote about 160 MB: seed 0.7-1.0 s (
 
 <!-- SECTION:NOTES:BEGIN -->
 Fable backlog refinement 2 (2026-12-15): stays low. The convergence of the seed on a slow link is TASK-0155 (a correctness-of-pause matter, medium); this task keeps raw seed speed and the standby QEMU start.
+
+forward-carried from TASK-0138: at 128 MiB, stopped seed cut, kill -> re-protected 2.14-2.20 s = --unprotected-after (1.0 s + claim) + standby node start 0.58-0.75 s (QEMU + receiver incl. the lease query) + the supervisor's retry phase (0-1 s, --reprotect-ms) + seed and first cut ~0.1 s (22.7 MB). x-bennu-restart 0.2-0.35 ms. Re-protection uses --live-seed if the supervisor has it (not measured here).
 <!-- SECTION:NOTES:END -->
