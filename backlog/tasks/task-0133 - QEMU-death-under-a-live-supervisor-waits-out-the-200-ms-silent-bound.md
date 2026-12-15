@@ -4,12 +4,13 @@ title: QEMU death under a live supervisor waits out the 200 ms silent bound
 status: To Do
 assignee: []
 created_date: '2026-12-14T21:55:02Z'
-updated_date: '2026-12-14T23:28:04Z'
+updated_date: '2026-12-15T22:31:43Z'
 labels:
   - wave-4
   - hardening
+  - mvp
 dependencies: []
-priority: medium
+priority: high
 ordinal: 131000
 ---
 

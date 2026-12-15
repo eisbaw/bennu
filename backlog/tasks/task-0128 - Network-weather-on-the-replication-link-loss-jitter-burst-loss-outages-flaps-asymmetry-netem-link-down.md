@@ -3,11 +3,11 @@ id: TASK-0128
 title: >-
   Network weather on the replication link: loss, jitter, burst loss, outages,
   flaps, asymmetry (netem + link down)
-status: In Progress
+status: Done
 assignee:
   - '@claude'
 created_date: '2026-12-14T20:41:15Z'
-updated_date: '2026-12-14T22:52:30Z'
+updated_date: '2026-12-15T22:31:38Z'
 labels:
   - wave-5
   - eval
@@ -40,4 +40,6 @@ Implemented (branch task-0128-weather). weather.rs: schedule {at_ms, label, nete
 AC status: #1 met with one deviation: the schedule is a named case in weather.rs and the run's 'weather' artifact, not a field of the checker's manifest (the manifest declares the outcome). #2 not met: weather-burst never matched its declared ride-out (finding, TASK-0148). #3 not met as worded: caught under a lossy WAN (25 ms + 1% loss) 6/6, NOT under loss alone (0/6) - the delay does the work (TASK-0149). #4 met for the steady conditions; outages and flapping have no -kill variant (an outage of 50 ms+ is itself a failover, shown with its fault->promoted).
 
 Merged c9db2df (gate exit 0, 456 s). Left In Progress: AC #2 (burst loss not as declared, TASK-0148) and AC #3 (plant caught on a lossy WAN, not under loss alone, TASK-0149) are open findings, not done. Close when those are decided.
+
+COMPASS review 2026-12-16 (549de2d). Closed as done to the extent measured: AC2's one mismatch (burst) moved to TASK-0148/0150/0153 and is resolved there; AC3 (release-on-send under loss) is TASK-0149 (low).
 <!-- SECTION:NOTES:END -->

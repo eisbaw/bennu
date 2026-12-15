@@ -1,11 +1,11 @@
 ---
 id: TASK-0135
 title: 'Output flows until the first cut: no hold through the seed'
-status: In Progress
+status: Done
 assignee:
   - '@claude'
 created_date: '2026-12-14T22:18:48Z'
-updated_date: '2026-12-14T23:22:58Z'
+updated_date: '2026-12-15T22:31:39Z'
 labels:
   - mvp
   - perf
@@ -41,4 +41,6 @@ Landed: the rig adds filter-bennu with status off; the supervisor switches it on
 Follow-up for the 8 GiB residue: see the task 'Seed pass 1 holds QEMU's main loop' (filed on merge). Merged 86b5119; left In Progress since AC#1 holds at 128 MiB only.
 
 Follow-up is TASK-0152.
+
+COMPASS review 2026-12-16 (549de2d). Closed: AC1 met at 128 MiB; the 8 GiB remainder (seed pass holds the main loop 111-135 ms) is TASK-0152.
 <!-- SECTION:NOTES:END -->

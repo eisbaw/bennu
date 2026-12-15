@@ -1,6 +1,6 @@
 # PRD: Bennu, continuous checkpoint failover for QEMU
 
-Status: draft. See [Decisions](#decisions) and [Open decisions](#open-decisions).
+Status: v0.1 (experimental, single-host rig). See [MVP checklist](#mvp-checklist), [Decisions](#decisions) and [Open decisions](#open-decisions).
 Tentative-vs-Committed: **experimental** (backlog is planned one wave at a time).
 Testing and grounding: [TESTING.md](TESTING.md).
 Origin: design discussion (ChatGPT share `6b1dba82-ea1c-83ed-b751-3146656ef816`), reviewed 2026-12-12.
@@ -1069,6 +1069,36 @@ slowdown. The model's cliff below the hot set's rewrite interval is not
 reachable with K=2 and 2-5 ms rounds. Recommendation: a setting, off by
 default, B stays 1 s; next the standby's commit of a large staged set
 (70-100 ms, TASK-0106) and xlz4 composition (TASK-0107).
+
+## MVP checklist
+
+The MVP is what a first real deployment needs: two KVM hosts and a witness
+in a third failure domain protecting one RAM-only guest (1-4 vCPUs, up to
+8 GiB, one virtio-net NIC), started from one config file per host
+(decision 15, TASK-0144). Status as of v0.1 (2026-12-16), single-host rig
+unless noted; the task named carries the remaining work.
+
+| Item | Status |
+|---|---|
+| Output commit, consistent cut, whole-generation activation (milestones 1, 2) | done |
+| Failover keeps client connections, sub-second (milestone 3 behaviour) | done on the rig (77-91 ms); two hosts: TASK-0140 |
+| Partition-safe promotion: witness, fence, one emitter (milestone 4) | done on the rig; real fence: TASK-0011, TASK-0012 |
+| Primary serves on unprotected when the standby is lost (decision 15) | partial: TASK-0136 AC2 |
+| Re-protection after standby loss and after failover | done (about 2.2 s at 128 MiB) |
+| Seeding at size over a real link | partial: TASK-0155, TASK-0152 |
+| Guest reboot under protection | done (TASK-0056) |
+| Node agent from one config file | done (TASK-0137); restart rules: TASK-0139 |
+| Immediate takeover when QEMU dies | missing: TASK-0133 |
+| Witness lease survives power loss | missing: TASK-0094 |
+| Release build without fault plants | missing: TASK-0162 |
+| Packaging, systemd units, shipping binary name | missing: TASK-0139 |
+| Operator status command | partial (status file): TASK-0142 |
+| Link security | missing: TASK-0141 |
+| Two physical hosts, power pulled; p99 failover (milestones 3, 5) | missing, blocked on lab hardware: TASK-0011, TASK-0012, TASK-0140 |
+
+Out of MVP: more than one standby, writable disks, planned switchover
+(TASK-0151), SMP pause tuning (TASK-0126), pre-ship, archives and other
+opt-in PoC paths.
 
 ## Milestones
 

@@ -6,12 +6,12 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-14T22:18:56Z'
-updated_date: '2026-12-14T22:19:56Z'
+updated_date: '2026-12-15T22:31:42Z'
 labels:
   - mvp
 dependencies:
   - TASK-0137
-priority: medium
+priority: high
 ordinal: 137000
 ---
 
@@ -26,3 +26,9 @@ Deployment form of the node entry point: a Nix package of release-built binaries
 - [ ] #1 On the rig (processes killed, restarted by the same command line the unit runs): kill -9 of the supervisor with QEMU alive, and of the receiver, each ends re-protected without operator action; the client connection survives and a failover afterwards passes the checker
 - [ ] #2 nix build of the package gives release binaries; the units pass systemd-analyze verify
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+COMPASS review 2026-12-16 (549de2d). Include TASK-0162 (no plants in the release build) and rename the shipping entry point (bennu-rig node is a rig name on the production path; POLA). Goal: lab day one is nix copy and nothing else.
+<!-- SECTION:NOTES:END -->
