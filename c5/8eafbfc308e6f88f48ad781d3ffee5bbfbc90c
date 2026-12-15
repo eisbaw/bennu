@@ -1,0 +1,3 @@
+gate: LIGHT (implementer run) | 2026-12-15 | exit=0, 403 s, 69 checks; not re-run by orchestrator
+eval: failover-cycles 9/9 rounds PASS; promoted -> re-protected 2.18-2.26 s; kill -> next reply 212-220 ms (no journal)
+plant failover-cycles-ignore-lease caught 3/3; AC1 one-connection-throughout open (chained runs used)
