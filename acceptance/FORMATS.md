@@ -194,6 +194,9 @@ crash-point <name>                  optional, at most once: the run kills at
 expect promoted <node>|none         optional, all three or none: the case's
 expect emitters <node>...|none      expected outcome, declared before the
 expect serving <node>|none          run (version 2)
+expect protected yes|no             optional, only with the three above
+                                    (TASK-0154): whether protection
+                                    survived the run
 ```
 
 The first five lines are in this order; `standby`, `link`, `crash-point`
@@ -213,6 +216,11 @@ queried):
 - `serving`: the node the query must name and whose records are judged.
   `none`: no node is expected to hold the acknowledged IDs; no query is
   required and none is judged.
+- `protected` (TASK-0154): `yes` if the witness's term is the same in
+  the rig log's first and last `lease` lines (nobody was granted a
+  term: no failover, and the primary never went sole holder, PRD
+  decision 15), `no` otherwise. Judged from the witness's own record,
+  not from a node's report.
 
 Judging a declared outcome needs guest frames.
 
@@ -265,6 +273,10 @@ clock realtime
                                      capture at <seen-t>, or the first
                                      `query-status` poll answering running,
                                      <seen-t> stamped after the answer
+<t> lease <term> <holder>            (TASK-0154) the witness's lease as its
+                                     state file holds it, read by the rig:
+                                     once after the witness started and
+                                     once after the client ended
 <t> note <text>                      for humans; ignored by the checker,
                                      except a crash-point note:
 <t> note crash-point <name> epoch <E>
@@ -486,7 +498,7 @@ INVALID (a precondition failed; the run proves nothing):
 | `kill-incomplete` | kill run: no `dead <primary>`; or one of the primary's links does not end the log down. A fence run has no such precondition: whether the fence held is judged on delivered frames |
 | `too-few-acks-before-kill` | fewer than K acks at or before the kill |
 | `client-idle-after-kill` | client ended `done` with no ack after the kill |
-| `no-capture-evidence` | v2: no `emitted-after-kill` for some manifest node; or an ack after the kill but no `first-reply-after-kill`. v3: a manifest node with no `captured` link; or an ack after the kill but no reply frame (delivered or not) at or after the kill. Either: a declared outcome with a version 2 rig log (no guest frames) |
+| `no-capture-evidence` | v2: no `emitted-after-kill` for some manifest node; or an ack after the kill but no `first-reply-after-kill`. v3: a manifest node with no `captured` link; or an ack after the kill but no reply frame (delivered or not) at or after the kill. Either: a declared outcome with a version 2 rig log (no guest frames); or the manifest declares `expect protected` and the rig log has fewer than two `lease` lines |
 | `ack-before-reply-frame` | the first ack after the kill is stamped before the first reply's frame time (v3: the first delivered reply): the client cannot receive a reply before the switch carried it, so that ack was a reply the capture did not attribute (e.g. one the primary sent before it died). Assumes the capture point is close to the client with no added delay on the path from it to the client, so a frame is captured before the client logs its ack; see Known gaps |
 | `primary-emitted-after-kill` | kill run: the primary emitted frames after the kill (v3: captured, delivered or not): the kill did not take, whatever the frames were (a reply from the primary's node is this case) |
 | `no-query-evidence` | a judged node, no query file |
@@ -502,7 +514,7 @@ FAIL (preconditions held, the system broke a rule):
 | `connection-reset` / `connection-closed` / `reply-timeout` / `protocol-error` / `connection-error` | client ended `reset` / `closed` / `timeout` / `protocol` / `io` |
 | `promoted-before-kill` | an observed `promoted <node> <how> <seen-t>` with `seen-t` before the kill: the system promoted while the primary still held authority. Detail `<node> <how> at <seen-t>, kill at <t>` (`fence at` in a fence run). A frame at the kill instant is after it |
 | `two-emitters` | v3: over the delivered guest frames of the whole run, a node emits again after another node emitted since its own previous frame (A, B, A): two nodes served the guest at once (PRD invariant 4). A single handover (A, then B) is not flagged. Detail `<a> <b> <a-t1> <b-t> <a-t2>`: `a` emitted at a-t1, `b` at b-t, `a` again at a-t2; the first such return only |
-| `outcome-mismatch` | a declared outcome differs from the run: detail `promoted expected <x> observed <y>` or `emitters expected <x> observed <y>`, node lists sorted and space-separated, `none` for empty |
+| `outcome-mismatch` | a declared outcome differs from the run: detail `promoted expected <x> observed <y>` or `emitters expected <x> observed <y>` or `protected expected <a> observed <b>` (`yes` or `no`), node lists sorted and space-separated, `none` for empty |
 | `no-promoted-node` | no declared outcome; no `promoted` event |
 | `multiple-promoted-nodes` | no declared outcome; more than one `promoted` event |
 | `unpromoted-node-emitted` | no declared outcome; a standby other than the promoted node emitted frames after the kill (v3: delivered) (single authority) |

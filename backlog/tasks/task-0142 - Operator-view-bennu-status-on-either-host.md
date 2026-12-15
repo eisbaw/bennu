@@ -4,7 +4,7 @@ title: 'Operator view: bennu status on either host'
 status: To Do
 assignee: []
 created_date: '2026-12-14T22:19:42Z'
-updated_date: '2026-12-14T23:28:06Z'
+updated_date: '2026-12-15T03:40:17Z'
 labels:
   - mvp
 dependencies:
@@ -29,4 +29,6 @@ Today the state of a protected guest is read from supervisor.log, receiver.log, 
 
 <!-- SECTION:NOTES:BEGIN -->
 Fable backlog refinement 2 (2026-12-15): stays medium, but its smallest slice is needed by TASK-0136: the owner wants run-unprotected loud (a log line, a status field, the witness term). Land the status file with role, term and protected yes|no together with TASK-0136; the numbers (hold, pause, bytes/s) can follow.
+
+forward-carried from TASK-0136: the first slice landed with TASK-0136: the supervisor writes 'status' beside supervisor.log (staged + rename): 'role primary', 'term T', 'protected yes|no', at the first acked cut (ready) and on the sole grant. Read with cat. Not yet: a standby-side status, the numbers (hold, pause, bytes/s), a 'bennu-rig status' command and its exit code.
 <!-- SECTION:NOTES:END -->
