@@ -3,10 +3,11 @@ id: TASK-0134
 title: >-
   Fork: full re-seed of a QEMU that already cut (standby replaced, supervisor
   restarted)
-status: To Do
-assignee: []
+status: In Progress
+assignee:
+  - '@claude'
 created_date: '2026-12-14T22:17:30Z'
-updated_date: '2026-12-14T22:17:54Z'
+updated_date: '2026-12-15T05:11:51Z'
 labels:
   - mvp
   - fable-review
@@ -24,5 +25,17 @@ Fable review 2026-12-14 (code read of migration/bennu.c at fork c27ba91954b and 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
 - [ ] #1 Journey: primary protected for some cuts; standby QEMU, receiver and RAM file replaced by fresh ones; a new supervisor live-seeds; RAM oracle equal at the first cut and a failover after it passes the checker
-- [ ] #2 Planted (the restart left out) on the same journey: the oracle names pages missing on the standby, red then green
+- [x] #2 Planted (the restart left out) on the same journey: the oracle names pages missing on the standby, red then green
 <!-- AC:END -->
+
+## Implementation Plan
+
+<!-- SECTION:PLAN:BEGIN -->
+x-bennu-restart in the fork (new session: forget blocks-shipped, last cut, pre-ship countdown; mark every shared page dirty). Supervisor calls it at every session start except a delta rejoin (--seed-base); Gate adopts the queue's filling epoch at attach. Journeys poc-c-reseed-oracle (equal) and plants poc-c-reseed-no-restart / poc-c-reseed-skip-pass.
+<!-- SECTION:PLAN:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Landed (merge 223b43f; fork b684da4c223): QMP x-bennu-restart forgets the old session (blocks shipped, last cut, pre-ship countdown) and marks every shared page dirty; every supervisor cut session starts with it except a delta rejoin (--seed-base keeps its tracked set). Gate::attach adopts the queue's filling epoch (x-bennu-queue); the new session's first batch is that epoch with parent 0, which a fresh receiver takes. Journeys (just reprotect, 3 runs each): poc-c-reseed-oracle equal x3 (restart 191-218 us, pass 1 sees all 32768 pages), poc-c-reseed-skip-pass names-skipped-pass x3 (99-145 pages), poc-c-reseed-no-restart (plant, AC2) names-unseeded-pages x3 (4511-4822 pages, all zero on the new standby). Clean + no-restart run in e2e (~7 s each). Gate: e2e run 1 FAIL partition-old-primary-returns (H-f99f0c4f, the known late-ack flake: ack 17 retransmitted after the heal), run 2 INVALID fence-grant-before-fence ack-before-reply-frame (new H-3b595a75: client not held across the planted late fence), run 3 exit 0 (413 s). AC1's 'failover after it' is shown by TASK-0138's reprotect-cycles (the re-seeded standby promoted by its detector, checker PASS). Gotchas: no-restart cannot use --live-seed (QEMU refuses seed-pass once blocks shipped); loading the device state on the planted standby can kill QEMU (virtio rings from zero pages), so that plant skips the ROM check; the first session's supervisor.log/queue.log are moved aside (create_new).
+<!-- SECTION:NOTES:END -->
