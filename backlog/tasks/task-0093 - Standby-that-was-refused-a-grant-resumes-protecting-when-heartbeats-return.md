@@ -1,11 +1,11 @@
 ---
 id: TASK-0093
 title: Standby that was refused a grant resumes protecting when heartbeats return
-status: In Progress
+status: Done
 assignee:
   - '@claude'
 created_date: '2026-12-13T23:53:05Z'
-updated_date: '2026-12-15T05:19:33Z'
+updated_date: '2026-12-15T05:36:33Z'
 labels:
   - hardening
   - wave-4
@@ -24,7 +24,7 @@ From TASK-0066. A detector whose claim is refused or cannot reach the witness ke
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 Journey: detection while the witness is unreachable, then the witness and the heartbeats return: the primary's output resumes without an operator and protection is back (fresh standby, re-seeded); never two emitters
+- [x] #1 Journey: detection while the witness is unreachable, then the witness and the heartbeats return: the primary's output resumes without an operator and protection is back (fresh standby, re-seeded); never two emitters
 <!-- AC:END -->
 
 ## Implementation Notes
@@ -41,4 +41,12 @@ forward-carried from TASK-0150: part (1) is done: the standby asks the witness B
 Clarification of the note above: after TASK-0150 acks stop only on a grant, and a grant always leads to promotion, so the 'refused after stop_acks' dead standby no longer arises. What this task still covers is a standby that lost its stream for other reasons and needs a reseed (TASK-0134/0138).
 
 Part landed (merge a665c18, gate e2e exit 0 at 421 s on the branch tip): witness 'lease' request; a receiver whose stream ended asks the lease every 250 ms and ends resync-needed when another node holds a later term (its own later term is its grant); every resync path (stale-term claim, that lease, a hello of a later term) exits 3. weather-data-down-kill now asks for exit 3 (seen: refused stale-term 57 ms after the kill, exit 3). After TASK-0150 a refused/unanswered claim leaves the standby applying, so the only ways out are: back to applying (refusal, or heartbeats return before the primary goes sole: its in-flight batch is acked) or exit 3 to be re-seeded. AC1's journey (reprotect-witness-return) lands with TASK-0138, whose re-seed it needs. Known gap: a grant followed by a failed promotion (redo/load/cont error) ends the detector exit 1 with the primary fenced: an outage needing an operator; not addressed (the grant made it the authority).
+
+AC1 met by reprotect-witness-return (merge e75c6d5, 3 of 3): witness and replication cut, standby claim-failed, primary sole-failed and held; witness back (primary link 200 ms first): primary granted term 2 and served on, standby refused stale-term, exit 3, never granted; replication back, fresh standby re-seeded (unprotected -> re-protected 1.13-1.23 s), then a failover by the detector, checker PASS (no two emitters), gate oracle PASS.
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+A standby either goes back to applying (refusal, or heartbeats back before the sole grant) or exits 3 to be re-seeded (stale-term claim, lease moved after its stream ended, hello of a later term); re-seeded by TASK-0138. Gap: a grant followed by a failed promotion is still an outage.
+<!-- SECTION:FINAL_SUMMARY:END -->
