@@ -2052,3 +2052,71 @@ Reading notes.
   with it (there is no promotion from the store after its death on the
   detector path anyway); the rig's crash points still test the file
   commit, not this one.
+
+## Hot path: the cut file without O_TRUNC, a reused cut buffer, coalesced apply (TASK-0163)
+
+The fork's `x-bennu-cut` created its file with `O_TRUNC` inside the
+pause: every cut freed the file's tmpfs pages and the copy allocated
+them again. It now keeps the file open for the session and writes from
+offset 0 (qemu a4a5f73eb67); the supervisor reads the length the reply's
+sizes give into the buffer of the batch before and moves the device
+state instead of cloning it; the standby writes each run of adjacent
+pages in one `pwrite`.
+
+`eval-fused-{txn,kv,writer}-clear`, seeds 1..3, interleaved per seed
+and cell: before = master fc2ec1a with qemu dad9e740b3e9, after = this
+change. Host load 77-130 (1 min), 48 CPUs: heavily loaded, so the hold
+and pause ranges are wide; QEMU's own split is the steady signal.
+
+| cell | build | hold p50 ms (runs) | hold p99 ms (runs) | pause p50 ms | QEMU scan+copy ms | sup CPU ms/cut | standby apply ms |
+|---|---|---|---|---|---|---|---|
+| txn | before | 3.89..6.98 | 5.92..33.79 | 2.508..4.471 | 0.315..0.433 | 1.614 | 0.274 |
+| txn | after | 3.80..7.35 | 9.97..25.41 | 2.522..4.882 | 0.165..0.179 | 1.379..1.579 | 0.245..0.284 |
+| kv | before | 4.66..9.44 | 13.12..41.94 | 3.136..5.529 | 0.604..0.720 | 1.779..2.110 | 0.353..0.486 |
+| kv | after | 4.67..7.90 | 10.42..25.47 | 2.968..4.753 | 0.266..0.300 | 1.830..1.942 | 0.355..0.473 |
+| writer | before | 17.64..20.38 | 58.83..69.86 | 8.528..9.935 | 4.977..5.346 | 7.176 | 2.903..3.319 |
+| writer | after | 13.22..22.99 | 22.32..55.69 | 4.949..8.932 | 1.835..1.997 | 7.151 | 2.333..2.871 |
+
+Reading notes.
+
+- **The truncate was most of the copy:** scan+copy halves on txn and kv
+  and falls to 37 % on the writer (4.5 MB per cut), ranges apart. The
+  writer's pause follows (8.5-9.9 -> 4.9-8.9 ms); on txn and kv the
+  0.15-0.4 ms is inside this load's pause spread. The file stays at its
+  largest recent cut (it shrinks once more than four times the cut
+  written), so a seed's full-RAM file is given back at the next cut.
+- **Seal and supervisor CPU did not move measurably** with the reused
+  buffer (seal p50 2.7 ms on the writer both ways): the CRC and the
+  device delta dominate it, not the read. Kept: the read by length is
+  needed now that the file has a stale tail.
+- **Coalesced apply** helps the writer (adjacent pages) a little and kv
+  (scattered keys) not at all.
+- **Tried and dropped:** header and payload in one vectored write, and
+  the replication socket's timeouts set only when the deadline moves
+  (two `setsockopt` per write and read): no change seen in the send
+  stage (txn 0.30-0.34 ms, writer 4-5 ms at this load).
+- Oracle and plants: `just e2e` (the RAM and device oracles, the
+  gate plants) on the merge.
+
+## Fewer QMP monitors: the waterlevel poll opt-in (TASK-0160)
+
+The supervisor sampled `x-bennu-queue` every 20 ms on a monitor of its
+own on every queue-gated run. It is now `--waterlevel yes`, set by the
+weather runs (whose report reads `queue.log`) and off elsewhere.
+
+Interleaved B (poll on) vs C (poll off), both with this section's QEMU,
+3 seeds, load 100-117: stop notifiers (QEMU's `paused-t` ->
+`stopped-t`, per-run p50) txn 0.77-1.01 vs 0.62-1.24 ms, kv 0.63-0.81
+vs 0.62-0.97, writer 0.58-1.01 vs 0.57-1.04; pause p50 txn 3.25-5.02
+vs 2.95-4.44, kv 3.43-3.98 vs 2.74-6.29, writer 5.68-8.30 vs
+6.59-8.59. No difference shows: one monitor fewer is not seen in the
+STOP/RESUME event fan-out at this load. Kept (asked for, and 50 queries
+a second fewer on the shipping path); **the gate and supervisor
+monitors were not merged**: removing a whole monitor bought nothing
+measurable, so merging two (sharing one connection between the event
+reader and the command path) is not worth its code.
+
+Both runs of `eval-fused-writer-clear` seed 3 (B and C) failed the
+rig's 250 ms heartbeat -> promoted bound at load ~117: the device-state
+load took 400-522 ms (the known E-297ee2da class); `activated 153
+redo-skipped`, checker PASS.
