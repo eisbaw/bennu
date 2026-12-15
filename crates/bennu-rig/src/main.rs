@@ -73,7 +73,8 @@ internal (run by the rig inside its namespaces):
       [--pages raw|zlz4|xlz4] [--inflight K] [--preship R,K]
       [--keep-ram DIR] [--crash-point mid-cut|mid-transfer|after-ack]
       [--heartbeat ADDR --heartbeat-ms N [--witness-heartbeat ADDR [--term T --node NAME
-        [--unprotected-after MS|never] [--reprotect-ms MS|never]]]]
+        [--unprotected-after MS|never] [--reprotect-ms MS|never] [--start sole]]]]
+      [--status FILE] [--check yes]
       checkpoint supervisor, in the primary's namespace; --term: the witness
       term it serves under as NAME, said in a hello before the first batch; a batch
       unacked for MS (default 1000) asks the witness for the next term and, granted,
@@ -81,7 +82,10 @@ internal (run by the rig inside its namespaces):
       address every MS (default 1000) to seed a new standby of the new term; --ram: PoC-A2
       delta batches from that shared RAM file (cut: PoC-C, the fork's
       x-bennu-cut; cut-checked: plus the page compare as a cross-check),
-      else PoC-A full checkpoints
+      else PoC-A full checkpoints; --start sole: no standby yet (a promoted node),
+      serve on unprotected under --term and seed the first standby that answers;
+      --status: the status file (default `status` beside the log); --check yes:
+      refuse what the run would refuse and exit, touching nothing
   bennu-rig receive --listen ADDR --dir DIR --log FILE [--ram FILE]
       [--archive DIR]
       [--plant ack-before-publication|promote-before-grant|adopt-term|early-reemit|preship-apply-early]
@@ -398,6 +402,7 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
             "seed-base",
             "status",
             "check",
+            "start",
         ],
     )?;
     let ms = |k: &str| -> Result<Option<Duration>, String> {
@@ -546,6 +551,11 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
         })?,
         seed_base: o.get("seed-base").map(|p| absolute(p)).transpose()?,
         status: o.get("status").map(|p| absolute(p)).transpose()?,
+        start_sole: match o.get("start").map(String::as_str) {
+            None | Some("standby") => false,
+            Some("sole") => true,
+            Some(v) => return Err(format!("--start {v}: want standby or sole")),
+        },
     };
     if check {
         // The node agent's start: refuse what `run` would refuse, touch nothing.

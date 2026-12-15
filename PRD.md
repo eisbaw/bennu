@@ -109,7 +109,11 @@ Every design choice and test traces back to one of these.
   starts QEMU, adds the output gate, and runs the supervisor or the
   receiver as its child; a receiver that must resync (exit 3) is replaced
   by a fresh standby, a supervisor that lost the lease (exit 4) makes the
-  node a standby. A supervisor serves only as the witness's holder of
+  node a standby, and a receiver that promoted (the witness granted the
+  node the next term) makes it the primary of that term: a supervisor
+  `--start sole` on the promoted QEMU serves unprotected and seeds the
+  first standby that answers, such as the old primary's node come back
+  (TASK-0138, re-protection after a failover). A supervisor serves only as the witness's holder of
   its term (else exit 4 before it touches QEMU), a booting primary's gate
   holds unless the lease names its node, and a receiver refuses a store
   with an earlier receiver's records (MPED review C3, C4; the node gives

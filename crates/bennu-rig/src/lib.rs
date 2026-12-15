@@ -16,6 +16,7 @@ pub mod artifacts;
 pub mod capture;
 pub mod checkpoint;
 pub mod crashpoint;
+pub mod cycles;
 pub mod delta;
 pub mod detect;
 pub mod devdelta;

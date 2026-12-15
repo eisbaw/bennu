@@ -711,7 +711,7 @@ fn rebuild_dev(h: &delta::Header, blob: &[u8], base: &[u8]) -> Result<Vec<u8>> {
     Ok(dev)
 }
 
-/// A receiver starts on a store without records (review C4): a committed
+/// A receiver starts on a store without records: a committed
 /// batch left by an earlier receiver would look current under a new
 /// term. The name of the first one found is the error. Files other than
 /// records (the RAM file on the same tmpfs) are no concern of the store.

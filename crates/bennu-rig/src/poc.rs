@@ -4200,6 +4200,19 @@ impl Supervisor {
         self.lines.try_iter().collect()
     }
 
+    /// The first line starting with `word` among those already there
+    /// (others are skipped), without waiting; an error once stdout closed.
+    pub(crate) fn poll_line(&mut self, word: &str) -> Result<Option<String>> {
+        loop {
+            match self.lines.try_recv() {
+                Ok(l) if l.split(' ').next() == Some(word) => return Ok(Some(l)),
+                Ok(_) => {}
+                Err(mpsc::TryRecvError::Empty) => return Ok(None),
+                Err(e) => return Err(self.explain(format!("no '{word}' line: {e}"))),
+            }
+        }
+    }
+
     pub(crate) fn wait_line(&mut self, word: &str, timeout: Duration) -> Result<String> {
         let deadline = Instant::now() + timeout;
         loop {

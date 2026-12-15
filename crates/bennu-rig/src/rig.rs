@@ -979,8 +979,17 @@ impl Rig {
                 // Power off: the agent, QEMU and the role's process at once.
                 let qemu = self.node_qemu_pid(node).ok();
                 signal_group(pgid, "KILL")?;
-                if let Some(pid) = qemu {
-                    reap_orphan(pid, &format!("QEMU on {node}"))?;
+                // QEMU and the role's process, orphaned by the agent's death, are
+                // this process's to reap (the agent is the caller's child).
+                let roles = fs::read_to_string(self.out.join(crate::node::log_name(node))).unwrap_or_default();
+                let role = roles.lines().rev().find_map(|l| match l.split(' ').collect::<Vec<_>>()[..] {
+                    [_, "supervisor" | "receiver", "pid", p] => p.parse::<u32>().ok(),
+                    _ => None,
+                });
+                for (pid, what) in [(qemu, "QEMU"), (role, "role process")] {
+                    if let Some(pid) = pid {
+                        reap_orphan(pid, &format!("{what} on {node}"))?;
+                    }
                 }
                 Ok(now_ns())
             }
@@ -1736,6 +1745,14 @@ impl Rig {
         self.rig_log.event(make)
     }
 
+    /// From now on, events go to a new rig log at `path` (TASK-0138: one
+    /// checker run per failover of a run that fails over several times).
+    /// Its kills start empty. Returns the switch's stamp: the new log's
+    /// window starts there.
+    pub fn switch_log(&mut self, path: &Path) -> Result<u64> {
+        self.rig_log.switch(path)
+    }
+
     // ---- fence agent ------------------------------------------------------
 
     /// Start the fence agent (`witness.rs`) in the switch namespace,
@@ -1789,13 +1806,26 @@ impl Rig {
     /// captures: `guest-frames`, listing the links of `nodes` (the
     /// manifest's nodes) and every guest frame they carried.
     pub fn write_guest_frames(&self, seen: &[Seen], nodes: &[&str]) -> Result<()> {
-        let (until, links) = self
+        self.write_guest_frames_window(seen, nodes, &self.out, (0, None))
+    }
+
+    /// [`Rig::write_guest_frames`] for one window of the run, into `dir`:
+    /// the frames from `from` up to `until` (`None`: the captures' stop).
+    pub fn write_guest_frames_window(
+        &self,
+        seen: &[Seen],
+        nodes: &[&str],
+        dir: &Path,
+        (from, until): (u64, Option<u64>),
+    ) -> Result<()> {
+        let (stop, links) = self
             .capture_stop
             .as_ref()
-            .ok_or("write_guest_frames before stop_captures")?;
-        let frames =
-            capture::guest_frames(seen, topo::GUEST_MAC, topo::CLIENT_IP, *until, links, nodes)?;
-        write_new(&self.out.join("guest-frames"), &frames.render())
+            .ok_or("write_guest_frames_window before stop_captures")?;
+        let until = until.unwrap_or(*stop);
+        let window: Vec<Seen> = seen.iter().filter(|s| s.t >= from && s.t <= until).cloned().collect();
+        let frames = capture::guest_frames(&window, topo::GUEST_MAC, topo::CLIENT_IP, until, links, nodes)?;
+        write_new(&dir.join("guest-frames"), &frames.render())
     }
 }
 
@@ -1865,6 +1895,18 @@ impl RigLogFile {
             0,
             Vec::new(),
         )))))
+    }
+
+    /// Write on in a new log at `path`, its kills empty; the stamp of the
+    /// switch (stamps still never decrease across it).
+    fn switch(&self, path: &Path) -> Result<u64> {
+        let mut g = self.0.lock().map_err(|e| format!("rig.log lock: {e}"))?;
+        let (f, last, killed) = &mut *g;
+        *f = open_rig_log(path)?;
+        killed.clear();
+        let t = now_ns().max(*last);
+        *last = t;
+        Ok(t)
     }
 
     fn event(&self, make: impl FnOnce(u64) -> RigEvent) -> Result<u64> {
@@ -1997,7 +2039,12 @@ pub(crate) fn stop_tree(child: &mut Child) -> Result<()> {
         // Field 5 of stat, the process group, counted after the command name.
         let pgrp = stat.rsplit_once(')').and_then(|(_, r)| r.split_whitespace().nth(2)?.parse::<u32>().ok());
         if pgrp == Some(pid) {
-            signal_group(pid, "KILL")?;
+            if let Err(e) = signal_group(pid, "KILL") {
+                // The group may have died between the check and the signal.
+                if child.try_wait().map_err(|e| e.to_string())?.is_none() {
+                    return Err(e);
+                }
+            }
         } else {
             child.kill().map_err(|e| format!("kill {pid}: {e}"))?;
         }

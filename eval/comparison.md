@@ -1921,3 +1921,54 @@ primary's node) is not built: the promoted node has no supervisor; one batch
 in flight only (PoC-G never goes sole). Since TASK-0137 both nodes are node
 agents (`bennu-rig node`): the rig only powers the standby node off and on,
 and a receiver ending on exit 3 is replaced by its own node agent.
+
+## Re-protection after a failover (TASK-0138)
+
+`just reprotect` (`failover-cycles`, `failover-cycles-ignore-lease`; 128 MiB,
+txn client, stopped seed cut, seeds 1-3, host load 50-100 from other work,
+branch task-0138-failover). Both nodes are node agents (`bennu-rig node`);
+the rig only pulls power, lifts the fence and powers a node on. A round: a
+fresh client connection, the primary's power pulled on its ack 30 (QEMU
+frozen, `kill`, links cut), the standby's detector and the witness's grant
+promote the standby, whose node agent starts a supervisor `--start sole`
+under the granted term; the client ends on its connection; the promoted
+node is queried. Then the rig lifts the fence of the old node once the
+witness's lease names the other node and powers it on from its own config;
+it reads the lease, comes up as a standby, and the new primary seeds it.
+Three rounds: primary -> standby -> primary -> standby, each round its own
+checker run (`failover-<k>/`), and after the third the old node returns too.
+
+| seed | round | killed | term | kill -> promoted (query-status) | node back -> listening | listening -> reprotected | promoted -> reprotected | new primary unprotected (sole start -> first released cut) | checker | kill -> next reply |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 1 / 2 / 3 | primary / standby / primary | 2 / 3 / 4 | 77 / 78 / 70 ms | 602 / 608 / 664 ms | 1126 / 1133 / 810 ms | 2185 / 2194 / 2187 ms | 2170 / 2171 / 2172 ms | PASS x3 | 220 / 217 / 220 ms |
+| 2 | 1 / 2 / 3 | primary / standby / primary | 2 / 3 / 4 | 95 / 76 / 75 ms | 612 / 659 / 612 ms | 1131 / 961 / 1185 ms | 2187 / 2198 / 2256 ms | 2177 / 2173 / 2234 ms | PASS x3 | 215 / 213 / 217 ms |
+| 3 | 1 / 2 / 3 | primary / standby / primary | 2 / 3 / 4 | 69 / 70 / 77 ms | 637 / 618 / 603 ms | 1093 / 1120 / 1151 ms | 2196 / 2202 / 2220 ms | 2171 / 2183 / 2196 ms | PASS x3 | 214 / 212 / 218 ms |
+
+Each promoted node also held every ID an earlier round's client saw
+acknowledged; the last return showed no running standby and no second
+emitter; the rig sent no node a promotion command.
+
+Reading notes.
+
+- **Time to re-protection after a failover is about 2.2 s at 128 MiB,** with
+  the old node powered on at once: the node's start (QEMU, lease, receiver)
+  0.6-0.66 s, then up to the supervisor's next try (`--reprotect-ms` 1 s,
+  phase from its sole start) and the seed, 0.8-1.2 s. The new primary is
+  unprotected from its sole start to the first cut the returned standby
+  acknowledged: 2.17-2.26 s. In a deployment the node's return is whenever
+  the host comes back; only the last two terms are the system's.
+- **Planted, the returning node starts as primary against the lease** (its
+  first role only): its QEMU is seen running before the next kill, and that
+  round's checker says FAIL `promoted-before-kill primary query-status`, 3 of
+  3. The defences also show: its gate was added holding (the lease names the
+  other node), its supervisor was refused by the lease (exit 4, lost-lease)
+  and the node came back as a standby and was re-protected.
+- **Found by the plant:** a supervisor refused before it opened its log left
+  its gate log behind, and the node's next primary role (the real promotion,
+  later) picked the same directory, failed on the gate log and killed the
+  just-promoted QEMU. A role now takes a directory holding none of its files.
+
+Limits: local rig, one host, 128 MiB, 3 runs; the rig lifts the fence (on the
+witness's lease); the round windows judge everything from each round's start
+(after the previous query) to its query, nothing before the first; one batch
+in flight only.
