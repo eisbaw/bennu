@@ -659,3 +659,30 @@ witness-silent n="3": qemu-bin guest
     done
     echo "runs in $dir; $bad failed"
     [ "$bad" -eq 0 ]
+
+# TASK-0136 AC2, outside the e2e budget: a replication-only partition with both nodes and the
+# witness up (partition-repl-cut), N runs: each must PASS with one term change, the primary sole
+# holder; then 3 runs each of the fenced old primary returning (PASS) and its plant, the primary
+# opening its gate without the witness's grant (FAIL two-emitters). Each asserts its verdict
+repl-partition n="10": qemu-bin guest
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build --workspace --locked
+    dir="target/repl-partition/$(date +%Y%m%dT%H%M%S)-$$"
+    mkdir -p "$dir"
+    bad=0
+    run() {
+        if target/debug/bennu-rig scenario "$1" --out "$dir/$1-r$2" --seed "$2" >"$dir/$1-r$2.log" 2>&1; then
+            echo "$1 run $2: $(grep -h '^verdict' "$dir/$1-r$2/verdict"); last lease $(grep ' lease ' "$dir/$1-r$2/rig.log" | tail -1 | cut -d' ' -f3-)"
+        else
+            bad=$((bad + 1))
+            echo "$1 run $2: failed, see $dir/$1-r$2.log" >&2
+        fi
+    }
+    for r in $(seq 1 {{ n }}); do run partition-repl-cut "$r"; done
+    for r in 1 2 3; do
+        run partition-old-primary-returns "$r"
+        run partition-old-primary-returns-open-without-grant "$r"
+    done
+    echo "runs in $dir; $bad failed"
+    [ "$bad" -eq 0 ]
