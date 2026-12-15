@@ -1530,3 +1530,98 @@ Findings:
   has committed. With 25 ms each way it is caught 6 of 6. The plant
   needs a link whose flight time exceeds the rig's reaction, or a kill
   trigger on the gate's release.
+
+## Replication stall: the retransmission timer, and the held-egress waterlevel (TASK-0148)
+
+Scope (owner, 2026-12-15): the stall of the replication stream while
+heartbeats get through (failure mode 2 of weather-burst), at its root
+cause, plus the waterlevel. The needless failovers of one burst eating
+heartbeats and probe are TASK-0150. What a stall should end in
+(unprotected with the witness's grant) is TASK-0136.
+
+**Root cause, from the socket.** `weather-burst-data` puts the burst
+loss of weather-burst (gemodel 1 % 30 % 100 % 0 %) on the data band
+only, so heartbeats and the probe always pass. On the old settings 3 of
+8 runs stalled for good: one batch unacked for 15.5-15.7 s, the client
+timed out, and nobody claimed. The other 5 recovered after stalls of
+1.5-6.3 s. `TCP_INFO` of the primary's replication socket in a stall
+(`queue.log`): rto 402, 804, 1608, 3216, 6432, 12864 ms, backoff and
+retransmits 1..6 in step. The head segment was retransmitted 6 times
+and every copy was lost. While stalled, the data band carries only
+those retransmissions, and netem's Gilbert-Elliott chain advances per
+packet (it stays bad with 70 % per packet), so the burst outlives the
+backoff (TASK-0153: partly a model artefact).
+
+**Fix.** Both ends of the replication socket set `TCP_RTO_MIN_US`,
+`TCP_RTO_MAX_MS` 1000 (the kernel's smallest) and
+`TCP_THIN_LINEAR_TIMEOUTS` (`tcpopt.rs`). No `TCP_USER_TIMEOUT`: a stall
+never ends the connection, and so never changes a role. Floor tried at
+10 ms and at 50 ms (kept):
+
+| case | runs | old (200 ms floor, 120 s cap) | floor 10 ms | floor 50 ms (kept) |
+|---|---|---|---|---|
+| weather-burst-data | 8 | PASS 5, FAIL reply-timeout 3 (stalls 15.5-15.7 s); max unacked 1.5-15.7 s | PASS 8; max unacked 0.17-8.6 s | PASS 6, FAIL reply-timeout 2 (10.9, 15.5 s); max unacked 0.19-15.5 s |
+| weather-burst (both bands) | 8 | PASS 3, needless failover 4, INVALID 1 | PASS 6, needless failover 2 | not rerun |
+| weather-flap, hold p99 ms | 3 | 466-1290 | 54 | 170 |
+| weather-outage-20, hold p99 ms | 3 | 52-92 | 17-22 | not rerun |
+| weather-loss-5, hold p99 ms | 3 | 222-460 (interleaved: 272-438) | 103-482 (interleaved: 48-182) | 165-395 |
+| weather-clear, hold p99 ms | 3 | 15-23 (interleaved: 5.7-9.9) | interleaved: 5.6-44.5, 4 and 8 retransmissions in two runs | 6.5-11.1 |
+| weather-clear-kill, kill -> promoted ms | 3 | 71-84 (interleaved: 72.9) | interleaved: 66.8-76.1 | interleaved at load ~100: 73.4-98.6 (old: 80.7-438.8) |
+| weather-outage-50 / -2000, fault -> promoted ms | 3 | 56-92 / 60-74 | 59-77 / 63-98 | not rerun |
+
+"Interleaved": old and new binaries alternated run by run, so both saw
+the same host load. Host load was 14-80 over these runs (about 75 during
+the 10 ms batch), which is why the clear rows of the separate batches
+differ.
+
+Reading notes.
+
+- **The 200 ms floor and the doubling were the stall.** With the cap at
+  1 s, a stall costs about one second per lost retransmission instead of
+  doubling. Flapping (30 ms outages every 100 ms) falls from 0.5-1.3 s
+  tails to 54-170 ms.
+- **10 ms vs 50 ms floor.** At 10 ms the clear link retransmitted
+  spuriously (4 and 8 per run) and its hold p99 rose to 36-44 ms in 2 of
+  3 runs. 50 ms stays above the peer's delayed-ack timer (40 ms at
+  least): 0 retransmissions in 2 of 3 clear runs, p99 back at 6.5-11 ms.
+  It costs flap p99 (170 against 54 ms). burst-data 8/8 against 6/8 rides
+  out: the two FAILs at 50 ms were 11-15 retransmissions lost in a row at
+  the 1 s cap, which the per-packet model allows at any floor. With 8
+  runs per cell this does not tell the floors apart.
+- **What stays.** Stalls of up to 15 s remain under this burst model:
+  the kernel will not cap a single retransmission below 1 s, and after
+  repeated stalls the estimated RTO itself sits at the cap (rto 1000 ms
+  at backoff 0). Whether time-bounded real bursts recover in
+  milliseconds is TASK-0153's question. Ending a stall is TASK-0136's.
+- **Mode 1 unchanged in kind.** weather-burst still fails over a live
+  primary (2 of 8 at the 10 ms floor, 4 of 8 before). That is TASK-0150.
+
+**Waterlevel.** The supervisor samples `x-bennu-queue` every 20 ms on a
+monitor of its own (`queue.log`, `waterlevel.rs`): held bytes and
+frames, tail drops, the filling and released epochs, `unacked-ms` (age
+of the batch in flight) and the socket's `TCP_INFO`. `weather-report`
+adds a per-run table; the oldest held frame's age comes from the gate
+evidence (emitter -> switch, or -> the end of the capture for a frame
+still held). Per-run rows: `bennu-rig weather-report <run dirs>`. Over all
+of the runs above:
+
+- **Tail drop (4 MiB) was never hit:** dropped-packets 0 in every run.
+  The queue peaked at 0.1-5 KB and 1-21 frames. The rig's txn client is
+  synchronous, one transaction in flight, so a stalled guest emits a
+  handful of frames (the reply and TCP retransmits of it) and then
+  waits. A guest that streams output would fill it; none of these runs
+  does.
+- **Oldest held frame age and `unacked-ms` move together** but are not
+  the same: in the stalled runs they agree to within 0.1-1.2 s. A frame
+  of the filling epoch also waits for its own batch after the stalled
+  one, and a run that ends in a stall stops the capture before the
+  last sample. With this client a frame is held whenever a batch is
+  unacked, except for a background batch while the guest is silent:
+  `unacked-ms` counts it, frame age does not. Both are
+  plain stats in `queue.log`. A trigger on them is TASK-0136's choice.
+  Frame age measures the user-visible damage, and ack progress also
+  sees a standby falling behind a silent guest.
+- **Catch-up batch** (the batch cut after the longest ship -> ack):
+  210-380 KB against 250-290 KB per cut on a clear link. A stall does not
+  grow the next batch much, because the guest's work waits on the same
+  synchronous client.

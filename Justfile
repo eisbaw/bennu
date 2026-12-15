@@ -471,7 +471,7 @@ weather n="3" seed="1": qemu-bin guest
     mkdir -p "$dir"
     steady="clear rate-10m rate-100m rate-1g rate-10g jitter loss-0.1 loss-1 loss-5 burst reorder oneway-loss wan-loss"
     cells=""
-    for w in $steady outage-20 outage-50 outage-80 outage-200 outage-2000 flap; do cells="$cells weather-$w"; done
+    for w in $steady burst-data outage-20 outage-50 outage-80 outage-200 outage-2000 flap; do cells="$cells weather-$w"; done
     for w in $steady; do cells="$cells weather-$w-kill"; done
     cells="$cells weather-loss-5-kill-release-on-send weather-wan-loss-kill-release-on-send"
     bad=0

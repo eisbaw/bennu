@@ -89,6 +89,7 @@ pub fn run(listen: SocketAddr, dir: &Path, log: &Path) -> Result<()> {
     println!("listening {listen}");
     io::stdout().flush().map_err(|e| e.to_string())?;
     let (stream, peer) = listener.accept().map_err(|e| format!("accept: {e}"))?;
+    crate::tcpopt::tune_replication(std::os::fd::AsRawFd::as_raw_fd(&stream))?;
     let mut reply = stream.try_clone().map_err(|e| format!("{peer}: {e}"))?;
     let mut input = BufReader::new(stream);
     let mut last: Option<(u64, PathBuf)> = None;
@@ -308,6 +309,7 @@ fn serve(
 ) -> Result<()> {
     let (plant, crash_point, armed) = plants;
     let (stream, peer) = listener.accept().map_err(|e| format!("accept: {e}"))?;
+    crate::tcpopt::tune_replication(std::os::fd::AsRawFd::as_raw_fd(&stream))?;
     let mut reply = stream.try_clone().map_err(|e| format!("{peer}: {e}"))?;
     let mut input = BufReader::new(stream);
     let mut held = 0u64;
@@ -344,8 +346,7 @@ fn serve(
                     .read_exact(&mut payload)
                     .map_err(|e| format!("seed pass {}: receive: {e}", ph.epoch))?;
                 let pages = delta::decode_preship(&ph, &payload)?;
-                write_seed(ram_file, &pages)
-                    .map_err(|e| format!("seed pass {}: {e}", ph.epoch))?;
+                write_seed(ram_file, &pages).map_err(|e| format!("seed pass {}: {e}", ph.epoch))?;
                 log_line!(
                     log,
                     "{} seed {} pages {} bytes {} recv-t {recv_t}",

@@ -35,6 +35,9 @@ pub const GATE_SOCKET: &str = "gate.sock";
 /// File name of the liveness monitor: the supervisor's heartbeat asks
 /// QEMU on it whether its main loop still answers (`detect.rs`).
 pub const LIVENESS_SOCKET: &str = "liveness.sock";
+/// File name of the queue sampler's monitor: the supervisor records the
+/// output queue's waterlevel on it (`waterlevel.rs`).
+pub const QUEUE_SOCKET: &str = "queue.sock";
 /// Bounds one command's reply. Migration commands return at once (the
 /// migration runs in the background), so this only catches a hung QEMU.
 /// Not for `x-bennu-cut`: a seed cut of a large guest takes longer
@@ -346,7 +349,9 @@ pub fn fake(
         for line in BufReader::new(qemu).lines() {
             let Ok(line) = line else { return };
             let _ = tx.send(line);
-            let (delay, reply) = script.next().unwrap_or((Duration::ZERO, r#"{"return": {}}"#));
+            let (delay, reply) = script
+                .next()
+                .unwrap_or((Duration::ZERO, r#"{"return": {}}"#));
             std::thread::sleep(delay);
             if writeln!(w, "{reply}").is_err() {
                 return;
@@ -393,7 +398,9 @@ mod tests {
                 q.writer.write_all(b"{}\n").unwrap();
             }
             drop(qemu);
-            let e = q.read_line_within(Some(Duration::from_secs(1))).unwrap_err();
+            let e = q
+                .read_line_within(Some(Duration::from_secs(1)))
+                .unwrap_err();
             assert!(is_closed(&e), "{e}");
             assert_eq!(e.contains("reset"), unread, "{e}");
         }
