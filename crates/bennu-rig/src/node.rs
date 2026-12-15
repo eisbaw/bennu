@@ -38,7 +38,7 @@
 //! status file at `status` (`role`, `term`, and for a primary `protected
 //! yes|no`), replaced whole.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -49,7 +49,7 @@ use std::time::{Duration, Instant};
 use bennu_harness::text::now_ns;
 
 use crate::rig::Result;
-use crate::{gate, gate_io, qemu, qmp, receiver, supervisor, witness};
+use crate::{qemu, qmp, receiver, supervisor, witness};
 
 /// The role a node serves in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,9 +111,12 @@ pub struct Config {
     pub plant_ignore_lease: bool,
     /// A booting primary protects its guest once QEMU's console (`console.log`
     /// in the VM directory) shows a line starting with this: the seed must
-    /// follow the firmware, whose ROM blocks are read-only after it
-    /// (TASK-0056). `None`: at once.
+    /// follow the firmware (it rewrites the ROM blocks, which a cut then
+    /// ships again: TASK-0056). `None`: at once.
     pub boot_line: Option<String>,
+    /// The evidence-log policy of the node and its children (`logs`,
+    /// [`crate::evlog`]): `bounded` (the default) or `complete`.
+    pub logs: String,
 }
 
 /// Retry period of the lease while the witness cannot be reached.
@@ -128,7 +131,7 @@ const QEMU_START: Duration = Duration::from_secs(10);
 /// `vm-dir`, `ram-file`, `ram-bytes`, `store`, `status`, `listen`, `peer`,
 /// `heartbeat`, `peer-heartbeat`, `witness` (required); `probe`,
 /// `heartbeat-ms`, `detect-timeout-ms`, `unprotected-after`,
-/// `reprotect-ms`, `boot-line`, `plant ignore-lease` (at most once); `qemu-arg <arg>`
+/// `reprotect-ms`, `boot-line`, `logs complete|bounded`, `plant ignore-lease` (at most once); `qemu-arg <arg>`
 /// (one argument verbatim, in order; the first is the binary),
 /// `supervise <options>` and `receive <options>` (repeatable). Unknown
 /// keys and repeats are refused, naming the line. Pure.
@@ -149,7 +152,7 @@ pub fn parse(text: &str) -> Result<Config> {
             "name" | "role" | "dir" | "vm-dir" | "ram-file" | "ram-bytes" | "store" | "status"
             | "listen" | "peer" | "heartbeat" | "peer-heartbeat" | "witness" | "probe"
             | "heartbeat-ms" | "detect-timeout-ms" | "unprotected-after" | "reprotect-ms"
-            | "plant" | "boot-line" => {
+            | "plant" | "boot-line" | "logs" => {
                 if one.insert(k, v).is_some() {
                     return Err(bad("given twice"));
                 }
@@ -206,6 +209,10 @@ pub fn parse(text: &str) -> Result<Config> {
             Some(p) => return Err(format!("config: plant {p}: known: ignore-lease")),
         },
         boot_line: one.get("boot-line").map(|s| s.to_string()),
+        logs: match one.get("logs").copied().unwrap_or("bounded") {
+            l @ ("bounded" | "complete") => l.to_string(),
+            l => return Err(format!("config: logs {l}: want bounded or complete")),
+        },
     })
 }
 
@@ -240,6 +247,7 @@ pub fn supervise_args(cfg: &Config, term: u64, logs: &Path) -> Vec<String> {
         "--term", &term.to_string(),
         "--node", &cfg.name,
         "--status", &p(&cfg.status),
+        "--logs", &cfg.logs,
     ]
     .iter()
     .map(|s| s.to_string())
@@ -269,6 +277,7 @@ pub fn receive_args(cfg: &Config, store: &Path, logs: &Path) -> Vec<String> {
         "--witness", &cfg.witness.to_string(),
         "--term", "lease",
         "--node", &cfg.name,
+        "--logs", &cfg.logs,
     ]
     .iter()
     .map(|s| s.to_string())
@@ -334,14 +343,6 @@ pub fn roles(log: &str) -> Vec<(u64, String, u64, PathBuf)> {
         .collect()
 }
 
-/// The term of a receiver log's newest grant (`<t> granted <T> by
-/// <witness>`). Pure.
-pub fn granted_term(log: &str) -> Option<u64> {
-    log.lines().rev().find_map(|l| match l.split(' ').collect::<Vec<_>>()[..] {
-        [_, "granted", t, "by", _] => t.parse().ok(),
-        _ => None,
-    })
-}
 
 /// The pid of the newest `<what> pid <n>` line of a node log. Pure.
 pub fn last_pid(log: &str, what: &str) -> Option<u32> {
@@ -354,6 +355,7 @@ pub fn last_pid(log: &str, what: &str) -> Option<u32> {
 /// Run the node until something it does not handle ends it (see the
 /// module doc). Never returns `Ok` while it serves.
 pub fn run(cfg: &Config, config_path: &Path) -> Result<()> {
+    crate::evlog::set_policy(&cfg.logs)?;
     fs::create_dir_all(&cfg.dir).map_err(|e| format!("{}: {e}", cfg.dir.display()))?;
     let mut log = NodeLog::open(&cfg.dir.join(log_name(&cfg.name)))?;
     log.line(&format!("start config {}", config_path.display()))?;
@@ -445,7 +447,7 @@ fn serve_primary(cfg: &Config, lease: &witness::Lease, log: &mut NodeLog) -> Res
 fn protect(cfg: &Config, term: u64, sole: bool, mut kids: Kids, log: &mut NodeLog) -> Result<String> {
     let logs = role_dir(cfg, &PRIMARY_FILES)?;
     log.line(&render_role(Role::Primary, term, &logs))?;
-    gate_io::Gate::queue_log(&cfg.name, gate::LIMIT_BYTES, &logs.join("gate.log"))?;
+    // gate.log: the supervisor creates it (TASK-0164).
     let mut args = supervise_args(cfg, term, &logs);
     if sole {
         args.extend(["--start".into(), "sole".into()]);
@@ -482,20 +484,23 @@ fn serve_standby(cfg: &Config, term: u64, log: &mut NodeLog) -> Result<String> {
         }
         Ended::Role(st) if st.success() => {
             // The receiver promotes only on the witness's grant to this
-            // node; the term it was granted is in its own log.
-            let text = fs::read_to_string(logs.join("receiver.log"))
-                .map_err(|e| format!("{}/receiver.log: {e}", logs.display()))?;
-            let Some(term) = granted_term(&text) else {
-                let e = format!("the receiver ended {st} without a grant in its log");
+            // node: the lease names it, under the granted term.
+            let lease = witness::lease_within(cfg.witness, PROMOTED_LEASE)?;
+            if lease.holder != cfg.name {
+                let e = format!("the receiver ended {st}, but the lease is {} held by {}", lease.term, lease.holder);
                 let _ = log.line(&format!("end {e}"));
                 return Err(e);
-            };
+            }
+            let term = lease.term;
             log.line(&format!("promoted term {term}"))?;
             protect(cfg, term, true, kids, log)
         }
         e => Err(kids.fail(e, recv, log)),
     }
 }
+
+/// Bounds the lease read after a promotion (the witness just granted it).
+const PROMOTED_LEASE: Duration = Duration::from_secs(5);
 
 /// The files a role writes into its directory.
 const PRIMARY_FILES: [&str; 3] = ["supervisor.log", "supervisor.stderr", "gate.log"];
@@ -635,19 +640,30 @@ fn prepare(cfg: &Config, role: Role, holding: bool) -> Result<()> {
     Ok(())
 }
 
-/// Start `bennu-rig <sub> <args>` with this node's stdin and stdout, its
-/// stderr in `<logs>/<role>.stderr`; returns its name for messages.
+/// Start `bennu-rig <sub> <args>` with this node's stdin and stdout; its
+/// stderr is copied line by line to `<logs>/<role>.stderr` (an evidence
+/// log under the node's policy) and to the node's own stderr. Through a
+/// pipe the node reads, never a file of the role's: `eprintln!` panics
+/// when its write fails (a full file system). Returns the role's name.
 fn spawn_role(kids: &mut Kids, sub: &str, args: &[String], logs: &Path, log: &mut NodeLog) -> Result<&'static str> {
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let name = if sub == "supervise" { "supervisor" } else { "receiver" };
     let err = logs.join(format!("{name}.stderr"));
-    let f = File::create(&err).map_err(|e| format!("{}: {e}", err.display()))?;
-    let child = Command::new(&exe)
+    let mut sink = crate::evlog::Sink::create_new(&err)?;
+    let mut child = Command::new(&exe)
         .arg(sub)
         .args(args)
-        .stderr(f)
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("{} {sub}: {e}", exe.display()))?;
+    let pipe = child.stderr.take().expect("piped");
+    thread::spawn(move || {
+        use std::io::BufRead;
+        for line in std::io::BufReader::new(pipe).lines().map_while(|l| l.ok()) {
+            let _ = writeln!(sink, "{line}");
+            let _ = writeln!(std::io::stderr(), "bennu-rig node: {name}: {line}");
+        }
+    });
     log.line(&format!("{name} pid {}", child.id()))?;
     kids.role = Some((child, err));
     Ok(name)
@@ -717,28 +733,20 @@ impl Drop for Kids {
 
 /// Replace the status file whole (staged, renamed).
 fn write_status(path: &Path, text: &str) -> Result<()> {
-    let staging = path.with_extension("staging");
-    fs::write(&staging, text)
-        .and_then(|()| fs::rename(&staging, path))
-        .map_err(|e| format!("{}: {e}", path.display()))
+    crate::evlog::write_status(path, text)
 }
 
 /// The node log: appended one whole line at a time, stamped, also on stderr.
-struct NodeLog(File);
+struct NodeLog(crate::evlog::Sink);
 
 impl NodeLog {
     fn open(path: &Path) -> Result<NodeLog> {
-        OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(path)
-            .map(NodeLog)
-            .map_err(|e| format!("{}: {e}", path.display()))
+        crate::evlog::Sink::append_or_create(path).map(NodeLog)
     }
 
     fn line(&mut self, text: &str) -> Result<()> {
         let line = format!("{} {text}\n", now_ns());
-        eprint!("bennu-rig node: {line}");
+        let _ = write!(std::io::stderr(), "bennu-rig node: {line}");
         self.0.write_all(line.as_bytes()).map_err(|e| format!("node log: {e}"))
     }
 }
@@ -831,13 +839,6 @@ supervise --live-seed 2
         assert!(gate_add(true).contains(r#""status": "on""#));
         assert!(gate_add(false).contains(r#""status": "off""#));
         assert!(gate_add(true).contains(GATE_ID));
-    }
-
-    #[test]
-    fn the_granted_term_is_the_receiver_log_s_newest_grant() {
-        let log = "1 claim-refused 1 holder-heard\n2 granted 2 by 10.0.2.3:4450\n3 self-promoted 9\n";
-        assert_eq!(granted_term(log), Some(2));
-        assert_eq!(granted_term("1 claim-failed 1 timeout\n"), None);
     }
 
     #[test]

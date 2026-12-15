@@ -14,7 +14,7 @@
 //! 108-byte `sun_path` however deep the run directory is.
 
 use std::collections::VecDeque;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -154,7 +154,7 @@ pub fn hmp_text(reply: &str) -> Result<String> {
 pub struct Qmp {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
-    transcript: File,
+    transcript: crate::evlog::Sink,
     what: String,
     /// Bytes of a line a timed-out read left incomplete.
     partial: Vec<u8>,
@@ -170,7 +170,7 @@ pub struct Qmp {
 
 impl Qmp {
     /// The connection over `s`, before QEMU's greeting is read.
-    fn over(s: UnixStream, transcript: File, what: &str) -> Result<Qmp> {
+    fn over(s: UnixStream, transcript: crate::evlog::Sink, what: &str) -> Result<Qmp> {
         let writer = s.try_clone().map_err(|e| format!("{what}: {e}"))?;
         Ok(Qmp {
             reader: BufReader::new(s),
@@ -193,11 +193,7 @@ impl Qmp {
         let s = UnixStream::connect(&path)
             .map_err(|e| format!("{what}: connect {}/{socket}: {e}", dir.display()))?;
         drop(d);
-        let transcript = OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(transcript)
-            .map_err(|e| format!("{}: {e}", transcript.display()))?;
+        let transcript = crate::evlog::Sink::append_or_create(transcript)?;
         let mut q = Qmp::over(s, transcript, what)?;
         let greeting = q.read_line()?;
         if classify(&greeting)? != Line::Greeting {
@@ -358,7 +354,7 @@ pub fn fake(
             }
         }
     });
-    let mut q = Qmp::over(ours, File::create("/dev/null").unwrap(), "fake QEMU").unwrap();
+    let mut q = Qmp::over(ours, crate::evlog::Sink::from_file(File::create("/dev/null").unwrap(), Path::new("/dev/null")), "fake QEMU").unwrap();
     q.reply_timeout = reply_timeout;
     (q, rx)
 }
@@ -393,7 +389,7 @@ mod tests {
     fn a_reset_and_an_eof_both_read_as_closed() {
         for unread in [false, true] {
             let (ours, qemu) = UnixStream::pair().unwrap();
-            let mut q = Qmp::over(ours, File::create("/dev/null").unwrap(), "gate QMP").unwrap();
+            let mut q = Qmp::over(ours, crate::evlog::Sink::from_file(File::create("/dev/null").unwrap(), Path::new("/dev/null")), "gate QMP").unwrap();
             if unread {
                 q.writer.write_all(b"{}\n").unwrap();
             }

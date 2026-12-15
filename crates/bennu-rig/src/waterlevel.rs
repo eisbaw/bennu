@@ -14,7 +14,6 @@
 //! `TCP_INFO` ([`crate::tcpopt`]). The oldest held frame's age is not in QEMU's
 //! reply; [`summary`] derives it from the gate evidence instead.
 
-use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
@@ -68,7 +67,7 @@ pub fn start(vm_dir: &Path, log: &Path, unacked: Unacked, link: Link) -> Result<
         Path::new("/dev/null"),
         "QEMU queue",
     )?;
-    let mut f = File::create_new(log).map_err(|e| format!("{}: {e}", log.display()))?;
+    let mut f = crate::evlog::Sink::create_new(log)?;
     std::thread::spawn(move || {
         let r = (|| -> Result<()> {
             loop {

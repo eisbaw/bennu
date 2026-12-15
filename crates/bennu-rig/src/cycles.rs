@@ -113,6 +113,7 @@ pub fn run(out: &Path, seed: u64, scenario: &str) -> Result<()> {
             supervise: Vec::new(),
             receive: Vec::new(),
             extra: if plant && node == PRIMARY { vec!["plant ignore-lease".into()] } else { Vec::new() },
+            log_dir: None,
         };
         nodes::write(&rig, out, &spec)?;
     }
@@ -262,7 +263,7 @@ pub fn run(out: &Path, seed: u64, scenario: &str) -> Result<()> {
 }
 
 /// `<name>/`, created.
-fn round_dir(out: &Path, name: &str) -> Result<PathBuf> {
+pub(crate) fn round_dir(out: &Path, name: &str) -> Result<PathBuf> {
     let d = out.join(name);
     fs::create_dir(&d).map_err(|e| format!("{}: {e}", d.display()))?;
     Ok(d)
@@ -270,7 +271,7 @@ fn round_dir(out: &Path, name: &str) -> Result<PathBuf> {
 
 /// Whether `node`'s QEMU runs, by the rig's own monitor; if so and not
 /// yet in `observed`, log it as an observed promotion now.
-fn observe<'a>(rig: &mut Rig, node: &'a str, observed: &mut Vec<&'a str>) -> Result<bool> {
+pub(crate) fn observe<'a>(rig: &mut Rig, node: &'a str, observed: &mut Vec<&'a str>) -> Result<bool> {
     let r = rig.qmp(node, r#"{"execute": "query-status"}"#)?;
     if qmp::field(&r, "status")? != "running" {
         return Ok(false);
@@ -288,7 +289,7 @@ fn observe<'a>(rig: &mut Rig, node: &'a str, observed: &mut Vec<&'a str>) -> Res
 }
 
 /// Poll `node`'s QEMU until it runs ([`observe`]); the stamp it was seen.
-fn wait_running<'a>(rig: &mut Rig, node: &'a str, observed: &mut Vec<&'a str>, bound: Duration) -> Result<u64> {
+pub(crate) fn wait_running<'a>(rig: &mut Rig, node: &'a str, observed: &mut Vec<&'a str>, bound: Duration) -> Result<u64> {
     let deadline = Instant::now() + bound;
     loop {
         if observe(rig, node, observed).unwrap_or(false) {
@@ -350,7 +351,7 @@ fn durable(windows: &[(PathBuf, (u64, Option<u64>))]) -> Result<()> {
 
 /// `bennu-harness check --run dir`: the exit code and the verdict, also
 /// written to `dir/verdict`.
-fn check(harness: &Path, dir: &Path) -> Result<(Option<i32>, String)> {
+pub(crate) fn check(harness: &Path, dir: &Path) -> Result<(Option<i32>, String)> {
     let c = Command::new(harness)
         .args(["check", "--run"])
         .arg(dir)
@@ -362,7 +363,7 @@ fn check(harness: &Path, dir: &Path) -> Result<(Option<i32>, String)> {
 }
 
 /// The rig sent no node a promotion command (`commands.log`).
-fn no_rig_promotion(out: &Path) -> Result<()> {
+pub(crate) fn no_rig_promotion(out: &Path) -> Result<()> {
     let cmds: Vec<String> = read(out, "commands.log")?
         .lines()
         .filter(|l| {

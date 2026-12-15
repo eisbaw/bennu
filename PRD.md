@@ -119,7 +119,12 @@ Every design choice and test traces back to one of these.
   with an earlier receiver's records (MPED review C3, C4; the node gives
   each standby a fresh all-zero RAM file, the receiver does not, since
   the parked delta rejoin keeps the old one). Anything else ends the node, after it stopped its
-  children: restarting it is the host's job (TASK-0139). The fence journeys
+  children: restarting it is the host's job (TASK-0139). Its evidence
+  logs, and its children's, are bounded and best effort (`logs bounded`,
+  TASK-0164: rotated at 32 MiB, one older copy; a failed write is
+  reported on stderr and dropped, so a full file system costs evidence,
+  not service), where rig-driven runs keep every line and fail on a lost
+  one; no decision reads a log. The fence journeys
   start both nodes through it (`nodes.rs` writes the configs); the PoC
   oracle journeys and the parked delta rejoin keep the rig's own assembly.
 
@@ -469,7 +474,10 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
   writers (DMA beyond virtio-net) are untested.
 - **Dirty bits are state too.** The fork's cut clears the bitmap before it
   writes the batch, so a failed cut must mark those pages dirty again (it
-  does; the supervisor retries the cut once while the guest is stopped).
+  does; the supervisor retries the cut once: in the same stopped window
+  after its own `stop`, or, since a failed fused cut resumes the guest it
+  stopped, after `query-status` says whether something else stopped it,
+  TASK-0166).
   A stock `migrate` on the same QEMU stops global dirty tracking once the
   guest runs again and silently blinds later cuts; the fork refuses it
   while it tracks (TASK-0046). A cross-check shadow must move only with

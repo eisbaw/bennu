@@ -24,6 +24,9 @@ pub(crate) struct Spec<'a> {
     pub receive: Vec<String>,
     /// Lines appended verbatim (`plant ignore-lease`, `unprotected-after`).
     pub extra: Vec<String>,
+    /// The node's `dir` (its log and the roles' logs); `None`: the run
+    /// directory.
+    pub log_dir: Option<&'a Path>,
 }
 
 /// The other data node.
@@ -42,7 +45,7 @@ pub(crate) fn render(rig: &Rig, out: &Path, s: &Spec) -> Result<String> {
     let hb = topo::HEARTBEAT_PORT;
     let mut c = format!(
         "# bennu node config (written by the rig)\n\
-         name {node}\nrole {role}\ndir {out}\nvm-dir {out}/vm-{node}\n\
+         name {node}\nrole {role}\ndir {dir}\nvm-dir {out}/vm-{node}\n\
          ram-file {ram}\nram-bytes {bytes}\nstore {store}\nstatus {out}/status-{node}\n\
          listen {me}:{RECEIVER_PORT}\npeer {peer}:{RECEIVER_PORT}\n\
          heartbeat {me}:{hb}\npeer-heartbeat {peer}:{hb}\nprobe {peer}\nwitness {wit}\n\
@@ -50,6 +53,7 @@ pub(crate) fn render(rig: &Rig, out: &Path, s: &Spec) -> Result<String> {
         node = s.node,
         role = s.role.word(),
         out = out.display(),
+        dir = s.log_dir.unwrap_or(out).display(),
         ram = s.ram_dir.join(RAM).display(),
         bytes = s.knobs.machine.ram_bytes(),
         store = s.ram_dir.display(),
