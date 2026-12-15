@@ -1,0 +1,1 @@
+gate: LIGHT (implementer run) | 2026-12-15 | runs 1-2 exit=1 (H-f99f0c4f two-emitters; fence-grant-before-fence INVALID, new H-3b595a75), run 3 exit=0, 413 s, 68 checks, no code change between: flakes recorded, not fixed; fork b684da4c223; not re-run by orchestrator
