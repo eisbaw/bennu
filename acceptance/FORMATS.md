@@ -596,10 +596,11 @@ limit <bytes>                sch_plug byte limit
 <t> inflight <K>             optional, at most once, right after install:
                              the supervisor keeps up to K closed epochs
                              unreleased (PoC-G, queue only); without it, K=1
-<t> hold                     optional, at most once (queue only): the queue
-                             was installed passing frames and holds from
-                             here on (stamped once QEMU switched it on);
-                             without it, the gate holds from install
+<t> hold                     optional, at most once before an `open`, once
+                             after each (queue only): the queue was
+                             installed passing frames, or opened, and holds
+                             from here on (stamped once QEMU switched it
+                             on); without it, the gate holds from install
 <t> stop <E>                 guest stopped: end of epoch E's running window
 <t> block <E>                after `plug block` returned: epoch E closed
                              queue: after the `x-bennu-cut` that closed E
@@ -608,7 +609,8 @@ limit <bytes>                sch_plug byte limit
 <t> ack <E>                  the supervisor got the standby's ack of epoch E
 <t> release <E>              stamped just before `plug release` of E
                              queue: before `x-bennu-release` of E
-<t> open                     before `plug release_indefinite`; last event
+<t> open                     before `plug release_indefinite`; last event,
+                             or followed by `hold` (re-protection)
 ```
 
 Epochs start at 1 and go up by one. A frame belongs to epoch E if it was
@@ -629,6 +631,18 @@ protected cut on. Only epoch 1 is excused: a `hold` logged after
 that stays open past the first cut gives `early-frame`. Unprotected
 frames count in `emitted` and `at-switch` only; they are never early,
 missing or held, and never make a run non-vacuous.
+
+**Re-protection (TASK-0138).** After `open` (the primary went sole
+holder, PRD decision 15) a `hold` starts a new protected stretch for a
+new standby: its epochs go on from the queue's filling epoch F (the
+epoch after the last cut), and the stretch's first cut closes F. An
+`open` lets out every frame of the epochs up to the one filling at it,
+for good: such an epoch needs no ack, and a later block does not count
+it as in flight. Frames of F first seen strictly before that `hold`
+left while the queue passed: they are unprotected, as epoch 1's before
+the first `hold`. From the `hold` on, every frame waits for its epoch's
+ack, which the gate oracle takes from every standby's receiver log of
+the run.
 
 ### Gate frames (`frames`), version 1
 
@@ -683,7 +697,7 @@ an ack, only after `open`; with neither, not at all.
 
 | code | class | when |
 |------|-------|------|
-| `bad-evidence` | INVALID | a file is missing or malformed; time goes back; install not first; `inflight` anywhere but right after install, or K below 1; `hold` twice; an event after open; epochs out of sequence or a step given twice; `stop E` while epoch E-1 never resumed; `ack`/`release` before `block` of that epoch; a frame at the switch before its emission. Reported alone |
+| `bad-evidence` | INVALID | a file is missing or malformed; time goes back; install not first; `inflight` anywhere but right after install, or K below 1; `hold` twice without an `open` between; an event after open but `hold`; epochs out of sequence or a step given twice; `stop E` while epoch E-1 never resumed; `ack`/`release` before `block` of that epoch; a frame at the switch before its emission. Reported alone |
 | `vacuous` | INVALID | no other reason, and no frame of an acked epoch reached the switch: the run cannot show the gate |
 | `release-before-ack` | FAIL | `release E` with no `ack E` before it |
 | `second-block-in-flight` | FAIL | `block E` while epoch E-K was not released, K from `inflight` (1 without it: sch_plug keeps one closed-epoch count) |

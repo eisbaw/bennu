@@ -339,6 +339,39 @@ fence-witness-unreachable FAIL reply-timeout
 # output before the grant.
 fence-standby-killed-unprotected FAIL outcome-mismatch
 #
+# reprotect-cycles (TASK-0138, TASK-0134, TASK-0093): re-protection by the
+# nodes. Three times: the standby's power is pulled on an ack, the
+# primary goes sole holder of the next term and serves on unprotected;
+# the standby node comes back (links up, a fresh resident QEMU on an
+# all-zero RAM file, a receiver that takes its term from the witness's
+# lease); the primary's supervisor, trying the standby's address every
+# second, seeds it (x-bennu-restart, the first cut at parent 0) and holds
+# its output again. Then the primary's power is pulled on ack K, the
+# client parked after K until then: the third standby's detector claims
+# with term 4, the witness fences and grants term 5, it promotes. No rig
+# promotion. Declared promoted, emitters and serving standby, protected
+# no: PASS. Also checked in the run: per cycle, no guest frame of the
+# primary from the standby's kill plus 50 ms until the witness's sole
+# grant, the status file says protected yes under the cycle's term once
+# re-protected, and the gate oracle passes with every standby's acks
+# (each session holds again from its hold on).
+# reprotect-witness-return (TASK-0093 AC 1), judged as reprotect-cycles:
+# one cycle in which the standby is cut off, not lost: both witness links
+# cut, then the replication link on an ack. The standby detects and
+# cannot claim, the primary cannot go sole and holds. 1.5 s later the
+# witness comes back (the primary's link first): the primary is granted
+# term 2 and serves on; the standby's claims are refused and it ends with
+# exit 3 (resync needed), never granted. The replication link returns, the
+# node starts a fresh standby, the primary re-seeds it; then the failover
+# as above. PASS.
+# reprotect-stale-hello: planted (TASK-0143 AC 1), judged in the run, not
+# by this file: as reprotect-cycles, one cycle, but the supervisor's hello
+# to the new standby carries term 1, the one before its sole grant. The
+# new standby, at term 2 from the lease, must refuse it naming both terms
+# ('stale-term sender 1, receiver 2'), end non-zero, and leave its RAM
+# file all zero.
+reprotect-cycles PASS
+#
 # fence-freeze-qemu, fence-freeze-supervisor (TASK-0072): a hung process
 # on a live primary. On ack K one of the primary's processes is frozen
 # (SIGSTOP, every thread seen stopped; rig log `freeze`, the fault); its

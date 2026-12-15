@@ -99,7 +99,7 @@ fn expect_refusal(out: &std::process::Output, want: &str) -> Result<()> {
 
 /// Every journey scenario of the selftest: each is re-judged by
 /// [`replay_journeys`].
-const JOURNEYS: [&str; 30] = [
+const JOURNEYS: [&str; 31] = [
     "unprotected",
     "unprotected-noop-kill",
     "migration",
@@ -125,6 +125,7 @@ const JOURNEYS: [&str; 30] = [
     "fence-delayed-ack-no-fence",
     "fence-standby-killed",
     "fence-standby-killed-unprotected",
+    "reprotect-cycles",
     "fence-witness-unreachable",
     "weather-data-down-kill",
     "fence-freeze-qemu",
@@ -569,6 +570,10 @@ pub fn selftest(out: &Path, seed: u64) -> Result<()> {
         (
             "planted primary releasing before the sole grant: the sole check bites",
             Box::new(|| scenario(out, "fence-standby-killed-unprotected", seed)),
+        ),
+        (
+            "re-protection by the nodes: three standby losses each re-seeded, then a failover by the detector (checker and gate oracle)",
+            Box::new(|| scenario(out, "reprotect-cycles", seed)),
         ),
         (
             "partition: the fenced old primary returns after promotion and emits nothing",

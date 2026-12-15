@@ -53,12 +53,15 @@ pub fn render(t: u64, q: &QueueState, unacked_ms: u64, tcp: &crate::tcpopt::Info
 /// Since when the oldest batch in flight waits for its ack (ns, 0: none),
 /// set by the supervisor's send path.
 pub type Unacked = Arc<AtomicU64>;
+/// The replication socket the sampler reads TCP_INFO of; -1: none (the
+/// supervisor serves unprotected, TASK-0138).
+pub type Link = Arc<std::sync::atomic::AtomicI32>;
 
 /// Sample the queue of the QEMU in `vm_dir` every [`PERIOD`] into `log`,
 /// with the `TCP_INFO` of `link` (the replication socket, kept open by
 /// the caller), from a thread of its own, until QEMU goes (then it logs
 /// why and ends).
-pub fn start(vm_dir: &Path, log: &Path, unacked: Unacked, link: std::os::fd::RawFd) -> Result<()> {
+pub fn start(vm_dir: &Path, log: &Path, unacked: Unacked, link: Link) -> Result<()> {
     let mut q = Qmp::connect(
         vm_dir,
         qmp::QUEUE_SOCKET,
@@ -77,7 +80,11 @@ pub fn start(vm_dir: &Path, log: &Path, unacked: Unacked, link: std::os::fd::Raw
                 } else {
                     t.saturating_sub(since) / 1_000_000
                 };
-                let tcp = crate::tcpopt::info(link)?;
+                // No stream while unprotected (TASK-0138): no TCP numbers.
+                let tcp = match link.load(Ordering::SeqCst) {
+                    fd if fd < 0 => crate::tcpopt::Info::default(),
+                    fd => crate::tcpopt::info(fd)?,
+                };
                 f.write_all(render(t, &s, ms, &tcp).as_bytes())
                     .map_err(|e| format!("queue.log: {e}"))?;
                 std::thread::sleep(PERIOD);

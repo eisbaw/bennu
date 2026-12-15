@@ -205,10 +205,20 @@ pub(crate) fn judge_gate(
     install_t: u64,
 ) -> Result<(String, Option<i32>)> {
     match fs::read_to_string(out.join("receiver.log")) {
-        Ok(log) => write_new(
-            &out.join("acks"),
-            &gate_oracle::Acks::render(&receiver::acks_of_log(&log)),
-        )?,
+        Ok(log) => {
+            // Re-protected runs (TASK-0138): the earlier standbys' acks,
+            // in their own directories, come first (their epochs did).
+            let mut acks = Vec::new();
+            for i in 1.. {
+                match fs::read_to_string(out.join(format!("standby-{i}/receiver.log"))) {
+                    Ok(l) => acks.extend(receiver::acks_of_log(&l)),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(e) => return Err(format!("standby-{i}/receiver.log: {e}")),
+                }
+            }
+            acks.extend(receiver::acks_of_log(&log));
+            write_new(&out.join("acks"), &gate_oracle::Acks::render(&acks))?
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(format!("receiver.log: {e}")),
     }
@@ -1694,6 +1704,7 @@ pub fn eval(out: &Path, seed: u64, scenario: &str) -> Result<()> {
             blip_first: false,
             live_seed: ship.live_seed,
             rejoin: None,
+            reprotect: None,
         };
         return crate::fence::run_with(out, seed, scenario, crate::fence::Case::Isolate, opts);
     }

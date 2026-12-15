@@ -529,6 +529,21 @@ pub fn lease(witness: SocketAddr, timeout: Duration) -> Result<Lease> {
     parse_lease_reply(&request(witness, "lease", timeout)?)
 }
 
+/// [`lease`], asked again every 100 ms until answered or `bound` passed
+/// (a witness that is starting, or a link that is coming up).
+pub fn lease_within(witness: SocketAddr, bound: Duration) -> Result<Lease> {
+    let deadline = std::time::Instant::now() + bound;
+    loop {
+        match lease(witness, Duration::from_millis(500)) {
+            Ok(l) => return Ok(l),
+            Err(e) if std::time::Instant::now() > deadline => {
+                return Err(format!("the witness's lease: {e}"));
+            }
+            Err(_) => thread::sleep(Duration::from_millis(100)),
+        }
+    }
+}
+
 /// The reply to `lease`. Pure.
 pub fn parse_lease_reply(line: &str) -> Result<Lease> {
     match line.trim_end().split(' ').collect::<Vec<_>>()[..] {
