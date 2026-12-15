@@ -147,6 +147,15 @@
 //! pages included). `--plant skip-seed-pass`: the last pass is cleared
 //! and never sent.
 //!
+//! Every cut session starts with `x-bennu-restart` (TASK-0134, logged
+//! `restart`): the QEMU may have cut for an earlier standby or
+//! supervisor, and the new standby's RAM file is all zero, so every page
+//! is dirty again and the non-shared blocks ship again. Not for a delta
+//! rejoin (`--seed-base`), whose seed is the tracked set. The queue's
+//! epochs go on: the gate adopts its filling epoch at attach, and the
+//! session's first batch is that epoch with parent 0. `--plant
+//! no-restart` (no `--live-seed`) leaves the restart out.
+//!
 //! `--keep-ram DIR` (cut): a plain copy of the whole RAM at each cut, taken
 //! while the guest is stopped, as `DIR/<epoch>.ram`; the newest two stay.
 //! The reference for a crash point's generation (the held cut or its
@@ -348,6 +357,12 @@ pub enum Plant {
     /// (`planted-late-hold`), so the output of the epoch after the first
     /// protected cut leaves before its ack. From the start, not armed.
     LateHold,
+    /// TASK-0134, cut capture without `--live-seed`: the session starts
+    /// without `x-bennu-restart` (`planted-no-restart`). On a QEMU that
+    /// cut before, the seed cut then carries only the pages dirty since
+    /// that cut, and the new standby lacks the rest of RAM: the full-state
+    /// oracle must name pages the standby holds as zero.
+    NoRestart,
 }
 
 /// The field `--plant dev-field` changes: the 16550 scratch register of
@@ -384,7 +399,8 @@ impl Plant {
             | Plant::ReleaseOnSend
             | Plant::DropVq
             | Plant::SkipSeedPass
-            | Plant::LateHold => None,
+            | Plant::LateHold
+            | Plant::NoRestart => None,
         }
     }
 }
@@ -704,6 +720,17 @@ fn live_seed(
     Ok(())
 }
 
+/// Start a new session in QEMU for a standby whose RAM file is all zero
+/// (`x-bennu-restart`, TASK-0134): every page dirty, nothing counted as
+/// shipped, so the seed carries all of RAM even if this QEMU cut for an
+/// earlier standby. Logged `restart t <t> us <us>`.
+fn restart(qmp: &mut Qmp, log: &mut File) -> Result<()> {
+    let t0 = now_ns();
+    qmp.execute(r#"{"execute": "x-bennu-restart"}"#)?;
+    writeln!(log, "restart t {t0} us {}", (now_ns() - t0) / 1000)
+        .map_err(|e| format!("supervisor log: {e}"))
+}
+
 /// Delta mode: the guest's RAM file and the shadow of the generation the
 /// standby holds once the batch in flight is applied. The shadow moves to
 /// the new cut at the cut, before the ack: right only because every path
@@ -957,6 +984,15 @@ pub fn run(cfg: &Config) -> Result<()> {
         watch_stdin(Arc::clone(&crash_armed), crashpoint::ARM);
     }
 
+    // TASK-0134: the QEMU may have cut for an earlier standby (this one's
+    // file starts all zero). A delta rejoin keeps its tracked set instead.
+    if fork.is_some() && cfg.seed_base.is_none() {
+        if cfg.plant == Plant::NoRestart {
+            say("planted-no-restart")?;
+        } else {
+            restart(&mut qmp, &mut log)?;
+        }
+    }
     if let (Some(f), Capture::Cut { ram, .. }) = (fork.as_mut(), &cfg.capture)
         && cfg.live_seed > 0
     {
@@ -1224,7 +1260,7 @@ pub fn run(cfg: &Config) -> Result<()> {
             }
             if !matches!(
                 cfg.plant,
-                Plant::ClearDirtyBit | Plant::FailAfterClear | Plant::SkipSeedPass
+                Plant::ClearDirtyBit | Plant::FailAfterClear | Plant::SkipSeedPass | Plant::NoRestart
             ) {
                 return Err(format!(
                     "cross-check: epoch {}: {} page(s) changed since the last cut but not \
@@ -2194,6 +2230,9 @@ fn check_config(cfg: &Config) -> Result<()> {
         Plant::SkipSeedPass if cfg.live_seed == 0 => {
             Err("--plant skip-seed-pass needs --live-seed N".into())
         }
+        Plant::NoRestart if !fork || cfg.live_seed > 0 || cfg.seed_base.is_some() => Err(
+            "--plant no-restart needs --capture cut or cut-checked and no --live-seed".into(),
+        ),
         Plant::ReleaseNext if cfg.inflight < 2 => {
             Err("--plant release-next needs --inflight 2 or more".into())
         }

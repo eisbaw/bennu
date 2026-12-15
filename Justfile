@@ -503,3 +503,26 @@ weather-short seed="1": qemu-bin guest
             || { echo "$s: not as declared, see $dir/$s.log" >&2; exit 1; }
         echo "$s: $(sed -n 's/^verdict //p' "$dir/$s-r1/verdict")"
     done
+
+# TASK-0134/0138, outside the e2e budget: re-protection. The re-seed oracles (a new standby and
+# supervisor on a primary QEMU that already cut: clean, last pass skipped, restart left out), N runs
+# each, each asserting its acceptance/oracle.expected outcome
+reprotect n="3": qemu-bin guest
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build --workspace --locked
+    dir="target/reprotect/$(date +%Y%m%dT%H%M%S)-$$"
+    mkdir -p "$dir"
+    bad=0
+    for r in $(seq 1 {{ n }}); do
+        for s in poc-c-reseed-oracle poc-c-reseed-skip-pass poc-c-reseed-no-restart; do
+            if target/debug/bennu-rig scenario "$s" --out "$dir/$s-r$r" --seed "$r" >"$dir/$s-r$r.log" 2>&1; then
+                echo "$s run $r: $(grep -h '^outcome' "$dir/$s-r$r/oracle")"
+            else
+                bad=$((bad + 1))
+                echo "$s run $r: failed, see $dir/$s-r$r.log" >&2
+            fi
+        done
+    done
+    echo "runs in $dir; $bad failed"
+    [ "$bad" -eq 0 ]

@@ -40,6 +40,24 @@ poc-c-clear-dirty-bit names-dropped-page
 poc-c-live-seed-oracle equal
 poc-c-live-seed-skip-pass names-skipped-pass
 #
+# poc-c-reseed-oracle (TASK-0134): the primary QEMU first protects another
+# standby for a few cuts; that standby's QEMU, receiver and RAM file are
+# then replaced by fresh ones and a new supervisor seeds the new standby
+# on the same, already cut, primary QEMU: x-bennu-restart, two live seed
+# passes with the walking writer running, then the first cut, whose RAM
+# copy is the reference. Cross-check on. Must be equal.
+# poc-c-reseed-skip-pass: as poc-c-reseed-oracle, the last pass of the
+# re-seed cleared in QEMU and never sent: names-skipped-pass, as above.
+# poc-c-reseed-no-restart: planted, the new supervisor leaves out
+# x-bennu-restart and seeds with a stopped first cut (a seed pass is
+# refused on a QEMU that cut), which then carries only the pages dirty
+# since the first session's last cut. Some page must differ and the new
+# standby must hold every differing page as zero: it was never seeded
+# (names-unseeded-pages).
+poc-c-reseed-oracle equal
+poc-c-reseed-skip-pass names-skipped-pass
+poc-c-reseed-no-restart names-unseeded-pages
+#
 # poc-c-fail-after-clear (TASK-0046): PoC-C batches, cross-check on, cut
 # on output. The guest's marker page (bennu_marker=1) is written only on
 # the first connection it accepts, so it changes in exactly one epoch E

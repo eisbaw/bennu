@@ -1814,3 +1814,36 @@ and filed on TASK-0156 (bad-but-alive links flipping to unprotected).
 Fixtures: a run that went sole, declared `yes` (FAIL outcome-mismatch)
 and `no` (PASS), and a declaration without lease lines (INVALID
 no-capture-evidence).
+
+## Re-seed of a QEMU that already cut (TASK-0134)
+
+`just reprotect` (the re-seed oracles; `poc-c-reseed-*`, 128 MiB, walking
+writer, cross-check on): the primary QEMU protects a first standby for 3
+periodic cuts (live seed 2), that supervisor ends, the standby QEMU,
+receiver and RAM file are replaced by fresh ones, and a new supervisor on
+the same primary QEMU seeds the new standby; the RAM oracle compares at its
+first cut. 3 runs per case, branch task-0134-reseed, host load 38-67.
+
+| case | outcome (3 runs) | differing pages | re-seed |
+|---|---|---|---|
+| poc-c-reseed-oracle | equal x3 | 0 | restart 191-218 us; pass 1: 32768 dirty, 5592-5788 non-zero pages sent (22.9-23.8 MB); pass 2: 130-147; first cut (epoch 4, parent 0): 94-109 |
+| poc-c-reseed-skip-pass (plant) | names-skipped-pass x3 | 99-145, all in the skipped pass | as above, pass 2 cleared and never sent |
+| poc-c-reseed-no-restart (plant) | names-unseeded-pages x3 | 4511-4822, all zero on the new standby | no restart, stopped seed cut |
+
+Reading notes.
+
+- **The restart is cheap and the first cut carries the rest.** Marking
+  every page dirty costs about 0.2 ms; pass 1 then sees all 32768 pages
+  (the old session had cleared them), sends the non-zero ones, and the
+  first cut ships only what pass 2 left, as for a fresh QEMU.
+- **The queue's epochs go on.** The first session closed epochs 1-3; the
+  new supervisor's gate adopts the filling epoch 4 from `x-bennu-queue`,
+  and its first batch is epoch 4 with parent 0, which a fresh receiver
+  takes (it wants parent = held generation, epoch above it). The gate
+  oracle, which wants epochs from 1, does not judge these runs.
+- **Without the restart** QEMU refuses a seed pass (blocks shipped), so the
+  plant seeds with a stopped first cut, which carries only what was dirty
+  since the first session's last cut; the oracle finds thousands of pages
+  the standby holds as zero, and the cross-check names them too. Loading
+  the device state on that standby can kill QEMU (virtio rings read from
+  zero pages), so the plant skips the ROM-block check.
