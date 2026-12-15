@@ -4,7 +4,7 @@ title: 'Hold outside the pause: where 3-5 ms go, and the largest part cut'
 status: To Do
 assignee: []
 created_date: '2026-12-14T22:19:51Z'
-updated_date: '2026-12-14T23:28:02Z'
+updated_date: '2026-12-15T06:45:33Z'
 labels:
   - perf
   - fable-review
@@ -29,4 +29,6 @@ After TASK-0082 txn pause p50 is 2.6-2.9 ms but hold p50 6.3-7.9 ms (fused and p
 
 <!-- SECTION:NOTES:BEGIN -->
 Fable backlog refinement 2 (2026-12-15): high: the one perf task on the steady-state hold. The weather clear-link baseline repeats the gap on the witness+fence path: hold p50 3.7-4.6 ms against pause p50 2.3-3.0 ms, p99 7-12 ms. Do AC 1 (the split) first; it costs a few stamps.
+
+Fable MPED review: a bare TCP ACK triggers a cut and the reply lands in the next epoch, waiting two cycles; if common, waiting 200-300 us after the first held frame could cut txn hold p50 by up to a third (estimate). Also the standby's per-batch file commit (create, fsync, rename, dir fsync on tmpfs) buys nothing the shipping path uses (in-process promoter); est. 0.1-0.3 ms per batch.
 <!-- SECTION:NOTES:END -->
