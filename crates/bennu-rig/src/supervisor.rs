@@ -517,6 +517,10 @@ pub struct Config {
     /// Cut mode (PoC-J, `--frames yes`): each batch carries the guest frames
     /// the gate holds for its epoch, which a promoted standby re-emits.
     pub frames: bool,
+    /// `--waterlevel yes`: sample the queue (`waterlevel.rs`, `queue.log`)
+    /// on a monitor of its own; for eval runs (weather), off the shipping
+    /// path otherwise.
+    pub waterlevel: bool,
     /// Cut mode (PoC-H, `--pages`): how a batch carries its page data.
     pub pages: delta::Encoding,
     /// PoC-G, `--inflight`: batches shipped and not yet acknowledged at
@@ -1021,7 +1025,7 @@ pub fn run(cfg: &Config) -> Result<()> {
             .map_or(-1, std::os::fd::AsRawFd::as_raw_fd)
             .into(),
     );
-    if gate.is_queue() {
+    if gate.is_queue() && cfg.waterlevel {
         let log = cfg.log.with_file_name("queue.log");
         crate::waterlevel::start(&cfg.vm_dir, &log, Arc::clone(&unacked), Arc::clone(&link_fd))?;
     }
