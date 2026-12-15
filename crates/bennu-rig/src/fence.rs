@@ -129,6 +129,11 @@ pub enum Case {
     StaleKilled {
         adopt: bool,
     },
+    /// TASK-0136: the replication link alone cut for good on ack K, both
+    /// nodes and the witness up: the standby's claims are refused (the
+    /// witness hears the primary), the primary goes sole and serves on,
+    /// and the standby's next claim is refused stale-term (it ends).
+    ReplCut,
 }
 
 /// What a case's manifest declares before the run.
@@ -147,6 +152,7 @@ impl Case {
         match self {
             Case::WitnessUnreachable | Case::ClientCut | Case::StaleKilled { .. } => Outcome::Outage,
             Case::StandbyKilled { .. }
+            | Case::ReplCut
             | Case::WitnessKilled
             | Case::PrimaryWitnessCut
             | Case::Weather { failover: false } => Outcome::PrimaryServes,
@@ -360,6 +366,12 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         }
         if let Some(l) = opts.link {
             s.repl_netem = l;
+        }
+        if matches!(case, Case::StaleKilled { .. }) {
+            // No drawn link blips: a witness link still cut when the data
+            // band goes down would keep the primary from going sole, and
+            // its restore waits for acks that never come.
+            s.faults.clear();
         }
         if case == Case::OldPrimaryReturns {
             // The client runs on well past the heal, so a returning
@@ -613,6 +625,7 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         }
         Case::QemuDies => rig.kill_qemu_only(PRIMARY, trigger.seq)?,
         Case::ClientCut => rig.cut_on_ack("primary-up", trigger.seq)?,
+        Case::ReplCut => rig.cut_on_ack("primary-repl", trigger.seq)?,
         Case::PrimaryWitnessCut => rig.cut_on_ack("primary-wit", trigger.seq)?,
         Case::WitnessKilled => {
             let t = rig.event(|t| RigEvent::Kill {
@@ -703,6 +716,11 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     } else {
         None
     };
+    if case == (Case::StaleKilled { adopt: true }) {
+        // What the stale promoted standby holds, for the rig's own
+        // missing-ID count (the manifest declares no serving node).
+        crate::scenarios::query_node_to(&mut rig, &harness, &out.join("stale-query"), STANDBY, None)?;
+    }
     let serving = match case.outcome() {
         Outcome::Promoted => Some(STANDBY),
         Outcome::PrimaryServes => Some(PRIMARY),
@@ -797,7 +815,9 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         ));
     }
     match case {
-        Case::StandbyKilled { unprotected: false } => sole_check(out, &seen, fault_t)?,
+        Case::StandbyKilled { unprotected: false } | Case::ReplCut => {
+            sole_check(out, &seen, fault_t)?
+        }
         Case::StandbyKilled { unprotected: true } => match sole_check(out, &seen, fault_t) {
             Err(e) if e.contains("output before the grant") => {
                 say(&format!("{scenario}: the sole check caught the plant: {e}"));
@@ -886,6 +906,9 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         && c.expect == crate::weather::Expect::RideOut
     {
         weather_measure(out, fault_t)?;
+    }
+    if case.outcome() == Outcome::PrimaryServes {
+        protection_report(out, scenario, fault_t)?;
     }
     if case == Case::Partition {
         witness_restart(&mut rig, out, &mut wit, witness_at, agent)?;
@@ -1475,7 +1498,27 @@ fn stale_check(
         ensure(promoted && log.contains(" planted-adopt-term "), || {
             "plant void: the standby did not adopt the term and promote".into()
         })?;
-        say("planted: the stale standby adopted the lease's term and promoted its old generation");
+        let client = bennu_harness::client_log::ClientLog::parse(&read(out, "client.log")?, "client.log")
+            .map_err(|e| e.to_string())?;
+        let q = bennu_harness::query::QueryResult::parse(&read(out, "stale-query")?, "stale-query")
+            .map_err(|e| e.to_string())?;
+        let records = match &q.outcome {
+            bennu_harness::query::QueryOutcome::Records(r) => r.clone(),
+            other => return Err(format!("stale-query: {other:?}")),
+        };
+        let missing: Vec<String> = bennu_harness::ids::compare(&client, &records)
+            .into_iter()
+            .filter(|d| matches!(d, bennu_harness::ids::Difference::Missing(_)))
+            .map(|d| d.line())
+            .collect();
+        write_new(&out.join("stale-missing"), &format!("{}\n", missing.join("\n")))?;
+        ensure(!missing.is_empty(), || "plant void: the promoted stale standby holds every acknowledged ID".into())?;
+        say(&format!(
+            "planted: the stale standby adopted the lease's term and promoted its old generation; \
+             {} acknowledged ID(s) missing on it, first: {}",
+            missing.len(),
+            missing[0]
+        ));
         return Ok(());
     }
     let from_standby = standby_frames_after(seen, fault_t).len();
@@ -1689,4 +1732,26 @@ mod tests {
         assert!(t.contains("fault-to-granted-ms 2.0\n"), "{t}");
         assert!(t.contains("fault-to-next-reply-ms none\n"), "{t}");
     }
+}
+
+/// A kept run's protection, written as `protection` (TASK-0136): the
+/// witness's lease at the end (a term past the first: the primary went
+/// sole), when the supervisor logged `unprotected`, and fault -> the
+/// client's next reply. Information; the verdict does not read it.
+fn protection_report(out: &Path, scenario: &str, fault_t: u64) -> Result<()> {
+    let lease = read(out, "witness-state/lease").and_then(|t| witness::Lease::parse(&t))?;
+    let sole_t = stamp_of(&read(out, "supervisor.log")?, "unprotected", "term");
+    let next = next_ack(out, fault_t)?;
+    let ms = |t: Option<u64>| t.map_or("none".to_string(), |t| format!("{:.1}", t.saturating_sub(fault_t) as f64 / 1e6));
+    let text = format!(
+        "lease-term {}\nlease-holder {}\nprotected {}\nfault-to-unprotected-ms {}\nfault-to-next-reply-ms {}\n",
+        lease.term,
+        lease.holder,
+        if lease.term == FIRST_TERM { "yes" } else { "no" },
+        ms(sole_t),
+        ms(next)
+    );
+    write_new(&out.join("protection"), &text)?;
+    say(&format!("{scenario}: {}", text.trim_end().replace('\n', "; ")));
+    Ok(())
 }

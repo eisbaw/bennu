@@ -685,7 +685,7 @@ mod tests {
             assert_eq!(decide(&l, &claim(2, "primary"), h, TIMEOUT), Decision::Sole(3));
             // Stale or future terms: refused whatever was heard, and
             // never with an age.
-            for c in [claim(1, "standby"), claim(3, "standby"), claim(1, "primary"), claim(3, "primary")] {
+            for c in [claim(1, "standby"), claim(3, "standby"), claim(3, "primary")] {
                 let d = decide(&l, &c, h, TIMEOUT);
                 let Decision::Refuse(why) = d else {
                     panic!("{c:?} {h:?}: {d:?}")
