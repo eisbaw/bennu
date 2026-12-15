@@ -1,0 +1,5 @@
+bennu-rig-log 3
+clock realtime
+1001 lease 1 primary
+1349 link-down primary-wit after-ack 3
+2400 lease 2 primary
