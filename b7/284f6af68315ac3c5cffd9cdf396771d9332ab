@@ -1,0 +1,1 @@
+gate: LIGHT (implementer run) | 2026-12-16 | first exit=1 in 4 s (fork not yet pushed), rerun exit=0, 769 s at load 100-130; fork 920acfeb30b; not re-run by orchestrator
