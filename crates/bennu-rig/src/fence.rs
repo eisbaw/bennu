@@ -253,6 +253,8 @@ pub struct Opts {
     pub blip_first: bool,
     /// `--live-seed N` (TASK-0127; `None`: the first cut reads all RAM).
     pub live_seed: Option<u8>,
+    /// TASK-0138: standby losses and re-protections before the fault.
+    pub reprotect: Option<crate::reprotect::Reprotect>,
     /// TASK-0116: after the journey, the old primary rejoins
     /// (`rejoin.rs`); the standby keeps its promoted generation for that.
     pub rejoin: Option<crate::rejoin::Mode>,
@@ -310,6 +312,10 @@ const WEATHER_EARLY_ACK: u64 = 2;
 /// Transactions after ack K in `partition-old-primary-returns`: at the
 /// journey client's pace, about a second of traffic after the heal.
 const RETURN_TRANSACTIONS: u64 = 60;
+/// The ack of the first standby loss in a `reprotect-*` journey.
+const REPROTECT_FIRST_ACK: u64 = 12;
+/// Transactions after the kill in a `reprotect-*` journey.
+const REPROTECT_TRANSACTIONS: u64 = 40;
 /// The term the primary serves under from the start (the witness's
 /// initial lease).
 pub(crate) const FIRST_TERM: u64 = 1;
@@ -332,7 +338,9 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     // fault, so no reply may be in flight at it: the client holds after
     // ack K and is released once the fault took effect (otherwise an ack
     // that crossed just before the cut releases one more epoch after it).
-    let hold = if delayed || outage {
+    // Re-protection (TASK-0138): the client parks at the kill until the
+    // cycles before it are done.
+    let hold = if delayed || outage || opts.reprotect.is_some() {
         HoldAt::KillAck
     } else {
         HoldAt::None
@@ -378,6 +386,13 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
             // The client runs on well past the heal, so a returning
             // primary that emits meets its traffic.
             s.transactions = s.kill_after_ack + RETURN_TRANSACTIONS;
+        }
+        if opts.reprotect.is_some() {
+            // No drawn link blips: they would meet the cycles' standby
+            // losses and sole claims. The kill comes after the cycles.
+            s.faults.clear();
+            s.transactions = crate::reprotect::KILL_ACK + REPROTECT_TRANSACTIONS;
+            s.kill_after_ack = crate::reprotect::KILL_ACK;
         }
     })?;
     let mut rig = Rig::build(out)?;
@@ -491,6 +506,8 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         capture: Some("cut"),
         plant: if case == (Case::StandbyKilled { unprotected: true }) {
             Some("early-release")
+        } else if opts.reprotect.is_some_and(|r| r.stale_hello) {
+            Some("stale-hello")
         } else if weather
             .as_ref()
             .is_some_and(|w| w.3 == Some(crate::weather::Plant::ReleaseOnSend))
@@ -602,6 +619,29 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
             stale_setup(&mut rig, out, &mut sup, &mut wit, witness_at, agent)?;
         }
     }
+    let cycles = match opts.reprotect {
+        Some(r) => {
+            let node = crate::reprotect::StandbyNode {
+                ram_dir: &standby_ram,
+                ram_file: &standby_file,
+                knobs,
+                args: &receiver_args,
+            };
+            let c = crate::reprotect::run(
+                &mut rig, out, &mut client, &mut sup, &mut recv, &node, r, REPROTECT_FIRST_ACK,
+            )
+            .map_err(|e| sup.explain(e))?;
+            if r.stale_hello {
+                // The plant's verdict is the refusal, checked in the cycle.
+                let _ = client.kill();
+                let st = sup.end()?;
+                say(&format!("{scenario}: supervisor {st}"));
+                return Ok(());
+            }
+            c
+        }
+        None => Vec::new(),
+    };
     let trigger = match wait_kill_ack(&mut rig, &mut client, out, &rest) {
         Ok(a) => a,
         Err(e) => return Err(sup.explain(e)),
@@ -685,7 +725,7 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         "{scenario}: fault on ack {} at {fault_t}",
         trigger.seq
     ));
-    if outage {
+    if outage || opts.reprotect.is_some() {
         write_new(&release, "released\n")?;
     }
     let promotes = case.outcome() == Outcome::Promoted;
@@ -765,6 +805,12 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     say(&format!(
         "{scenario}: gate oracle (information): exit {gate_exit:?}\n{gate_text}"
     ));
+    if opts.reprotect.is_some() {
+        // Holding again after each re-protection is the point: the gate
+        // oracle judges every session against its own standby's acks.
+        ensure(gate_exit == Some(0), || format!("gate oracle: {gate_text}"))?;
+        crate::reprotect::report(out, &seen, &cycles, OUTAGE_GRACE)?;
+    }
     judge_journey(out, &harness, &want, serving.is_some())?;
     ensure(resident_t < fault_t, || {
         "the resident standby started after the fault".into()

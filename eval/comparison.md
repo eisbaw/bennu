@@ -1847,3 +1847,75 @@ Reading notes.
   the standby holds as zero, and the cross-check names them too. Loading
   the device state on that standby can kill QEMU (virtio rings read from
   zero pages), so the plant skips the ROM-block check.
+
+## Re-protection by the nodes (TASK-0138, TASK-0093, TASK-0143)
+
+`just reprotect` (fence journeys, shipping path, txn client, 128 MiB, stopped
+seed cut, seeds 1-3, host load 7-30, branch task-0138-reprotect). No rig
+promotion anywhere: the rig pulls power, cuts links and starts nodes; the
+supervisor re-seeds whatever standby answers its hello; the final failover is
+the standby's detector and the witness's grant, judged by the checker, and
+the gate oracle judges every session against its own standby's acks.
+
+- `reprotect-cycles`: three times, the standby's power is pulled (on acks 12,
+  ~118, ~224), the primary goes sole holder of the next term, the standby
+  node comes back (links up, fresh resident QEMU on an all-zero RAM file, a
+  receiver with `--term lease`), the supervisor's next try (every 1 s) seeds
+  it; then the primary's power is pulled on ack 400 and the third re-seeded
+  standby is promoted under term 5.
+- `reprotect-witness-return`: one cycle where the standby is cut off, not
+  lost: both witness links, then the replication link; standby claims fail,
+  the primary holds (sole-failed); 1.5 s later the witness returns (the
+  primary's link 200 ms first), the primary is granted term 2, the standby's
+  claim is refused stale-term and it exits 3 (`resync-needed`, never
+  granted); the replication link returns, a fresh standby is re-seeded; then
+  the failover.
+- `reprotect-stale-hello` (plant, TASK-0143 AC 1): the supervisor's
+  re-protection hello carries term 1; the new standby (term 2 from the lease)
+  answers `hello-refused stale-term sender 1, receiver 2`, exits 1, RAM file
+  all zero. 3 of 3.
+
+Repeated cycles (ms, per cycle; `reprotect` file of each run):
+
+| run | cycle | kill -> unprotected | node back -> receiver listening | listening -> reprotected | kill -> reprotected | supervisor: unprotected -> first cut released |
+|---|---|---|---|---|---|---|
+| cycles s1 | 1 / 2 / 3 | 1010 / 1046 / 1038 | 735 / 650 / 711 | 425 / 466 / 452 | 2171 / 2163 / 2203 | 1157 / 1114 / 1162 |
+| cycles s2 | 1 / 2 / 3 | 1024 / 1044 / 1025 | 588 / 594 / 585 | 548 / 513 / 527 | 2162 / 2153 / 2138 | 1135 / 1106 / 1111 |
+| cycles s3 | 1 / 2 / 3 | 1058 / 1047 / 1043 | 583 / 583 / 582 | 556 / 550 / 557 | 2198 / 2181 / 2183 | 1138 / 1131 / 1137 |
+| witness-return s1-s3 | 1 | 5043, 5096, 5066 (cut -> sole: witness down 1.5 s, a sole claim's 2 s connect timeout) | 750, 583, 734 | 243, 384, 280 | 6263, 6224, 6299 | 1216, 1125, 1228 |
+
+Final failover onto the last re-seeded standby, all 6 runs: checker PASS,
+gate oracle PASS (cycles: 416-440 acks, 424 frames emitted, every one at the
+switch, none early), fault -> promoted (RARP) 72-88 ms, fault -> next reply
+256-285 ms (the client's retransmit, no journal on this path).
+
+Reading notes.
+
+- **Time to re-protection is the bound, the node's start and the retry.**
+  Kill -> unprotected is `--unprotected-after` (1 s) plus the claim. The
+  node's start (QEMU and a receiver that first asks the witness's lease)
+  takes 0.58-0.75 s; the supervisor's next try comes up to 1 s later
+  (0.24-0.56 s here, by phase), and the seed and first cut take about 0.1 s
+  at 128 MiB (22.7 MB, stopped seed cut: 5395 non-zero pages). Kill ->
+  re-protected 2.14-2.20 s; the primary served unprotected for 1.11-1.16 s
+  of it. A shorter `--reprotect-ms` trades connect attempts for up to that
+  much less; a node that signals readiness would remove the phase wait.
+- **x-bennu-restart costs 0.2-0.35 ms** per session (1.0-1.3 ms for the
+  first, which starts tracking).
+- **Sessions in the gate log.** Each re-protection is `open` then `hold`;
+  the epoch in flight at the sole grant (never acked) is let out by the
+  open, the epoch filling at the hold is the new standby's first batch
+  (parent 0), and its frames from before the hold are unprotected. The
+  oracle takes the acks from every standby's receiver log.
+- **The cut-off standby ends promptly once the witness answers.** In
+  witness-return its claim after the witness came back was refused
+  stale-term (lease 2 held by the primary): `resync-needed`, exit 3. A
+  standby whose stream ended while heartbeats still pass asks the lease
+  every 250 ms (TASK-0093); not exercised by these runs (their heartbeats
+  and stream share the cut link).
+
+Limits: local rig, one host, 128 MiB, 3 runs; the standby node's restart is
+done by the rig (a node agent restarting a receiver on exit 3 is not built);
+re-protection after a failover (the promoted standby re-seeding the old
+primary's node) is not built: the promoted node has no supervisor; one batch
+in flight only (PoC-G never goes sole).

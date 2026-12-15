@@ -276,6 +276,9 @@ impl Gate {
     /// first protected cut: until a generation is committed nothing can
     /// fail over, so holding output protects nothing (TASK-0135).
     pub fn hold(&mut self) -> Result<u64> {
+        // Also after an `open` (TASK-0138): re-protected, the queue holds
+        // again from the filling epoch on.
+        self.plug.reopen();
         self.queue()?.execute(
             r#"{"execute": "qom-set", "arguments": {"path": "/objects/bennu-gate", "property": "status", "value": "on"}}"#,
         )?;

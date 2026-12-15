@@ -721,7 +721,11 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
     carries the term in a hello (TASK-0143), so a newer sender is never
     continued onto a stale standby. Limits: cut capture with one batch in
     flight only (PoC-G pipelining never goes sole); unprotected stays
-    unprotected (re-protection is TASK-0134/TASK-0138); 2 s outage: fault
+    unprotected until a standby answers: every `--reprotect-ms` (1 s) it
+    tries the standby's address, and a receiver that took the current term
+    from the witness's lease (`--term lease`) is re-seeded (TASK-0138:
+    kill -> re-protected 2.1-2.2 s at 128 MiB, three cycles in a row, then
+    a failover onto the re-seeded standby, checker PASS); 2 s outage: fault
     -> next reply 1.04-1.09 s against 2.70-2.73 s held.
 
 ## Open decisions

@@ -107,6 +107,12 @@ impl Plug {
         self.in_flight.clear();
     }
 
+    /// Hold again after an open (TASK-0138, the queue re-protected): the
+    /// filling epoch is the next to close.
+    pub fn reopen(&mut self) {
+        self.open = false;
+    }
+
     pub fn filling(&self) -> u64 {
         self.filling
     }

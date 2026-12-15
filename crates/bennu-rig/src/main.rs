@@ -68,11 +68,12 @@ internal (run by the rig inside its namespaces):
       [--pages raw|zlz4|xlz4] [--inflight K] [--preship R,K]
       [--keep-ram DIR] [--crash-point mid-cut|mid-transfer|after-ack]
       [--heartbeat ADDR --heartbeat-ms N [--witness-heartbeat ADDR [--term T --node NAME
-        [--unprotected-after MS|never]]]]
+        [--unprotected-after MS|never] [--reprotect-ms MS|never]]]]
       checkpoint supervisor, in the primary's namespace; --term: the witness
       term it serves under as NAME, said in a hello before the first batch; a batch
       unacked for MS (default 1000) asks the witness for the next term and, granted,
-      serves on unprotected (gate open, standby given up); --ram: PoC-A2
+      serves on unprotected (gate open, standby given up), trying the standby
+      address every MS (default 1000) to seed a new standby of the new term; --ram: PoC-A2
       delta batches from that shared RAM file (cut: PoC-C, the fork's
       x-bennu-cut; cut-checked: plus the page compare as a cross-check),
       else PoC-A full checkpoints
@@ -377,6 +378,7 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
             "term",
             "node",
             "unprotected-after",
+            "reprotect-ms",
             "fuse",
             "frames",
             "pages",
@@ -425,12 +427,13 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
         Some("release-on-send") => bennu_rig::supervisor::Plant::ReleaseOnSend,
         Some("late-hold") => bennu_rig::supervisor::Plant::LateHold,
         Some("no-restart") => bennu_rig::supervisor::Plant::NoRestart,
+        Some("stale-hello") => bennu_rig::supervisor::Plant::StaleHello,
         Some(p) => {
             return Err(format!(
                 "--plant {p}: known: early-release, drop-page, stall-mid-ship, clear-dirty-bit, \
                  blind-trigger, fail-after-clear, dev-field, release-ahead, dev-delta-base, \
                  fail-fused, xor-base, release-next, drop-vq, skip-seed-pass, release-on-send, \
-                 late-hold, no-restart"
+                 late-hold, no-restart, stale-hello"
             ));
         }
     };
@@ -485,6 +488,14 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
                 ms.parse().map_err(|e| format!("--unprotected-after {ms}: {e} (want ms or never)"))?,
             )),
             (Some(_), None) => return Err("--unprotected-after needs --term (the witness grants it)".into()),
+        },
+        reprotect: match (o.get("reprotect-ms").map(String::as_str), o.get("term")) {
+            (Some("never"), _) | (None, None) => None,
+            (None, Some(_)) => Some(bennu_rig::supervisor::REPROTECT_RETRY),
+            (Some(ms), Some(_)) => Some(Duration::from_millis(
+                ms.parse().map_err(|e| format!("--reprotect-ms {ms}: {e} (want ms or never)"))?,
+            )),
+            (Some(_), None) => return Err("--reprotect-ms needs --term (the witness grants it)".into()),
         },
         fuse: match o.get("fuse").map(String::as_str) {
             None | Some("yes") => true,
@@ -557,11 +568,24 @@ fn cmd_receive(args: &[String]) -> Result<(), String> {
     )?;
     let witness = match (o.get("witness"), o.get("term"), o.get("node")) {
         (None, None, None) => None,
-        (Some(a), Some(t), Some(n)) => Some(bennu_rig::receiver::Witness {
-            addr: addr(a)?,
-            term: t.parse().map_err(|e| format!("--term {t}: {e}"))?,
-            node: n.clone(),
-        }),
+        (Some(a), Some(t), Some(n)) => {
+            let at = addr(a)?;
+            let term = match t.as_str() {
+                // TASK-0138/0143: a node that comes up as standby takes the
+                // current term, which its primary's hello must carry.
+                "lease" => {
+                    let l = bennu_rig::witness::lease_within(at, Duration::from_secs(10))?;
+                    eprintln!("bennu-rig receive: term {} from the witness's lease (holder {})", l.term, l.holder);
+                    l.term
+                }
+                t => t.parse().map_err(|e| format!("--term {t}: {e} (want a term or lease)"))?,
+            };
+            Some(bennu_rig::receiver::Witness {
+                addr: at,
+                term,
+                node: n.clone(),
+            })
+        }
         _ => return Err("--witness, --term and --node go together".into()),
     };
     let (listen, dir, log) = (

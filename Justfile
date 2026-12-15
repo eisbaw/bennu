@@ -504,9 +504,12 @@ weather-short seed="1": qemu-bin guest
         echo "$s: $(sed -n 's/^verdict //p' "$dir/$s-r1/verdict")"
     done
 
-# TASK-0134/0138, outside the e2e budget: re-protection. The re-seed oracles (a new standby and
-# supervisor on a primary QEMU that already cut: clean, last pass skipped, restart left out), N runs
-# each, each asserting its acceptance/oracle.expected outcome
+# TASK-0134/0138/0093, outside the e2e budget: re-protection, N runs each. The re-seed oracles (a
+# new standby and supervisor on a primary QEMU that already cut: clean, last pass skipped, restart
+# left out), each asserting its acceptance/oracle.expected outcome; reprotect-cycles (three standby
+# losses re-protected by the nodes, then a failover), reprotect-witness-return (the standby cut off
+# while the witness is unreachable) and the stale-hello plant, each asserting its verdict and checks;
+# then the per-cycle timing rows (`reprotect` files)
 reprotect n="3": qemu-bin guest
     #!/usr/bin/env bash
     set -euo pipefail
@@ -515,14 +518,15 @@ reprotect n="3": qemu-bin guest
     mkdir -p "$dir"
     bad=0
     for r in $(seq 1 {{ n }}); do
-        for s in poc-c-reseed-oracle poc-c-reseed-skip-pass poc-c-reseed-no-restart; do
+        for s in poc-c-reseed-oracle poc-c-reseed-skip-pass poc-c-reseed-no-restart reprotect-cycles reprotect-witness-return reprotect-stale-hello; do
             if target/debug/bennu-rig scenario "$s" --out "$dir/$s-r$r" --seed "$r" >"$dir/$s-r$r.log" 2>&1; then
-                echo "$s run $r: $(grep -h '^outcome' "$dir/$s-r$r/oracle")"
+                echo "$s run $r: $(grep -hE '^(outcome|verdict)' "$dir/$s-r$r/oracle" "$dir/$s-r$r/verdict" 2>/dev/null | tr '\n' ' ')"
             else
                 bad=$((bad + 1))
                 echo "$s run $r: failed, see $dir/$s-r$r.log" >&2
             fi
         done
     done
+    grep '^cycle ' "$dir"/reprotect-*/reprotect || true
     echo "runs in $dir; $bad failed"
     [ "$bad" -eq 0 ]

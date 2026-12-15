@@ -156,6 +156,15 @@
 //! session's first batch is that epoch with parent 0. `--plant
 //! no-restart` (no `--live-seed`) leaves the restart out.
 //!
+//! Re-protection (TASK-0138, `--reprotect-ms`, default 1000 with a
+//! witness): once unprotected, the supervisor tries the standby's address
+//! that often ([`wait_for_standby`]); a receiver that answers the hello
+//! of the current term (a node that came up as standby took it from the
+//! witness's lease) gets a new session: restart, seed, the gate held
+//! again before the first cut, the status file `protected yes`, stdout
+//! `reprotected <T> epoch <E> unprotected-ms <ms>`. `--plant stale-hello`:
+//! that hello carries the term before the sole grant.
+//!
 //! `--keep-ram DIR` (cut): a plain copy of the whole RAM at each cut, taken
 //! while the guest is stopped, as `DIR/<epoch>.ram`; the newest two stay.
 //! The reference for a crash point's generation (the held cut or its
@@ -363,6 +372,11 @@ pub enum Plant {
     /// that cut, and the new standby lacks the rest of RAM: the full-state
     /// oracle must name pages the standby holds as zero.
     NoRestart,
+    /// TASK-0143, re-protection: the hello to a new standby carries the
+    /// term before the sole grant (`planted-stale-hello <T>`), as an old
+    /// primary that lost the lease would. The receiver, which took the
+    /// witness's term, must refuse it, naming both terms.
+    StaleHello,
 }
 
 /// The field `--plant dev-field` changes: the 16550 scratch register of
@@ -400,7 +414,8 @@ impl Plant {
             | Plant::DropVq
             | Plant::SkipSeedPass
             | Plant::LateHold
-            | Plant::NoRestart => None,
+            | Plant::NoRestart
+            | Plant::StaleHello => None,
         }
     }
 }
@@ -478,6 +493,10 @@ pub struct Config {
     /// unprotected (`None`: never, hold as long as it takes). Cut capture
     /// with one batch in flight only; needs `serving`.
     pub unprotected_after: Option<Duration>,
+    /// TASK-0138: once unprotected, try the standby's address this often
+    /// and seed whatever standby answers the hello of the current term
+    /// (`None`: unprotected for good). Needs `unprotected_after`.
+    pub reprotect: Option<Duration>,
     /// Cut mode: fuse stop, cut and cont into one `x-bennu-cut` where
     /// nothing needs the guest held after the cut (`--fuse no`: never, for
     /// comparison).
@@ -779,6 +798,23 @@ struct Fork {
     live_seeded: bool,
 }
 
+impl Fork {
+    /// TASK-0138: a new standby, whose RAM file is all zero and which holds
+    /// no device state: the next batch is a seed again (parent 0).
+    fn new_session(&mut self) {
+        self.parent = 0;
+        self.held_dev = None;
+        self.older_dev = None;
+        self.live_seeded = false;
+        if let Some(sh) = self.shadow.as_mut() {
+            sh.fill(0);
+        }
+        if let Some(p) = self.older_pages.as_mut() {
+            p.clear();
+        }
+    }
+}
+
 /// What a PoC-C cut plants.
 #[derive(Debug, Clone, Copy)]
 struct ForkPlants {
@@ -932,10 +968,10 @@ pub fn run(cfg: &Config) -> Result<()> {
     // TASK-0148: the queue's waterlevel, the in-flight batch's wait and the
     // replication socket's retransmission timer.
     let unacked: crate::waterlevel::Unacked = Default::default();
+    let link_fd: crate::waterlevel::Link = Arc::new(std::os::fd::AsRawFd::as_raw_fd(&link).into());
     if gate.is_queue() {
         let log = cfg.log.with_file_name("queue.log");
-        let fd = std::os::fd::AsRawFd::as_raw_fd(&link);
-        crate::waterlevel::start(&cfg.vm_dir, &log, Arc::clone(&unacked), fd)?;
+        crate::waterlevel::start(&cfg.vm_dir, &log, Arc::clone(&unacked), Arc::clone(&link_fd))?;
     }
     // Two senders, each on its own thread and socket, sharing one
     // liveness query: a thread that waits for a CPU silences one
@@ -984,312 +1020,356 @@ pub fn run(cfg: &Config) -> Result<()> {
         watch_stdin(Arc::clone(&crash_armed), crashpoint::ARM);
     }
 
-    // TASK-0134: the QEMU may have cut for an earlier standby (this one's
-    // file starts all zero). A delta rejoin keeps its tracked set instead.
-    if fork.is_some() && cfg.seed_base.is_none() {
-        if cfg.plant == Plant::NoRestart {
-            say("planted-no-restart")?;
-        } else {
-            restart(&mut qmp, &mut log)?;
-        }
-    }
-    if let (Some(f), Capture::Cut { ram, .. }) = (fork.as_mut(), &cfg.capture)
-        && cfg.live_seed > 0
-    {
-        let ram = File::open(ram).map_err(|e| format!("{}: {e}", ram.display()))?;
-        let base = cfg
-            .seed_base
-            .as_deref()
-            .map(crate::poc::read_index)
-            .transpose()?;
-        live_seed(
-            &mut qmp,
-            &mut link,
-            &ram,
-            base,
-            f,
-            &cfg.file,
-            cfg.live_seed,
-            cfg.plant == Plant::SkipSeedPass,
-            &mut log,
-        )?;
-    }
-    let start = Instant::now();
-    let mut tick = 0;
-    let mut first = true;
-    let mut done = 0u64;
-    let (mut last_cut, mut last_release) = (start, start);
-    // PoC-G: started once the seed was acknowledged.
-    let mut pipe: Option<Pipe> = None;
-    // PoC-F: rounds run once the seed was cut (QEMU tracks from then on).
-    let mut preship = cfg.preship.map(|(period, rounds)| Preship {
-        period,
-        rounds,
-        file: cfg.file.with_extension("preship"),
-        next: start + period,
-        done: (0, 0, 0),
-    });
-    // The planted release-ahead fires once.
-    let mut released_ahead = false;
-    // The planted fused failure fires once.
-    let mut failed_fused = false;
-    // TASK-0135: the queue passes output until the cut it holds before
-    // (the first; planted: the second), so a client is not held through
-    // the seed, when no generation exists yet to fail over to.
-    let hold_before = if cfg.plant == Plant::LateHold { 1 } else { 0 };
-    let mut holding = !gate.is_queue();
-    loop {
-        let w = match cfg.policy {
-            Policy::Periodic { period } => {
-                let (next, skipped) = checkpoint::next_tick(tick, start.elapsed(), period);
-                tick = next;
-                let due = start + period * u32::try_from(tick).map_err(|e| e.to_string())?;
-                match pipe.as_mut() {
-                    Some(p) => p.pump_until(&mut gate, due)?,
-                    None => thread::sleep(due.saturating_duration_since(Instant::now())),
-                }
-                Wait {
-                    trigger: if first { Trigger::Seed } else { Trigger::Tick },
-                    skipped,
-                    held: None,
-                }
-            }
-            _ if first => Wait {
-                trigger: Trigger::Seed,
-                skipped: 0,
-                held: None,
-            },
-            p => {
-                let epoch = gate.filling();
-                let mut round = |now: Instant| -> Result<Option<Instant>> {
-                    let (Some(pre), Some(f)) = (preship.as_mut(), fork.as_mut()) else {
-                        return Ok(None);
-                    };
-                    if now >= pre.next {
-                        pre.round(&mut qmp, &mut link, f, epoch, &mut log)?;
-                    }
-                    Ok(Some(pre.next))
-                };
-                wait_for_cut(
-                    &p,
-                    &mut gate,
-                    pipe.as_mut(),
-                    vcpu,
-                    last_cut,
-                    last_release,
-                    || cfg.plant == Plant::BlindTrigger && planted.load(Ordering::SeqCst),
-                    &mut round,
-                )?
-            }
-        };
-        if !holding && done == hold_before {
-            gate.hold()?;
-            holding = true;
-            if cfg.plant == Plant::LateHold {
-                say(&format!("planted-late-hold {}", gate.filling()))?;
+    // The term this primary serves under: the witness's sole grant moves
+    // it (PRD decision 15), and a re-protected session goes on under it.
+    let mut serving = cfg.serving.clone();
+    // TASK-0138: when this primary went unprotected, until re-protected.
+    let mut unprotected_since: Option<u64> = None;
+    // One session per standby: the first, then one per re-protection.
+    'session: loop {
+        // TASK-0134: the QEMU may have cut for an earlier standby (this one's
+        // file starts all zero). A delta rejoin keeps its tracked set instead.
+        if fork.is_some() && cfg.seed_base.is_none() {
+            if cfg.plant == Plant::NoRestart {
+                say("planted-no-restart")?;
+            } else {
+                restart(&mut qmp, &mut log)?;
             }
         }
-        let trigger_t = now_ns();
-        let cpu0 = thread_cpu_ns()?;
-        last_cut = Instant::now();
-        let pre_done = preship.as_mut().map(|p| {
-            p.next = last_cut + p.period;
-            std::mem::take(&mut p.done)
-        });
-        // Latched before the stop: the cut that follows arming holds.
-        let hold = cfg
-            .crash_point
-            .filter(|_| crash_armed.load(Ordering::SeqCst));
-        let last = cfg.epochs.is_some_and(|n| done + 1 >= n);
-        let reference = cfg.reference.as_deref().filter(|_| last);
-        let plant_page = last && cfg.plant == Plant::ClearDirtyBit;
-        let fail_fused =
-            cfg.plant == Plant::FailFused && !failed_fused && planted.load(Ordering::SeqCst);
-        failed_fused |= fail_fused;
-        let (mut r, mut pages, batch) = match fork.as_mut() {
-            None => {
-                let (r, p) = cut(&mut qmp, &mut gate, &uri, delta.as_mut(), reference)?;
-                (r, p, None)
-            }
-            Some(f) => {
-                let plants = ForkPlants {
-                    clear_page: plant_page,
-                    dev_field: cfg.plant == Plant::DevField,
-                    dev_delta_base: cfg.plant == Plant::DevDeltaBase,
-                    fail_fused,
-                    drop_vq: cfg.plant == Plant::DropVq,
-                };
-                let keep = Keep {
-                    reference,
-                    dev: cfg.keep_dev.as_deref(),
-                    ram: cfg.keep_ram.as_deref(),
-                };
-                let (r, b) = cut_fork(&mut qmp, &mut gate, &cfg.file, f, plants, keep, hold)?;
-                (r, Vec::new(), Some(b))
-            }
-        };
-        // Read once the guest is stopped: a frame produced after arming
-        // belongs to this epoch or a later one, so it is never shipped.
-        let armed = planted.load(Ordering::SeqCst);
-        let early = armed && cfg.plant == Plant::EarlyRelease;
-        let stall = armed && cfg.plant == Plant::StallMidShip;
-        let ahead = armed && cfg.plant == Plant::ReleaseAhead && !released_ahead;
-        r.skipped = w.skipped;
-        if let Some((rounds, pages, bytes)) = pre_done {
-            (r.pre_rounds, r.pre_pages, r.pre_bytes) = (Some(rounds), Some(pages), Some(bytes));
-        }
-        r.trigger = Some(w.trigger.word().to_string());
-        r.trigger_t = Some(trigger_t);
-        r.held = w.held;
-        if delta.is_none() && fork.is_none() {
-            r.bytes = file_len(&cfg.file)?;
-        }
-        if last && cfg.plant == Plant::DropPage {
-            let p = pages
-                .pop()
-                .ok_or("plant void: the last batch has no changed page to drop")?;
-            say(&format!("dropped-page {:#x}", p * delta::PAGE as u64))?;
-        }
-        if let (Some(p), Some(f), Some(b)) = (pipe.as_mut(), fork.as_mut(), &batch) {
-            // PoC-G: ship and go on; the ack releases it later.
-            r.bytes = (b.header.line().len() + b.payload.len()) as u64;
-            r.encoded_t = Some(now_ns());
-            link.write_all(b.header.line().as_bytes())
-                .and_then(|()| link.write_all(&b.payload))
-                .map_err(|e| format!("ship batch {}: {e}", r.epoch))?;
-            r.shipped_t = Some(now_ns());
-            f.parent = r.epoch;
-            f.older_dev = f.held_dev.replace(b.dev.clone());
-            // The supervisor's own CPU for the cut, encode and send; the
-            // release comes later, on the ack.
-            r.cpu_us = Some(thread_cpu_ns()?.saturating_sub(cpu0) / 1000);
-            let epoch = r.epoch;
-            p.inflight.push_back(r);
-            say(&format!("sent {epoch} inflight {}", p.inflight.len()))?;
-            p.pump(&mut gate, Duration::ZERO)?;
-            // Squash-on-queue: no cut while K are in flight.
-            while p.full() {
-                p.pump(&mut gate, ACK_WAIT)?;
-            }
-            last_release = Instant::now();
-            done += 1;
-            continue;
-        }
-        if early {
-            // Planted: the epoch's output leaves now; the state that
-            // produced it is never shipped.
-            r.released_t = now_ns();
-            gate.release(r.epoch)?;
-            last_release = Instant::now();
-        } else {
-            match (delta.as_mut(), fork.as_mut(), &batch) {
-                (Some(d), _, _) => {
-                    let blob = std::fs::read(&cfg.file)
-                        .map_err(|e| format!("{}: {e}", cfg.file.display()))?;
-                    keep_dev_state(cfg.keep_dev.as_deref(), r.epoch, &blob)?;
-                    ship_delta(&mut link, &mut acks, &blob, d, &pages, &mut r, stall)?;
-                }
-                (None, Some(f), Some(b)) => {
-                    r.bytes = (b.header.line().len() + b.payload.len()) as u64;
-                    r.encoded_t = Some(now_ns());
-                    if cfg.plant == Plant::ReleaseOnSend {
-                        // Planted: out before the ack; the ack still marks.
-                        r.released_t = now_ns();
-                        gate.release(r.epoch)?;
-                        say(&format!("planted-release-on-send {}", r.epoch))?;
-                    }
-                    unacked.store(now_ns(), Ordering::SeqCst);
-                    let epoch = r.epoch;
-                    let mut granted = None;
-                    let mut ask = |waited: Duration| {
-                        let s = cfg.serving.as_ref().ok_or("unprotected-after without a lease")?;
-                        granted = ask_sole(s, epoch, waited, &mut log)?;
-                        Ok(granted.is_some())
-                    };
-                    let late = cfg.unprotected_after.map(|bound| Late {
-                        bound,
-                        ask: &mut ask,
-                    });
-                    let shipped = send_batch(
-                        &mut link, &mut acks, &b.header, &b.payload, &mut r, stall, hold, late,
-                    )?;
-                    if let (Shipped::Sole, Some(term)) = (shipped, granted) {
-                        return serve_unprotected(&mut gate, &link, cfg, term);
-                    }
-                    unacked.store(0, Ordering::SeqCst);
-                    f.parent = r.epoch;
-                    f.older_dev = f.held_dev.replace(b.dev.clone());
-                }
-                _ => ship(&mut link, &mut acks, &cfg.file, &mut r)?,
-            }
-            gate.mark(Mark::Ack, r.epoch)?;
-            if let (Some(CrashPoint::AfterAck), Some(b)) = (hold, &batch) {
-                hold_at(CrashPoint::AfterAck, r.epoch, b.header.parent)?;
-            }
-            if ahead {
-                // The rig releases the client now; its reply is held in
-                // the filling epoch before the planted release lets it out.
-                say(&format!("release-ahead-wait {}", r.epoch))?;
-                wait_held_filling(&mut gate, PLANT_WAIT)?;
-            }
-            if cfg.plant != Plant::ReleaseOnSend {
-                r.released_t = now_ns();
-                gate.release_planted(r.epoch, ahead)?;
-                r.release_us = Some((now_ns() - r.released_t) / 1000);
-            }
-            last_release = Instant::now();
-            if ahead {
-                released_ahead = true;
-                say(&format!("planted-release-ahead {}", r.epoch))?;
-            }
-        }
-        r.cpu_us = Some(thread_cpu_ns()?.saturating_sub(cpu0) / 1000);
-        log.write_all(r.line().as_bytes())
-            .and_then(|()| log.flush())
-            .map_err(|e| format!("supervisor log: {e}"))?;
-        if batch.as_ref().is_some_and(|b| b.carries_victim) && !early {
-            say(&format!("victim-shipped {}", r.epoch))?;
-        }
-        if let Some(b) = &batch
-            && !b.missed.is_empty()
+        if let (Some(f), Capture::Cut { ram, .. }) = (fork.as_mut(), &cfg.capture)
+            && cfg.live_seed > 0
         {
-            // The batch is shipped and logged, so the oracle can still
-            // compare the standby; outside the plants this ends the run.
-            for &p in &b.missed {
-                say(&format!("missed-page {:#x}", p * delta::PAGE as u64))?;
-            }
-            if !matches!(
-                cfg.plant,
-                Plant::ClearDirtyBit | Plant::FailAfterClear | Plant::SkipSeedPass | Plant::NoRestart
-            ) {
-                return Err(format!(
-                    "cross-check: epoch {}: {} page(s) changed since the last cut but not \
-                     reported dirty: {}",
-                    r.epoch,
-                    b.missed.len(),
-                    delta::describe(&b.missed, 20)
-                ));
-            }
+            let ram = File::open(ram).map_err(|e| format!("{}: {e}", ram.display()))?;
+            let base = cfg
+                .seed_base
+                .as_deref()
+                .map(crate::poc::read_index)
+                .transpose()?;
+            live_seed(
+                &mut qmp,
+                &mut link,
+                &ram,
+                base,
+                f,
+                &cfg.file,
+                cfg.live_seed,
+                cfg.plant == Plant::SkipSeedPass,
+                &mut log,
+            )?;
         }
-        if first && !early {
-            first = false;
-            if cfg.inflight > 1 {
-                pipe = Some(Pipe::start(
-                    cfg.inflight,
-                    &link,
-                    &log,
-                    cfg.plant == Plant::ReleaseNext,
-                )?);
+        let start = Instant::now();
+        let mut tick = 0;
+        let mut first = true;
+        let mut done = 0u64;
+        let (mut last_cut, mut last_release) = (start, start);
+        // PoC-G: started once the seed was acknowledged.
+        let mut pipe: Option<Pipe> = None;
+        // PoC-F: rounds run once the seed was cut (QEMU tracks from then on).
+        let mut preship = cfg.preship.map(|(period, rounds)| Preship {
+            period,
+            rounds,
+            file: cfg.file.with_extension("preship"),
+            next: start + period,
+            done: (0, 0, 0),
+        });
+        // The planted release-ahead fires once.
+        let mut released_ahead = false;
+        // The planted fused failure fires once.
+        let mut failed_fused = false;
+        // TASK-0135: the queue passes output until the cut it holds before
+        // (the first; planted: the second), so a client is not held through
+        // the seed, when no generation exists yet to fail over to.
+        let hold_before = if cfg.plant == Plant::LateHold { 1 } else { 0 };
+        let mut holding = !gate.is_queue();
+        loop {
+            let w = match cfg.policy {
+                Policy::Periodic { period } => {
+                    let (next, skipped) = checkpoint::next_tick(tick, start.elapsed(), period);
+                    tick = next;
+                    let due = start + period * u32::try_from(tick).map_err(|e| e.to_string())?;
+                    match pipe.as_mut() {
+                        Some(p) => p.pump_until(&mut gate, due)?,
+                        None => thread::sleep(due.saturating_duration_since(Instant::now())),
+                    }
+                    Wait {
+                        trigger: if first { Trigger::Seed } else { Trigger::Tick },
+                        skipped,
+                        held: None,
+                    }
+                }
+                _ if first => Wait {
+                    trigger: Trigger::Seed,
+                    skipped: 0,
+                    held: None,
+                },
+                p => {
+                    let epoch = gate.filling();
+                    let mut round = |now: Instant| -> Result<Option<Instant>> {
+                        let (Some(pre), Some(f)) = (preship.as_mut(), fork.as_mut()) else {
+                            return Ok(None);
+                        };
+                        if now >= pre.next {
+                            pre.round(&mut qmp, &mut link, f, epoch, &mut log)?;
+                        }
+                        Ok(Some(pre.next))
+                    };
+                    wait_for_cut(
+                        &p,
+                        &mut gate,
+                        pipe.as_mut(),
+                        vcpu,
+                        last_cut,
+                        last_release,
+                        || cfg.plant == Plant::BlindTrigger && planted.load(Ordering::SeqCst),
+                        &mut round,
+                    )?
+                }
+            };
+            if !holding && done == hold_before {
+                gate.hold()?;
+                holding = true;
+                if cfg.plant == Plant::LateHold {
+                    say(&format!("planted-late-hold {}", gate.filling()))?;
+                }
             }
-            if let Some(s) = &cfg.serving {
-                write_status(cfg, s.term, true)?;
+            let trigger_t = now_ns();
+            let cpu0 = thread_cpu_ns()?;
+            last_cut = Instant::now();
+            let pre_done = preship.as_mut().map(|p| {
+                p.next = last_cut + p.period;
+                std::mem::take(&mut p.done)
+            });
+            // Latched before the stop: the cut that follows arming holds.
+            let hold = cfg
+                .crash_point
+                .filter(|_| crash_armed.load(Ordering::SeqCst));
+            let last = cfg.epochs.is_some_and(|n| done + 1 >= n);
+            let reference = cfg.reference.as_deref().filter(|_| last);
+            let plant_page = last && cfg.plant == Plant::ClearDirtyBit;
+            let fail_fused =
+                cfg.plant == Plant::FailFused && !failed_fused && planted.load(Ordering::SeqCst);
+            failed_fused |= fail_fused;
+            let (mut r, mut pages, batch) = match fork.as_mut() {
+                None => {
+                    let (r, p) = cut(&mut qmp, &mut gate, &uri, delta.as_mut(), reference)?;
+                    (r, p, None)
+                }
+                Some(f) => {
+                    let plants = ForkPlants {
+                        clear_page: plant_page,
+                        dev_field: cfg.plant == Plant::DevField,
+                        dev_delta_base: cfg.plant == Plant::DevDeltaBase,
+                        fail_fused,
+                        drop_vq: cfg.plant == Plant::DropVq,
+                    };
+                    let keep = Keep {
+                        reference,
+                        dev: cfg.keep_dev.as_deref(),
+                        ram: cfg.keep_ram.as_deref(),
+                    };
+                    let (r, b) = cut_fork(&mut qmp, &mut gate, &cfg.file, f, plants, keep, hold)?;
+                    (r, Vec::new(), Some(b))
+                }
+            };
+            // Read once the guest is stopped: a frame produced after arming
+            // belongs to this epoch or a later one, so it is never shipped.
+            let armed = planted.load(Ordering::SeqCst);
+            let early = armed && cfg.plant == Plant::EarlyRelease;
+            let stall = armed && cfg.plant == Plant::StallMidShip;
+            let ahead = armed && cfg.plant == Plant::ReleaseAhead && !released_ahead;
+            r.skipped = w.skipped;
+            if let Some((rounds, pages, bytes)) = pre_done {
+                (r.pre_rounds, r.pre_pages, r.pre_bytes) = (Some(rounds), Some(pages), Some(bytes));
             }
-            say(&format!("ready {}", r.epoch))?;
-        }
-        done += 1;
-        if last {
-            say(&format!("done {}", r.epoch))?;
-            return Ok(());
+            r.trigger = Some(w.trigger.word().to_string());
+            r.trigger_t = Some(trigger_t);
+            r.held = w.held;
+            if delta.is_none() && fork.is_none() {
+                r.bytes = file_len(&cfg.file)?;
+            }
+            if last && cfg.plant == Plant::DropPage {
+                let p = pages
+                    .pop()
+                    .ok_or("plant void: the last batch has no changed page to drop")?;
+                say(&format!("dropped-page {:#x}", p * delta::PAGE as u64))?;
+            }
+            if let (Some(p), Some(f), Some(b)) = (pipe.as_mut(), fork.as_mut(), &batch) {
+                // PoC-G: ship and go on; the ack releases it later.
+                r.bytes = (b.header.line().len() + b.payload.len()) as u64;
+                r.encoded_t = Some(now_ns());
+                link.write_all(b.header.line().as_bytes())
+                    .and_then(|()| link.write_all(&b.payload))
+                    .map_err(|e| format!("ship batch {}: {e}", r.epoch))?;
+                r.shipped_t = Some(now_ns());
+                f.parent = r.epoch;
+                f.older_dev = f.held_dev.replace(b.dev.clone());
+                // The supervisor's own CPU for the cut, encode and send; the
+                // release comes later, on the ack.
+                r.cpu_us = Some(thread_cpu_ns()?.saturating_sub(cpu0) / 1000);
+                let epoch = r.epoch;
+                p.inflight.push_back(r);
+                say(&format!("sent {epoch} inflight {}", p.inflight.len()))?;
+                p.pump(&mut gate, Duration::ZERO)?;
+                // Squash-on-queue: no cut while K are in flight.
+                while p.full() {
+                    p.pump(&mut gate, ACK_WAIT)?;
+                }
+                last_release = Instant::now();
+                done += 1;
+                continue;
+            }
+            if early {
+                // Planted: the epoch's output leaves now; the state that
+                // produced it is never shipped.
+                r.released_t = now_ns();
+                gate.release(r.epoch)?;
+                last_release = Instant::now();
+            } else {
+                match (delta.as_mut(), fork.as_mut(), &batch) {
+                    (Some(d), _, _) => {
+                        let blob = std::fs::read(&cfg.file)
+                            .map_err(|e| format!("{}: {e}", cfg.file.display()))?;
+                        keep_dev_state(cfg.keep_dev.as_deref(), r.epoch, &blob)?;
+                        ship_delta(&mut link, &mut acks, &blob, d, &pages, &mut r, stall)?;
+                    }
+                    (None, Some(f), Some(b)) => {
+                        r.bytes = (b.header.line().len() + b.payload.len()) as u64;
+                        r.encoded_t = Some(now_ns());
+                        if cfg.plant == Plant::ReleaseOnSend {
+                            // Planted: out before the ack; the ack still marks.
+                            r.released_t = now_ns();
+                            gate.release(r.epoch)?;
+                            say(&format!("planted-release-on-send {}", r.epoch))?;
+                        }
+                        unacked.store(now_ns(), Ordering::SeqCst);
+                        let epoch = r.epoch;
+                        let mut granted = None;
+                        let mut ask = |waited: Duration| {
+                            let s = serving.as_ref().ok_or("unprotected-after without a lease")?;
+                            granted = ask_sole(s, epoch, waited, &mut log)?;
+                            Ok(granted.is_some())
+                        };
+                        let late = cfg.unprotected_after.map(|bound| Late {
+                            bound,
+                            ask: &mut ask,
+                        });
+                        let shipped = send_batch(
+                            &mut link, &mut acks, &b.header, &b.payload, &mut r, stall, hold, late,
+                        )?;
+                        if let (Shipped::Sole, Some(term)) = (shipped, granted) {
+                            serve_unprotected(&mut gate, &link, cfg, term)?;
+                            unacked.store(0, Ordering::SeqCst);
+                            link_fd.store(-1, Ordering::SeqCst);
+                            unprotected_since = Some(now_ns());
+                            let Some(retry) = cfg.reprotect else {
+                                // Unprotected for good: heartbeats go on.
+                                loop {
+                                    thread::park();
+                                }
+                            };
+                            let s = serving.as_mut().ok_or("sole without a lease")?;
+                            s.term = term;
+                            let hello_term = if cfg.plant == Plant::StaleHello {
+                                say(&format!("planted-stale-hello {}", term - 1))?;
+                                term - 1
+                            } else {
+                                term
+                            };
+                            (link, acks) = wait_for_standby(cfg.standby, hello_term, retry, &mut log)?;
+                            link_fd.store(std::os::fd::AsRawFd::as_raw_fd(&link), Ordering::SeqCst);
+                            f.new_session();
+                            continue 'session;
+                        }
+                        unacked.store(0, Ordering::SeqCst);
+                        f.parent = r.epoch;
+                        f.older_dev = f.held_dev.replace(b.dev.clone());
+                    }
+                    _ => ship(&mut link, &mut acks, &cfg.file, &mut r)?,
+                }
+                gate.mark(Mark::Ack, r.epoch)?;
+                if let (Some(CrashPoint::AfterAck), Some(b)) = (hold, &batch) {
+                    hold_at(CrashPoint::AfterAck, r.epoch, b.header.parent)?;
+                }
+                if ahead {
+                    // The rig releases the client now; its reply is held in
+                    // the filling epoch before the planted release lets it out.
+                    say(&format!("release-ahead-wait {}", r.epoch))?;
+                    wait_held_filling(&mut gate, PLANT_WAIT)?;
+                }
+                if cfg.plant != Plant::ReleaseOnSend {
+                    r.released_t = now_ns();
+                    gate.release_planted(r.epoch, ahead)?;
+                    r.release_us = Some((now_ns() - r.released_t) / 1000);
+                }
+                last_release = Instant::now();
+                if ahead {
+                    released_ahead = true;
+                    say(&format!("planted-release-ahead {}", r.epoch))?;
+                }
+            }
+            r.cpu_us = Some(thread_cpu_ns()?.saturating_sub(cpu0) / 1000);
+            log.write_all(r.line().as_bytes())
+                .and_then(|()| log.flush())
+                .map_err(|e| format!("supervisor log: {e}"))?;
+            if batch.as_ref().is_some_and(|b| b.carries_victim) && !early {
+                say(&format!("victim-shipped {}", r.epoch))?;
+            }
+            if let Some(b) = &batch
+                && !b.missed.is_empty()
+            {
+                // The batch is shipped and logged, so the oracle can still
+                // compare the standby; outside the plants this ends the run.
+                for &p in &b.missed {
+                    say(&format!("missed-page {:#x}", p * delta::PAGE as u64))?;
+                }
+                if !matches!(
+                    cfg.plant,
+                    Plant::ClearDirtyBit | Plant::FailAfterClear | Plant::SkipSeedPass | Plant::NoRestart
+                ) {
+                    return Err(format!(
+                        "cross-check: epoch {}: {} page(s) changed since the last cut but not \
+                         reported dirty: {}",
+                        r.epoch,
+                        b.missed.len(),
+                        delta::describe(&b.missed, 20)
+                    ));
+                }
+            }
+            if first && !early {
+                first = false;
+                if cfg.inflight > 1 {
+                    pipe = Some(Pipe::start(
+                        cfg.inflight,
+                        &link,
+                        &log,
+                        cfg.plant == Plant::ReleaseNext,
+                    )?);
+                }
+                if let Some(s) = &serving {
+                    write_status(cfg, s.term, true)?;
+                }
+                match unprotected_since.take() {
+                    None => say(&format!("ready {}", r.epoch))?,
+                    Some(t0) => {
+                        // TASK-0138: protected again under the current term.
+                        let term = serving.as_ref().map_or(0, |s| s.term);
+                        let ms = (r.released_t.saturating_sub(t0)) / 1_000_000;
+                        writeln!(
+                            log,
+                            "{} reprotected term {term} epoch {} unprotected-ms {ms}",
+                            now_ns(),
+                            r.epoch
+                        )
+                        .map_err(|e| format!("supervisor log: {e}"))?;
+                        say(&format!("reprotected {term} epoch {} unprotected-ms {ms}", r.epoch))?;
+                    }
+                }
+            }
+            done += 1;
+            if last {
+                say(&format!("done {}", r.epoch))?;
+                return Ok(());
+            }
         }
     }
 }
@@ -2768,6 +2848,9 @@ fn pin_thread(cpu: usize) -> Result<()> {
 
 /// `--unprotected-after` unless given (PRD decision 15).
 pub const UNPROTECTED_AFTER: Duration = Duration::from_millis(1000);
+/// `--reprotect-ms` unless given (TASK-0138): a standby node that comes
+/// back waits at most this for its seed to start.
+pub const REPROTECT_RETRY: Duration = Duration::from_millis(1000);
 
 /// The batch of `epoch` has waited `waited` for its ack: ask the witness
 /// for the term after the one this primary serves under. The granted
@@ -2807,18 +2890,54 @@ fn ask_sole(s: &Serving, epoch: u64, waited: Duration, log: &mut File) -> Result
 }
 
 /// The witness named this primary sole holder of `term`: open the gate
-/// for good (everything held leaves, later output passes), close the
-/// replication stream, say `unprotected <term>`, write the status file,
-/// and keep running (the heartbeats go on, so the witness keeps hearing
-/// the holder) until killed. Unprotected stays unprotected: nothing here
-/// seeds a standby again.
+/// (everything held leaves, later output passes), close the replication
+/// stream, write the status file and say `unprotected <term>`. The
+/// heartbeats go on, so the witness keeps hearing the holder; the caller
+/// waits for a new standby ([`wait_for_standby`]) or serves on
+/// unprotected for good.
 fn serve_unprotected(gate: &mut Gate, link: &TcpStream, cfg: &Config, term: u64) -> Result<()> {
     gate.open()?;
     let _ = link.shutdown(std::net::Shutdown::Both);
     write_status(cfg, term, false)?;
-    say(&format!("unprotected {term}"))?;
+    say(&format!("unprotected {term}"))
+}
+
+/// Bounds one connection attempt to a standby while unprotected: its node
+/// may be down, and a connect to a dead address waits for the SYN timeout.
+const REPROTECT_CONNECT: Duration = Duration::from_millis(200);
+/// Bounds the hello's answer on a re-protection attempt.
+const REPROTECT_HELLO: Duration = Duration::from_secs(2);
+
+/// TASK-0138: while unprotected, try the standby's address every `retry`
+/// until a receiver there answers the hello of `term` (a node that came
+/// up as standby learns the term from the witness's lease). Logs
+/// `standby-connected` and each refusal (`reprotect-refused <why>`: a
+/// stale receiver, a refused term); a closed port or a dead address is
+/// not logged. Returns the stream and its reader for the next session.
+fn wait_for_standby(
+    addr: SocketAddr,
+    term: u64,
+    retry: Duration,
+    log: &mut File,
+) -> Result<(TcpStream, BufReader<TcpStream>)> {
     loop {
-        thread::park();
+        thread::sleep(retry);
+        let Ok(mut s) = TcpStream::connect_timeout(&addr, REPROTECT_CONNECT) else {
+            continue;
+        };
+        s.set_nodelay(true).map_err(|e| e.to_string())?;
+        crate::tcpopt::tune_replication(std::os::fd::AsRawFd::as_raw_fd(&s))?;
+        let mut acks = BufReader::new(s.try_clone().map_err(|e| e.to_string())?);
+        let line = match hello_within(&mut s, &mut acks, term, REPROTECT_HELLO) {
+            Ok(()) => {
+                writeln!(log, "{} standby-connected {addr} term {term}", now_ns())
+                    .map_err(|e| format!("supervisor log: {e}"))?;
+                return Ok((s, acks));
+            }
+            Err(e) => format!("{} reprotect-refused {e}", now_ns()),
+        };
+        eprintln!("bennu-rig supervise: {line}");
+        writeln!(log, "{line}").map_err(|e| format!("supervisor log: {e}"))?;
     }
 }
 
@@ -2837,9 +2956,19 @@ fn write_status(cfg: &Config, term: u64, protected: bool) -> Result<()> {
 /// Open the replication stream with the term this primary serves under
 /// (TASK-0143); anything but the same term back ends the supervisor.
 fn hello(link: &mut TcpStream, acks: &mut BufReader<TcpStream>, term: u64) -> Result<()> {
+    hello_within(link, acks, term, CONNECT_TIMEOUT)
+}
+
+/// [`hello`], its answer awaited at most `wait`.
+fn hello_within(
+    link: &mut TcpStream,
+    acks: &mut BufReader<TcpStream>,
+    term: u64,
+    wait: Duration,
+) -> Result<()> {
     link.write_all(delta::hello(term).as_bytes())
         .map_err(|e| format!("hello {term}: {e}"))?;
-    link.set_read_timeout(Some(CONNECT_TIMEOUT))
+    link.set_read_timeout(Some(wait))
         .map_err(|e| e.to_string())?;
     let mut reply = String::new();
     let read = acks

@@ -28,7 +28,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 96] = [
+pub const NAMES: [&str; 99] = [
     "gate-kernel",
     "gate",
     "gate-early-release",
@@ -103,6 +103,9 @@ pub const NAMES: [&str; 96] = [
     "fence-delayed-ack-no-fence",
     "fence-standby-killed",
     "fence-standby-killed-unprotected",
+    "reprotect-cycles",
+    "reprotect-stale-hello",
+    "reprotect-witness-return",
     "fence-witness-unreachable",
     "fence-freeze-qemu",
     "fence-freeze-supervisor",
@@ -296,6 +299,20 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
         }
         "fence-standby-killed-unprotected" => {
             crate::fence::run(out, seed, name, Fence::StandbyKilled { unprotected: true })
+        }
+        "reprotect-cycles" | "reprotect-stale-hello" | "reprotect-witness-return" => {
+            let stale_hello = name == "reprotect-stale-hello";
+            let witness_return = name == "reprotect-witness-return";
+            let opts = crate::fence::Opts {
+                reprotect: Some(crate::reprotect::Reprotect {
+                    cycles: if stale_hello || witness_return { 1 } else { 3 },
+                    stale_hello,
+                    witness_return,
+                }),
+                case: Some("reprotect-cycles"),
+                ..crate::fence::Opts::default()
+            };
+            crate::fence::run_with(out, seed, name, Fence::PrimaryKilled, opts)
         }
         "fence-witness-unreachable" => {
             crate::fence::run(out, seed, name, Fence::WitnessUnreachable)

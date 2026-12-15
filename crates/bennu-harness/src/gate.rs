@@ -503,9 +503,12 @@ impl Epoch {
 /// The log as epochs, plus the protocol violations found on the way.
 pub struct Timeline {
     pub install: u64,
-    pub open: Option<u64>,
-    /// The queue holds from here on (`hold`); `None`: from install.
-    pub hold: Option<u64>,
+    /// Each `open` and the filling epoch then: it lets out every frame of
+    /// that epoch and the ones before (unprotected, PRD decision 15).
+    pub opens: Vec<(u64, u64)>,
+    /// Each `hold`, the filling epoch then, and whether it follows an
+    /// `open` (a re-protection, TASK-0138). No hold: held from install.
+    pub holds: Vec<(u64, u64, bool)>,
     /// Index 0 is epoch 1.
     pub epochs: Vec<Epoch>,
     pub violations: Vec<Reason>,
@@ -534,19 +537,29 @@ impl Timeline {
             Some(a) => a.at.get(&e).map(|&t| ("standby ack", t)),
             None => self.epoch(e).and_then(|x| x.ack).map(|t| ("ack", t)),
         };
-        ack.or_else(|| self.open.map(|o| ("open", o)))
+        ack.or_else(|| self.opened(e).map(|o| ("open", o)))
     }
 
-    /// Whether `p` was emitted before the queue held anything: a frame of
-    /// epoch 1 stamped strictly before `hold`. Only epoch 1: a `hold`
-    /// after the first cut must not excuse a later epoch's frames.
+    /// The first `open` that lets out epoch `e`.
+    fn opened(&self, e: u64) -> Option<u64> {
+        self.opens.iter().find(|o| o.1 >= e).map(|o| o.0)
+    }
+
+    /// Whether `p` was emitted before the queue held: a frame of epoch 1
+    /// stamped strictly before the first `hold`, or, after an `open`, of
+    /// the epoch filling at the `hold` that re-protects (TASK-0138),
+    /// stamped before it. Only those: a first `hold` after the first cut
+    /// must not excuse a later epoch's frames (planted late hold).
     pub fn unprotected(&self, p: &Paired) -> bool {
-        p.epoch == 1 && self.hold.is_some_and(|h| p.emit.t < h)
+        self.holds.iter().any(|&(h, filling, after_open)| {
+            let e = if after_open { filling } else { 1 };
+            p.epoch == e && p.emit.t < h
+        })
     }
 
     /// Whether every frame of epoch `e` should have left by the end.
     fn released(&self, e: u64) -> bool {
-        self.open.is_some()
+        self.opened(e).is_some()
             || self
                 .epoch(e)
                 .is_some_and(|x| x.ack.is_some() && x.release.is_some())
@@ -557,8 +570,9 @@ impl Timeline {
 pub fn timeline(log: &GateLog) -> Result<Timeline, String> {
     let mut last_t = 0;
     let mut install = None;
-    let mut open = None;
-    let mut hold = None;
+    let (mut opens, mut holds) = (Vec::new(), Vec::new());
+    // Open now (no hold since the last open); held since the last open.
+    let (mut is_open, mut held) = (false, false);
     let mut epochs: Vec<Epoch> = Vec::new();
     let mut violations = Vec::new();
     let mut blocked = 0u64;
@@ -570,7 +584,7 @@ pub fn timeline(log: &GateLog) -> Result<Timeline, String> {
             return Err(at(format!("stamp {} before the previous {last_t}", ev.t())));
         }
         last_t = ev.t();
-        if open.is_some() {
+        if is_open && !matches!(ev, GateEvent::Hold { .. }) {
             return Err(at("event after open".into()));
         }
         match *ev {
@@ -590,11 +604,16 @@ pub fn timeline(log: &GateLog) -> Result<Timeline, String> {
                 }
                 max_in_flight = k;
             }
-            GateEvent::Open { t } => open = Some(t),
+            GateEvent::Open { t } => {
+                opens.push((t, epochs.len() as u64 + 1));
+                is_open = true;
+            }
             GateEvent::Hold { t } => {
-                if hold.replace(t).is_some() {
+                if held && !is_open {
                     return Err(at("hold given twice".into()));
                 }
+                holds.push((t, epochs.len() as u64 + 1, is_open));
+                (is_open, held) = (false, true);
             }
             GateEvent::Epoch { t, mark, epoch } => {
                 let what = format!("{} {epoch}", mark.as_str());
@@ -637,6 +656,7 @@ pub fn timeline(log: &GateLog) -> Result<Timeline, String> {
                         }
                         if let Some(old) = epoch.checked_sub(max_in_flight).filter(|&o| o > 0)
                             && epochs[(old - 1) as usize].release.is_none()
+                            && !opens.iter().any(|o: &(u64, u64)| o.1 >= old)
                         {
                             violations.push(Reason {
                                 code: Code::SecondBlockInFlight,
@@ -674,8 +694,8 @@ pub fn timeline(log: &GateLog) -> Result<Timeline, String> {
     let install = install.ok_or("gate.log: no install event")?;
     Ok(Timeline {
         install,
-        open,
-        hold,
+        opens,
+        holds,
         epochs,
         violations,
     })
@@ -892,6 +912,29 @@ mod tests {
             Acks::render(&[(1, 5), (2, 7)]),
             format!("{ACKS_MAGIC} 1\nclock realtime\n5 ack 1\n7 ack 2\n")
         );
+    }
+
+    /// TASK-0138: unprotected (epoch 2 never acked, let out by the open),
+    /// then held again for a new standby from epoch 3 on.
+    const REPROTECTED: &str = "10 install\n12 hold\n20 stop 1\n21 block 1\n22 cont 1\n30 ack 1\n31 release 1\n40 stop 2\n41 block 2\n42 cont 2\n60 open\n70 hold\n80 stop 3\n81 block 3\n82 cont 3\n90 ack 3\n91 release 3\n";
+
+    #[test]
+    fn a_reprotected_queue_holds_again_after_its_hold() {
+        // a: epoch 1 after its ack; b: epoch 2 at the open; c: epoch 3
+        // while open, before the re-hold (passes, excused); d: epoch 3
+        // after the re-hold, after its ack; e: epoch 4, still held.
+        let honest = "15 emit 0000000000000001 a\n35 switch 0000000000000001 a\n45 emit 0000000000000002 b\n61 switch 0000000000000002 b\n65 emit 0000000000000003 c\n66 switch 0000000000000003 c\n75 emit 0000000000000004 d\n92 switch 0000000000000004 d\n85 emit 0000000000000005 e\n";
+        let v = judge(&log(REPROTECTED), &frames(honest), None);
+        assert_eq!(v.kind(), Kind::Pass, "{}", v.render());
+        assert_eq!((v.emitted, v.at_switch, v.held), (5, 4, 1), "{}", v.render());
+        // d leaves before ack 3: the re-hold excuses only what came before it.
+        let early = honest.replace("92 switch 0000000000000004 d", "76 switch 0000000000000004 d");
+        let v = judge(&log(REPROTECTED), &frames(&early), None);
+        assert_eq!(v.codes(), ["early-frame"], "{}", v.render());
+        assert!(v.reasons[0].detail.starts_with("epoch 3: frame 4 "), "{}", v.render());
+        // A second hold without an open is still an error.
+        let twice = REPROTECTED.replace("60 open\n", "");
+        assert!(timeline(&log(&twice)).is_err());
     }
 
     #[test]
