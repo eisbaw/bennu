@@ -301,6 +301,13 @@ fence-delayed-ack PASS
 # two-emitters primary standby, and the emitters differ from the declared
 # outcome.
 fence-delayed-ack-no-fence FAIL two-emitters outcome-mismatch
+# Every fence-, partition- and weather- journey also declares expect
+# protected (TASK-0154): no when a term is granted during the run (a
+# failover, or the primary going sole holder: fence-standby-killed,
+# partition-repl-cut, weather-outage-2000, weather-data-down and its
+# -kill cases), yes otherwise (ride-outs within --unprotected-after,
+# -never, the outages that hold). Judged from the witness's lease the rig
+# logs after the witness started and after the client ended.
 # Outage cases are kept runs (FORMATS.md, TASK-0067): the primary keeps
 # authority, the manifest declares promoted none, emitters none, serving
 # none, and the checker judges from the fault (the line with after-ack).
