@@ -1,0 +1,2 @@
+gate: LIGHT (implementer run) | 2026-12-15 | exit=0, 450 s, 69 checks (an earlier run stopped by the implementer after review found 4 bugs, fixed in e100fe3); fork dad9e740b3e on qemu-bennu; not re-run by orchestrator
+eval: kill->re-protected 2.14-2.25 s (1 s unprotect wait + 0.6-0.75 s standby start + up to 1 s retry); TASK-0138 failover re-protection not built
