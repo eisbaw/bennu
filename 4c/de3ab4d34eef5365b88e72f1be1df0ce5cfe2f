@@ -1,0 +1,1 @@
+gate: LIGHT (implementer run) | 2026-12-16 | exit=0, 462 s (an earlier passing run took 1017 s, exposing the log-rotation copy stall, fixed by rename); not re-run by orchestrator
