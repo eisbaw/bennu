@@ -148,7 +148,7 @@ pub const HEARD_US: &str = "age-us";
 
 /// The holder's last-heard age a refusal carries, if any: a claimant
 /// waits until the witness's own timeout can have passed. Pure.
-pub fn refused_age(reason: &str) -> Option<Duration> {
+fn refused_age(reason: &str) -> Option<Duration> {
     let mut w = reason.split(' ');
     w.by_ref().find(|&k| k == HEARD_US)?;
     w.next()?.parse().ok().map(Duration::from_micros)
@@ -156,7 +156,7 @@ pub fn refused_age(reason: &str) -> Option<Duration> {
 
 /// The witness's lease term a stale-term refusal names: the claimant is
 /// behind it (another node was granted, or the holder went sole). Pure.
-pub fn stale_lease_term(reason: &str) -> Option<u64> {
+fn stale_lease_term(reason: &str) -> Option<u64> {
     let rest = reason.strip_prefix("stale-term ")?;
     let mut w = rest.split(' ');
     w.by_ref().find(|&k| k == "term")?;
@@ -213,7 +213,35 @@ pub fn parse_claim(line: &str) -> Result<Claim> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reply {
     Granted(u64),
-    Refused(String),
+    Refused(Refusal),
+}
+
+/// A refused claim, its fields read once from the reason ([`decide`]'s
+/// text): decisions use the fields, logs the text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub why: String,
+    /// A stale-term refusal: the lease's term, past the claimant's.
+    pub stale_lease: Option<u64>,
+    /// The holder's last-heard age, if the witness heard it lately.
+    pub holder_age: Option<Duration>,
+}
+
+impl Refusal {
+    /// Pure.
+    pub fn parse(why: &str) -> Refusal {
+        Refusal {
+            why: why.to_string(),
+            stale_lease: stale_lease_term(why),
+            holder_age: refused_age(why),
+        }
+    }
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
 }
 
 pub fn parse_reply(line: &str) -> Result<Reply> {
@@ -224,7 +252,7 @@ pub fn parse_reply(line: &str) -> Result<Reply> {
         ));
     }
     line.strip_prefix("refused ")
-        .map(|r| Reply::Refused(r.to_string()))
+        .map(|r| Reply::Refused(Refusal::parse(r)))
         .ok_or_else(|| format!("not a witness reply: '{line}'"))
 }
 
@@ -765,7 +793,7 @@ mod tests {
                 let Decision::Refuse(why) = d else {
                     panic!("{c:?} {h:?}: {d:?}")
                 };
-                assert!(why.starts_with("stale-term") && refused_age(&why).is_none(), "{why}");
+                assert!(stale_lease_term(&why).is_some() && refused_age(&why).is_none(), "{why}");
             }
         }
         // After granting 3 to the standby: its retry carrying 2 gets the
@@ -840,7 +868,7 @@ mod tests {
         assert_eq!(parse_reply("granted 4\n").unwrap(), Reply::Granted(4));
         assert_eq!(
             parse_reply("refused fence-failed x\n").unwrap(),
-            Reply::Refused("fence-failed x".into())
+            Reply::Refused(Refusal::parse("fence-failed x"))
         );
         assert!(parse_reply("ok").is_err());
         assert_eq!(parse_lease_reply("lease 3 primary\n").unwrap(), lease(3, "primary"));

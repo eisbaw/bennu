@@ -61,7 +61,29 @@ use crate::detect;
 use crate::journal;
 use crate::promote;
 use crate::qmp::Qmp;
+use crate::end::End;
 use crate::rig::Result;
+
+/// How one replication stream ended, as the receiver's main loop sees it.
+#[derive(Debug, PartialEq, Eq)]
+enum StreamEnd {
+    /// A refused hello: it ends the receiver at once, detector or not.
+    Refused(End),
+    /// Anything else: with a detector, the detector decides.
+    Ended(String),
+}
+
+impl From<String> for StreamEnd {
+    fn from(e: String) -> StreamEnd {
+        StreamEnd::Ended(e)
+    }
+}
+
+impl From<&str> for StreamEnd {
+    fn from(e: &str) -> StreamEnd {
+        StreamEnd::Ended(e.to_string())
+    }
+}
 
 /// Append one log line in a single write. The receiver's main loop and its
 /// stdin thread append to the same log through their own handles, and
@@ -207,7 +229,7 @@ pub fn run_delta(
     detect: Option<Detect>,
     preship_apply_early: bool,
     archive: Option<&Path>,
-) -> Result<()> {
+) -> std::result::Result<(), End> {
     if crash_point.is_some_and(|p| p.side() != crashpoint::Side::Receiver) {
         return Err("--crash-point: that point is the supervisor's".into());
     }
@@ -289,17 +311,13 @@ pub fn run_delta(
         term,
         memory,
     );
-    if let Err(e) = &served
-        && e.starts_with(HELLO_REFUSED)
-    {
-        // A sender of a later term: this standby is behind released output.
-        if e.contains(delta::STALE_STANDBY) {
-            return Err(format!("{RESYNC}: {e}"));
-        }
-        return served;
-    }
+    let served = match served {
+        Err(StreamEnd::Refused(e)) => return Err(e),
+        Err(StreamEnd::Ended(e)) => Err(e),
+        Ok(()) => Ok(()),
+    };
     let Some(detector) = detector else {
-        return served;
+        return served.map_err(End::from);
     };
     // The replication stream ended (the primary died, went on without this
     // standby, or a protocol error): the detector decides a failover and
@@ -343,7 +361,7 @@ fn wait_lease_moved(
     node: &str,
     detector: &std::thread::JoinHandle<()>,
     log: &mut Sink,
-) -> Result<()> {
+) -> std::result::Result<(), End> {
     loop {
         if detector.is_finished() {
             return Err("the detector ended without promoting".into());
@@ -353,10 +371,10 @@ fn wait_lease_moved(
         {
             log_line!(log, "{} {RESYNC} lease {} {}", now_ns(), l.term, l.holder)
                 .map_err(|e| e.to_string())?;
-            return Err(format!(
-                "{RESYNC}: this standby knows term {term}, the witness's lease is {} held by {}",
+            return Err(End::Resync(format!(
+                "this standby knows term {term}, the witness's lease is {} held by {}",
                 l.term, l.holder
-            ));
+            )));
         }
         std::thread::sleep(LEASE_POLL);
     }
@@ -376,15 +394,17 @@ fn greet(
     reply: &mut impl Write,
     term: Option<u64>,
     log: &mut Sink,
-) -> Result<Option<String>> {
+) -> std::result::Result<Option<String>, StreamEnd> {
     let mut line = String::new();
     input
         .read_line(&mut line)
         .map_err(|e| format!("read hello: {e}"))?;
     let judged = match delta::parse_hello(&line) {
         None if term.is_none() => return Ok(Some(line)),
-        None => Err(format!("no hello, first line '{}'", line.trim_end())),
-        Some(t) => t.and_then(|t| delta::judge_hello(term, t)),
+        None => Err((false, format!("no hello, first line '{}'", line.trim_end()))),
+        Some(t) => t
+            .map_err(|e| (false, e))
+            .and_then(|t| delta::judge_hello(term, t)),
     };
     match judged {
         Ok(t) => {
@@ -394,11 +414,13 @@ fn greet(
             log_line!(log, "{} hello {t}", now_ns()).map_err(|e| e.to_string())?;
             Ok(None)
         }
-        Err(why) => {
+        Err((behind, why)) => {
             // Best effort: the sender may be gone already.
             let _ = reply.write_all(format!("refused {why}\n").as_bytes());
             log_line!(log, "{} {HELLO_REFUSED} {why}", now_ns()).map_err(|e| e.to_string())?;
-            Err(format!("{HELLO_REFUSED} {why}"))
+            let why = format!("{HELLO_REFUSED} {why}");
+            // A sender of a later term: this standby is behind released output.
+            Err(StreamEnd::Refused(if behind { End::Resync(why) } else { End::Fatal(why) }))
         }
     }
 }
@@ -421,7 +443,7 @@ fn serve(
     archive: Option<&Path>,
     term: Option<u64>,
     memory: bool,
-) -> Result<()> {
+) -> std::result::Result<(), StreamEnd> {
     let (plant, crash_point, armed) = plants;
     let (stream, peer) = listener.accept().map_err(|e| format!("accept: {e}"))?;
     crate::tcpopt::tune_replication(std::os::fd::AsRawFd::as_raw_fd(&stream))?;
@@ -465,7 +487,7 @@ fn serve(
                     return Err(format!(
                         "seed pass {}: this standby holds generation {held} already",
                         ph.epoch
-                    ));
+                    ).into());
                 }
                 let mut payload = vec![0u8; ph.payload_len()?];
                 input
@@ -490,7 +512,7 @@ fn serve(
                      {staged_for} ({} pages)",
                     ph.epoch,
                     pre.len()
-                ));
+                ).into());
             }
             let mut payload = vec![0u8; ph.payload_len()?];
             input
@@ -547,7 +569,7 @@ fn serve(
             return Err(format!(
                 "batch {} with parent {}: this standby holds generation {held}",
                 h.epoch, h.parent
-            ));
+            ).into());
         }
         let mut payload = std::mem::take(&mut spare);
         payload.resize(h.payload_len()?, 0);
@@ -581,7 +603,7 @@ fn serve(
                 "batch {}: {} pages staged for epoch {staged_for}",
                 h.epoch,
                 pre.len()
-            ));
+            ).into());
         } else {
             delta::merge_staged(&h, &payload, &pre)?
         };
@@ -602,7 +624,7 @@ fn serve(
             return Err(format!(
                 "batch {}: acks stopped by the detector, not committed",
                 h.epoch
-            ));
+            ).into());
         }
         if hold == Some(CrashPoint::AckBeforeCommit) {
             // Planted: the ACK leaves before the redo record exists.
@@ -800,6 +822,9 @@ pub struct Detect {
     /// PoC-G: batches the primary keeps in flight (the journal replays
     /// from the ack of the promoted epoch's K-th ancestor).
     pub inflight: u64,
+    /// Ends the process once the detector ended (promoted, or not): the
+    /// caller's one map from [`End`] to an exit status.
+    pub exit: fn(std::result::Result<(), End>) -> !,
     /// Confirm a timeout with one ICMP echo to the primary before asking
     /// the witness: an answer re-arms the timeout while the primary was
     /// heard within [`detect::SILENT_BOUND`] (`probe.rs`), so a sender
@@ -859,7 +884,7 @@ type Shared = (
 );
 
 /// Connect to the standby QEMU, then run [`run_detector`] on its own
-/// thread. It ends the process: exit 0 once promoted, 1 on any error.
+/// thread. It ends the process through [`Detect::exit`].
 fn start_detector(
     d: Detect,
     dir: &Path,
@@ -875,12 +900,7 @@ fn start_detector(
     )?;
     let (dir, ram, log) = (dir.to_path_buf(), ram.to_path_buf(), log.to_path_buf());
     Ok(std::thread::spawn(move || {
-        let r = run_detector(&d, qmp, &dir, &ram, &log, (&apply, &held), ring);
-        if let Err(e) = r {
-            eprintln!("bennu-rig receive: detector: {e}");
-            std::process::exit(if e.starts_with(RESYNC) { RESYNC_EXIT.into() } else { 1 });
-        }
-        std::process::exit(0);
+        (d.exit)(run_detector(&d, qmp, &dir, &ram, &log, (&apply, &held), ring));
     }))
 }
 
@@ -903,7 +923,7 @@ fn run_detector(
     log: &Path,
     (apply, held): (&Mutex<Acks>, &AtomicU64),
     ring: Option<Arc<Mutex<journal::Ring>>>,
-) -> Result<()> {
+) -> std::result::Result<(), End> {
     let mut last: Option<detect::Heard> = None;
     let mut gaps = detect::Gaps::default();
     let mut buf = [0u8; 128];
@@ -981,7 +1001,7 @@ fn run_detector(
                                     "no heartbeat since {} ({timeout_ms} ms) and no generation \
                                      held: nothing to promote",
                                     h.recv_t
-                                ));
+                                ).into());
                             }
                             Probed::Suspect(cause) => Some((h, cause)),
                         }
@@ -1014,10 +1034,10 @@ fn run_detector(
                 // node holds it): this generation predates released
                 // output. Never promote it; end, to be seeded again.
                 append(log, &format!("{RESYNC} lease {lease}"))?;
-                return Err(format!(
-                    "{RESYNC}: refused stale-term, this standby knows term {term}, the witness's \
-                     lease is at {lease}"
-                ));
+                return Err(End::Resync(format!(
+                    "refused stale-term, this standby knows term {term}, the witness's lease is \
+                     at {lease}"
+                )));
             }
             Asked::NoAnswer => armed = now_ns(),
         }
@@ -1163,9 +1183,9 @@ fn claim_once(w: &Witness, term: u64, log: &Path) -> Result<Asked> {
         }
         Ok(crate::witness::Reply::Refused(why)) => {
             append(log, &format!("claim-refused {term} {why}"))?;
-            Ok(match crate::witness::stale_lease_term(&why) {
+            Ok(match why.stale_lease {
                 Some(lease) => Asked::Stale(lease),
-                None => Asked::Refused(crate::witness::refused_age(&why)),
+                None => Asked::Refused(why.holder_age),
             })
         }
         Err(e) => {
@@ -1895,7 +1915,9 @@ mod tests {
             (next, server.join().unwrap())
         });
         assert_eq!(acked, "", "acked after the detector stopped acks");
-        let e = served.unwrap_err();
+        let Err(StreamEnd::Ended(e)) = served else {
+            panic!("{served:?}")
+        };
         assert!(e.contains("batch 2") && e.contains("acks stopped"), "{e}");
         assert_eq!(held.load(Ordering::SeqCst), 1);
         // Memory commit: batch 1 is the record, applied, and no file.
@@ -1997,13 +2019,15 @@ mod tests {
                 stored,
             )
         };
-        for (sent, want) in [
-            (1, "stale-term sender 1, receiver 2"),
-            (3, "stale-term standby 2, sender 3: resync needed"),
+        for (sent, want, behind) in [
+            (1, "stale-term sender 1, receiver 2", false),
+            (3, "stale-term standby 2, sender 3: resync needed", true),
         ] {
             let (answers, served, held, ram, stored) = run(&format!("hello-{sent}"), sent);
             assert_eq!(answers, format!("refused {want}\n"));
-            assert_eq!(served.unwrap_err(), format!("{HELLO_REFUSED} {want}"));
+            let why = format!("{HELLO_REFUSED} {want}");
+            let end = if behind { End::Resync(why) } else { End::Fatal(why) };
+            assert_eq!(served.unwrap_err(), StreamEnd::Refused(end));
             assert!(delta::check_hello_reply(&answers, sent).is_err());
             assert_eq!((held, stored.len()), (0, 0), "hello {sent}: a batch got in");
             assert!(

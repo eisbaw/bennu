@@ -223,7 +223,10 @@ use crate::gate_io::{Driver, Gate};
 use crate::mapping::Mapped;
 use crate::policy::{self, Obs, Policy, Trigger};
 use crate::qmp::{self, Qmp};
+use crate::end::End;
 use crate::rig::Result;
+/// A result whose error says how the supervisor ends ([`End`]).
+type Ended<T> = std::result::Result<T, End>;
 
 /// Leave shared-file RAM blocks out of the migration stream (both sides).
 pub const X_IGNORE_SHARED: &str = r#"{"execute": "migrate-set-capabilities", "arguments": {"capabilities": [{"capability": "x-ignore-shared", "state": true}]}}"#;
@@ -952,7 +955,17 @@ struct ForkBatch {
     carries_victim: bool,
 }
 
-pub fn run(cfg: &Config) -> Result<()> {
+/// Protect, and serve, until the supervisor ends ([`End`]): the primary's
+/// QEMU closing a monitor is [`End::PrimaryGone`] (every monitor the
+/// supervisor holds is that QEMU's).
+pub fn run(cfg: &Config) -> Ended<()> {
+    match serve(cfg) {
+        Err(End::Fatal(e)) if crate::qmp::closed_seen() => Err(End::PrimaryGone(e)),
+        r => r,
+    }
+}
+
+fn serve(cfg: &Config) -> Ended<()> {
     check_config(cfg)?;
     if let Some(s) = &cfg.serving {
         holds_lease(s)?;
@@ -1441,7 +1454,7 @@ pub fn run(cfg: &Config) -> Result<()> {
                         r.epoch,
                         b.missed.len(),
                         delta::describe(&b.missed, 20)
-                    ));
+                    ).into());
                 }
             }
             if first && !early {
@@ -2533,7 +2546,7 @@ fn ship_delta(
     pages: &[u64],
     r: &mut EpochRecord,
     stall: bool,
-) -> Result<()> {
+) -> Ended<()> {
     let (h, payload) = delta::encode(r.epoch, d.parent, pages, &d.shadow, blob);
     r.bytes = (h.line().len() + payload.len()) as u64;
     r.encoded_t = Some(now_ns());
@@ -2561,7 +2574,7 @@ enum Shipped {
 /// unprotected, PRD decision 15); if not, it waits another bound.
 struct Late<'a> {
     bound: Duration,
-    ask: &'a mut dyn FnMut(Duration) -> Result<bool>,
+    ask: &'a mut dyn FnMut(Duration) -> Ended<bool>,
 }
 
 /// Send one batch and wait until the standby committed it. `stall`, or
@@ -2579,7 +2592,7 @@ fn send_batch(
     stall: bool,
     hold: Option<CrashPoint>,
     late: Option<Late>,
-) -> Result<Shipped> {
+) -> Ended<Shipped> {
     if let Some(late) = late {
         return send_batch_bounded(link, acks, h, payload, r, late);
     }
@@ -2628,7 +2641,7 @@ fn send_batch_bounded(
     payload: &[u8],
     r: &mut EpochRecord,
     late: Late,
-) -> Result<Shipped> {
+) -> Ended<Shipped> {
     use std::io::{ErrorKind, Read as _};
     let Late { bound, ask } = late;
     let start = Instant::now();
@@ -2636,7 +2649,7 @@ fn send_batch_bounded(
     let timed_out = |e: &io::Error| matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut);
     // Set the socket's timeouts to what is left until `deadline`; at the
     // deadline, ask; Ok(true): the witness granted, give up the batch.
-    let mut wait = |link: &TcpStream, deadline: &mut Instant| -> Result<bool> {
+    let mut wait = |link: &TcpStream, deadline: &mut Instant| -> Ended<bool> {
         let now = Instant::now();
         if now >= *deadline {
             if ask(now - start)? {
@@ -3025,29 +3038,26 @@ fn seed_allowance(bytes: usize) -> Duration {
     Duration::from_millis(bytes as u64 * 1000 / SEED_FLOOR_BYTES_PER_S)
 }
 
-/// Error prefix of a supervisor whose sole claim was refused stale-term:
-/// another node holds a later term, so this one must not serve. The
-/// process ends with [`LOST_LEASE_EXIT`]; a node agent comes back as a
-/// standby.
-pub const LOST_LEASE: &str = "lost-lease";
-/// Exit status of a supervisor that ended with [`LOST_LEASE`].
+/// Exit status of a supervisor that ended [`End::LostLease`]: another node
+/// holds a later term, so this one must not serve; a node agent comes back
+/// as a standby.
 pub const LOST_LEASE_EXIT: u8 = 4;
 
 /// A supervisor serves only as the witness's holder of its term: a
 /// node started from a static config after another node took over
 /// (a power-cycled old primary) must not protect, let alone release,
 /// anything. A lease naming another node, or another term, ends it with
-/// [`LOST_LEASE`] before it touches QEMU; a witness that cannot be asked
+/// [`End::LostLease`] before it touches QEMU; a witness that cannot be asked
 /// within [`CONNECT_TIMEOUT`] is an error.
-fn holds_lease(s: &Serving) -> Result<()> {
+fn holds_lease(s: &Serving) -> Ended<()> {
     let l = crate::witness::lease_within(s.witness, CONNECT_TIMEOUT)?;
     if l.term == s.term && l.holder == s.node {
         return Ok(());
     }
-    Err(format!(
-        "{LOST_LEASE}: serving as {} under term {}, but the witness's lease is term {} held by {}",
+    Err(End::LostLease(format!(
+        "serving as {} under term {}, but the witness's lease is term {} held by {}",
         s.node, s.term, l.term, l.holder
-    ))
+    )))
 }
 
 pub use crate::timers::{REPROTECT_RETRY, UNPROTECTED_AFTER};
@@ -3066,7 +3076,7 @@ fn ask_sole(
     waited: Duration,
     plant: Plant,
     log: &mut Sink,
-) -> Result<Option<u64>> {
+) -> Ended<Option<u64>> {
     let ms = waited.as_millis();
     if plant == Plant::OpenWithoutGrant {
         let t = s.term + 1;
@@ -3085,11 +3095,15 @@ fn ask_sole(
         ),
         Ok(crate::witness::Reply::Granted(t)) => (
             format!("sole-granted-wrong-term {t} epoch {epoch}"),
-            Err(format!("asked for term {} after {}, granted {t}", s.term + 1, s.term)),
+            Err(End::Fatal(format!(
+                "asked for term {} after {}, granted {t}",
+                s.term + 1,
+                s.term
+            ))),
         ),
-        Ok(crate::witness::Reply::Refused(why)) if why.starts_with("stale-term") => (
+        Ok(crate::witness::Reply::Refused(why)) if why.stale_lease.is_some() => (
             format!("sole-refused epoch {epoch} unacked-ms {ms} {why}"),
-            Err(format!("{LOST_LEASE}: term {}: {why}", s.term)),
+            Err(End::LostLease(format!("term {}: {why}", s.term))),
         ),
         Ok(crate::witness::Reply::Refused(why)) => (
             format!("sole-refused epoch {epoch} unacked-ms {ms} {why}"),
@@ -3124,7 +3138,7 @@ fn serve_unprotected(gate: &mut Gate, link: &TcpStream, cfg: &Config, term: u64)
 /// would let the release out beside the promoted standby (two emitters,
 /// H-f99f0c4f). So before such a release the lease is read: this node
 /// and this term, release (`lease-checked`); anything else ends the
-/// supervisor as [`LOST_LEASE`], holding; a witness that cannot be asked
+/// supervisor as [`End::LostLease`], holding; a witness that cannot be asked
 /// keeps the output held, asking again every `--unprotected-after`
 /// (`lease-failed`). `waited` runs from the batch's encoding to the
 /// release. A faster release goes unchecked: a grant to another node
@@ -3132,7 +3146,7 @@ fn serve_unprotected(gate: &mut Gate, link: &TcpStream, cfg: &Config, term: u64)
 /// a fence lifted within the holder timeout would let out is not
 /// covered). Cut capture with one batch in flight only: pipelining
 /// (`--inflight`) and the PoC-A2 delta path release unchecked.
-fn still_holder(s: &Serving, epoch: u64, waited: Duration, cfg: &Config, log: &mut Sink) -> Result<()> {
+fn still_holder(s: &Serving, epoch: u64, waited: Duration, cfg: &Config, log: &mut Sink) -> Ended<()> {
     if waited <= crate::witness::HOLDER_TIMEOUT {
         return Ok(());
     }
@@ -3144,11 +3158,11 @@ fn still_holder(s: &Serving, epoch: u64, waited: Duration, cfg: &Config, log: &m
             }
             Ok(l) => (
                 format!("lease-lost epoch {epoch} acked-ms {ms} term {} holder {}", l.term, l.holder),
-                Some(Err(format!(
-                    "{LOST_LEASE}: the ack of epoch {epoch} came after {ms} ms; serving as {} under \
+                Some(Err(End::LostLease(format!(
+                    "the ack of epoch {epoch} came after {ms} ms; serving as {} under \
                      term {}, but the witness's lease is term {} held by {}",
                     s.node, s.term, l.term, l.holder
-                ))),
+                )))),
             ),
             Err(e) => (format!("lease-failed epoch {epoch} acked-ms {ms} {e}"), None),
         };
@@ -3173,7 +3187,7 @@ fn still_holder(s: &Serving, epoch: u64, waited: Duration, cfg: &Config, log: &m
 /// it grants (the sole path of PRD decision 15). Returns the granted term.
 /// A stale-term refusal (the standby won) ends the supervisor, as in
 /// [`ask_sole`]. Planted `exit-on-stream-error`: ends holding instead.
-fn standby_lost(s: &Serving, why: &str, epoch: u64, cfg: &Config, log: &mut Sink) -> Result<u64> {
+fn standby_lost(s: &Serving, why: &str, epoch: u64, cfg: &Config, log: &mut Sink) -> Ended<u64> {
     let line = format!("standby-lost epoch {epoch}: {why}");
     eprintln!("bennu-rig supervise: {line}");
     log.write_all(format!("{} {line}\n", now_ns()).as_bytes())
@@ -3181,7 +3195,7 @@ fn standby_lost(s: &Serving, why: &str, epoch: u64, cfg: &Config, log: &mut Sink
         .map_err(|e| format!("supervisor log: {e}"))?;
     if cfg.plant == Plant::ExitOnStreamError {
         say("planted-exit-on-stream-error")?;
-        return Err(why.to_string());
+        return Err(why.into());
     }
     let bound = cfg
         .unprotected_after
