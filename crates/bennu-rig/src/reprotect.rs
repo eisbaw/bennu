@@ -10,7 +10,7 @@
 //! the witness's lease and brings up a fresh resident QEMU on an all-zero
 //! RAM file and a receiver (logging into `standby-<k>/`). Nothing tells
 //! the primary: its supervisor tries the standby's address every
-//! `--reprotect-ms` (default 1 s), says the hello of its term, and on the
+//! `--reprotect-ms` (default 150 ms, `timers.rs`), says the hello of its term, and on the
 //! answer seeds the new standby (`x-bennu-restart`, a live seed if
 //! configured, the first cut at parent 0) and holds its output again
 //! (`reprotected <T> ...`). No rig promotion: a later failover is the
