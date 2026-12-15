@@ -1,10 +1,11 @@
 ---
 id: TASK-0143
 title: 'Lineage on the link: the receiver and the supervisor compare terms at connect'
-status: To Do
-assignee: []
+status: In Progress
+assignee:
+  - '@claude'
 created_date: '2026-12-14T22:19:45Z'
-updated_date: '2026-12-14T23:28:02Z'
+updated_date: '2026-12-15T02:38:01Z'
 labels:
   - mvp
 dependencies: []
@@ -21,11 +22,19 @@ PRD invariant 6 says checkpoints carry a leadership term and a former primary ca
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
 - [ ] #1 Planted on the rejoin journey: the old primary's supervisor (term T) reconnects to the rejoined standby's receiver (term T+1) after the heal: refused naming both terms, nothing written to the RAM file; red (accepted) then green
-- [ ] #2 Unit: hello parse and the two refusals
+- [x] #2 Unit: hello parse and the two refusals
 <!-- AC:END -->
+
+## Implementation Plan
+
+<!-- SECTION:PLAN:BEGIN -->
+Minimal: one hello line per replication connection. Supervisor with a term sends 'hello <T>'; the receiver judges it against its own term (detector's --term): older sender refused (stale-term sender), newer sender refused (stale-term standby, resync), equal accepted; replies 'hello <T>' or 'refused <why>' and a refusal ends the receiver non-zero before anything is read into the RAM file. The supervisor refuses any reply but 'hello <its term>'. Pure judge in delta.rs, loopback test that bites. Rejoin receiver has no term yet (no detector): accepts any hello; noted as a gap.
+<!-- SECTION:PLAN:END -->
 
 ## Implementation Notes
 
 <!-- SECTION:NOTES:BEGIN -->
 Fable backlog refinement 2 (2026-12-15): high. With run-unprotected on by default (TASK-0136, --unprotected-after 1000) the term bump at the witness is the only thing between a stale standby and a promotion onto state the primary has since released past. The same must hold on the replication stream: a primary at term T+1 that reconnects after the link heals must not resume shipping deltas onto a standby at term T that stopped at an old generation (it needs a seed), and that standby must not accept them. The hello in this task is that check; do it with or right after TASK-0136.
+
+Landed (branch task-0143-term-hello, f38bdd2): one hello line per replication connection, 'hello <T>' -> 'hello <T>' | 'refused <why>' (wire doc in delta.rs). Equal terms only: older sender = 'stale-term sender', newer sender = 'stale-term standby ...: resync needed' (that is the guard for TASK-0136: a primary that went sole at T+1 can never continue a T standby). A refusal ends the receiver non-zero at once, detector or not, before anything reaches the RAM file or the store; the supervisor ends on any answer but its own term. Test that bites: receiver::tests::a_hello_of_another_term_is_refused_before_any_write (loopback serve at term 2 with a batch following each hello; red with judge_hello mutated to accept any term). Gate: just e2e exit 0, 589 s wall. Not done: AC1, the planted rejoin reconnect: the rejoin receiver runs without a detector and so has no term (it takes any hello). It needs a --term of its own (the new primary's) before that plant can bite; left for the re-protection work (TASK-0134/0138). A stale sender also ends the receiver instead of waiting for the rightful one (one connection per receiver, as before).
 <!-- SECTION:NOTES:END -->
