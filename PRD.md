@@ -708,7 +708,9 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
     ~85 with the primary's witness link cut failed a live primary over
     (1 of 3 runs), since a witness that cannot hear the primary refuses
     nothing; kept, it refuses the stalls and the witness refuses the
-    bursts that eat the probe too. A partition that lets the
+    bursts that eat the probe too. The probe goes out 10 ms before the
+    timeout expires, so its answer is known at the expiry (TASK-0159:
+    last heartbeat -> detected 57-60 ms against 66-72). A partition that lets the
     witness hear the primary (a replication cut, a 2 s outage) is ridden
     out: the primary holds its output until the link returns (TASK-0136
     decides what a long one ends in). Both senders live in one process,
