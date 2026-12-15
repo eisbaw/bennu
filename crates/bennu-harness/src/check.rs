@@ -347,6 +347,12 @@ fn preconditions(
             "the manifest declares an outcome, which needs guest frames (rig log 3)",
         ));
     }
+    if m.expect.as_ref().is_some_and(|e| e.protected.is_some()) && leases(ev.rig).len() < 2 {
+        r.push(Reason::new(
+            Code::NoCaptureEvidence,
+            "the manifest declares protected, which needs the witness's lease at the start and the end (two lease lines)",
+        ));
+    }
     for node in m.nodes() {
         match capture.captured.get(node) {
             None if ev.frames.is_some() => r.push(Reason::new(
@@ -513,6 +519,17 @@ fn crash_point_noted(rig: &RigLog, name: &str, kill_t: u64) -> bool {
 
 /// The link's last event is link-down. The rig cuts links just before the
 /// SIGKILL, so the order relative to the kill is not checked.
+/// The witness's leases the rig logged, in order: (term, holder).
+fn leases(rig: &RigLog) -> Vec<(u64, &str)> {
+    rig.events
+        .iter()
+        .filter_map(|e| match e {
+            RigEvent::Lease { term, holder, .. } => Some((*term, holder.as_str())),
+            _ => None,
+        })
+        .collect()
+}
+
 fn link_ends_down(rig: &RigLog, link: &str) -> bool {
     let last = rig.events.iter().fold(None, |state, e| match e {
         RigEvent::LinkDown { link: l, .. } if l == link => Some(false),
@@ -659,6 +676,18 @@ fn rules(
                         manifest::list_or_none(&emitters)
                     ),
                 ));
+            }
+            if let Some(want) = expect.protected {
+                // Protection survived: no term change at the witness.
+                let l = leases(ev.rig);
+                let observed = l.first().map(|f| f.0) == l.last().map(|e| e.0);
+                if observed != want {
+                    let yn = |b: bool| if b { "yes" } else { "no" };
+                    r.push(Reason::new(
+                        Code::OutcomeMismatch,
+                        format!("protected expected {} observed {}", yn(want), yn(observed)),
+                    ));
+                }
             }
         }
         None => {

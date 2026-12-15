@@ -103,6 +103,14 @@ pub enum RigEvent {
         node: String,
         frame_t: u64,
     },
+    /// The witness's lease as the rig read it from the witness's state
+    /// file (TASK-0154): the term and its holder. The first and the last
+    /// judge `expect protected`.
+    Lease {
+        t: u64,
+        term: u64,
+        holder: String,
+    },
     /// Free text for humans; the checker ignores it.
     Note {
         t: u64,
@@ -120,6 +128,7 @@ impl RigEvent {
             | RigEvent::LinkUp { t, .. }
             | RigEvent::Freeze { t, .. }
             | RigEvent::Weather { t, .. }
+            | RigEvent::Lease { t, .. }
             | RigEvent::Promoted { t, .. }
             | RigEvent::EmittedAfterKill { t, .. }
             | RigEvent::FirstReplyAfterKill { t, .. }
@@ -162,6 +171,7 @@ impl RigEvent {
                 label,
                 after_ack,
             } => format!("{t} weather {link} {label}{}\n", trigger(after_ack)),
+            RigEvent::Lease { t, term, holder } => format!("{t} lease {term} {holder}\n"),
             RigEvent::Promoted {
                 t,
                 node,
@@ -195,6 +205,7 @@ impl RigEvent {
             | RigEvent::LinkUp { .. }
             | RigEvent::Freeze { .. }
             | RigEvent::Weather { .. }
+            | RigEvent::Lease { .. }
             | RigEvent::Note { .. } => None,
         }
     }
@@ -529,6 +540,14 @@ fn parse_event(line: &str, version: u32) -> Result<RigEvent, String> {
                 after_ack,
             })
         }
+        "lease" => match text::tokens(args, 2, false) {
+            Some(p) => only(3).and_then(|()| Ok(RigEvent::Lease {
+                t,
+                term: text::parse_u64(p[0])?,
+                holder: text::parse_name(p[1])?,
+            })),
+            None => Err(format!("'lease' takes <term> <holder>, found '{args}'")),
+        },
         "promoted" => match text::tokens(args, 3, false) {
             Some(p) => {
                 only(3)?;

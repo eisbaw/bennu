@@ -393,7 +393,8 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     let gate_kind = crate::supervisor::GateKind::Queue;
     let (install_t, emitter) = install_gate(&mut rig, gate_kind, false)?;
     rig.gate_hand_over()?;
-    let manifest = fence_manifest(out, &harness, &sched, case)?;
+    let protected = protection_expected(case, weather.as_ref().map(|w| (&w.1, w.3)));
+    let manifest = fence_manifest(out, &harness, &sched, case, protected)?;
     if weather.is_some() {
         // Both bands installed, clear, for the steps to change.
         rig.shape(crate::weather::LINK, sched.repl_netem)?;
@@ -418,6 +419,7 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     };
     rig.mount_tmpfs("witness-state")?;
     let mut wit = start_witness(&mut rig, out, witness_at, agent, plant, "")?;
+    log_lease(&mut rig, out)?;
     let (hb_at, hb_timeout) = (heartbeat_addr(), DETECT_TIMEOUT_MS.to_string());
     let probe_to = probe_addr();
     let standby_vm = out
@@ -736,6 +738,9 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         Some(e) => Some(wait_release(out, e, ACK_DELAY * 4)?),
         None => None,
     };
+    // The lease once the client ended: with the first, it judges
+    // `expect protected` (TASK-0154).
+    log_lease(&mut rig, out)?;
     let seen = rig.stop_captures()?;
     rig.write_guest_frames(&seen, &[PRIMARY, STANDBY])?;
     // Logged whenever the standby announced itself, so the checker judges
@@ -1031,22 +1036,26 @@ fn fence_manifest(
     harness: &Path,
     sched: &crate::schedule::Schedule,
     case: Case,
+    protected: bool,
 ) -> Result<Manifest> {
     let expect = Some(match case.outcome() {
         Outcome::Promoted => Expect {
             promoted: Some(STANDBY.into()),
             emitters: vec![STANDBY.into()],
             serving: Some(STANDBY.into()),
+            protected: Some(protected),
         },
         Outcome::PrimaryServes => Expect {
             promoted: None,
             emitters: vec![PRIMARY.into()],
             serving: Some(PRIMARY.into()),
+            protected: Some(protected),
         },
         Outcome::Outage => Expect {
             promoted: None,
             emitters: vec![],
             serving: None,
+            protected: Some(protected),
         },
     });
     let m = Manifest {
@@ -1754,4 +1763,36 @@ fn protection_report(out: &Path, scenario: &str, fault_t: u64) -> Result<()> {
     write_new(&out.join("protection"), &text)?;
     say(&format!("{scenario}: {}", text.trim_end().replace('\n', "; ")));
     Ok(())
+}
+
+/// What a case declares as `expect protected` (TASK-0154): whether the
+/// witness's term is still the first when the client ended. A failover
+/// takes a term (the promoted standby has no standby behind it), and so
+/// does a primary that went sole. Pure.
+fn protection_expected(
+    case: Case,
+    weather: Option<(&crate::weather::Case, Option<crate::weather::Plant>)>,
+) -> bool {
+    match case.outcome() {
+        Outcome::Promoted => false,
+        _ => match case {
+            Case::StandbyKilled { .. } | Case::ReplCut | Case::StaleKilled { .. } => false,
+            Case::Weather { .. } => weather.is_none_or(|(c, plant)| {
+                c.protected || plant == Some(crate::weather::Plant::Never)
+            }),
+            _ => true,
+        },
+    }
+}
+
+/// Log the witness's lease as its state file holds it now (`lease <term>
+/// <holder>`): the witness's own record, read by the rig.
+fn log_lease(rig: &mut Rig, out: &Path) -> Result<()> {
+    let l = read(out, "witness-state/lease").and_then(|t| witness::Lease::parse(&t))?;
+    rig.event(|t| RigEvent::Lease {
+        t,
+        term: l.term,
+        holder: l.holder,
+    })
+    .map(drop)
 }

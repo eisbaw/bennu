@@ -43,6 +43,10 @@ pub struct Expect {
     pub emitters: Vec<String>,
     /// The node queried and judged, or none.
     pub serving: Option<String>,
+    /// Whether protection survived the run (`expect protected yes|no`,
+    /// optional; TASK-0154): no term change at the witness between the
+    /// rig's first and last `lease` lines.
+    pub protected: Option<bool>,
 }
 
 fn node_or_none(n: &Option<String>) -> &str {
@@ -82,6 +86,9 @@ impl Manifest {
                 list_or_none(&e.emitters),
                 node_or_none(&e.serving)
             ));
+            if let Some(p) = e.protected {
+                s.push_str(&format!("expect protected {}\n", if p { "yes" } else { "no" }));
+            }
         }
         s
     }
@@ -128,7 +135,7 @@ impl Manifest {
         let mut nodes: BTreeSet<String> = [m.primary.clone()].into();
         let mut link_names = BTreeSet::new();
         // (line, value) per `expect` key, validated once every node is known.
-        let mut expect: [Option<(usize, &str)>; 3] = [None; 3];
+        let mut expect: [Option<(usize, &str)>; 4] = [None; 4];
         while let Some((no, line)) = doc.next_line() {
             if let Some(p) = text::tokens(line, 2, false).filter(|p| p[0] == "standby") {
                 let n = text::parse_name(p[1]).map_err(|e| doc.err(no, e))?;
@@ -155,6 +162,7 @@ impl Manifest {
                     "promoted" => 0,
                     "emitters" => 1,
                     "serving" => 2,
+                    "protected" => 3,
                     other => {
                         return Err(doc.err(no, format!("unknown 'expect {other}'")));
                     }
@@ -183,11 +191,21 @@ impl Manifest {
                 ),
             ));
         }
-        m.expect = match expect {
-            [None, None, None] => None,
-            [Some(p), Some(e), Some(s)] => {
-                Some(parse_expect(&m, &nodes, p, e, s).map_err(|(no, msg)| doc.err(no, msg))?)
+        let protected = match expect[3] {
+            None => None,
+            Some((_, "yes")) => Some(true),
+            Some((_, "no")) => Some(false),
+            Some((no, v)) => return Err(doc.err(no, format!("expect protected {v}: want yes or no"))),
+        };
+        m.expect = match [expect[0], expect[1], expect[2]] {
+            [None, None, None] if protected.is_some() => {
+                return Err(doc.err(end, "'expect protected' needs the other expect lines"));
             }
+            [None, None, None] => None,
+            [Some(p), Some(e), Some(s)] => Some(Expect {
+                protected,
+                ..parse_expect(&m, &nodes, p, e, s).map_err(|(no, msg)| doc.err(no, msg))?
+            }),
             _ => {
                 return Err(doc.err(
                     end,
@@ -243,6 +261,7 @@ fn parse_expect(
         promoted: p,
         emitters: emit,
         serving: declared(serving)?,
+        protected: None,
     })
 }
 
@@ -333,12 +352,23 @@ mod tests {
                 promoted: Some("standby".into()),
                 emitters: vec!["primary".into(), "standby".into()],
                 serving: None,
+                protected: None,
             }),
             ..sample()
         };
         let text = m.render();
         assert!(text.contains("expect emitters primary standby\nexpect serving none\n"));
         assert_eq!(Manifest::parse(&text, "m").unwrap(), m);
+        // TASK-0154: protected round-trips, needs the other three, takes
+        // only yes or no.
+        let mut p = m.clone();
+        p.expect.as_mut().unwrap().protected = Some(false);
+        let pt = p.render();
+        assert!(pt.ends_with("expect protected no\n"));
+        assert_eq!(Manifest::parse(&pt, "m").unwrap(), p);
+        assert!(Manifest::parse(&pt.replace("expect protected no", "expect protected maybe"), "m").is_err());
+        let alone = format!("{}expect protected yes\n", sample().render());
+        assert!(Manifest::parse(&alone, "m").is_err());
         // Version 1 is read, without expect lines.
         let v1 = sample()
             .render()

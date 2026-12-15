@@ -53,6 +53,9 @@ pub enum Expect {
 pub struct Case {
     pub steps: Vec<Step>,
     pub expect: Expect,
+    /// Whether the primary is still protected at the end (TASK-0154): a
+    /// ride-out longer than `--unprotected-after` ends sole, unprotected.
+    pub protected: bool,
     /// Client transactions after the fault in a ride-out run (`None`: the
     /// journey's default), so the client outlasts a long schedule.
     pub transactions: Option<u64>,
@@ -75,6 +78,7 @@ fn steady(label: &str, netem: &str, ends: Ends) -> Case {
     Case {
         steps: vec![step(0, label, netem, ends)],
         expect: Expect::RideOut,
+        protected: true,
         transactions: None,
     }
 }
@@ -87,6 +91,7 @@ fn outage(ms: u64, expect: Expect) -> Case {
             step(ms, "up", "", Ends::Both),
         ],
         expect,
+        protected: u128::from(ms) < crate::supervisor::UNPROTECTED_AFTER.as_millis(),
         transactions: None,
     }
 }
@@ -153,6 +158,7 @@ pub fn case(name: &str, seed: u64) -> Result<Case> {
         "burst-t" => Case {
             steps: time_bursts(seed),
             expect: Expect::RideOut,
+            protected: true,
             transactions: Some(BURST_TRANSACTIONS),
         },
         "burst-data" => Case {
@@ -161,6 +167,7 @@ pub fn case(name: &str, seed: u64) -> Result<Case> {
                 ..step(0, "burst-data", "loss gemodel 1% 30% 100% 0%", both)
             }],
             expect: Expect::RideOut,
+            protected: true,
             transactions: None,
         },
         "reorder" => steady("reorder", "delay 1ms reorder 25% 50% duplicate 1%", both),
@@ -180,6 +187,7 @@ pub fn case(name: &str, seed: u64) -> Result<Case> {
                 ..step(0, "data-down", DOWN, both)
             }],
             expect: Expect::RideOut,
+            protected: false,
             transactions: None,
         },
         "flap" => Case {
@@ -193,6 +201,7 @@ pub fn case(name: &str, seed: u64) -> Result<Case> {
                 })
                 .collect(),
             expect: Expect::RideOut,
+            protected: true,
             transactions: None,
         },
         _ => return Err(format!("unknown weather '{name}'")),
