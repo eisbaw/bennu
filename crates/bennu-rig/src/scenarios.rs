@@ -28,7 +28,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 104] = [
+pub const NAMES: [&str; 106] = [
     "gate-kernel",
     "gate",
     "gate-early-release",
@@ -121,6 +121,8 @@ pub const NAMES: [&str; 104] = [
     "partition-witness-killed",
     "partition-primary-witness-cut",
     "partition-old-primary-returns",
+    "partition-old-primary-returns-late-ack",
+    "partition-old-primary-returns-late-ack-any",
     "partition-repl-cut",
     "fence-isolate-rto5",
     "pocj-isolate",
@@ -306,6 +308,12 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
             crate::fence::run(out, seed, name, Fence::StandbyKilled { unprotected: true })
         }
         "failover-cycles" | "failover-cycles-ignore-lease" => crate::cycles::run(out, seed, name),
+        "partition-old-primary-returns-late-ack" => {
+            crate::fence::run(out, seed, name, Fence::ReturnsLateAck { any: false })
+        }
+        "partition-old-primary-returns-late-ack-any" => {
+            crate::fence::run(out, seed, name, Fence::ReturnsLateAck { any: true })
+        }
         "fence-receiver-killed" => {
             crate::fence::run(out, seed, name, Fence::ReceiverKilled { exit: false })
         }

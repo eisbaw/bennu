@@ -740,6 +740,11 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
     `standby-lost` and asks at once, not after the bound; a receiver
     killed with its links up -> next reply 12-13 ms. With `never` a
     stream error still ends the supervisor, holding.
+    An ack is no proof of the lease (TASK-0158, H-f99f0c4f): one that
+    waited past the witness's 50 ms holder timeout may have crossed a
+    failover whose fence was lifted since, so before releasing on it the
+    supervisor reads the lease: its node and term, release; anything else
+    ends it lost-lease (exit 4), holding; no answer, hold and ask again.
     Witness unreachable: the primary keeps holding and asks again every
     bound. A stale-term refusal of the primary's own claim (the standby
     won the term) ends the supervisor, holding. A replication stream

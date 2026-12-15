@@ -385,6 +385,9 @@ pub enum Plant {
     /// write) ends the supervisor holding, as before a lost standby took
     /// the sole path. From the start, not armed.
     ExitOnStreamError,
+    /// TASK-0158: an ack releases its epoch however long it waited, without
+    /// reading the lease first. From the start, not armed.
+    ReleaseOnAnyAck,
 }
 
 /// The field `--plant dev-field` changes: the 16550 scratch register of
@@ -424,7 +427,8 @@ impl Plant {
             | Plant::LateHold
             | Plant::NoRestart
             | Plant::StaleHello
-            | Plant::ExitOnStreamError => None,
+            | Plant::ExitOnStreamError
+            | Plant::ReleaseOnAnyAck => None,
         }
     }
 }
@@ -1351,6 +1355,12 @@ pub fn run(cfg: &Config) -> Result<()> {
                             continue 'session;
                         }
                         unacked.store(0, Ordering::SeqCst);
+                        if let (Some(s), Some(sent), Some(acked)) = (&serving, r.encoded_t, r.acked_t)
+                            && cfg.plant != Plant::ReleaseOnAnyAck
+                        {
+                            let waited = Duration::from_nanos(acked.saturating_sub(sent));
+                            still_holder(s, epoch, waited, cfg, &mut log)?;
+                        }
                         f.parent = r.epoch;
                         f.older_dev = f.held_dev.replace(b.dev.clone());
                     }
@@ -3019,6 +3029,50 @@ fn serve_unprotected(gate: &mut Gate, link: &TcpStream, cfg: &Config, term: u64)
     let _ = link.shutdown(std::net::Shutdown::Both);
     write_status(cfg, term, false)?;
     say(&format!("unprotected {term}"))
+}
+
+/// TASK-0158: an ack carries no proof that this primary still holds the
+/// lease. One that waited longer than the witness's holder timeout may
+/// have crossed a failover: the witness can have stopped hearing this
+/// primary, fenced it and granted the standby, and a fence lifted later
+/// would let the release out beside the promoted standby (two emitters,
+/// H-f99f0c4f). So before such a release the lease is read: this node
+/// and this term, release (`lease-checked`); anything else ends the
+/// supervisor as [`LOST_LEASE`], holding; a witness that cannot be asked
+/// keeps the output held, asking again every `--unprotected-after`
+/// (`lease-failed`). A faster ack is released unchecked: the witness
+/// grants nobody while it hears the holder.
+fn still_holder(s: &Serving, epoch: u64, waited: Duration, cfg: &Config, log: &mut File) -> Result<()> {
+    if waited <= crate::witness::HOLDER_TIMEOUT {
+        return Ok(());
+    }
+    let ms = waited.as_millis();
+    loop {
+        let (line, out) = match crate::witness::lease_within(s.witness, crate::witness::FENCE_TIMEOUT) {
+            Ok(l) if l.term == s.term && l.holder == s.node => {
+                (format!("lease-checked epoch {epoch} acked-ms {ms}"), Some(Ok(())))
+            }
+            Ok(l) => (
+                format!("lease-lost epoch {epoch} acked-ms {ms} term {} holder {}", l.term, l.holder),
+                Some(Err(format!(
+                    "{LOST_LEASE}: the ack of epoch {epoch} came after {ms} ms; serving as {} under \
+                     term {}, but the witness's lease is term {} held by {}",
+                    s.node, s.term, l.term, l.holder
+                ))),
+            ),
+            Err(e) => (format!("lease-failed epoch {epoch} acked-ms {ms} {e}"), None),
+        };
+        log.write_all(format!("{} {line}\n", now_ns()).as_bytes())
+            .and_then(|()| log.flush())
+            .map_err(|e| format!("supervisor log: {e}"))?;
+        match out {
+            Some(r) => return r,
+            None => {
+                eprintln!("bennu-rig supervise: {line}");
+                thread::sleep(cfg.unprotected_after.unwrap_or(UNPROTECTED_AFTER));
+            }
+        }
+    }
 }
 
 /// TASK-0157: the replication stream failed (`why`), in the seed or with

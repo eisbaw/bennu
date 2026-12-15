@@ -446,12 +446,13 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
         Some("no-restart") => bennu_rig::supervisor::Plant::NoRestart,
         Some("stale-hello") => bennu_rig::supervisor::Plant::StaleHello,
         Some("exit-on-stream-error") => bennu_rig::supervisor::Plant::ExitOnStreamError,
+        Some("release-on-any-ack") => bennu_rig::supervisor::Plant::ReleaseOnAnyAck,
         Some(p) => {
             return Err(format!(
                 "--plant {p}: known: early-release, drop-page, stall-mid-ship, clear-dirty-bit, \
                  blind-trigger, fail-after-clear, dev-field, release-ahead, dev-delta-base, \
                  fail-fused, xor-base, release-next, drop-vq, skip-seed-pass, release-on-send, \
-                 late-hold, no-restart, stale-hello, exit-on-stream-error"
+                 late-hold, no-restart, stale-hello, exit-on-stream-error, release-on-any-ack"
             ));
         }
     };
