@@ -1,0 +1,1 @@
+gate: LIGHT (implementer run) | 2026-12-16 | exit=0, 623 s at load ~105 (near budget), 69 checks; fault->promoted ~10 ms less; not re-run by orchestrator
