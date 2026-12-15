@@ -440,6 +440,7 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
         Some("blind-trigger") => bennu_rig::supervisor::Plant::BlindTrigger,
         Some("fail-after-clear") => bennu_rig::supervisor::Plant::FailAfterClear,
         Some("dev-field") => bennu_rig::supervisor::Plant::DevField,
+        Some("reship-rom-byte") => bennu_rig::supervisor::Plant::ReshipRomByte,
         Some("release-ahead") => bennu_rig::supervisor::Plant::ReleaseAhead,
         Some("dev-delta-base") => bennu_rig::supervisor::Plant::DevDeltaBase,
         Some("fail-fused") => bennu_rig::supervisor::Plant::FailFused,
@@ -456,7 +457,7 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
         Some(p) => {
             return Err(format!(
                 "--plant {p}: known: early-release, drop-page, stall-mid-ship, clear-dirty-bit, \
-                 blind-trigger, fail-after-clear, dev-field, release-ahead, dev-delta-base, \
+                 blind-trigger, fail-after-clear, dev-field, reship-rom-byte, release-ahead, dev-delta-base, \
                  fail-fused, xor-base, release-next, drop-vq, skip-seed-pass, release-on-send, \
                  late-hold, no-restart, stale-hello, exit-on-stream-error, release-on-any-ack"
             ));

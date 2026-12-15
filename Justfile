@@ -588,3 +588,28 @@ old-primary-returns n="10": qemu-bin guest
     done
     echo "runs in $dir; $bad failed"
     [ "$bad" -eq 0 ]
+
+# TASK-0045/0056, outside the e2e budget (e2e runs poc-c-reboot-protected): guest reboots, N runs
+# each. poc-c-reboot (the promoted guest reboots from the shipped ROMs), poc-c-reboot-protected (the
+# protected primary's guest reboots, its cuts ship the rewritten non-shared blocks again, failover,
+# blocks compare, the promoted guest reboots) and its plant poc-c-reship-rom-byte (a byte flipped in
+# the re-shipped blocks: the blocks compare must name it)
+reboot n="3": qemu-bin guest
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build --workspace --locked
+    dir="target/reboot/$(date +%Y%m%dT%H%M%S)-$$"
+    mkdir -p "$dir"
+    bad=0
+    for r in $(seq 1 {{ n }}); do
+        for s in poc-c-reboot poc-c-reboot-protected poc-c-reship-rom-byte; do
+            if target/debug/bennu-rig scenario "$s" --out "$dir/$s-r$r" --seed "$r" >"$dir/$s-r$r.log" 2>&1; then
+                echo "$s run $r: $(sed -n 's/^verdict //p' "$dir/$s-r$r/verdict") $(grep -h 'reshipped-blocks\|rom-differs' "$dir/$s-r$r.log" | tr '\n' ' ')"
+            else
+                bad=$((bad + 1))
+                echo "$s run $r: failed, see $dir/$s-r$r.log" >&2
+            fi
+        done
+    done
+    echo "runs in $dir; $bad failed"
+    [ "$bad" -eq 0 ]

@@ -26,8 +26,9 @@
 //!                   (PoC-H: zlz4 or xlz4; never written for raw),
 //!                   <enc-bytes> bytes of encoded page data
 //!                   (`bennu_pagecodec`)
-//!    <blocks-bytes> bytes of non-shared RAM blocks (PoC-C seed only: per
-//!                   block u32 LE name length, name, u64 LE length, contents)
+//!    <blocks-bytes> bytes of non-shared RAM blocks (PoC-C: the seed, and a
+//!                   cut after a guest reset rewrote them; per block u32 LE
+//!                   name length, name, u64 LE length, contents)
 //!    <frames-bytes> bytes of the guest frames the gate held for this epoch
 //!                   (PoC-J, `--frames`; else 0): per frame u32 LE length,
 //!                   frame ([`frames`])
@@ -179,7 +180,8 @@ pub struct Header {
     /// standby starts with).
     pub parent: u64,
     pub pages: u64,
-    /// Bytes of non-shared RAM blocks (ROMs); only the PoC-C seed has any.
+    /// Bytes of non-shared RAM blocks (ROMs): the PoC-C seed's, and a cut's
+    /// after a guest reset rewrote them.
     pub blocks: u64,
     /// Bytes of the device-state section as carried (a delta is shorter).
     pub blob: u64,
@@ -384,7 +386,8 @@ pub struct Batch<'a> {
     pub pages: Vec<u64>,
     /// Page data, `PAGE` bytes per entry of `pages`.
     pub data: &'a [u8],
-    /// The non-shared RAM blocks section (empty but in a PoC-C seed).
+    /// The non-shared RAM blocks section (empty but in a PoC-C seed or a
+    /// cut after a guest reset).
     pub blocks: &'a [u8],
     /// The held-frames section ([`frames`]; empty but in PoC-J).
     pub frames: &'a [u8],

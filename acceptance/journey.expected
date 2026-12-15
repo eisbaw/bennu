@@ -146,6 +146,24 @@ poc-d-output-blind-trigger PASS
 # failover's, judged before the reboot). Without the shipped blocks it
 # fails as no-boot-after-reset or qemu-exited-after-reset.
 poc-c-reboot PASS
+# poc-c-reboot-protected (TASK-0056): the protected primary's guest
+# reboots (set-action reboot=reset, system_reset) after the seed and
+# before the client starts. The reset rewrites the non-shared blocks
+# (BIOS, ACPI blobs); the cuts must go on, one of them shipping the
+# blocks again (the supervisor's reshipped-blocks line), or the run fails
+# naming the supervisor's error. Then the failover is judged as poc-c, the
+# promoted standby's non-shared blocks must equal the primary's read just
+# before the kill (rom-differs names a block), and the promoted guest
+# reboots as in poc-c-reboot (three boots in all).
+poc-c-reboot-protected PASS
+# poc-c-reship-rom-byte: planted, poc-c-reboot-protected whose supervisor
+# flips the last byte of the blocks a cut ships again after the reset
+# (the reset rewrites them with the same bytes, so without the plant the
+# compare cannot tell the re-shipped copy from the seed's). The failover
+# is still PASS; the blocks compare must name exactly that byte, which
+# shows promotion loads the re-shipped copy. No reboot of the promoted
+# guest. Not in just e2e (its budget).
+poc-c-reship-rom-byte PASS
 #
 # Device state at promotion (TASK-0047), in every PoC journey above: the
 # standby saves its own device state right after its load, before cont,

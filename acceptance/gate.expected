@@ -63,6 +63,11 @@ poc-c-fail-after-clear PASS
 poc-c-migrate-refused PASS
 # poc-c-reboot: as poc-c (the gate is judged on the failover).
 poc-c-reboot PASS
+# poc-c-reboot-protected: as poc-c-reboot.
+poc-c-reboot-protected PASS
+# poc-c-reship-rom-byte: as poc-c-reboot-protected (the plant is in the
+# non-shared blocks only).
+poc-c-reship-rom-byte PASS
 # poc-c-dev-field: as poc-c (the plant is in the device state only).
 poc-c-dev-field PASS
 # poc-c-drop-vq: as poc-c-dev-field.

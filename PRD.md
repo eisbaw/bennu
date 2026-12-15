@@ -477,8 +477,11 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
 - **Non-shared RAM blocks** (BIOS, option ROMs, ACPI blobs) are not in the
   shared RAM file, and an `-incoming` standby leaves the ROMs zero (QEMU
   expects the stream to fill them), so a promoted guest that reboots
-  finds no BIOS. The seed ships them once, by block name; the standby
-  loads them before its device state (TASK-0045).
+  finds no BIOS. The seed ships them by block name; the standby loads
+  them before its device state (TASK-0045). A guest reset rewrites them
+  (with the same bytes, measured): the cut that finds one dirty ships
+  them all again, and the standby replaces its copy (TASK-0056; before,
+  that cut failed and a guest reboot ended protection).
 - **Reset after an `announce-rounds 0` load** crashed stock virtio-net
   (`timer_del` of the freed announce timer); fixed in the fork
   (TASK-0045).

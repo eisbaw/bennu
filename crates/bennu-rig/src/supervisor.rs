@@ -320,6 +320,12 @@ pub enum Plant {
     /// keeps the state as cut. The standby loads the changed field at
     /// promotion, and the device-state compare must name exactly it.
     DevField,
+    /// PoC-C (TASK-0056): the last byte of the non-shared blocks a cut
+    /// after the seed ships again (a guest reset rewrote them) is flipped
+    /// before the seal; the promoted standby's blocks must differ from the
+    /// primary's in exactly that byte, which shows promotion loads the
+    /// re-shipped copy, not the seed's.
+    ReshipRomByte,
     /// PoC-E, `--gate queue`: once armed by `release-ahead` on stdin, the
     /// next release also lets out the filling epoch, inside QEMU; the log
     /// stays truthful about what the supervisor asked for.
@@ -418,6 +424,7 @@ impl Plant {
             | Plant::ClearDirtyBit
             | Plant::FailAfterClear
             | Plant::DevField
+            | Plant::ReshipRomByte
             | Plant::DevDeltaBase
             | Plant::XorBase
             | Plant::ReleaseNext
@@ -870,6 +877,7 @@ struct ForkPlants {
     /// `--plant fail-fused`, armed and not yet fired.
     fail_fused: bool,
     drop_vq: bool,
+    reship_rom_byte: bool,
 }
 
 /// What a PoC-C cut keeps for the rig, besides the batch.
@@ -1251,6 +1259,7 @@ pub fn run(cfg: &Config) -> Result<()> {
                         dev_delta_base: cfg.plant == Plant::DevDeltaBase,
                         fail_fused,
                         drop_vq: cfg.plant == Plant::DropVq,
+                        reship_rom_byte: cfg.plant == Plant::ReshipRomByte,
                     };
                     let keep = Keep {
                         reference,
@@ -2120,6 +2129,11 @@ fn cut_fork(
         say(&format!("planted-clear {:#x}", p * delta::PAGE as u64))?;
     }
     let n = |k: &str| qmp::field_u64(&reply, k);
+    if f.parent != 0 && n("blocks")? > 0 {
+        // A guest reset rewrote a non-shared block: QEMU shipped them all
+        // again, and the standby replaces its copy (TASK-0056).
+        say(&format!("reshipped-blocks {epoch} {}", n("blocks")?))?;
+    }
     // QEMU stamps these only on a cut that stopped and resumed the VM.
     let stamp = |k: &str| resumed.then(|| n(k)).transpose();
     // The cut is the file's first bytes, as long as the reply's sizes say
@@ -2133,6 +2147,13 @@ fn cut_fork(
         .and_then(|mut c| c.read_exact(&mut payload))
         .map_err(|e| format!("{}: {} bytes: {e}", file.display(), payload.len()))?;
     let dev = payload.split_off(blob_at);
+    if plants.reship_rom_byte && f.parent != 0 && n("blocks")? > 0 {
+        // The blocks section ends where the frames (or the device state)
+        // begin; its last byte is the last block's last.
+        let at = blob_at - size("frames")? - 1;
+        payload[at] ^= 0xff;
+        say(&format!("planted-reship-rom-byte {epoch}"))?;
+    }
     keep_dev_state(keep.dev, epoch, &dev)?;
     let mut dev = dev;
     if plants.dev_field {

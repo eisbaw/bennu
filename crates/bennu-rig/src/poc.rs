@@ -257,6 +257,14 @@ pub enum Mode {
     /// (`set-action` reboot=reset, `system_reset`) and must boot again from
     /// the ROMs the seed shipped, then serve a fresh client.
     Reboot,
+    /// PoC-C (TASK-0056): the protected primary's guest reboots
+    /// (`system_reset`) after the seed and before the client starts; the
+    /// cuts must go on (the reset rewrites the non-shared blocks, which
+    /// the next cut ships again). Then as [`Mode::Reboot`]; besides, the
+    /// promoted standby's non-shared blocks must equal the primary's read
+    /// just before the kill. With `plant_rom` (`--plant reship-rom-byte`)
+    /// they must differ in exactly the byte flipped in the re-shipped copy.
+    RebootProtected { plant_rom: bool },
     /// Planted (PoC-C): every batch's device state has one field changed
     /// before the seal (`--plant dev-field`); the device-state compare at
     /// promotion must name exactly that field.
@@ -432,6 +440,7 @@ fn run_with(
     let hold = match mode {
         Mode::Clean
         | Mode::Reboot
+        | Mode::RebootProtected { .. }
         | Mode::DevField
         | Mode::DropVq
         | Mode::LateHold
@@ -572,6 +581,7 @@ fn run_with(
             Mode::Clean
             | Mode::AckBeforePublication
             | Mode::Reboot
+            | Mode::RebootProtected { plant_rom: false }
             | Mode::BackgroundQuiet
             | Mode::Detect => None,
             Mode::Production { fail_fused: false } => ship
@@ -583,6 +593,7 @@ fn run_with(
             Mode::KillMidShip => Some("stall-mid-ship"),
             Mode::BlindTrigger => Some("blind-trigger"),
             Mode::DevField => Some("dev-field"),
+            Mode::RebootProtected { plant_rom: true } => Some("reship-rom-byte"),
             Mode::DropVq => Some("drop-vq"),
             Mode::LateHold => Some("late-hold"),
             Mode::ReleaseAhead => Some("release-ahead"),
@@ -637,6 +648,9 @@ fn run_with(
             )
         ),
     })?;
+    if matches!(mode, Mode::RebootProtected { .. }) {
+        reboot_primary(&mut rig, out, &mut sup)?;
+    }
     let release = out.join("client-release");
     let mut client = spawn_journey_client(
         &mut rig,
@@ -797,6 +811,13 @@ fn run_with(
             )
         })?;
     }
+    // The primary's non-shared blocks, read last before the kill: after
+    // the reboot's firmware ran nothing rewrites them.
+    let primary_blocks = if matches!(mode, Mode::RebootProtected { .. }) {
+        Some(node_blocks(&mut rig, PRIMARY, &primary_ram)?)
+    } else {
+        None
+    };
     let kill_t = if mode.detects() {
         rig.kill_node_frozen(PRIMARY, Some(trigger.seq))?
     } else {
@@ -1003,8 +1024,39 @@ fn run_with(
             },
         )?;
     }
-    if mode == Mode::Reboot {
-        reboot_promoted(&mut rig, &harness, out)?;
+    if let Some(pb) = &primary_blocks {
+        let sb = node_blocks(&mut rig, STANDBY, &standby_ram)?;
+        let report = blocks_compare(pb, &sb);
+        write_new(&out.join("blocks"), &report)?;
+        let differs: Vec<&str> = report.lines().filter(|l| l.starts_with("rom-differs")).collect();
+        if mode == (Mode::RebootProtected { plant_rom: true }) {
+            // The flipped byte is the last of the last block shipped.
+            let last = pb
+                .iter()
+                .map(|(name, b)| format!("rom-differs {name} +{:#x} bytes 1", b.len() - 1))
+                .collect::<Vec<_>>();
+            ensure(differs.len() == 1 && last.iter().any(|l| l == differs[0]), || {
+                format!("planted re-shipped byte not named alone by the blocks compare:\n{report}")
+            })?;
+            say(&format!(
+                "{scenario}: the blocks compare names the byte flipped in the re-shipped blocks: {}",
+                differs[0]
+            ));
+        } else {
+            ensure(differs.is_empty(), || {
+                format!("promoted non-shared blocks differ from the primary's:\n{report}")
+            })?;
+            say(&format!(
+                "{scenario}: promoted non-shared blocks equal the primary's\n{report}"
+            ));
+        }
+    }
+    match mode {
+        Mode::Reboot => reboot_promoted(&mut rig, &harness, out, 1)?,
+        Mode::RebootProtected { plant_rom: false } => {
+            reboot_promoted(&mut rig, &harness, out, 2)?
+        }
+        _ => {}
     }
     if mode.detects() {
         rig_did_not_promote(out)?;
@@ -1165,7 +1217,7 @@ const REBOOT_TXNS: u64 = 5;
 /// new nonce then needs every one of its acks (the reboot emptied the
 /// RAM-only store and broke the journey's connection, which was done).
 /// Fails naming `no-boot-after-reset` or `qemu-exited-after-reset`.
-fn reboot_promoted(rig: &mut Rig, harness: &Path, out: &Path) -> Result<()> {
+fn reboot_promoted(rig: &mut Rig, harness: &Path, out: &Path, primary_boots: usize) -> Result<()> {
     let ready = |n: &str| -> Result<usize> {
         Ok(read(out, &format!("vm-{n}/console.log"))?
             .lines()
@@ -1173,8 +1225,8 @@ fn reboot_promoted(rig: &mut Rig, harness: &Path, out: &Path) -> Result<()> {
             .count())
     };
     let before = (ready(PRIMARY)?, ready(STANDBY)?);
-    ensure(before == (1, 0), || {
-        format!("boots before the reset (primary, standby): {before:?}, want (1, 0)")
+    ensure(before == (primary_boots, 0), || {
+        format!("boots before the reset (primary, standby): {before:?}, want ({primary_boots}, 0)")
     })?;
     rig.qmp(
         STANDBY,
@@ -1198,7 +1250,9 @@ fn reboot_promoted(rig: &mut Rig, harness: &Path, out: &Path) -> Result<()> {
         thread::sleep(Duration::from_millis(50));
     }
     let boots = ready(PRIMARY)? + ready(STANDBY)?;
-    ensure(boots == 2, || format!("{boots} boots in all, want 2"))?;
+    ensure(boots == primary_boots + 1, || {
+        format!("{boots} boots in all, want {}", primary_boots + 1)
+    })?;
     let nonce = bennu_harness::text::fmt_nonce(crate::scenarios::fresh_nonce(harness)?);
     let log = out.join("reboot-client.log");
     let exe = harness.to_string_lossy().into_owned();
@@ -1240,6 +1294,79 @@ fn reboot_promoted(rig: &mut Rig, harness: &Path, out: &Path) -> Result<()> {
          a fresh client got {acks} of {REBOOT_TXNS} acks"
     ));
     Ok(())
+}
+
+/// TASK-0056: reboot the protected primary's guest (`set-action`
+/// reboot=reset, then `system_reset`) and wait for its second ready line.
+/// Then the supervisor must name a cut after the reset that shipped the
+/// non-shared blocks again (`reshipped-blocks`): the reset rewrites them,
+/// so without that line the reboot proved nothing. A supervisor that died
+/// on a cut is named with its stderr.
+fn reboot_primary(rig: &mut Rig, out: &Path, sup: &mut Supervisor) -> Result<()> {
+    let ready = || -> Result<usize> {
+        Ok(read(out, &format!("vm-{PRIMARY}/console.log"))?
+            .lines()
+            .filter(|l| l.contains(crate::rig::GUEST_READY))
+            .count())
+    };
+    ensure(ready()? == 1, || format!("{PRIMARY}: not one boot before the reset"))?;
+    rig.qmp(
+        PRIMARY,
+        r#"{"execute": "set-action", "arguments": {"reboot": "reset"}}"#,
+    )?;
+    let t0 = Instant::now();
+    rig.qmp(PRIMARY, r#"{"execute": "system_reset"}"#)?;
+    while ready()? < 2 {
+        if t0.elapsed() > REBOOT_TIMEOUT {
+            return Err(sup.explain(format!(
+                "no-boot-after-reset: no second '{}' on {PRIMARY}'s console within \
+                 {REBOOT_TIMEOUT:?}",
+                crate::rig::GUEST_READY
+            )));
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let booted = t0.elapsed();
+    let l = sup.wait_line("reshipped-blocks", SUPERVISOR_TIMEOUT)?;
+    say(&format!(
+        "reboot-protected: {PRIMARY} booted again in {} ms under protection; supervisor {l}",
+        booted.as_millis()
+    ));
+    Ok(())
+}
+
+/// Every listed non-shared block of `node` (`acceptance/ramblocks.expected`),
+/// read without migration code ([`read_block`]); `scratch` for pmemsave.
+fn node_blocks(rig: &mut Rig, node: &str, scratch: &Path) -> Result<Vec<(String, Vec<u8>)>> {
+    let list = oracle::parse_block_list(RAMBLOCKS_EXPECTED)?;
+    let r = rig.qmp(
+        node,
+        r#"{"execute": "human-monitor-command", "arguments": {"command-line": "info ramblock"}}"#,
+    )?;
+    let info = oracle::parse_ramblocks(&qmp::hmp_text(&r)?)?;
+    oracle::check_block_list(&info, SHARED_BLOCK, &list)?;
+    list.iter()
+        .map(|spec| Ok((spec.name.clone(), read_block(rig, node, spec, &info, scratch)?)))
+        .collect()
+}
+
+/// One line per block, primary `p` against standby `s` (same order):
+/// `rom-equal <name> <len>` or `rom-differs <name> +<first> bytes <n>`. Pure.
+fn blocks_compare(p: &[(String, Vec<u8>)], s: &[(String, Vec<u8>)]) -> String {
+    let mut out = String::new();
+    for ((name, a), (_, b)) in p.iter().zip(s) {
+        let first = (a.len() != b.len())
+            .then_some(a.len().min(b.len()))
+            .or_else(|| a.iter().zip(b).position(|(x, y)| x != y));
+        match first {
+            None => out.push_str(&format!("rom-equal {name} {:#x}\n", a.len())),
+            Some(off) => out.push_str(&format!(
+                "rom-differs {name} +{off:#x} bytes {}\n",
+                a.iter().zip(b).filter(|(x, y)| x != y).count()
+            )),
+        }
+    }
+    out
 }
 
 /// Workload of a cut-policy measurement run (`measure`).

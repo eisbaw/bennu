@@ -5,7 +5,8 @@
 # TASK-0045). Guest RAM itself is the shared block `ram0`. A non-shared
 # block not listed here, or a listed one QEMU does not have, fails the
 # run. A standby started with -incoming leaves these empty (pc.bios,
-# pc.rom) or holds its own build of them; the seed batch ships them once
+# pc.rom) or holds its own build of them; the seed batch ships them (and a
+# cut ships them all again once a guest reset rewrote them, TASK-0056)
 # and the standby loads them by name before its device state.
 #
 # Format: <block> static|mutable <path>
