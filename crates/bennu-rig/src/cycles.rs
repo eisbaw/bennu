@@ -88,9 +88,12 @@ struct Round {
 }
 
 pub fn run(out: &Path, seed: u64, scenario: &str) -> Result<()> {
-    let plant = match scenario {
-        "failover-cycles" => false,
-        "failover-cycles-ignore-lease" => true,
+    let (plant, rounds) = match scenario {
+        "failover-cycles" => (false, ROUNDS),
+        // TASK-0170: ten role changes, then the directories are counted.
+        "failover-cycles-5" => (false, 5),
+        // The plant's verdict is its second round's: it stops there.
+        "failover-cycles-ignore-lease" => (true, 2),
         _ => return Err(format!("{scenario}: not a failover-cycles journey")),
     };
     let sched = journey_setup_with(out, seed, scenario, POSITIVE_REPLY_TIMEOUT_MS, HoldAt::None, |s| {
@@ -132,8 +135,7 @@ pub fn run(out: &Path, seed: u64, scenario: &str) -> Result<()> {
     let handle = |h: &mut [(&str, Supervisor); 2], n: &str| -> usize {
         h.iter().position(|(m, _)| *m == n).expect("a data node")
     };
-    // The plant's verdict is its second round's: it stops there.
-    let rounds = if plant { 2 } else { ROUNDS };
+
     let mut serving = PRIMARY;
     let mut log_from = rig.switch_log(&round_dir(out, "failover-1")?.join("rig.log"))?;
     // Nodes seen running in the current rig log's window (one `promoted`
@@ -243,6 +245,9 @@ pub fn run(out: &Path, seed: u64, scenario: &str) -> Result<()> {
     }
     no_rig_promotion(out)?;
     write_new(&out.join("failover-cycles"), &render(&rows))?;
+    let dirs = count_dirs(out)?;
+    write_new(&out.join("dirs"), &dirs)?;
+    say(&format!("{scenario}: directories left after {rounds} rounds:\n{dirs}"));
     say(&format!("{scenario}:\n{}", render(&rows)));
     for (k, exit, text) in &verdicts {
         say(&format!("{scenario}: round {k}: exit {exit:?}\n{text}"));
@@ -383,6 +388,42 @@ fn word_after(line: &str, key: &str) -> Result<u64> {
     w.next()
         .and_then(|v| v.parse().ok())
         .ok_or_else(|| format!("no number after '{key}' in '{line}'"))
+}
+
+/// Per node, what its incarnations left (TASK-0170): receiver stores on
+/// its RAM tmpfs (`<node>-ram/standby-<k>`), moved-aside VM directories
+/// (`vm-<node>-old*`) and role log directories (`<node>-<k>`), one line
+/// `<node> stores <n> vm-old <n> role-dirs <n>` each. Fails if a count
+/// passes the node's bound: one store, one old VM directory,
+/// [`crate::node::ROLE_DIRS_KEPT`] role directories.
+fn count_dirs(out: &Path) -> Result<String> {
+    let names = |d: &Path| -> Result<Vec<String>> {
+        let mut v = Vec::new();
+        for e in fs::read_dir(d).map_err(|e| format!("{}: {e}", d.display()))? {
+            let e = e.map_err(|e| e.to_string())?;
+            if e.file_type().map_err(|e| e.to_string())?.is_dir() {
+                v.push(e.file_name().to_string_lossy().into_owned());
+            }
+        }
+        Ok(v)
+    };
+    let top = names(out)?;
+    let mut s = String::new();
+    let mut over = Vec::new();
+    for node in [PRIMARY, STANDBY] {
+        let stores = names(&out.join(format!("{node}-ram")))?.iter().filter(|n| n.starts_with("standby-")).count();
+        let old = top.iter().filter(|n| n.starts_with(&format!("vm-{node}-old"))).count();
+        let roles = top
+            .iter()
+            .filter(|n| n.strip_prefix(&format!("{node}-")).is_some_and(|k| k.parse::<u32>().is_ok()))
+            .count();
+        s.push_str(&format!("{node} stores {stores} vm-old {old} role-dirs {roles}\n"));
+        if stores > 1 || old > 1 || roles > crate::node::ROLE_DIRS_KEPT {
+            over.push(node);
+        }
+    }
+    ensure(over.is_empty(), || format!("unbounded directories on {over:?}:\n{s}"))?;
+    Ok(s)
 }
 
 /// The timing table. Pure.

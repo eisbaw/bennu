@@ -33,10 +33,13 @@
 //!
 //! Files: the node's own log `<dir>/node-<name>.log` (appended across
 //! restarts, one line per event, [`render_role`] and friends); each role
-//! logs into `<dir>` if its log is not there yet, else into the first
-//! unused `<dir>/<name>-<k>` (k from 2), so no evidence is overwritten; the
+//! logs into `<dir>` if its log is not there yet, else into a new
+//! `<dir>/<name>-<k>` (k from 2, counting up), so no evidence is
+//! overwritten (bounded logs keep the newest [`ROLE_DIRS_KEPT`]); the
 //! status file at `status` (`role`, `term`, and for a primary `protected
-//! yes|no`), replaced whole.
+//! yes|no`), replaced whole. Each role start reclaims what earlier
+//! incarnations left on the RAM tmpfs (`<store>/standby-*`) and keeps one
+//! earlier VM directory (`<vm-dir>-old`), TASK-0170.
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -76,8 +79,8 @@ pub struct Config {
     pub role: Role,
     /// Where the role logs and the node log go.
     pub dir: PathBuf,
-    /// QEMU's working directory; an earlier one is moved to `<vm-dir>-old`,
-    /// `-old2`, ... before each start.
+    /// QEMU's working directory; the earlier one is moved to `<vm-dir>-old`
+    /// (replacing the one before) at each start.
     pub vm_dir: PathBuf,
     /// The QEMU binary and its arguments (one `qemu-arg` per argument),
     /// without the gate, `-pidfile` and `-S -incoming defer`, which the
@@ -445,7 +448,7 @@ fn serve_primary(cfg: &Config, lease: &witness::Lease, log: &mut NodeLog) -> Res
 /// yet, a promoted node's) until it lost the lease (returns why, for the
 /// next role); anything else is an error.
 fn protect(cfg: &Config, term: u64, sole: bool, mut kids: Kids, log: &mut NodeLog) -> Result<String> {
-    let logs = role_dir(cfg, &PRIMARY_FILES)?;
+    let logs = role_dir(cfg, &PRIMARY_FILES, log)?;
     log.line(&render_role(Role::Primary, term, &logs))?;
     // gate.log: the supervisor creates it (TASK-0164).
     let mut args = supervise_args(cfg, term, &logs);
@@ -466,10 +469,10 @@ fn protect(cfg: &Config, term: u64, sole: bool, mut kids: Kids, log: &mut NodeLo
 /// A resident standby until its receiver asks for a resync (returns why);
 /// once it promoted, the primary of the granted term ([`protect`]).
 fn serve_standby(cfg: &Config, term: u64, log: &mut NodeLog) -> Result<String> {
-    let logs = role_dir(cfg, &STANDBY_FILES)?;
+    let logs = role_dir(cfg, &STANDBY_FILES, log)?;
     log.line(&render_role(Role::Standby, term, &logs))?;
     write_status(&cfg.status, &format!("role standby\nterm {term}\n"))?;
-    let store = fresh_store(cfg)?;
+    let store = fresh_store(cfg, log)?;
     let mut kids = Kids::default();
     kids.qemu = Some(start_qemu(cfg, Role::Standby, log)?);
     // Paused until promoted, and promoted only on the witness's grant to
@@ -502,27 +505,59 @@ fn serve_standby(cfg: &Config, term: u64, log: &mut NodeLog) -> Result<String> {
 /// Bounds the lease read after a promotion (the witness just granted it).
 const PROMOTED_LEASE: Duration = Duration::from_secs(5);
 
+/// Role log directories (`<dir>/<name>-<k>`) a node keeps: older ones are
+/// removed as a new one is made (TASK-0170).
+pub const ROLE_DIRS_KEPT: usize = 8;
+
 /// The files a role writes into its directory.
 const PRIMARY_FILES: [&str; 3] = ["supervisor.log", "supervisor.stderr", "gate.log"];
 const STANDBY_FILES: [&str; 2] = ["receiver.log", "receiver.stderr"];
 
-/// The first of `<dir>`, `<dir>/<name>-2`, ... that holds none of a role's
-/// `files` (created): a role that ended early (a supervisor refused
-/// before it opened its log) leaves its gate log and stderr behind.
-fn role_dir(cfg: &Config, files: &[&str]) -> Result<PathBuf> {
-    let d = (1..)
-        .map(|k| match k {
-            1 => cfg.dir.clone(),
-            k => cfg.dir.join(format!("{}-{k}", cfg.name)),
-        })
-        .find(|d| files.iter().all(|f| !d.join(f).exists()))
-        .expect("an unused directory");
+/// `<dir>` if it holds none of a role's `files`, else `<dir>/<name>-<k>`
+/// for the next k after the highest there (created): a role that ended
+/// early (a supervisor refused before it opened its log) leaves its gate
+/// log and stderr behind. With bounded logs only the newest
+/// [`ROLE_DIRS_KEPT`] `<name>-<k>` stay; k keeps counting up, so the
+/// directories stay in the order their roles ran.
+fn role_dir(cfg: &Config, files: &[&str], log: &mut NodeLog) -> Result<PathBuf> {
+    let dir_k = |k: usize| match k {
+        1 => cfg.dir.clone(),
+        k => cfg.dir.join(format!("{}-{k}", cfg.name)),
+    };
+    let k = if files.iter().all(|f| !cfg.dir.join(f).exists()) {
+        1
+    } else {
+        let prefix = format!("{}-", cfg.name);
+        let highest = fs::read_dir(&cfg.dir)
+            .map_err(|e| format!("{}: {e}", cfg.dir.display()))?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_dir())
+            .filter_map(|e| e.file_name().to_string_lossy().strip_prefix(&prefix)?.parse::<usize>().ok())
+            .max()
+            .unwrap_or(1);
+        highest + 1
+    };
+    let d = dir_k(k);
     fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+    if crate::evlog::bounded() {
+        for j in 2..=k.saturating_sub(ROLE_DIRS_KEPT) {
+            reclaim(&dir_k(j), log)?;
+        }
+    }
     Ok(d)
 }
 
-/// The first unused `<store>/standby-<k>` (created, empty).
-fn fresh_store(cfg: &Config) -> Result<PathBuf> {
+/// An empty `<store>/standby-<k>` (created), the earlier incarnations'
+/// `standby-*` removed first: their redo records sit on the RAM tmpfs,
+/// and nothing reads them once their receiver ended.
+fn fresh_store(cfg: &Config, log: &mut NodeLog) -> Result<PathBuf> {
+    let entries = fs::read_dir(&cfg.store).map_err(|e| format!("{}: {e}", cfg.store.display()))?;
+    for e in entries {
+        let p = e.map_err(|e| format!("{}: {e}", cfg.store.display()))?.path();
+        if p.is_dir() && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("standby-")) {
+            reclaim(&p, log)?;
+        }
+    }
     let d = (1..)
         .map(|k| cfg.store.join(format!("standby-{k}")))
         .find(|d| !d.exists())
@@ -531,18 +566,24 @@ fn fresh_store(cfg: &Config) -> Result<PathBuf> {
     Ok(d)
 }
 
+/// Remove an earlier incarnation's directory `d` (gone already is fine),
+/// logged. A failure is logged and the node goes on: it costs space.
+fn reclaim(d: &Path, log: &mut NodeLog) -> Result<()> {
+    match fs::remove_dir_all(d) {
+        Ok(()) => log.line(&format!("reclaimed {}", d.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => log.line(&format!("reclaim-failed {}: {e}", d.display())),
+    }
+}
+
 /// Start QEMU for `role` in a fresh VM directory on a fresh all-zero RAM
 /// file; returns once its pid file names it.
 fn start_qemu(cfg: &Config, role: Role, log: &mut NodeLog) -> Result<Child> {
     let dir = &cfg.vm_dir;
     if dir.exists() {
-        let old = (1..)
-            .map(|n| match n {
-                1 => PathBuf::from(format!("{}-old", dir.display())),
-                n => PathBuf::from(format!("{}-old{n}", dir.display())),
-            })
-            .find(|p| !p.exists())
-            .expect("an unused name");
+        // One earlier QEMU's directory is kept, as `<vm-dir>-old`.
+        let old = PathBuf::from(format!("{}-old", dir.display()));
+        reclaim(&old, log)?;
         fs::rename(dir, &old).map_err(|e| format!("{} -> {}: {e}", dir.display(), old.display()))?;
     }
     fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
