@@ -818,7 +818,12 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     match case {
         Case::StandbyKilled { unprotected: false }
         | Case::ReplCut
-        | Case::ReceiverKilled { exit: false } => sole_check(out, &seen, fault_t)?,
+        | Case::ReceiverKilled { exit: false } => {
+            sole_check(out, &seen, fault_t)?;
+            if case == (Case::ReceiverKilled { exit: false }) {
+                lost_then_sole(out)?;
+            }
+        }
         Case::ReceiverKilled { exit: true } => {
             let log = read(out, "supervisor.log")?;
             ensure(
@@ -1224,6 +1229,21 @@ fn committed(log: &str) -> Vec<u64> {
             (w.nth(1) == Some("committed")).then(|| w.next()?.parse().ok())?
         })
         .collect()
+}
+
+/// TASK-0157: the primary saw the stream error (`standby-lost`) and its
+/// very next line is the grant (`unprotected term 2`): sole at once on the
+/// error, not a bound later.
+fn lost_then_sole(out: &Path) -> Result<()> {
+    let log = read(out, "supervisor.log")?;
+    let mut lines = log.lines().skip_while(|l| !l.contains(" standby-lost "));
+    let lost = lines.next().ok_or("no standby-lost in supervisor.log")?;
+    let next = lines.next().unwrap_or("");
+    ensure(next.contains(&format!(" unprotected term {} ", FIRST_TERM + 1)), || {
+        format!("after '{lost}' the supervisor logged '{next}', not the sole grant")
+    })?;
+    say(&format!("the stream error, then the grant: '{lost}', '{next}'"));
+    Ok(())
 }
 
 /// TASK-0158: the old primary got the delayed ack of epoch `e`, read the
@@ -1773,7 +1793,10 @@ impl NodeOpts {
             Some("stale-hello")
         } else if case == (Case::ReceiverKilled { exit: true }) {
             Some("exit-on-stream-error")
-        } else if case == (Case::ReturnsLateAck { any: true }) {
+        } else if matches!(case, Case::ReturnsLateAck { any: true } | Case::DelayedAck { .. }) {
+            // fence-delayed-ack judges the fence alone: without the lease
+            // check (TASK-0158) the late ack releases, and the fence must
+            // drop it (or, planted away, two emitters).
             Some("release-on-any-ack")
         } else if weather == Some(crate::weather::Plant::ReleaseOnSend) {
             Some("release-on-send")

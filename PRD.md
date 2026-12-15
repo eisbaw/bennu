@@ -745,6 +745,11 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
     failover whose fence was lifted since, so before releasing on it the
     supervisor reads the lease: its node and term, release; anything else
     ends it lost-lease (exit 4), holding; no answer, hold and ask again.
+    Limits: both apply to cut capture with one batch in flight only
+    (`--inflight` above 1 and the PoC-A2 delta path neither go sole nor
+    read the lease); a faster release rests on the fence alone; while
+    the witness is unreachable a slow ack holds output until it answers,
+    even with a healthy standby.
     Witness unreachable: the primary keeps holding and asks again every
     bound. A stale-term refusal of the primary's own claim (the standby
     won the term) ends the supervisor, holding. A replication stream

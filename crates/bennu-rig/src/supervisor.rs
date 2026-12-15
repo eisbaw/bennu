@@ -204,7 +204,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -679,7 +679,8 @@ fn live_seed(
     skip_last: bool,
     log: &mut File,
 ) -> Result<Option<String>> {
-    link.set_write_timeout(lost_after)
+    // A zero timeout is refused by the socket: at least 1 ms.
+    link.set_write_timeout(lost_after.map(|d| d.max(Duration::from_millis(1))))
         .map_err(|e| format!("replication socket timeout: {e}"))?;
     let idx_file = file.with_extension("seed");
     for pass in 1..=passes {
@@ -1129,12 +1130,11 @@ pub fn run(cfg: &Config) -> Result<()> {
                 // so the lost standby can never be continued (TASK-0157).
                 let s = serving.as_ref().ok_or("unprotected-after without a lease")?;
                 let term = standby_lost(s, &why, 0, cfg, &mut log)?;
-                link_fd.store(-1, Ordering::SeqCst);
                 // A re-protection that failed in its seed: unprotected since
                 // the earlier grant.
                 unprotected_since.get_or_insert(now_ns());
-                (link, acks) = go_sole(&mut gate, &link, cfg, &mut serving, term, &mut log)?;
-                link_fd.store(std::os::fd::AsRawFd::as_raw_fd(&link), Ordering::SeqCst);
+                let water = (&*unacked, &*link_fd);
+                (link, acks) = go_sole(&mut gate, &link, cfg, &mut serving, term, water, &mut log)?;
                 f.new_session();
                 seed_base = None;
                 continue 'session;
@@ -1345,22 +1345,14 @@ pub fn run(cfg: &Config) -> Result<()> {
                             granted = Some(standby_lost(s, why, epoch, cfg, &mut log)?);
                         }
                         if let (Shipped::Sole | Shipped::Lost(_), Some(term)) = (shipped, granted) {
-                            unacked.store(0, Ordering::SeqCst);
-                            link_fd.store(-1, Ordering::SeqCst);
                             unprotected_since.get_or_insert(now_ns());
-                            (link, acks) = go_sole(&mut gate, &link, cfg, &mut serving, term, &mut log)?;
-                            link_fd.store(std::os::fd::AsRawFd::as_raw_fd(&link), Ordering::SeqCst);
+                            let water = (&*unacked, &*link_fd);
+                            (link, acks) = go_sole(&mut gate, &link, cfg, &mut serving, term, water, &mut log)?;
                             f.new_session();
                             seed_base = None;
                             continue 'session;
                         }
                         unacked.store(0, Ordering::SeqCst);
-                        if let (Some(s), Some(sent), Some(acked)) = (&serving, r.encoded_t, r.acked_t)
-                            && cfg.plant != Plant::ReleaseOnAnyAck
-                        {
-                            let waited = Duration::from_nanos(acked.saturating_sub(sent));
-                            still_holder(s, epoch, waited, cfg, &mut log)?;
-                        }
                         f.parent = r.epoch;
                         f.older_dev = f.held_dev.replace(b.dev.clone());
                     }
@@ -1377,6 +1369,14 @@ pub fn run(cfg: &Config) -> Result<()> {
                     wait_held_filling(&mut gate, PLANT_WAIT)?;
                 }
                 if cfg.plant != Plant::ReleaseOnSend {
+                    // TASK-0158: cut capture, one batch in flight (the path that
+                    // goes sole); measured to the release, not to the ack.
+                    if let (Some(s), Some(_), Some(sent)) = (&serving, &batch, r.encoded_t)
+                        && cfg.plant != Plant::ReleaseOnAnyAck
+                    {
+                        let waited = Duration::from_nanos(now_ns().saturating_sub(sent));
+                        still_holder(s, r.epoch, waited, cfg, &mut log)?;
+                    }
                     r.released_t = now_ns();
                     gate.release_planted(r.epoch, ahead)?;
                     r.release_us = Some((now_ns() - r.released_t) / 1000);
@@ -3040,8 +3040,12 @@ fn serve_unprotected(gate: &mut Gate, link: &TcpStream, cfg: &Config, term: u64)
 /// and this term, release (`lease-checked`); anything else ends the
 /// supervisor as [`LOST_LEASE`], holding; a witness that cannot be asked
 /// keeps the output held, asking again every `--unprotected-after`
-/// (`lease-failed`). A faster ack is released unchecked: the witness
-/// grants nobody while it hears the holder.
+/// (`lease-failed`). `waited` runs from the batch's encoding to the
+/// release. A faster release goes unchecked: a grant to another node
+/// comes after the fence, and a fence is not lifted that soon (what
+/// a fence lifted within the holder timeout would let out is not
+/// covered). Cut capture with one batch in flight only: pipelining
+/// (`--inflight`) and the PoC-A2 delta path release unchecked.
 fn still_holder(s: &Serving, epoch: u64, waited: Duration, cfg: &Config, log: &mut File) -> Result<()> {
     if waited <= crate::witness::HOLDER_TIMEOUT {
         return Ok(());
@@ -3108,16 +3112,20 @@ fn standby_lost(s: &Serving, why: &str, epoch: u64, cfg: &Config, log: &mut File
 /// The witness named this primary sole holder of `term`: serve on
 /// unprotected ([`serve_unprotected`]) and, with `--reprotect-ms` and the
 /// queue, wait for the next standby under `term`; its stream and reader.
-/// Without re-protection it serves on unprotected for good and never
-/// returns (the heartbeats go on).
+/// Keeps the waterlevel's view (`unacked`, `link_fd`) in step. Without
+/// re-protection it never returns: it serves on unprotected for good
+/// (the heartbeats go on).
 fn go_sole(
     gate: &mut Gate,
     link: &TcpStream,
     cfg: &Config,
     serving: &mut Option<Serving>,
     term: u64,
+    (unacked, link_fd): (&AtomicU64, &AtomicI32),
     log: &mut File,
 ) -> Result<(TcpStream, BufReader<TcpStream>)> {
+    unacked.store(0, Ordering::SeqCst);
+    link_fd.store(-1, Ordering::SeqCst);
     serve_unprotected(gate, link, cfg, term)?;
     // sch_plug gates hold one session: a queue only.
     let Some(retry) = cfg.reprotect.filter(|_| gate.is_queue()) else {
@@ -3133,7 +3141,9 @@ fn go_sole(
     } else {
         term
     };
-    wait_for_standby(cfg.standby, hello_term, retry, log)
+    let (l, a) = wait_for_standby(cfg.standby, hello_term, retry, log)?;
+    link_fd.store(std::os::fd::AsRawFd::as_raw_fd(&l), Ordering::SeqCst);
+    Ok((l, a))
 }
 
 /// Bounds one connection attempt to a standby while unprotected: its node

@@ -389,8 +389,10 @@ fn word_after(line: &str, key: &str) -> Result<u64> {
 /// and comes up as a fresh standby, logging into the first unused
 /// `standby-<k>/`). Returns the agent once its receiver listens.
 pub(crate) fn restart_standby(rig: &mut Rig, out: &Path, cut: bool) -> Result<Supervisor> {
-    for l in topo::links_of(STANDBY).iter().filter(|_| cut) {
-        rig.restore(l)?;
+    if cut {
+        for l in topo::links_of(STANDBY) {
+            rig.restore(&l)?;
+        }
     }
     let mut node = crate::nodes::start(rig, out, STANDBY)?;
     node.wait_line("listening", REPROTECTED_BOUND)
