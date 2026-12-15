@@ -38,11 +38,12 @@ impl Netem {
         self.delay_us > 0 || self.rate_mbit.is_some()
     }
 
-    /// The link as the eval table names it: `veth` (unshaped, whatever
-    /// delay the seed drew), else rate and round trip, e.g.
-    /// `1000mbit rtt 5ms`. Pure.
+    /// The link as the eval table names it: `clear` (no delay), `veth`
+    /// (unshaped, whatever delay the seed drew), else rate and round trip,
+    /// e.g. `1000mbit rtt 5ms`. Pure.
     pub fn label(self) -> String {
         match self.rate_mbit {
+            None if self.delay_us == 0 => "clear".into(),
             None => "veth".into(),
             Some(r) => format!("{r}mbit rtt {}ms", 2.0 * self.delay_us as f64 / 1000.0),
         }
