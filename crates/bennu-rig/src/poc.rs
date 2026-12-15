@@ -1684,7 +1684,7 @@ pub fn eval(out: &Path, seed: u64, scenario: &str) -> Result<()> {
             pages: ship.pages,
             link: ship.link,
             inflight: ship.inflight,
-            stall_first: false,
+            blip_first: false,
             live_seed: ship.live_seed,
             rejoin: None,
         };
@@ -3841,8 +3841,10 @@ pub(crate) fn start_supervisor(
         argv.extend(["--crash-point", p]);
     }
     let (hb_to, hb_ms) = (heartbeat_addr(), HEARTBEAT_MS.to_string());
+    // The same heartbeats to the witness (PRD decision 15).
+    let wit_to = crate::fence::witness_addr().to_string();
     if a.heartbeat {
-        argv.extend(["--heartbeat", &hb_to, "--heartbeat-ms", &hb_ms]);
+        argv.extend(["--heartbeat", &hb_to, "--heartbeat-ms", &hb_ms, "--witness-heartbeat", &wit_to]);
     }
     if !a.fuse {
         argv.extend(["--fuse", "no"]);

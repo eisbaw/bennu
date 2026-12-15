@@ -67,7 +67,7 @@ internal (run by the rig inside its namespaces):
       [--victim GPA] [--keep-dev DIR] [--fuse yes|no] [--frames no|yes]
       [--pages raw|zlz4|xlz4] [--inflight K] [--preship R,K]
       [--keep-ram DIR] [--crash-point mid-cut|mid-transfer|after-ack]
-      [--heartbeat ADDR --heartbeat-ms N]
+      [--heartbeat ADDR --heartbeat-ms N [--witness-heartbeat ADDR]]
       checkpoint supervisor, in the primary's namespace; --ram: PoC-A2
       delta batches from that shared RAM file (cut: PoC-C, the fork's
       x-bennu-cut; cut-checked: plus the page compare as a cross-check),
@@ -83,12 +83,14 @@ internal (run by the rig inside its namespaces):
       delta batches to that shared RAM file; --heartbeat: promote only once
       the witness granted term T+1; --journal: PoC-J, after the grant and
       promotion re-emit the promoted epoch's frames and inject the journaled ones;
-      --probe: confirm a timeout with one ICMP echo to IP before claiming;
+      --probe: one ICMP echo to IP on a timeout before asking the witness;
       --resave: save the loaded device state back at promotion (a compare follows);
       --archive: PoC-I, hard-link each committed record into DIR after its ACK
   bennu-rig witness --listen ADDR --state FILE --log FILE --fence-agent ADDR
-      --init-holder NODE [--fence-timeout-ms N] [--plant grant-before-fence]
-      the witness, in the witness namespace (witness.rs)
+      --init-holder NODE [--fence-timeout-ms N] [--holder-timeout-ms N]
+      [--plant grant-before-fence|grant-on-claim]
+      the witness, in the witness namespace (witness.rs); it also hears the
+      primary's heartbeats (UDP, same address) and grants only on its own silence
   bennu-rig fence-agent --listen ADDR [--plant no-cut]
       the fence agent, in the switch namespace, driven by the rig over stdio
   bennu-rig pinger --to IP --log FILE [--interval-ms N]
@@ -363,6 +365,7 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
             "crash-point",
             "heartbeat",
             "heartbeat-ms",
+            "witness-heartbeat",
             "fuse",
             "frames",
             "pages",
@@ -448,6 +451,11 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
             (None, None) => None,
             (Some(a), Some(p)) if !p.is_zero() => Some((addr(a)?, p)),
             _ => return Err("--heartbeat ADDR and --heartbeat-ms N (N > 0) go together".into()),
+        },
+        witness_heartbeat: match (o.get("witness-heartbeat"), o.get("heartbeat")) {
+            (None, _) => None,
+            (Some(w), Some(_)) => Some(addr(w)?),
+            (Some(_), None) => return Err("--witness-heartbeat needs --heartbeat".into()),
         },
         fuse: match o.get("fuse").map(String::as_str) {
             None | Some("yes") => true,
@@ -664,6 +672,7 @@ fn cmd_witness(args: &[String]) -> Result<(), String> {
             "fence-agent",
             "init-holder",
             "fence-timeout-ms",
+            "holder-timeout-ms",
             "plant",
         ],
     )?;
@@ -674,11 +683,17 @@ fn cmd_witness(args: &[String]) -> Result<(), String> {
                 .map_err(|e| format!("--fence-timeout-ms {ms}: {e}"))?,
         ),
     };
-    let plant_grant_before_fence = match o.get("plant").map(String::as_str) {
-        None => false,
-        Some("grant-before-fence") => true,
-        Some(p) => return Err(format!("--plant {p}: known: grant-before-fence")),
+    let holder_timeout = match o.get("holder-timeout-ms") {
+        None => bennu_rig::witness::HOLDER_TIMEOUT,
+        Some(ms) => Duration::from_millis(
+            ms.parse()
+                .map_err(|e| format!("--holder-timeout-ms {ms}: {e}"))?,
+        ),
     };
+    let plant = o.get("plant").map(String::as_str);
+    if let Some(p) = plant.filter(|p| !["grant-before-fence", "grant-on-claim"].contains(p)) {
+        return Err(format!("--plant {p}: known: grant-before-fence, grant-on-claim"));
+    }
     bennu_rig::witness::run(&bennu_rig::witness::Config {
         listen: addr(&required(&o, "listen")?)?,
         state: absolute(&required(&o, "state")?)?,
@@ -686,7 +701,9 @@ fn cmd_witness(args: &[String]) -> Result<(), String> {
         fence_agent: addr(&required(&o, "fence-agent")?)?,
         init_holder: required(&o, "init-holder")?,
         fence_timeout,
-        plant_grant_before_fence,
+        plant_grant_before_fence: plant == Some("grant-before-fence"),
+        holder_timeout,
+        plant_grant_on_claim: plant == Some("grant-on-claim"),
     })
 }
 

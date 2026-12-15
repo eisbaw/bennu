@@ -17,6 +17,13 @@
 //! - a heartbeat reports QEMU stalled for [`QEMU_STALL`] (a hung QEMU
 //!   under a live supervisor).
 //!
+//! Each is only a suspicion, put to the witness while the standby still
+//! applies: it grants only if it has not heard the primary for the
+//! timeout either, on its own path (`witness::decide`, PRD decision 15).
+//! The probe stays in front of it: a kernel that answers refuses a
+//! sender stall that silenced both heartbeats, and a replication burst
+//! that eats the probe as well is refused by the witness.
+//!
 //! The receiver logs `<t> detected ...` and `<t> self-promoted ...`
 //! ([`render_self_promoted`]): the standby's own report, kept for the
 //! timing split only. The rig never takes it as evidence that the standby
@@ -199,12 +206,12 @@ pub fn next(last: Option<Heard>, now: u64, timeout_ns: u64) -> Next {
 pub const PROBE_DEADLINE: Duration = Duration::from_millis(10);
 
 /// The `receiver.log` line of a probe after heartbeat `h` timed out:
-/// answered after `rtt_us` (the claim refused, `refusals` in a row now),
-/// or not within the deadline. Pure.
-pub fn render_probe(h: &Heard, seq: u16, rtt_us: Option<u128>, refusals: u32) -> String {
+/// answered after `rtt_us` (not put to the witness), or not within the
+/// deadline. Pure.
+pub fn render_probe(h: &Heard, seq: u16, rtt_us: Option<u128>) -> String {
     match rtt_us {
         Some(us) => format!(
-            "probe-answered {seq} rtt-us {us} refusals {refusals} after-heartbeat {} recv-t {}",
+            "probe-answered {seq} rtt-us {us} after-heartbeat {} recv-t {}",
             h.seq, h.recv_t
         ),
         None => format!(
@@ -214,6 +221,12 @@ pub fn render_probe(h: &Heard, seq: u16, rtt_us: Option<u128>, refusals: u32) ->
             h.recv_t
         ),
     }
+}
+
+/// The `receiver.log` line of a timeout about to be put to the witness
+/// (the same fields as `detected`). Pure.
+pub fn render_suspected(h: &Heard, timeout_ms: u64, cause: Cause) -> String {
+    render_detected(h, timeout_ms, cause).replacen("detected", "suspected", 1)
 }
 
 /// The detection line of `receiver.log`, after the stamp.

@@ -443,6 +443,9 @@ pub struct Config {
     /// Failure detection: the standby detector's UDP address and the
     /// heartbeat period ([`start_heartbeat`]).
     pub heartbeat: Option<(SocketAddr, Duration)>,
+    /// The witness's address: the same heartbeats go there too, from a
+    /// second sender (PRD decision 15). Only with `heartbeat`.
+    pub witness_heartbeat: Option<SocketAddr>,
     /// Cut mode: fuse stop, cut and cont into one `x-bennu-cut` where
     /// nothing needs the guest held after the cut (`--fuse no`: never, for
     /// comparison).
@@ -891,9 +894,20 @@ pub fn run(cfg: &Config) -> Result<()> {
         let fd = std::os::fd::AsRawFd::as_raw_fd(&link);
         crate::waterlevel::start(&cfg.vm_dir, &log, Arc::clone(&unacked), fd)?;
     }
-    let _heartbeat = match cfg.heartbeat {
-        Some((to, period)) => Some(start_heartbeat(to, period, &cfg.vm_dir)?),
-        None => None,
+    // Two senders, each on its own thread and socket, sharing one
+    // liveness query: a thread that waits for a CPU silences one
+    // detector, not both. Both live in this process, so a stopped or
+    // hung supervisor silences both (TASK-0110): that is a failure.
+    let _heartbeats = match cfg.heartbeat {
+        Some((to, period)) => {
+            let live = Arc::new(start_liveness(&cfg.vm_dir, period)?);
+            let mut g = vec![start_heartbeat("heartbeat", to, period, Arc::clone(&live))];
+            if let Some(w) = cfg.witness_heartbeat {
+                g.push(start_heartbeat("witness-heartbeat", w, period, live));
+            }
+            g.into_iter().collect::<Result<Vec<_>>>()?
+        }
+        None => Vec::new(),
     };
     let mut acks = BufReader::new(link.try_clone().map_err(|e| e.to_string())?);
     let mut log = OpenOptions::new()
@@ -2346,15 +2360,16 @@ struct HeartbeatLast {
 
 /// Logs the heartbeat thread's silence since its last send when dropped,
 /// i.e. when [`run`] returns.
-struct HeartbeatGuard(Arc<HeartbeatLast>);
+struct HeartbeatGuard(&'static str, Arc<HeartbeatLast>);
 
 impl Drop for HeartbeatGuard {
     fn drop(&mut self) {
-        let sent = *self.0.sent.lock().unwrap_or_else(|e| e.into_inner());
+        let sent = *self.1.sent.lock().unwrap_or_else(|e| e.into_inner());
         let Some((seq, t, at)) = sent else { return };
-        let now = self.0.task.get().and_then(|p| thread_stat(p));
+        let now = self.1.task.get().and_then(|p| thread_stat(p));
         eprintln!(
-            "bennu-rig supervise: heartbeat {seq} last-sent silent-us {} {} at-exit",
+            "bennu-rig supervise: {} {seq} last-sent silent-us {} {} at-exit",
+            self.0,
             now_ns().saturating_sub(t) / 1000,
             describe_gap(at, now)
         );
@@ -2374,9 +2389,13 @@ impl Drop for HeartbeatGuard {
 /// periods after the previous one is logged with what the thread did in
 /// between ([`describe_gap`]); the returned guard logs the silence since
 /// the last send when [`run`] returns.
-fn start_heartbeat(to: SocketAddr, period: Duration, vm_dir: &Path) -> Result<HeartbeatGuard> {
-    let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("heartbeat socket: {e}"))?;
-    let live = start_liveness(vm_dir, period)?;
+fn start_heartbeat(
+    name: &'static str,
+    to: SocketAddr,
+    period: Duration,
+    live: Arc<Liveness>,
+) -> Result<HeartbeatGuard> {
+    let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("{name} socket: {e}"))?;
     let pin = match std::env::var("BENNU_PIN_HEARTBEAT") {
         Ok(v) if !v.is_empty() => Some(
             v.parse::<usize>()
@@ -2394,8 +2413,8 @@ fn start_heartbeat(to: SocketAddr, period: Duration, vm_dir: &Path) -> Result<He
         let _ = shared.task.set(task.clone());
         if let Some(cpu) = pin {
             match pin_thread(cpu) {
-                Ok(()) => eprintln!("bennu-rig supervise: heartbeat thread pinned to CPU {cpu}"),
-                Err(e) => eprintln!("bennu-rig supervise: heartbeat pin to CPU {cpu}: {e}"),
+                Ok(()) => eprintln!("bennu-rig supervise: {name} thread pinned to CPU {cpu}"),
+                Err(e) => eprintln!("bennu-rig supervise: {name} pin to CPU {cpu}: {e}"),
             }
         }
         let start = Instant::now();
@@ -2410,14 +2429,14 @@ fn start_heartbeat(to: SocketAddr, period: Duration, vm_dir: &Path) -> Result<He
             let qemu_stall_us = stall.step(t, outstanding, live.sample());
             let beat = crate::detect::render(seq, t, qemu_stall_us);
             if let Err(e) = sock.send_to(beat.as_bytes(), to) {
-                eprintln!("bennu-rig supervise: heartbeat {seq} to {to}: {e}");
+                eprintln!("bennu-rig supervise: {name} {seq} to {to}: {e}");
             }
             // Stamped before the send: a send that blocks delays this
             // heartbeat without showing in its gap, only in the next one.
             let send = Duration::from_nanos(now_ns().saturating_sub(t));
             if send > period {
                 eprintln!(
-                    "bennu-rig supervise: heartbeat {seq} send-us {}",
+                    "bennu-rig supervise: {name} {seq} send-us {}",
                     send.as_micros()
                 );
             }
@@ -2425,7 +2444,7 @@ fn start_heartbeat(to: SocketAddr, period: Duration, vm_dir: &Path) -> Result<He
             let gap = Duration::from_nanos(t.saturating_sub(prev));
             if gap > period * 3 {
                 eprintln!(
-                    "bennu-rig supervise: heartbeat {seq} sent-gap-us {} {}",
+                    "bennu-rig supervise: {name} {seq} sent-gap-us {} {}",
                     gap.as_micros(),
                     describe_gap(prev_stat, stat)
                 );
@@ -2437,7 +2456,7 @@ fn start_heartbeat(to: SocketAddr, period: Duration, vm_dir: &Path) -> Result<He
             thread::sleep(due.saturating_duration_since(Instant::now()));
         }
     });
-    Ok(HeartbeatGuard(last))
+    Ok(HeartbeatGuard(name, last))
 }
 
 /// What the heartbeat thread reads to report QEMU's stall

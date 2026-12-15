@@ -1684,3 +1684,62 @@ has one or two such pairs.
 Limits: one kernel, 8 runs per burst cell, one burst model (uniform
 lengths, exponential gaps); a real link's bursts may cluster more or
 less than this.
+
+## The witness as second detector (TASK-0150)
+
+PRD decision 15. The supervisor sends its heartbeats to the witness as
+well, from a second thread and socket; the witness keeps when it last
+knew each node alive (arrival minus the QEMU stall a heartbeat reports)
+and grants a non-holder only after 50 ms of its own silence
+(`witness::decide`). The standby claims while it still applies; a refusal
+carries the age and leaves it applying. The ICMP probe stays in front of
+the witness (see "Without the probe" below). A partition now cuts the
+primary's replication and witness links together; a replication cut or
+outage alone is ridden out. Shipping path, txn client, 128 MiB, seeds 1-3
+(burst-t 1-8), host load 33-56 for the table below.
+
+| scenario | runs | verdicts | witness | fault -> promoted ms |
+|---|---|---|---|---|
+| weather-burst-t (time-clocked bursts, 6 s) | 8 | PASS x8 (TASK-0153 master: needless failover x5) | 2 refusals, holder heard 1.7, 2.1 ms before; no grant | - |
+| weather-burst (gemodel) / burst-data | 1 / 1 | PASS / PASS | no claim reached it | - |
+| weather-outage-50 / -80 / -200 / -2000 | 1 / 3 / 1 / 1 | PASS (ride-out; was a declared failover) | 1 / 1 / 3 / 39 refusals, ages 0.1-6.4 ms | - |
+| weather-outage-80-grant-on-claim (plant) | 3 | FAIL outcome-mismatch x3, as declared | granted on the claim alone | - |
+| weather-burst-t-grant-on-claim (plant) | 3 | FAIL x2 as declared, PASS x1 (seed 1 never claims) | granted on the claim alone | - |
+| pocj-refused-isolate (100 ms replication outage, then isolate) | 3 | PASS | 1-2 refusals before the fault; the standby committed batches after them and promoted one of them | - |
+| partition-primary-witness-cut / -witness-killed | 3 / 3 | PASS (primary serves on) | no grant | - |
+| partition-qemu-dies | 3 | PASS | granted (heartbeats stopped; probe answered 3 times first) | - |
+| fence-partition (replication + witness links cut, client up) | 3 | PASS (fenced failover) | granted | 76.8-81.4 |
+| partition-primary-killed | 3 | PASS | granted | 75.1-82.1 |
+| weather-clear-kill | 3 | PASS | granted | 76.2-79.2 (master, interleaved: 76.0-85.4) |
+| weather-*-kill, 12 more conditions | 1 each | PASS x12 | granted | 70.6-124.0 |
+| fence-freeze-supervisor / -qemu | 1 / 1 | PASS (silent-bound 250 ms; qemu-stalled) | granted | - |
+
+Reading notes.
+
+- **The burst failovers are gone where the witness hears the primary.**
+  A standby timeout during bursts on the replication link now ends in a
+  refusal (the witness heard the primary 0.1-6.4 ms before), and the
+  standby keeps acking. The outage cases flip from failover to ride-out:
+  a 2 s replication outage costs the client 2 s of held output, not a
+  failover (TASK-0136 decides what a long stall should end in).
+- **Kill -> promoted is unchanged.** On a dead primary the probe still
+  waits out its 10 ms and the witness, silent too, fences and grants at
+  60-75 ms (master: 71-75). The promotion's prepare (redo, ROM blocks,
+  device load) now follows the grant instead of overlapping the claim:
+  grant -> cont 6-24 ms against 4-9 ms. Net: within the interleaved
+  master range.
+- **Without the probe** (an earlier version of this task, same runs on
+  the same host): needless failover in 1 of 3 partition-primary-witness-
+  cut runs at load ~85. The supervisor's two heartbeat threads stalled
+  together (sent gaps of 30-52 ms, some blocked rather than waiting for
+  a CPU), the standby timed out, and a witness that cannot hear the
+  primary refuses nothing. With the probe in front, the primary's kernel
+  answers such a stall. In a burst-t run without the probe the witness
+  refused with the holder heard 49.6 ms before: its own sender had
+  stalled almost as long. Two senders in one process share the process's
+  fate (TASK-0110).
+- **A teardown race the probe had hidden.** A kept run killed the
+  supervisor while the standby still watched; without an answered probe
+  the standby claimed and the witness, hearing nothing, fenced the
+  primary 0.5-1.3 s after the run (6 of 8 burst-t runs, one judged
+  INVALID). The journey now ends the standby's receiver first.

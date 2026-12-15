@@ -6,7 +6,7 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-14T22:18:50Z'
-updated_date: '2026-12-14T23:29:51Z'
+updated_date: '2026-12-15T02:01:59Z'
 labels:
   - mvp
 dependencies:
@@ -36,4 +36,6 @@ PRD open decision 2: 'There is no unprotected mode', degrade parked. Today a dea
 
 <!-- SECTION:NOTES:BEGIN -->
 Owner decision 2026-12-15 (PRD decision 15): run-unprotected lives here, ON by default: --unprotected-after <ms> (default 1000) | never. The primary asks the witness for the next term when its oldest unacked epoch exceeds the bound; on the grant it releases without acks; the stale standby is refused (refused stale-term) and exits to resync, never retries forever; fence only a standby the witness cannot hear (no unfence exists). No timer on sole mode. Loud: log line, status field (TASK-0142 slice), term change. Caveat (Fable): 1000 ms sits inside measured hold tails on bad links (flap 0.7-1.3 s), so do TASK-0156 first or expect bad-but-alive links to flip to unprotected.
+
+forward-carried from TASK-0150: the witness now hears the primary's heartbeats (witness.rs Heard, per-node last-alive on its own clock) and grants a claim only after 50 ms of its own silence. A replication-only partition or long outage is therefore ridden out with the primary HOLDING output (weather-outage-2000: 39 refusals, client waited 2 s) - exactly what --unprotected-after must end. The primary's own claim for the next term can reuse witness::decide's table (claimant = holder asking for T+1 is today 'stale-term': needs a new row). Kept-run teardown must end the receiver before the supervisor (fence.rs), else the witness fences after the run.
 <!-- SECTION:NOTES:END -->

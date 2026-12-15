@@ -156,6 +156,11 @@ pub fn node_of(link_name: &str) -> Option<&'static str> {
     link(link_name).map(|l| l.node)
 }
 
+/// The node whose link has address `ip`.
+pub fn node_at(ip: Ipv4Addr) -> Option<&'static str> {
+    links().into_iter().find(|l| l.addr == Some(ip)).map(|l| l.node)
+}
+
 /// Address of `node` on `segment`.
 pub fn addr(node: &str, segment: Segment) -> Option<Ipv4Addr> {
     links()

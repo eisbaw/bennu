@@ -6,7 +6,7 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-14T05:54:59Z'
-updated_date: '2026-12-14T23:28:07Z'
+updated_date: '2026-12-15T02:02:01Z'
 labels:
   - hardening
   - wave-4
@@ -40,4 +40,6 @@ forward-carried from TASK-0072: the probe's refusal cap is now SILENT_BOUND (200
 Fable backlog refinement 2026-12-14: medium: a false detection is a spurious failover of a healthy guest. The rig cannot raise priority; on real hosts the systemd unit can (TASK-0139). Measure there.
 
 Fable backlog refinement 2 (2026-12-15): note for TASK-0150: if the heartbeat to the witness is sent by the same thread as the heartbeat to the standby, a sender stall silences both detectors at once and the second detector adds nothing against this failure. Either two senders or accept it and say so; the kernel-answered probe stays the guard.
+
+forward-carried from TASK-0150: the supervisor now runs two heartbeat senders (standby, witness), own threads and sockets, one process. Observed at load ~85: both threads stalled 30-52 ms together (some with ~0 run-queue wait, i.e. blocked), and a witness refusal with the holder heard 49.6 ms before (its own sender almost timed out). The ICMP probe was kept in front of the witness for this reason. SCHED_FIFO for both threads is the lab question.
 <!-- SECTION:NOTES:END -->

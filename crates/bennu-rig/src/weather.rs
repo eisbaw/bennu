@@ -34,7 +34,7 @@ pub struct Step {
     /// netem arguments, e.g. `loss 1%`; empty clears the condition.
     pub netem: String,
     pub ends: Ends,
-    /// The data band only: heartbeats and the probe keep a clear band, so
+    /// The data band only: heartbeats keep a clear band, so
     /// the case shows the replication stream alone (TASK-0148).
     pub data_only: bool,
 }
@@ -92,9 +92,9 @@ fn outage(ms: u64, expect: Expect) -> Case {
 }
 
 /// The detection timeout is 50 ms from the last heartbeat (sent every
-/// 10 ms), and the probe that could refuse the claim travels the same
-/// link: an outage of 50 ms or more is expected to end in a failover,
-/// one of 20 ms or a flap of 30 ms to be ridden out.
+/// 10 ms): an outage of 50 ms or more makes the standby claim, and the
+/// witness, which hears the primary on its own link, refuses; every
+/// outage case is a ride-out. A flap of 30 ms stays under the timeout.
 pub const FLAP_DOWN_MS: u64 = 30;
 pub const FLAP_PERIOD_MS: u64 = 100;
 pub const FLAPS: u64 = 10;
@@ -149,7 +149,7 @@ pub fn case(name: &str, seed: u64) -> Result<Case> {
         // leave it (bursts of about 3 packets), everything lost in it.
         "burst" => steady("burst", "loss gemodel 1% 30% 100% 0%", both),
         // The same bursts on the data band only: the replication stream
-        // stalls while heartbeats and the probe get through (TASK-0148).
+        // stalls while heartbeats get through (TASK-0148).
         "burst-t" => Case {
             steps: time_bursts(seed),
             expect: Expect::RideOut,
@@ -168,10 +168,10 @@ pub fn case(name: &str, seed: u64) -> Result<Case> {
         // A lossy WAN: 25 ms each way and 1 % loss.
         "wan-loss" => steady("wan-loss", "delay 25ms loss 1%", both),
         "outage-20" => outage(20, Expect::RideOut),
-        "outage-50" => outage(50, Expect::Failover),
-        "outage-80" => outage(80, Expect::Failover),
-        "outage-200" => outage(200, Expect::Failover),
-        "outage-2000" => outage(2000, Expect::Failover),
+        "outage-50" => outage(50, Expect::RideOut),
+        "outage-80" => outage(80, Expect::RideOut),
+        "outage-200" => outage(200, Expect::RideOut),
+        "outage-2000" => outage(2000, Expect::RideOut),
         "flap" => Case {
             steps: (0..FLAPS)
                 .flat_map(|i| {
@@ -189,29 +189,49 @@ pub fn case(name: &str, seed: u64) -> Result<Case> {
     })
 }
 
-/// `weather-<name>[-kill[-release-on-send]]`: the case name, whether the
-/// primary is killed during the condition, and whether the supervisor
-/// carries the release-on-send plant. Pure.
-pub fn parse_scenario(scenario: &str) -> Result<(&str, bool, bool)> {
+/// A planted bug a weather scenario carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Plant {
+    /// The supervisor releases each epoch as its batch goes to the
+    /// socket, not on the standby's ack (`-kill` only).
+    ReleaseOnSend,
+    /// The witness grants on the claim alone, without its own silence
+    /// from the holder (ride-out cases only, TASK-0150).
+    GrantOnClaim,
+}
+
+/// `weather-<name>[-kill[-release-on-send]]` or
+/// `weather-<name>-grant-on-claim`: the case name, whether the primary is
+/// killed during the condition, and the plant. Pure.
+pub fn parse_scenario(scenario: &str) -> Result<(&str, bool, Option<Plant>)> {
     let rest = scenario
         .strip_prefix("weather-")
         .ok_or_else(|| format!("{scenario}: not a weather scenario"))?;
-    let (rest, plant) = match rest.strip_suffix("-release-on-send") {
-        Some(r) => (r, true),
-        None => (rest, false),
+    let (rest, plant) = if let Some(r) = rest.strip_suffix("-release-on-send") {
+        (r, Some(Plant::ReleaseOnSend))
+    } else if let Some(r) = rest.strip_suffix("-grant-on-claim") {
+        (r, Some(Plant::GrantOnClaim))
+    } else {
+        (rest, None)
     };
     let (name, kill) = match rest.strip_suffix("-kill") {
         Some(r) => (r, true),
         None => (rest, false),
     };
-    if plant && !kill {
-        return Err(format!("{scenario}: the release-on-send plant needs -kill"));
+    match (plant, kill) {
+        (Some(Plant::ReleaseOnSend), false) => {
+            return Err(format!("{scenario}: the release-on-send plant needs -kill"));
+        }
+        (Some(Plant::GrantOnClaim), true) => {
+            return Err(format!("{scenario}: the grant-on-claim plant is for ride-outs"));
+        }
+        _ => {}
     }
     case(name, 0)?;
     Ok((name, kill, plant))
 }
 
-/// The netem arguments of the heartbeat band (heartbeats and the probe):
+/// The netem arguments of the heartbeat band (heartbeats and ICMP):
 /// the step's without a rate, so they never queue behind a batch, as on
 /// the shaped links (TASK-0104). Loss, delay and outages hit them too.
 /// Pure.
@@ -335,17 +355,22 @@ mod tests {
     fn scenario_names_split() {
         assert_eq!(
             parse_scenario("weather-loss-5").unwrap(),
-            ("loss-5", false, false)
+            ("loss-5", false, None)
         );
         assert_eq!(
             parse_scenario("weather-loss-5-kill").unwrap(),
-            ("loss-5", true, false)
+            ("loss-5", true, None)
         );
         assert_eq!(
             parse_scenario("weather-loss-5-kill-release-on-send").unwrap(),
-            ("loss-5", true, true)
+            ("loss-5", true, Some(Plant::ReleaseOnSend))
         );
         assert!(parse_scenario("weather-loss-5-release-on-send").is_err());
+        assert_eq!(
+            parse_scenario("weather-outage-80-grant-on-claim").unwrap(),
+            ("outage-80", false, Some(Plant::GrantOnClaim))
+        );
+        assert!(parse_scenario("weather-burst-kill-grant-on-claim").is_err());
         assert!(parse_scenario("weather-snow").is_err());
     }
 
