@@ -252,6 +252,9 @@ pub fn run_delta(
     )
     .map_err(|e| format!("receiver log: {e}"))?;
     let term = detect.as_ref().map(|d| d.witness.term);
+    let lease_of = detect
+        .as_ref()
+        .map(|d| (d.witness.addr, d.witness.term, d.witness.node.clone()));
     let detector = detect
         .map(|d| {
             let shared = (Arc::clone(&apply), Arc::clone(&held), ring.clone());
@@ -278,23 +281,78 @@ pub fn run_delta(
         archive,
         term,
     );
-    let Some(detector) = detector else {
-        return served;
-    };
     if let Err(e) = &served
         && e.starts_with(HELLO_REFUSED)
     {
+        // A sender of a later term: this standby is behind released output.
+        if e.contains(delta::STALE_STANDBY) {
+            return Err(format!("{RESYNC}: {e}"));
+        }
         return served;
     }
-    // The replication stream ended (the primary died, or a protocol error):
-    // the detector alone decides now, and ends the process.
+    let Some(detector) = detector else {
+        return served;
+    };
+    // The replication stream ended (the primary died, went on without this
+    // standby, or a protocol error): the detector decides a failover and
+    // ends the process; meanwhile the witness's lease says whether the
+    // primary went on under a later term ([`wait_lease_moved`]).
     let why = served.as_ref().err().map_or("closed", String::as_str);
     log_line!(log, "{} replication-ended {why}", now_ns()).map_err(|e| e.to_string())?;
     if let Err(e) = &served {
         eprintln!("bennu-rig receive: {e}; the detector decides");
     }
-    let _ = detector.join();
-    Err("the detector ended without promoting".into())
+    let (addr, term, node) = lease_of.expect("a detector has a witness");
+    wait_lease_moved(addr, term, &node, &detector, &mut log)
+}
+
+/// What the error of a standby that must be seeded again starts with
+/// (TASK-0093): its generation predates output the primary released
+/// under a later term, so it can never be promoted. `bennu-rig receive`
+/// then exits [`RESYNC_EXIT`], for whatever starts standbys to start a
+/// fresh one.
+pub const RESYNC: &str = "resync-needed";
+/// Exit status of a receiver that ended with [`RESYNC`].
+pub const RESYNC_EXIT: u8 = 3;
+/// How often a standby whose stream ended asks the witness for its lease.
+const LEASE_POLL: Duration = Duration::from_millis(250);
+
+/// Whether a standby of `term` named `node` is behind `lease`: another
+/// node holds a later term. Its own later term is its grant. Pure.
+fn behind(lease: &crate::witness::Lease, term: u64, node: &str) -> bool {
+    lease.term > term && lease.holder != node
+}
+
+/// A standby whose replication stream ended, the primary perhaps alive
+/// (its heartbeats keep the detector from claiming): ask the witness's
+/// lease every [`LEASE_POLL`]; once its term is past `term` and another
+/// node holds it, log `resync-needed lease <T> <holder>` and end with
+/// [`RESYNC`]. A lease this node holds is its own grant (the detector
+/// promotes); a witness that does not answer changes nothing. Returns
+/// only that way: the detector, deciding a failover, ends the process.
+fn wait_lease_moved(
+    addr: SocketAddr,
+    term: u64,
+    node: &str,
+    detector: &std::thread::JoinHandle<()>,
+    log: &mut File,
+) -> Result<()> {
+    loop {
+        if detector.is_finished() {
+            return Err("the detector ended without promoting".into());
+        }
+        if let Ok(l) = crate::witness::lease(addr, LEASE_POLL)
+            && behind(&l, term, node)
+        {
+            log_line!(log, "{} {RESYNC} lease {} {}", now_ns(), l.term, l.holder)
+                .map_err(|e| e.to_string())?;
+            return Err(format!(
+                "{RESYNC}: this standby knows term {term}, the witness's lease is {} held by {}",
+                l.term, l.holder
+            ));
+        }
+        std::thread::sleep(LEASE_POLL);
+    }
 }
 
 /// What a refused hello's error starts with: it ends the receiver at once,
@@ -760,7 +818,7 @@ fn start_detector(
         let r = run_detector(&d, qmp, &dir, &ram, &log, (&apply, &held), ring);
         if let Err(e) = r {
             eprintln!("bennu-rig receive: detector: {e}");
-            std::process::exit(1);
+            std::process::exit(if e.starts_with(RESYNC) { RESYNC_EXIT.into() } else { 1 });
         }
         std::process::exit(0);
     }))
@@ -878,9 +936,10 @@ fn run_detector(
                 // The primary served on under a later term (or another
                 // node holds it): this generation predates released
                 // output. Never promote it; end, to be seeded again.
+                append(log, &format!("{RESYNC} lease {lease}"))?;
                 return Err(format!(
-                    "refused stale-term: this standby knows term {term}, the witness's lease is \
-                     at {lease}: resync needed"
+                    "{RESYNC}: refused stale-term, this standby knows term {term}, the witness's \
+                     lease is at {lease}"
                 ));
             }
             Asked::NoAnswer => armed = now_ns(),
@@ -1669,6 +1728,18 @@ mod tests {
     /// (term 1, it lost the lease) and a newer primary's (term 3, it
     /// served on past this standby) before anything reaches the RAM file
     /// or the store, though a batch follows the hello; term 2 is served.
+    #[test]
+    fn a_standby_is_behind_a_later_term_held_by_another_node() {
+        let l = |term, holder: &str| crate::witness::Lease {
+            term,
+            holder: holder.into(),
+        };
+        assert!(behind(&l(2, "primary"), 1, "standby"));
+        assert!(!behind(&l(2, "standby"), 1, "standby"));
+        assert!(!behind(&l(1, "primary"), 1, "standby"));
+        assert!(!behind(&l(1, "primary"), 2, "standby"));
+    }
+
     #[test]
     fn a_hello_of_another_term_is_refused_before_any_write() {
         use crate::delta::PAGE;
