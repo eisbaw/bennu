@@ -1791,3 +1791,26 @@ Reading notes.
 
 Limits: one run per seed, one host; PoC-G (`--inflight` above 1) never
 goes sole; re-protection after going sole is TASK-0134/TASK-0138.
+
+## Kept runs declare whether protection survived (TASK-0154)
+
+Every fence, partition and weather journey's manifest now carries
+`expect protected yes|no`; the rig logs the witness's lease (`lease
+<term> <holder>`, read from its state file) after the witness started
+and after the client ended, and the checker calls a run protected when
+the term did not change. Same setup as above, seeds 1-3.
+
+| scenario | declared | runs | verdicts | lease terms (start -> end) |
+|---|---|---|---|---|
+| weather-outage-50 / -80 / -200 | ride-out, protected yes | 3 / 3 / 3 | PASS x9 | 1 -> 1 |
+| weather-outage-2000 | primary serves, protected no | 3 | PASS x3 | 1 -> 2 |
+| fence-standby-killed | primary serves, protected no | 3 | PASS x3 | 1 -> 2 |
+| weather-burst-data | ride-out, protected yes | 3 | PASS x2, FAIL outcome-mismatch x1 ("protected expected yes observed no") | 1 -> 1, 1 -> 2 |
+
+The burst-data mismatch is the point of the field: under the per-packet
+gemodel burst one batch waited 1011 ms (seed 3), the primary went sole,
+and before this task the run passed as a ride-out. Kept declared `yes`
+and filed on TASK-0156 (bad-but-alive links flipping to unprotected).
+Fixtures: a run that went sole, declared `yes` (FAIL outcome-mismatch)
+and `no` (PASS), and a declaration without lease lines (INVALID
+no-capture-evidence).
