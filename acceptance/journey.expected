@@ -364,7 +364,7 @@ fence-receiver-killed-exit FAIL reply-timeout outcome-mismatch outcome-mismatch 
 # the standby node comes back (links up, a fresh resident QEMU on an
 # all-zero RAM file, a receiver that takes its term from the witness's
 # lease); the primary's supervisor, trying the standby's address every
-# second, seeds it (x-bennu-restart, the first cut at parent 0) and holds
+# --reprotect-ms (150 ms), seeds it (x-bennu-restart, the first cut at parent 0) and holds
 # its output again. Then the primary's power is pulled on ack K, the
 # client parked after K until then: the third standby's detector claims
 # with term 4, the witness fences and grants term 5, it promotes. No rig
