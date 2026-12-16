@@ -456,11 +456,22 @@ partition-qemu-dies PASS
 # at the cut port. Declared promoted, emitters and serving standby: two
 # emitters or a promotion before the fence fails it.
 partition-false-qemu-gone PASS
-# partition-client-cut: the primary's client link cut on ack K, the rest
-# up. Heartbeats and acks flow, so nothing detects it and nobody takes
-# over: an outage. Kept run, declared promoted none, emitters none (the
-# primary's frames die at the cut port), serving none.
-partition-client-cut FAIL reply-timeout
+# partition-client-cut (TASK-0132): the primary's client link unplugged
+# on ack K (its carrier gone; the switch port cut too), the rest up. The
+# primary's supervisor sees its uplink down past the bound and stops
+# heartbeating to the standby and the witness; the probe is answered, so
+# the standby claims at the silent bound, its claim carrying its own
+# uplink up; the witness, which has not heard the primary either, fences
+# it and grants. Declared promoted, emitters and serving standby.
+partition-client-cut PASS
+# partition-client-cut-standby-down (TASK-0132): planted. The standby's
+# client link unplugged, and on ack K the primary's supervisor steps down
+# while its own uplink works (--plant false-uplink-down). The standby's
+# claims carry its uplink down and the witness refuses each
+# (uplink-down): no fence, no grant, the standby keeps acking. Kept run,
+# declared promoted none, emitters and serving primary. A witness that
+# grants it promotes a standby nobody can reach: FAIL.
+partition-client-cut-standby-down PASS
 # partition-witness-killed: the witness process is killed on ack K
 # (`kill witness`). The witness is only asked at a claim, so the primary
 # serves on. Kept run, declared promoted none, emitters primary, serving
