@@ -1,0 +1,2 @@
+gate: FAST | implementer-reported, not re-run by orchestrator | TASK-0177
+e2e exit=0 454 s load 80-103; units-test exit=0 (bites with env line removed); AC1 proxy only (cyclictest), lab needed
