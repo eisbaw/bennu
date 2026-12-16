@@ -1,11 +1,11 @@
 ---
 id: TASK-0152
 title: Seed pass 1 holds QEMU's main loop 111-135 ms at 8 GiB
-status: In Progress
+status: Done
 assignee:
   - '@claude'
 created_date: '2026-12-14T23:22:51Z'
-updated_date: '2026-12-16T06:25:19Z'
+updated_date: '2026-12-16T07:41:07Z'
 labels:
   - perf
   - mvp
@@ -22,7 +22,7 @@ Found by TASK-0135 (eval/comparison.md 'Output through the seed'). With output n
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 Longest wait across a live seed at 8 GiB (seed-hold, eval-fused-kv-m8192-ls2 and rejoin-full-m8192, 3 runs) within 2x the steady hold p99
+- [x] #1 Longest wait across a live seed at 8 GiB (seed-hold, eval-fused-kv-m8192-ls2 and rejoin-full-m8192, 3 runs) within 2x the steady hold p99
 <!-- AC:END -->
 
 ## Implementation Notes
@@ -33,4 +33,12 @@ forward-carried from TASK-0155: not folded in. TASK-0155 changed the supervisor'
 Fix (c92f269, qemu 168a84b): x-bennu-seed-pass is a coroutine QMP command; dirty sync + snapshot stay under the BQL, the bitmap walk and index write run on the thread pool (thread_pool_submit_co) while the coroutine yields. Chose this over the forward note's 'index: false' because it keeps the interface and also covers the delta rejoin's pass 1. Measured (load 2.2-3.6, 3 runs each): eval-fused-kv-m8192-ls2 longest wait 126/106/55 -> 26/37/26 ms, steady p99 15.2-16.5 after; rejoin-full-m8192 125/60/96 -> 29/29/19 ms. Pass 1 main-loop hold was sync+walk 62-127 ms, now the sync alone 26-36 ms. AC1 (within 2x steady p99) holds in 5 of 6 runs: fused seed 2 37.1 vs 31.6, the dirty sync -> TASK-0180. Biting check seed-pass-hold (e2e timed lane): old fork red 128.9 ms, new green 35.0 ms. Gotcha: the walk takes longer on the worker (95-99 ms); it delays only the QMP reply and other dispatcher commands.
 
 Gate run 1 on c92f269 failed: seed-pass-hold's eval cell got gate oracle unknown-frame (an echo reply at the switch 24 us after the install stamp: the FORMATS 'Gate gaps' install window, hit because the pinger started at guest boot). Fix: poc.rs and rejoin.rs start the seed pinger after the queue install. seed-pass-hold 3/3 after (15.7, 25.7, 34.2 ms, load 5-8).
+
+AC1 closed through TASK-0180 (Done, not reworded): with the dirty clear in 256 MiB chunks, the longest wait across an 8 GiB live seed is 3.1/3.3/1.7 ms in eval-fused-kv-m8192-ls2 (2x steady p99 22-27 ms) and 7.1/8.0/13.5 ms in rejoin-full-m8192 at load 60-77: within 2x the steady hold p99 in all 6 runs.
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Seed pass 1's walk off the main loop (this task) and its dirty clear in chunks (TASK-0180): the longest wait across an 8 GiB live seed is within 2x steady hold p99 in every run.
+<!-- SECTION:FINAL_SUMMARY:END -->
