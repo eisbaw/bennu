@@ -1,0 +1,2 @@
+gate: FAST | implementer-reported, not re-run by orchestrator | TASK-0168 part 1
+e2e exit=0 249 s load 3-4; release-check ok; no-op reset turns poc-c-reseed-oracle red
