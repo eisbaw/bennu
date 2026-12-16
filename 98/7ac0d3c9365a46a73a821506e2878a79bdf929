@@ -1,0 +1,4 @@
+gate: FAST | implementer-reported, not re-run by orchestrator | 2026-12-16 | just e2e exit=0, 252 s, 68 checks, load 14-23
+TASK-0132: partition-client-cut promotes 3/3 (268-275 ms fault->reply); off -> no promotion (red); partition-client-cut-standby-down refused 3/3; off -> reply-timeout (red); release-check pass
+limits: carrier semantics on real/bonded NICs unknown (H-d891880a); new required config key 'uplink'
+skipped: lint (advisory); BROAD n/a
