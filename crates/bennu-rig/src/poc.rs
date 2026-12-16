@@ -506,13 +506,15 @@ fn run_with(
         shared.then_some(standby_file.as_path()),
     );
     let boot = rig.boot_vm(PRIMARY, GUEST_IP, GUEST_MAC, ship.knobs, primary_shared)?;
-    // TASK-0135: how long the guest's output waits across the seed.
+    let gate_kind = variant.gate();
+    let (install_t, emitter) = install_gate(&mut rig, gate_kind, false)?;
+    // TASK-0135: how long the guest's output waits across the seed;
+    // started after the install, whose window would make an echo reply
+    // an unknown frame (FORMATS.md "Gate gaps").
     let pinger = match ship.live_seed {
         Some(_) => Some(start_seed_pinger(&mut rig, out)?),
         None => None,
     };
-    let gate_kind = variant.gate();
-    let (install_t, emitter) = install_gate(&mut rig, gate_kind, false)?;
     if let Some(td) = ship.taildrop {
         set_queue_bound(&mut rig, td.filter_bound())?;
     }

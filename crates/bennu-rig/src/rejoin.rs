@@ -228,10 +228,12 @@ pub fn rejoin(
     let store = old.ram_dir.join("rejoin-store");
     std::fs::create_dir(&store).map_err(|e| format!("{}: {e}", store.display()))?;
     let mut recv = start_receiver_on(rig, &dir, &store, Some(&ram), &[], PRIMARY)?;
-    // TASK-0135: how long the guest's output waits across the seed.
-    let pinger = crate::poc::start_seed_pinger(rig, &dir)?;
     rig.set_gate_log(&dir.join("gate.log"));
     rig.gate_install_queue(STANDBY, crate::gate::LIMIT_BYTES, false)?;
+    // TASK-0135: how long the guest's output waits across the seed;
+    // started after the install, whose window would make an echo reply
+    // an unknown frame (FORMATS.md "Gate gaps").
+    let pinger = crate::poc::start_seed_pinger(rig, &dir)?;
     rig.gate_hand_over()?;
     let base = old.ram_dir.join("seed-base");
     if delta {

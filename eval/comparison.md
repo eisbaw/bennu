@@ -2266,6 +2266,11 @@ Reading notes.
 - The walk itself got slower (95-99 ms against 44-92) on a worker
   thread; it delays only the QMP reply, which the supervisor waits for
   anyway, and other commands of the QMP dispatcher.
+- Since this task the seed pinger starts right after the queue install
+  (was: at guest boot): an echo reply across the install hit the
+  oracle's install window (FORMATS.md "Gate gaps", `unknown-frame` once
+  in the first gate run with `seed-pass-hold`). The seed passes come
+  later, so the window measured is the same.
 - Bite: `seed-pass-hold` (e2e, timed lane) runs the fused cell and fails
   when the longest wait reaches sync plus half the walk; on the old fork
   it failed (128.9 ms; sync 35, walk 90), on the new one it passed (35.0
