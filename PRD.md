@@ -734,6 +734,14 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
     decides what a long one ends in). Both senders live in one process,
     so a hung supervisor silences both: a failover at the silent bound,
     as before (TASK-0110). Measured in `eval/comparison.md`.
+    A QEMU that dies under a live supervisor is said, not waited out
+    (TASK-0133): once a monitor closes, both heartbeats, and a last
+    datagram before the supervisor exits, carry `qemu-stall-us` at its
+    maximum (`detect::QEMU_GONE`). The standby claims at once (cause
+    `qemu-gone`); the witness takes the node as long silent, ignores
+    older beats of that sender, and fences before it grants, so a false
+    notice costs a failover, never a second emitter
+    (`partition-false-qemu-gone`).
     **Built: run-unprotected (TASK-0136), on by default.** The trigger is
     the age of the batch in flight (`unacked-ms`), not the oldest held
     frame: it is what the supervisor waits on (a bounded send and ack
@@ -1106,7 +1114,7 @@ unless noted; the task named carries the remaining work.
 | Seeding at size over a real link | partial: TASK-0155, TASK-0152 |
 | Guest reboot under protection | done (TASK-0056) |
 | Node agent from one config file | done (TASK-0137); restart rules: TASK-0139 |
-| Immediate takeover when QEMU dies | missing: TASK-0133 |
+| Immediate takeover when QEMU dies | done on the rig (TASK-0133: the supervisor says QEMU is gone; kill -> promoted 39-82 ms at load ~57, was 388-916 ms waiting out the silent bound) |
 | Witness lease survives power loss | missing: TASK-0094 |
 | Release build without fault plants | missing: TASK-0162 |
 | Packaging, systemd units, shipping binary name | missing: TASK-0139 |

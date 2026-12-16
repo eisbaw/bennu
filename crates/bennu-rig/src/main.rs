@@ -481,12 +481,14 @@ fn cmd_supervise(args: &[String]) -> Result<Result<(), End>, String> {
         Some("exit-on-stream-error") => bennu_rig::supervisor::Plant::ExitOnStreamError,
         Some("release-on-any-ack") => bennu_rig::supervisor::Plant::ReleaseOnAnyAck,
         Some("open-without-grant") => bennu_rig::supervisor::Plant::OpenWithoutGrant,
+        Some("false-qemu-gone") => bennu_rig::supervisor::Plant::FalseQemuGone,
         Some(p) => {
             return Err(format!(
                 "--plant {p}: known: early-release, drop-page, stall-mid-ship, clear-dirty-bit, \
                  blind-trigger, fail-after-clear, dev-field, reship-rom-byte, release-ahead, dev-delta-base, \
                  fail-fused, xor-base, release-next, drop-vq, skip-seed-pass, release-on-send, \
-                 late-hold, no-restart, stale-hello, exit-on-stream-error, release-on-any-ack"
+                 late-hold, no-restart, stale-hello, exit-on-stream-error, release-on-any-ack, \
+                 open-without-grant, false-qemu-gone"
             ));
         }
     };

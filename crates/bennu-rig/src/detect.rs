@@ -15,7 +15,8 @@
 //!   answer the probe, or stays silent for [`SILENT_BOUND`] although it
 //!   answers (a hung supervisor);
 //! - a heartbeat reports QEMU stalled for [`QEMU_STALL`] (a hung QEMU
-//!   under a live supervisor).
+//!   under a live supervisor), or gone ([`QEMU_GONE`]: its monitor
+//!   closed), which is asked at once.
 //!
 //! Each is only a suspicion, put to the witness while the standby still
 //! applies: it grants only if it has not heard the primary for the
@@ -137,9 +138,33 @@ impl Stall {
 
 pub use crate::timers::{PROBE_DEADLINE, QEMU_STALL, SILENT_BOUND};
 
-/// Whether heartbeat `h` reports a hung QEMU ([`QEMU_STALL`]). Pure.
+/// The `qemu-stall-us` of a heartbeat that says QEMU is gone: the
+/// supervisor saw its monitor close, so the process ended (TASK-0133). A
+/// dead QEMU is stalled for good, so a reader that knows only stalls
+/// (the witness's arrival minus the stall) already takes it as long
+/// silent.
+pub const QEMU_GONE: u64 = u64::MAX;
+
+/// Whether heartbeat `h` reports a hung QEMU ([`QEMU_STALL`]), or a gone
+/// one. Pure.
 pub fn qemu_stalled(h: &Heard) -> bool {
     u128::from(h.qemu_stall_us) >= QEMU_STALL.as_micros()
+}
+
+/// Whether heartbeat `h` says QEMU is gone ([`QEMU_GONE`]). Pure.
+pub fn qemu_gone(h: &Heard) -> bool {
+    h.qemu_stall_us == QEMU_GONE
+}
+
+/// The heartbeat to keep as the last heard when `h` arrives after
+/// `last`: `h`, unless `last` said QEMU is gone and `h` was sent no later
+/// (datagrams from two sender threads may cross): a dead QEMU does not
+/// come back to life. Pure.
+pub fn newest(last: Option<Heard>, h: Heard) -> Heard {
+    match last {
+        Some(l) if qemu_gone(&l) && h.sent_t <= l.sent_t => l,
+        _ => h,
+    }
 }
 
 /// Whether an answered probe at `now` may still refuse the claim: the
@@ -157,6 +182,8 @@ pub enum Cause {
     SilentBound,
     /// A heartbeat reported QEMU unanswered for [`QEMU_STALL`].
     QemuStalled,
+    /// A heartbeat said QEMU is gone ([`QEMU_GONE`]): asked at once.
+    QemuGone,
 }
 
 impl Cause {
@@ -165,6 +192,7 @@ impl Cause {
             Cause::Silent => "silent",
             Cause::SilentBound => "silent-bound",
             Cause::QemuStalled => "qemu-stalled",
+            Cause::QemuGone => "qemu-gone",
         }
     }
 }
@@ -411,6 +439,25 @@ mod tests {
         assert!(!qemu_stalled(&heard(1, 0, 0, 0)));
         assert!(!qemu_stalled(&heard(1, 0, 0, bound - 1)));
         assert!(qemu_stalled(&heard(1, 0, 0, bound)));
+    }
+
+    #[test]
+    fn a_gone_heartbeat_is_stalled_and_outlives_older_ones() {
+        let gone = heard(5, 100, 110, QEMU_GONE);
+        assert!(qemu_gone(&gone) && qemu_stalled(&gone));
+        assert!(!qemu_gone(&heard(5, 100, 110, 0)));
+        let wire = render(5, 100, QEMU_GONE, Phase::Protected);
+        assert_eq!(parse(wire.as_bytes()).unwrap().2, QEMU_GONE);
+        // A beat sent before the gone one, arriving after it, is dropped.
+        assert_eq!(newest(Some(gone), heard(4, 99, 120, 0)), gone);
+        assert_eq!(newest(Some(gone), heard(5, 100, 120, 0)), gone);
+        // A later sender (a new supervisor) is heard again.
+        let later = heard(1, 101, 130, 0);
+        assert_eq!(newest(Some(gone), later), later);
+        // Without a gone beat the arrival order rules.
+        let older = heard(3, 50, 140, 0);
+        assert_eq!(newest(Some(heard(4, 90, 100, 0)), older), older);
+        assert_eq!(newest(None, older), older);
     }
 
     #[test]

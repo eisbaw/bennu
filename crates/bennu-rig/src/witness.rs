@@ -310,19 +310,30 @@ fn store(path: &Path, lease: &Lease) -> Result<()> {
 /// arrival minus the QEMU stall it reports ([`crate::detect::Stall`]), so
 /// a supervisor that keeps sending for a hung QEMU does not keep it
 /// alive. The node is the one whose link has the sender's address. In
-/// memory only: a restarted witness has heard nobody.
+/// memory only: a restarted witness has heard nobody. A heartbeat that
+/// says QEMU is gone ([`crate::detect::QEMU_GONE`], TASK-0133) makes the
+/// node long silent at once, and beats its sender stamped no later are
+/// ignored (two sender threads: their datagrams may cross).
 #[derive(Debug, Clone, Default)]
-pub struct Heard(Arc<Mutex<BTreeMap<String, u64>>>);
+pub struct Heard(Arc<Mutex<BTreeMap<String, Seen>>>);
+
+/// What [`Heard`] keeps per node: when it was last known alive (ns, 0:
+/// gone), and the sender stamp of its newest gone heartbeat.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Seen {
+    pub alive: u64,
+    pub gone_sent: Option<u64>,
+}
 
 /// Record heartbeat `datagram` from `from`, read at `now`, in `alive`:
 /// returns the node and whether it was its first. Pure.
 pub fn record(
-    alive: &mut BTreeMap<String, u64>,
+    alive: &mut BTreeMap<String, Seen>,
     datagram: &[u8],
     from: IpAddr,
     now: u64,
 ) -> Result<(String, bool)> {
-    let (_, _, stall_us, _) = crate::detect::parse(datagram)?;
+    let (_, sent_t, stall_us, _) = crate::detect::parse(datagram)?;
     let node = match from {
         IpAddr::V4(ip) => topo::node_at(ip),
         IpAddr::V6(_) => None,
@@ -330,8 +341,13 @@ pub fn record(
     .ok_or_else(|| format!("heartbeat from {from}: no node has that address"))?;
     let t = now.saturating_sub(stall_us.saturating_mul(1000));
     let first = !alive.contains_key(node);
-    let e = alive.entry(node.to_string()).or_insert(t);
-    *e = (*e).max(t);
+    let e = alive.entry(node.to_string()).or_default();
+    if stall_us == crate::detect::QEMU_GONE {
+        e.alive = 0;
+        e.gone_sent = e.gone_sent.max(Some(sent_t));
+    } else if e.gone_sent.is_none_or(|g| sent_t > g) {
+        e.alive = e.alive.max(t);
+    }
     Ok((node.to_string(), first))
 }
 
@@ -377,7 +393,7 @@ impl Heard {
     pub fn age(&self, node: &str, now: u64) -> Option<Duration> {
         let a = self.0.lock().unwrap_or_else(|e| e.into_inner());
         a.get(node)
-            .map(|&t| Duration::from_nanos(now.saturating_sub(t)))
+            .map(|s| Duration::from_nanos(now.saturating_sub(s.alive)))
     }
 }
 
@@ -829,22 +845,44 @@ mod tests {
             record(&mut a, beat(0).as_bytes(), primary, 100 * ms).unwrap(),
             ("primary".into(), true)
         );
-        assert_eq!(a["primary"], 100 * ms);
+        assert_eq!(a["primary"].alive, 100 * ms);
         // A hung QEMU's supervisor keeps sending: alive 250 ms before.
         record(&mut a, beat(250_000).as_bytes(), primary, 300 * ms).unwrap();
-        assert_eq!(a["primary"], 100 * ms);
+        assert_eq!(a["primary"].alive, 100 * ms);
         record(&mut a, beat(0).as_bytes(), primary, 310 * ms).unwrap();
-        assert_eq!(a["primary"], 310 * ms);
+        assert_eq!(a["primary"].alive, 310 * ms);
         // Late datagrams never move the time back; junk and strangers
         // are errors, and change nothing.
         record(&mut a, beat(20_000).as_bytes(), primary, 320 * ms).unwrap();
-        assert_eq!(a["primary"], 310 * ms);
+        assert_eq!(a["primary"].alive, 310 * ms);
         assert!(record(&mut a, b"hello", primary, 400 * ms).is_err());
         assert!(record(&mut a, beat(0).as_bytes(), "10.9.9.9".parse().unwrap(), 400 * ms).is_err());
         assert_eq!(a.len(), 1);
         let h = Heard(Arc::new(Mutex::new(a)));
         assert_eq!(h.age("primary", 360 * ms), Some(Duration::from_millis(50)));
         assert_eq!(h.age("standby", 360 * ms), None);
+    }
+
+    #[test]
+    fn a_gone_heartbeat_ends_the_holder_at_once_and_older_beats_stay_ignored() {
+        let mut a = BTreeMap::new();
+        let primary: IpAddr = topo::addr("primary", topo::Segment::Wit).unwrap().into();
+        let beat = |sent, stall_us| {
+            crate::detect::render(1, sent, stall_us, crate::phase::Phase::Protected)
+        };
+        let ms = 1_000_000;
+        let gone = crate::detect::QEMU_GONE;
+        record(&mut a, beat(99 * ms, 0).as_bytes(), primary, 100 * ms).unwrap();
+        record(&mut a, beat(101 * ms, gone).as_bytes(), primary, 102 * ms).unwrap();
+        let h = Heard(Arc::new(Mutex::new(a.clone())));
+        // Alive at time 0: past any holder timeout on a real clock.
+        assert_eq!(h.age("primary", 103 * ms), Some(Duration::from_millis(103)));
+        // A beat the dying supervisor stamped before, arriving after: ignored.
+        record(&mut a, beat(100 * ms, 0).as_bytes(), primary, 104 * ms).unwrap();
+        assert_eq!(a["primary"].alive, 0);
+        // A new supervisor on that node, sending later, is heard again.
+        record(&mut a, beat(200 * ms, 0).as_bytes(), primary, 201 * ms).unwrap();
+        assert_eq!(a["primary"], Seen { alive: 201 * ms, gone_sent: Some(101 * ms) });
     }
 
     #[test]
