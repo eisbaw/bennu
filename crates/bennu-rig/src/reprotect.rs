@@ -65,7 +65,10 @@ pub struct Reprotect {
 /// The ack the primary is killed on after the cycles (the journey's K):
 /// the client parks after it until the fault, so cycles that take longer
 /// than the client's acks only make it wait.
-pub const KILL_ACK: u64 = 400;
+/// The unprotected client runs fast (about 80 acks/s): three cycles at
+/// host load ~85 took 172 and 226 acks for the first two, so 400 ran out
+/// before the third (TASK-0172).
+pub const KILL_ACK: u64 = 800;
 /// Acks between a re-protection and the next standby loss: output the
 /// re-protected primary held and released on the new standby's acks.
 const CYCLE_ACKS: u64 = 10;
