@@ -6,7 +6,7 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-14T05:54:59Z'
-updated_date: '2026-12-15T02:02:01Z'
+updated_date: '2026-12-16T08:21:34Z'
 labels:
   - hardening
   - wave-4
@@ -42,4 +42,6 @@ Fable backlog refinement 2026-12-14: medium: a false detection is a spurious fai
 Fable backlog refinement 2 (2026-12-15): note for TASK-0150: if the heartbeat to the witness is sent by the same thread as the heartbeat to the standby, a sender stall silences both detectors at once and the second detector adds nothing against this failure. Either two senders or accept it and say so; the kernel-answered probe stays the guard.
 
 forward-carried from TASK-0150: the supervisor now runs two heartbeat senders (standby, witness), own threads and sockets, one process. Observed at load ~85: both threads stalled 30-52 ms together (some with ~0 run-queue wait, i.e. blocked), and a witness refusal with the holder heard 49.6 ms before (its own sender almost timed out). The ICMP probe was kept in front of the witness for this reason. SCHED_FIFO for both threads is the lab question.
+
+forward-carried from TASK-0177: the mechanism exists. BENNU_HEARTBEAT_RTPRIO=<1..99> (rtprio.rs) puts the supervisor's heartbeat senders and the standby's detector thread in SCHED_FIFO; bennu-node.service sets 10; units-test shows the detector at FF 10. The rig cannot use it (RLIMIT_RTPRIO hard 0), so the 'default vs SCHED_FIFO at load ~100 over 120 runs' measurement needs a host where the env var can be set (the lab, or a root rig run with the variable exported). Proxy only so far: cyclictest at 10 ms in a loaded 2-vCPU VM, p99 1.5-2.0 ms -> 0.09-0.14 ms in 3 of 4 pairs, no gain when the host itself was at load ~88.
 <!-- SECTION:NOTES:END -->
