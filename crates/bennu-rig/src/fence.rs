@@ -363,18 +363,20 @@ pub fn parse_pocj(scenario: &str) -> Result<Opts> {
 /// the client's retransmit floor, a measurement only.
 pub const RTO_MIN_CONTROL_MS: u32 = 5;
 
-/// The delayed-ack plant's delay toward the primary: far above the
-/// detection timeout and above fault -> promoted (RARP) plus the client's
-/// first retransmit and the query, so the primary's late release lands
-/// after the run's last frame it could disturb. Measured fault -> RARP was
-/// well under 300 ms on a loaded host.
+/// The delayed-ack plant's least delay toward the primary, from the
+/// standby's commit: far above the detection timeout and above fault ->
+/// promoted (RARP). Measured fault -> RARP was well under 300 ms on a
+/// loaded host. The rig releases the held ack no sooner, and never before
+/// the query ended: a timer alone lost that race on a loaded host, and the
+/// old primary's late frame then taught the switch the guest MAC on its
+/// port, so the query went to it.
 pub const ACK_DELAY: Duration = Duration::from_millis(1500);
 /// The delayed-ack plant's quiet replication stream before the client's
 /// last transaction: many times its RTO (50 ms floor), so slow start
 /// after idle has shrunk the primary's window to its initial 10 segments
 /// whatever the host load, and the batch (about 260 KB) needs the
-/// standby's bare TCP acks to arrive whole. They pass the delay
-/// ([`crate::rig::delay_toward_batch`]); delayed, the batch took
+/// standby's bare TCP acks to arrive whole. They pass the hold
+/// ([`crate::rig::hold_toward_batch`]); held, the batch took
 /// [`ACK_DELAY`] and the primary went sole first.
 const ACK_DELAY_QUIET: Duration = Duration::from_millis(500);
 /// The client's reply timeout in the outage cases: nothing answers, so
@@ -693,7 +695,8 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         None
     };
     // The fault, on ack K.
-    let mut delayed_epoch = None;
+    // The delayed-ack plant's epoch and when the standby committed it.
+    let mut delayed: Option<(u64, Instant)> = None;
     let fault_t = match case {
         Case::Partition
         | Case::GrantBeforeFence
@@ -804,8 +807,8 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
             t
         }
         Case::DelayedAck { .. } | Case::ReturnsLateAck { .. } => {
-            let (e, t) = delay_then_partition(&mut rig, out, &release, trigger.seq)?;
-            delayed_epoch = Some(e);
+            let (e, committed_at, t) = delay_then_partition(&mut rig, out, &release, trigger.seq)?;
+            delayed = Some((e, committed_at));
             t
         }
     };
@@ -908,9 +911,15 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     if let Some(node) = serving.filter(|_| case != (Case::OldPrimaryReturns { open: true })) {
         query_node(&mut rig, &harness, out, node, None)?;
     }
-    // The delayed ack reaches the primary, which then releases the reply:
-    // wait for that release before the captures stop, so its frames are
-    // in the evidence.
+    // The delayed ack reaches the primary only now, after the query and at
+    // least ACK_DELAY after the commit; the primary then releases the
+    // reply: wait for that release before the captures stop, so its
+    // frames are in the evidence.
+    if let Some((_, committed_at)) = delayed {
+        thread::sleep(ACK_DELAY.saturating_sub(committed_at.elapsed()));
+        rig.release_toward_node("primary-repl")?;
+    }
+    let delayed_epoch = delayed.map(|(e, _)| e);
     let late = match (delayed_epoch, case) {
         (Some(e), Case::ReturnsLateAck { any: false }) => {
             lease_lost_check(out, e, ACK_DELAY * 4)?;
@@ -1560,20 +1569,20 @@ fn partition_links() -> Vec<String> {
     vec!["primary-repl".into(), "primary-wit".into()]
 }
 
-/// The delayed-ack plant, from the client's hold after ack K: delay what
-/// the replication link carries toward the primary, keep the stream quiet
-/// [`ACK_DELAY_QUIET`], release the client
-/// for its last transaction, wait until the standby committed the batch
-/// holding the reply (its ack is then in the delay), and cut the
-/// replication link as the fault on ack K. Returns that epoch and the
-/// fault's stamp.
-fn delay_then_partition(rig: &mut Rig, out: &Path, release: &Path, k: u64) -> Result<(u64, u64)> {
-    let us = u64::try_from(ACK_DELAY.as_micros()).map_err(|e| e.to_string())?;
-    rig.delay_toward_node("primary-repl", us)?;
-    rig.event(|t| RigEvent::Note {
-        t,
-        text: format!("delay primary-repl toward {PRIMARY} {us} us (acks in flight)"),
-    })?;
+/// The delayed-ack plant, from the client's hold after ack K: hold what
+/// the replication link carries toward the primary (the run releases it),
+/// keep the stream quiet [`ACK_DELAY_QUIET`], release the client for its
+/// last transaction, wait until the standby committed the batch holding
+/// the reply (its ack is then held), and cut the replication link as the
+/// fault on ack K. Returns that epoch, when it was seen committed, and
+/// the fault's stamp.
+fn delay_then_partition(
+    rig: &mut Rig,
+    out: &Path,
+    release: &Path,
+    k: u64,
+) -> Result<(u64, Instant, u64)> {
+    rig.hold_toward_node("primary-repl")?;
     let before = committed(&read_receiver_log(out)?).last().copied();
     thread::sleep(ACK_DELAY_QUIET);
     write_new(release, "released\n")?;
@@ -1594,9 +1603,10 @@ fn delay_then_partition(rig: &mut Rig, out: &Path, release: &Path, k: u64) -> Re
     };
     rig.event(|t| RigEvent::Note {
         t,
-        text: format!("standby committed epoch {e}; its ack is in the delay"),
+        text: format!("standby committed epoch {e}; its ack is held"),
     })?;
-    Ok((e, rig.cut_all_on_ack(&partition_links(), k)?))
+    let committed_at = Instant::now();
+    Ok((e, committed_at, rig.cut_all_on_ack(&partition_links(), k)?))
 }
 
 /// Epochs of the `committed` lines of a receiver log, in order. Pure.
