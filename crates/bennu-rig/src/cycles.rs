@@ -417,7 +417,9 @@ pub fn run_restart_now(out: &Path, seed: u64, scenario: &str) -> Result<()> {
     }
     let deadline = Instant::now() + REPROTECTED_BOUND;
     let line = loop {
-        observe(&mut rig, p, &mut observed)?;
+        // The node replaces its standby QEMU on the resync: a closed
+        // monitor is no QEMU to see, the next one is asked next time.
+        let _ = observe(&mut rig, p, &mut observed);
         if let Some(l) = standby.poll_line("reprotected").map_err(|e| format!("{s} node: {e}"))? {
             break l;
         }
