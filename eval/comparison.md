@@ -1275,6 +1275,8 @@ Reading notes.
   switched on 0.1 ms before the first cut (seed 1), long after. AC #1
   (within 2x steady p99) is met at 128 MiB and not at 8 GiB, and the rest
   is QEMU's seed pass, not output commit.
+  TASK-0152 moved the walk off the main loop; see "Seed pass 1 off the
+  main loop".
 - The first-cut window (hold to ack 1) is a few ms with a live seed. A
   stopped first cut (no `--live-seed`) still holds output for that whole
   cut, by design: that cut is the first protected one.
@@ -2235,3 +2237,36 @@ Reading notes.
   carries the witness traffic (a three-node mesh) and every node drops
   packets for a tunnel address that did not come out of `wg0`; these
   cells were not re-run after that change.
+
+## Seed pass 1 off the main loop (TASK-0152)
+
+`x-bennu-seed-pass` held QEMU's main loop for the dirty sync and the walk
+of the bitmap snapshot plus the index write (2M pages for pass 1 at 8
+GiB). The fork now runs it as a coroutine QMP command: sync and snapshot
+under the BQL, the walk and the write on the thread pool while the
+coroutine yields. Longest echo wait across the seed (pinger, 10 ms
+apart, `seed-hold`), seed pass 1's `sync-us` and `scan-us` from
+`supervisor.log`, steady hold p99 from `policy-report` (the rejoins run
+no client after `ready`). Seeds 1..3, one run at a time, host load
+2.2-3.6, 48 CPUs; before = 611dc32's fork (b3ef6c4), after = 168a84b.
+
+| case | before: longest wait ms | before: pass 1 sync + walk ms | after: longest wait ms | after: pass 1 sync ms (walk, off the loop) | steady hold p99 ms (before; after) |
+|---|---|---|---|---|---|
+| eval-fused-kv-m8192-ls2 | 126, 106, 55 | 36+89, 16+90, 16+44 | 26, 37, 26 | 35 (97), 36 (96), 35 (95) | 16.1, 11.9, 12.2; 16.5, 15.8, 15.2 |
+| rejoin-full-m8192 | 125, 60, 96 | 32+92, 20+44, 26+77 | 29, 29, 19 | 33 (99), 33 (98), 26 (79) | - |
+
+Reading notes.
+
+- **The walk no longer holds output.** In every before run the longest
+  wait was the whole command within 10 ms; after, it is about the sync.
+- **AC (within 2x steady p99) is met in 5 of 6 runs, not all.** Fused
+  seed 2 waited 37.1 ms against 2 x 15.8 = 31.6. What remains is the
+  dirty sync of the 8 GiB slot (26-36 ms), which is one
+  `KVM_GET_DIRTY_LOG` plus the bitmap sync under the BQL: TASK-0180.
+- The walk itself got slower (95-99 ms against 44-92) on a worker
+  thread; it delays only the QMP reply, which the supervisor waits for
+  anyway, and other commands of the QMP dispatcher.
+- Bite: `seed-pass-hold` (e2e, timed lane) runs the fused cell and fails
+  when the longest wait reaches sync plus half the walk; on the old fork
+  it failed (128.9 ms; sync 35, walk 90), on the new one it passed (35.0
+  ms; sync 35, walk 95).

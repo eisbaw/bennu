@@ -28,7 +28,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 123] = [
+pub const NAMES: [&str; 124] = [
     "gate-kernel",
     "gate",
     "gate-early-release",
@@ -123,6 +123,7 @@ pub const NAMES: [&str; 123] = [
     "forge-heartbeat",
     "forge-claim",
     "forge-ack",
+    "seed-pass-hold",
     "failover-cycles-ignore-lease",
     "fence-witness-unreachable",
     "fence-freeze-qemu",
@@ -338,6 +339,7 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
             crate::nodefault::run(out, seed, name)
         }
         "forge-heartbeat" | "forge-claim" | "forge-ack" => crate::forge::run(out, name),
+        "seed-pass-hold" => crate::poc::seed_pass_hold(out, seed),
         "partition-old-primary-returns-late-ack" => {
             crate::fence::run(out, seed, name, Fence::ReturnsLateAck { any: false })
         }
