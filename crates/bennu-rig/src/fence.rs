@@ -385,6 +385,9 @@ const RETURN_TRANSACTIONS: u64 = 60;
 /// Bounds the planted old primary's gate opening after the heal: its
 /// replication stream's next retransmit meets the standby's close.
 const PLANT_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+/// The run's emitter capture: a hard link to the first primary QEMU's
+/// `filter-dump`, which outlives the node moving its VM directory.
+const EMIT_LINK: &str = "emit-primary.pcap";
 /// Lets frames released at the switch reach its capture.
 const CAPTURE_SETTLE: Duration = Duration::from_millis(500);
 /// The ack of the first standby loss in a `reprotect-*` journey.
@@ -2267,10 +2270,17 @@ impl NodeOpts {
         let boot = rig.wait_booted(PRIMARY, GUEST_IP, knobs, t0)?;
         crate::nodes::check_cmdlines(out)?;
         let first = sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
+        // A node that re-roles moves its VM directory to `-old` (or
+        // reclaims it) and its next QEMU dumps into a fresh `emit.pcap`:
+        // the hard link keeps the capture of the QEMU that ran the guest.
+        let emit = out.join(EMIT_LINK);
+        let dump = rig.emit_dump(PRIMARY);
+        fs::hard_link(&dump, &emit)
+            .map_err(|e| format!("{} -> {}: {e}", dump.display(), emit.display()))?;
         Ok(Started {
             boot,
             install_t: gate_install_stamp(&read(out, "gate.log")?)?,
-            emitter: Emitter::Dump(rig.emit_dump(PRIMARY)),
+            emitter: Emitter::Dump(emit),
             resident_t,
             recv,
             sup,
