@@ -506,13 +506,15 @@ fn run_with(
         shared.then_some(standby_file.as_path()),
     );
     let boot = rig.boot_vm(PRIMARY, GUEST_IP, GUEST_MAC, ship.knobs, primary_shared)?;
-    // TASK-0135: how long the guest's output waits across the seed.
+    let gate_kind = variant.gate();
+    let (install_t, emitter) = install_gate(&mut rig, gate_kind, false)?;
+    // TASK-0135: how long the guest's output waits across the seed;
+    // started after the install, whose window would make an echo reply
+    // an unknown frame (FORMATS.md "Gate gaps").
     let pinger = match ship.live_seed {
         Some(_) => Some(start_seed_pinger(&mut rig, out)?),
         None => None,
     };
-    let gate_kind = variant.gate();
-    let (install_t, emitter) = install_gate(&mut rig, gate_kind, false)?;
     if let Some(td) = ship.taildrop {
         set_queue_bound(&mut rig, td.filter_bound())?;
     }
@@ -5912,5 +5914,61 @@ mod tests {
         assert!(e.contains("before the grant at 50"), "{e}");
         let no_fence = "bennu-rig-log 3\n10 kill primary after-ack 5\n";
         assert!(granted_before_promoted(good, no_fence, 45).is_err());
+    }
+}
+
+/// TASK-0152: whether the seed's longest echo wait sat out seed pass 1's
+/// bitmap walk, i.e. the walk held QEMU's main loop. Held, the longest
+/// wait is the whole command (sync plus walk, within a few ms); off the
+/// main loop it is about the sync alone. Half the walk on top of the
+/// sync separates the two whatever the host load stretches. Pure.
+pub(crate) fn walk_held_main_loop(max_rtt_ms: f64, sync_us: u64, scan_us: u64) -> bool {
+    max_rtt_ms * 1000.0 >= (sync_us + scan_us / 2) as f64
+}
+
+/// `seed-pass-hold`: the 8 GiB live-seed cell, then
+/// [`walk_held_main_loop`] on its `seed-hold` and seed pass 1.
+pub fn seed_pass_hold(out: &Path, seed: u64) -> Result<()> {
+    eval(out, seed, "eval-fused-kv-m8192-ls2")?;
+    let rtt: f64 = read(out, "seed-hold")?
+        .lines()
+        .find_map(|l| l.strip_prefix("max-rtt-ms "))
+        .and_then(|v| v.parse().ok())
+        .ok_or("seed-hold: no max-rtt-ms")?;
+    let log = read(out, "supervisor.log")?;
+    let pass1 = log
+        .lines()
+        .find(|l| l.starts_with("seed-pass 1 "))
+        .ok_or("supervisor.log: no seed-pass 1 line")?;
+    let field = |k: &str| -> Result<u64> {
+        let w: Vec<&str> = pass1.split(' ').collect();
+        w.windows(2)
+            .find(|p| p[0] == k)
+            .and_then(|p| p[1].parse().ok())
+            .ok_or_else(|| format!("seed-pass 1: no {k} in '{pass1}'"))
+    };
+    let (sync, scan) = (field("sync-us")?, field("scan-us")?);
+    let msg = format!("longest echo wait {rtt:.1} ms; seed pass 1 sync {} ms, walk {} ms", sync / 1000, scan / 1000);
+    ensure(!walk_held_main_loop(rtt, sync, scan), || {
+        format!("seed pass 1's bitmap walk held the main loop: {msg}")
+    })?;
+    say(&format!("seed-pass-hold: the walk ran off the main loop: {msg}"));
+    Ok(())
+}
+
+#[cfg(test)]
+mod seed_pass_hold_tests {
+    use super::walk_held_main_loop;
+
+    #[test]
+    fn measured_runs_split_by_the_rule() {
+        // TASK-0152 at 8 GiB: before the fix (rtt, sync, scan) ...
+        for (rtt, sync, scan) in [(126.0, 36021, 89095), (54.9, 15554, 44434), (60.0, 19820, 43587)] {
+            assert!(walk_held_main_loop(rtt, sync, scan), "{rtt}");
+        }
+        // ... and after.
+        for (rtt, sync, scan) in [(37.1, 36245, 96065), (19.3, 25708, 78787)] {
+            assert!(!walk_held_main_loop(rtt, sync, scan), "{rtt}");
+        }
     }
 }
