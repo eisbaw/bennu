@@ -852,15 +852,14 @@ impl Rig {
     /// switch-side port, whose egress is the node's ingress. A frame
     /// already queued in the delay is past the port's cut filter (clsact
     /// egress runs before the root qdisc), so a later cut does not stop
-    /// it: it is in flight.
+    /// it: it is in flight. Bare TCP acks are not delayed
+    /// ([`delay_toward_batch`]).
     pub fn delay_toward_node(&mut self, link: &str, delay_us: u64) -> Result<()> {
         topo::link(link).ok_or_else(|| format!("delay: unknown link '{link}'"))?;
-        let d = format!("{delay_us}us");
-        self.run(
+        self.run_stdin(
             topo::SWITCH,
-            &[
-                "tc", "qdisc", "replace", "dev", link, "root", "netem", "delay", &d,
-            ],
+            &["tc", "-batch", "-"],
+            &delay_toward_batch(link, delay_us),
         )
         .map(drop)
     }
@@ -2014,6 +2013,25 @@ pub(crate) fn shape_batch(dev: &str, n: crate::schedule::Netem) -> String {
         netem_args(n.delay_us, None),
         netem_args(n.delay_us, n.rate_mbit),
         topo::HEARTBEAT_PORT
+    )
+}
+
+/// The `tc -batch` input for [`Rig::delay_toward_node`]: everything is
+/// delayed except bare TCP acks (flags exactly ACK, no payload: a sender
+/// sets PSH on a write's last segment), which pass at once. The delay
+/// stands for an ack message in flight, not a slow path: delaying the
+/// bare acks too stalls the batch itself whenever it exceeds the
+/// sender's window, which slow start after idle shrinks to 10 segments
+/// after an idle gap longer than the stream's RTO (50 ms floor). Assumes
+/// no IP options, as [`shape_batch`]'s port match does. Pure.
+pub(crate) fn delay_toward_batch(dev: &str, delay_us: u64) -> String {
+    format!(
+        "qdisc replace dev {dev} root handle 1: prio bands 2 priomap {}\n\
+         qdisc add dev {dev} parent 1:2 handle 20: netem {}\n\
+         filter add dev {dev} parent 1: protocol ip prio 1 u32 match ip protocol 6 0xff \
+         match u8 0x10 0x3f at 33 flowid 1:1\n",
+        ["1"; 16].join(" "),
+        netem_args(delay_us, None),
     )
 }
 
