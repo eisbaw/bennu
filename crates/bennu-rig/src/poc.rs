@@ -2680,7 +2680,7 @@ fn measure_run(out: &Path, seed: u64, scenario: &str, spec: &Spec) -> Result<()>
     }
     // An idle guest may emit nothing at all: the oracle then has nothing
     // to judge (INVALID, vacuous), which is a result, not a failure.
-    let silent = workload == Workload::Idle
+    let silent = matches!(workload, Workload::Idle | Workload::Bench { .. })
         && gate_text.contains("verdict INVALID")
         && gate_text.lines().any(|l| l == "emitted 0");
     ensure(gate_exit == Some(0) || silent, || {
@@ -5890,6 +5890,16 @@ mod tests {
             (Some(("xlz4", "kv")), Some("xlz4"), false)
         );
         assert_eq!(parse_eval("eval-fused-kv").unwrap().pages, None);
+        // The throughput benchmarks.
+        let s = parse_eval("eval-periodic-mem512-m1024-a20").unwrap();
+        assert_eq!(s.eval, Some(("periodic m1024 v1", "mem512")));
+        assert_eq!(s.knobs.bench, Some(crate::qemu::Bench::Mem { mib: 512 }));
+        assert_eq!(s.kill_after_ack, Some(20));
+        assert_eq!(
+            parse_eval("eval-fused-cpu").unwrap().knobs.bench,
+            Some(crate::qemu::Bench::Cpu)
+        );
+        assert!(parse_eval("eval-fused-mem0").is_err());
         assert!(parse_eval("eval-zlz4-kv-rto5").is_err());
         // Shaped links, pages on the PoC-J path, K in flight.
         let s = parse_eval("eval-pocj-kv-xlz4-1g5-k2").unwrap();

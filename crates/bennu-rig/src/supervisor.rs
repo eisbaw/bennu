@@ -2524,6 +2524,7 @@ fn cut_fork(
             .filter(|_| f.shadow.is_some())
             .map(|e| e.0.changed_bytes),
         cpusync_us: Some(n("cpusync-us")?),
+        copy_threads: Some(n("copy-threads")?),
         entry_t: stamp("entry-t")?,
         paused_t: stamp("paused-t")?,
         notified_t: stamp("notified-t")?,

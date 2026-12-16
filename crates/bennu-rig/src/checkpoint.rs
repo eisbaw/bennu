@@ -130,6 +130,9 @@ pub struct EpochRecord {
     pub save_us: Option<u64>,
     pub sync_us: Option<u64>,
     pub copy_us: Option<u64>,
+    /// Threads that copied the pages (`copy-threads`: 1, or the fork's
+    /// parallel copy of a large cut).
+    pub copy_threads: Option<u64>,
     pub changed: Option<u64>,
     pub missed: Option<u64>,
     /// Cut policy (PoC-D): what triggered this cut (`policy::Trigger`
@@ -179,7 +182,7 @@ impl EpochRecord {
              acked-t {} released-t {} compare-t {} compared-t {} pages {} encoded-t {} dirty {} save-us {} \
              sync-us {} copy-us {} changed {} missed {} trigger {} trigger-t {} held {} release-us {} \
              dev-bytes {} enc-us {} enc-same {} chg-bytes {} cpu-us {} pre-rounds {} pre-pages {} \
-             pre-bytes {} entry-t {} paused-t {} notified-t {} started-t {} cpusync-us {}",
+             pre-bytes {} entry-t {} paused-t {} notified-t {} started-t {} cpusync-us {} copy-threads {}",
             self.epoch,
             self.skipped,
             self.stop_t,
@@ -221,7 +224,8 @@ impl EpochRecord {
             opt(self.paused_t),
             opt(self.notified_t),
             opt(self.started_t),
-            opt(self.cpusync_us)
+            opt(self.cpusync_us),
+            opt(self.copy_threads)
         );
         s
     }
@@ -300,6 +304,7 @@ impl EpochRecord {
             notified_t: new("notified-t")?,
             started_t: new("started-t")?,
             cpusync_us: new("cpusync-us")?,
+            copy_threads: new("copy-threads")?,
         })
     }
 
@@ -316,6 +321,38 @@ impl EpochRecord {
     }
 }
 
+/// The fork's copy split (`x-bennu-cut`, `BENNU_COPY_PAR_MIN` and
+/// `BENNU_COPY_THREADS` in qemu/migration/bennu.c): a cut of this many
+/// bytes of index and pages or more is copied by [`COPY_THREADS`] threads.
+pub const COPY_PAR_MIN: u64 = 16 << 20;
+pub const COPY_THREADS: u64 = 4;
+
+/// Every fused cut of `records` took the copy its size calls for; the
+/// count of parallel copies. Records without `copy-threads` (no fused
+/// cut) are skipped. Pure.
+pub fn check_copy_threads(records: &[EpochRecord]) -> Result<u64, String> {
+    let mut parallel = 0;
+    for r in records {
+        let (Some(threads), Some(pages)) = (r.copy_threads, r.pages) else {
+            continue;
+        };
+        let bytes = pages * (8 + crate::delta::PAGE as u64);
+        let want = if bytes >= COPY_PAR_MIN {
+            COPY_THREADS
+        } else {
+            1
+        };
+        if threads != want {
+            return Err(format!(
+                "epoch {}: {pages} pages ({bytes} bytes) copied by {threads} thread(s), want {want}",
+                r.epoch
+            ));
+        }
+        parallel += u64::from(want > 1);
+    }
+    Ok(parallel)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,6 +367,24 @@ mod tests {
         let e = check_ack(&ack(6), 7).unwrap_err();
         assert!(e.contains("want 'stored 7'"), "{e}");
         assert!(check_ack("", 7).is_err());
+    }
+
+    #[test]
+    fn copy_threads_follow_the_cut_size() {
+        let cut = |epoch, pages, threads| EpochRecord {
+            epoch,
+            pages: Some(pages),
+            copy_threads: threads,
+            ..EpochRecord::default()
+        };
+        // 4096 pages of 4104 bytes: just over 16 MiB.
+        let big = cut(1, 4096, Some(4));
+        let small = cut(2, 4000, Some(1));
+        assert_eq!(check_copy_threads(&[big.clone(), small.clone()]), Ok(1));
+        assert_eq!(check_copy_threads(&[cut(3, 9, None)]), Ok(0));
+        let e = check_copy_threads(&[small, cut(4, 4096, Some(1))]).unwrap_err();
+        assert!(e.starts_with("epoch 4: 4096 pages"), "{e}");
+        assert!(check_copy_threads(&[cut(5, 10, Some(4))]).is_err());
     }
 
     #[test]
@@ -399,6 +454,7 @@ mod tests {
             notified_t: Some(185),
             started_t: Some(186),
             cpusync_us: Some(1300),
+            copy_threads: Some(4),
         };
         assert_eq!(EpochRecord::parse(r.line().trim_end()), Ok(r.clone()));
         assert_eq!((r.pause_ns(), r.pause_min_ns()), (90, 71));
