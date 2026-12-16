@@ -2315,7 +2315,9 @@ Reading notes.
   investigated.
 - Under load the longest wait is host jitter (8.6-13.5 ms at load
   60-83), no longer the sync.
-- Bite: `seed-pass-hold` now fails when the longest wait reaches 0.6 of
-  pass 1's `sync-us` (held whole: 0.67-0.93; in chunks: 0.1-0.49). Old
-  fork, new check: red (16.8 ms against a 25.8 ms sync, load ~65); new
-  fork: green in all four runs above.
+- Bite: `seed-pass-hold` now judges the echoes in flight during seed
+  pass 1's command only (the run-wide longest wait includes the first
+  cut's stopped pause: 20.6 ms in a gate run at load ~80) and fails when
+  their longest wait reaches half of pass 1's `sync-us` (held whole:
+  0.65-0.93; in chunks: 0.11-0.22, load 3-88). Old fork: red (24.3 ms
+  against a 26 ms sync, load ~45); new fork: green (4.5 against 20).
