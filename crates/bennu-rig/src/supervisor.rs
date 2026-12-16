@@ -2940,9 +2940,10 @@ fn start_heartbeat(
         ),
         _ => None,
     };
+    let rt = crate::rtprio::from_env()?;
     let last = Arc::new(HeartbeatLast::default());
     let shared = Arc::clone(&last);
-    thread::spawn(move || {
+    crate::rtprio::spawn(name, rt, move || {
         // "/proc/thread-self" links to "<pid>/task/<tid>".
         let task = std::fs::read_link("/proc/thread-self")
             .map(|p| Path::new("/proc").join(p))
@@ -2998,7 +2999,10 @@ fn start_heartbeat(
             let due = start + period * u32::try_from(seq).unwrap_or(u32::MAX);
             thread::sleep(due.saturating_duration_since(Instant::now()));
         }
-    });
+    })?;
+    if let Some(p) = rt {
+        eprintln!("bennu-rig supervise: {name} thread SCHED_FIFO {p}");
+    }
     Ok(HeartbeatGuard(name, last))
 }
 

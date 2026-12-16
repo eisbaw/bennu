@@ -54,6 +54,7 @@ pub mod receiver;
 pub mod rejoin;
 pub mod reprotect;
 pub mod rig;
+pub mod rtprio;
 pub mod scenarios;
 pub mod schedule;
 pub mod selftest;

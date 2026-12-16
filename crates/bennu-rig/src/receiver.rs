@@ -903,9 +903,14 @@ fn start_detector(
         "standby QEMU (detector)",
     )?;
     let (dir, ram, log) = (dir.to_path_buf(), ram.to_path_buf(), log.to_path_buf());
-    Ok(std::thread::spawn(move || {
+    let rt = crate::rtprio::from_env()?;
+    let h = crate::rtprio::spawn("detector", rt, move || {
         (d.exit)(run_detector(&d, qmp, &dir, &ram, &log, (&apply, &held), ring));
-    }))
+    })?;
+    if let Some(p) = rt {
+        eprintln!("bennu-rig receive: detector thread SCHED_FIFO {p}");
+    }
+    Ok(h)
 }
 
 /// Wait until the primary stops making progress while a generation is

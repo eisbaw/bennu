@@ -15,6 +15,11 @@ Restart=on-failure
 RestartSec=5
 # Stopping the node stops QEMU and the role with it.
 KillMode=control-group
+# The heartbeat senders and the standby's detector, only those threads,
+# run SCHED_FIFO 10 (rtprio.rs): a heartbeat thread starved by host load
+# past the detector's timeout is a spurious failover. Not the whole unit:
+# a real-time vCPU could starve the host.
+Environment=BENNU_HEARTBEAT_RTPRIO=10
 
 [Install]
 WantedBy=multi-user.target
