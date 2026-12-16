@@ -2120,3 +2120,30 @@ Both runs of `eval-fused-writer-clear` seed 3 (B and C) failed the
 rig's 250 ms heartbeat -> promoted bound at load ~117: the device-state
 load took 400-522 ms (the known E-297ee2da class); `activated 153
 redo-skipped`, checker PASS.
+
+## Where the promotion's device-state load goes under load (TASK-0173)
+
+`receiver.log` now carries a `device-load-stat` line per promotion: over
+`migrate-incoming` -> paused, the standby QEMU main thread's on-CPU time,
+run-queue wait and blocked time, its other threads, faults, the polling
+thread, and the kernel function (`wchan`) the main thread slept in,
+sampled every 0.5 ms. `partition-qemu-dies`, 128 MiB, debug build, ms:
+
+| runs | rigs at a time | host load | device load | over 100 ms | what the tail was |
+|---|---|---|---|---|---|
+| 20 | 4 | 56-61 | 5-19 | 0 | - |
+| 20 | 4 | 83-112 (45 busy loops) | 7-251 | 1 | 251: 90 waiting, 155 blocked |
+| 20 | 4 | 145-160 | 13-275 | 5 | 4 of 5 blocked 129-248 on `rtnl_lock` |
+| 20 | 1 | 144-161 | 10-118 | 1 | 118: 101 waiting for a CPU |
+
+- **The tail over ~120 ms is `rtnl_lock`, not starvation** (hyp
+  H-cf03e4d5 falsified, H-e5ead024). virtio-net's load sets the tap's
+  offloads and header length; every tap ioctl takes the kernel's global
+  RTNL mutex, and the other rigs' namespace, veth and `tc` work holds
+  it. One rig at a time it never showed.
+- **Below it, the spread is run-queue wait** of QEMU's main thread (50-90%
+  of each load at load 150); QEMU's own work is 4-6 ms at every load,
+  blocked time 1-26 ms (`__synchronize_srcu`: KVM memslot updates).
+- e2e already runs the promotion-timed journeys one at a time
+  (TASK-0172). A dedicated host has no rig churn; whether a real host's
+  network changes ever hold RTNL that long is a lab question.
