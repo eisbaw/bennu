@@ -78,7 +78,7 @@ cut while it keeps running).
 |---|---|---|
 | `just lint` (Nix, shell, Rust, acceptance-commit rule, QEMU `checkpatch.pl` on the fork commits; Signed-off-by not judged, it is the owner's to add) | every commit | nothing: reports what to fix (PRD decision 11) |
 | `just test` (unit + single-host integration) | every commit | commit |
-| `just e2e` (test plus the local namespace rig; the recipe still runs lint first) | every commit | commit |
+| `just e2e` (test plus the local namespace rig; lint is separate) | every commit | commit |
 | `nix flake check` (lint + unit only; no KVM in the sandbox) | on demand | nothing |
 | Lab runs | nightly / milestone | milestone |
 
