@@ -1,0 +1,2 @@
+gate: FAST | implementer-reported, not re-run by orchestrator | TASK-0141 AC1
+e2e exit=0 203 s load 5; WireGuard vs clear 12/12 pass, no measurable cost on veth; AC2 open
