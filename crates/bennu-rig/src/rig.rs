@@ -1203,6 +1203,7 @@ impl Rig {
             kv: knobs.kv,
             marker: knobs.marker,
             udp: knobs.udp,
+            bench: knobs.bench,
         };
         let mut argv = vec![bin.to_string_lossy().into_owned()];
         argv.extend(qemu::guest_args(
@@ -1347,6 +1348,7 @@ impl Rig {
             kv: knobs.kv,
             marker: knobs.marker,
             udp: knobs.udp,
+            bench: knobs.bench,
         };
         // Resolved, so qemu.cmdline replays from its own directory (the
         // working directory QEMU runs in) wherever the run lives.

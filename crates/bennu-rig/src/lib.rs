@@ -13,6 +13,7 @@
 
 pub mod archive;
 pub mod artifacts;
+pub mod bench;
 pub mod capture;
 pub mod checkpoint;
 pub mod cli;

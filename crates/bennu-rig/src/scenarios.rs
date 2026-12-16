@@ -495,6 +495,7 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
             crate::poc::live_seed_oracle(out, n, false)
         }
         n if n.starts_with("profile-") => crate::profile::run(out, n),
+        n if n.starts_with("bench-") => crate::bench::run(out, n),
         n if n.starts_with("measure-") => crate::poc::measure(out, seed, n),
         n if n.starts_with("silence-") => crate::poc::silence(out, seed, n),
         "gate-kernel" => crate::gate_scenarios::kernel(out),
