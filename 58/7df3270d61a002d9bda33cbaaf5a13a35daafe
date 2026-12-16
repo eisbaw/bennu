@@ -1,0 +1,2 @@
+gate: FAST (just e2e) | implementer-reported, not re-run by orchestrator | TASK-0155
+exit=0 wall 266 s load 58-86; seed loop to convergence; 8 GiB pause not materially improved; 100 Mbit writer cell cannot hold steady state; TASK-0175 filed
