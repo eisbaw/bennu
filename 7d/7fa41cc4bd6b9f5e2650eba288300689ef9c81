@@ -1,0 +1,4 @@
+gate: FAST | implementer-reported, not re-run by orchestrator | 2026-12-16 | just e2e exit=0, 262 s, load 40.9->42.7
+G-c5b2eb34: 9 kept scenarios x 5 seeds: sends between ack K and fault 16/45 runs before -> 0/45 after; all verdicts as declared
+limits: shown by timing, no reproduced INVALID; 4 of ~20 weather scenarios run individually; new H-3431ffb8 (query-failed, seed 2003) open
+skipped: lint (advisory); BROAD n/a
