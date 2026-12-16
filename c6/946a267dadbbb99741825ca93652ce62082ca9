@@ -1,0 +1,2 @@
+gate: FAST | implementer-reported, not re-run by orchestrator | TASK-0181
+just lint exit=0 36 s; units-test exit=0; e2e first exit=1 279 s load 115 (TASK-0182 emit.pcap race), rerun exit=0 224 s load 11-36
