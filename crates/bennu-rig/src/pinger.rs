@@ -56,29 +56,53 @@ pub struct Summary {
     pub max_rtt_us: u64,
 }
 
-/// The [`Summary`] of a `pings` log. A last line cut short by the kill
-/// is skipped. Pure.
-pub fn summary(text: &str) -> Result<Summary> {
+/// The echoes of a `pings` log: send stamp (ns) and round trip (us;
+/// `None`: lost). A last line cut short by the kill is skipped. Pure.
+fn echoes(text: &str) -> Result<Vec<(u64, Option<u64>)>> {
     let mut lines = text.split_inclusive('\n');
     if lines.next().map(str::trim_end) != Some(MAGIC) {
         return Err(format!("pings: want '{MAGIC}' first"));
     }
-    let mut s = Summary::default();
+    let mut out = Vec::new();
     for l in lines.filter(|l| l.ends_with('\n')) {
         let w: Vec<&str> = l.trim_end().split(' ').collect();
-        let [_, _, rtt] = w[..] else {
+        let [sent, _, rtt] = w[..] else {
             return Err(format!("pings: bad line '{}'", l.trim_end()));
         };
+        let sent: u64 = sent.parse().map_err(|e| format!("pings: '{sent}': {e}"))?;
+        let rtt = match rtt {
+            "lost" => None,
+            r => Some(r.parse().map_err(|e| format!("pings: '{r}': {e}"))?),
+        };
+        out.push((sent, rtt));
+    }
+    Ok(out)
+}
+
+/// The [`Summary`] of a `pings` log. Pure.
+pub fn summary(text: &str) -> Result<Summary> {
+    let mut s = Summary::default();
+    for (_, rtt) in echoes(text)? {
         s.echoes += 1;
         match rtt {
-            "lost" => s.lost += 1,
-            r => {
-                let us: u64 = r.parse().map_err(|e| format!("pings: '{r}': {e}"))?;
-                s.max_rtt_us = s.max_rtt_us.max(us);
-            }
+            None => s.lost += 1,
+            Some(us) => s.max_rtt_us = s.max_rtt_us.max(us),
         }
     }
     Ok(s)
+}
+
+/// The longest round trip (us) of the answered echoes in flight at some
+/// time in `from_ns..=to_ns`: sent by its end, answered after its start.
+/// 0 if none was. Pure.
+pub fn longest_within(text: &str, from_ns: u64, to_ns: u64) -> Result<u64> {
+    Ok(echoes(text)?
+        .into_iter()
+        .filter_map(|(sent, rtt)| rtt.map(|us| (sent, us)))
+        .filter(|&(sent, us)| sent <= to_ns && sent + us * 1000 >= from_ns)
+        .map(|(_, us)| us)
+        .max()
+        .unwrap_or(0))
 }
 
 #[cfg(test)]
@@ -98,5 +122,15 @@ mod tests {
         );
         assert!(summary("10 1 300\n").is_err());
         assert!(summary("bennu-pings 1\n10 1\n").is_err());
+    }
+
+    #[test]
+    fn only_echoes_in_flight_in_the_window_count() {
+        // In flight (ns): 1000..=1000, 3000..=4000, 6000..=6000; seq 2 lost.
+        let log = "bennu-pings 1\n1000 1 0\n2000 2 lost\n3000 3 1\n6000 4 0\n7000 5 9";
+        assert_eq!(longest_within(log, 3500, 5000).unwrap(), 1);
+        assert_eq!(longest_within(log, 4001, 5999).unwrap(), 0, "answered before, sent after");
+        assert_eq!(longest_within(log, 0, 10_000).unwrap(), 1, "a cut short last line is skipped");
+        assert!(longest_within("10 1 3\n", 0, 1).is_err());
     }
 }

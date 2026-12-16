@@ -5917,24 +5917,23 @@ mod tests {
     }
 }
 
-/// TASK-0152: whether the seed's longest echo wait sat out seed pass 1's
-/// bitmap walk, i.e. the walk held QEMU's main loop. Held, the longest
-/// wait is the whole command (sync plus walk, within a few ms); off the
-/// main loop it is about the sync alone. Half the walk on top of the
-/// sync separates the two whatever the host load stretches. Pure.
-pub(crate) fn walk_held_main_loop(max_rtt_ms: f64, sync_us: u64, scan_us: u64) -> bool {
-    max_rtt_ms * 1000.0 >= (sync_us + scan_us / 2) as f64
+/// TASK-0152, TASK-0180: whether seed pass 1 held QEMU's main loop, from
+/// the longest wait of the echoes in flight during its command. Held
+/// whole, its dirty sync (mostly `KVM_CLEAR_DIRTY_LOG` of every page)
+/// makes an echo sent in it wait most of `sync_us`, and a walk on the
+/// main loop longer still; with the clear in chunks and the walk on a
+/// worker, the waits are host jitter. Measured at 8 GiB: held, 0.65-0.93
+/// of the sync (load 4-65); in chunks 0.11-0.21 (load 3-88). Half the
+/// sync separates the two. Pure.
+pub(crate) fn pass1_held_main_loop(window_rtt_ms: f64, sync_us: u64) -> bool {
+    window_rtt_ms * 1000.0 >= sync_us as f64 / 2.0
 }
 
 /// `seed-pass-hold`: the 8 GiB live-seed cell, then
-/// [`walk_held_main_loop`] on its `seed-hold` and seed pass 1.
+/// [`pass1_held_main_loop`] on the seed pings in flight during seed
+/// pass 1's command (`t` to `t` + `qmp-us` of its `seed-pass 1` line).
 pub fn seed_pass_hold(out: &Path, seed: u64) -> Result<()> {
     eval(out, seed, "eval-fused-kv-m8192-ls2")?;
-    let rtt: f64 = read(out, "seed-hold")?
-        .lines()
-        .find_map(|l| l.strip_prefix("max-rtt-ms "))
-        .and_then(|v| v.parse().ok())
-        .ok_or("seed-hold: no max-rtt-ms")?;
     let log = read(out, "supervisor.log")?;
     let pass1 = log
         .lines()
@@ -5947,28 +5946,36 @@ pub fn seed_pass_hold(out: &Path, seed: u64) -> Result<()> {
             .and_then(|p| p[1].parse().ok())
             .ok_or_else(|| format!("seed-pass 1: no {k} in '{pass1}'"))
     };
-    let (sync, scan) = (field("sync-us")?, field("scan-us")?);
-    let msg = format!("longest echo wait {rtt:.1} ms; seed pass 1 sync {} ms, walk {} ms", sync / 1000, scan / 1000);
-    ensure(!walk_held_main_loop(rtt, sync, scan), || {
-        format!("seed pass 1's bitmap walk held the main loop: {msg}")
+    let (t, sync, scan, qmp) = (field("t")?, field("sync-us")?, field("scan-us")?, field("qmp-us")?);
+    let rtt_us = crate::pinger::longest_within(&read(out, "seed-pings")?, t, t + qmp * 1000)?;
+    let rtt = rtt_us as f64 / 1000.0;
+    let msg = format!(
+        "longest echo wait in seed pass 1 {rtt:.1} ms; its sync {} ms, walk {} ms",
+        sync / 1000,
+        scan / 1000
+    );
+    ensure(rtt_us > 0, || format!("no echo in flight during seed pass 1: {msg}"))?;
+    ensure(!pass1_held_main_loop(rtt, sync), || {
+        format!("seed pass 1 held the main loop: {msg}")
     })?;
-    say(&format!("seed-pass-hold: the walk ran off the main loop: {msg}"));
+    say(&format!("seed-pass-hold: seed pass 1 ran beside the main loop: {msg}"));
     Ok(())
 }
 
 #[cfg(test)]
 mod seed_pass_hold_tests {
-    use super::walk_held_main_loop;
+    use super::pass1_held_main_loop;
 
     #[test]
     fn measured_runs_split_by_the_rule() {
-        // TASK-0152 at 8 GiB: before the fix (rtt, sync, scan) ...
-        for (rtt, sync, scan) in [(126.0, 36021, 89095), (54.9, 15554, 44434), (60.0, 19820, 43587)] {
-            assert!(walk_held_main_loop(rtt, sync, scan), "{rtt}");
+        // 8 GiB (longest wait in pass 1 ms, sync us): the walk on the main
+        // loop (TASK-0152 before), then the sync whole (TASK-0180 before) ...
+        for (rtt, sync) in [(126.0, 36021), (54.9, 15554), (60.0, 19820), (26.8, 35783), (32.7, 35240), (32.7, 35998), (16.8, 25849)] {
+            assert!(pass1_held_main_loop(rtt, sync), "{rtt}");
         }
-        // ... and after.
-        for (rtt, sync, scan) in [(37.1, 36245, 96065), (19.3, 25708, 78787)] {
-            assert!(!walk_held_main_loop(rtt, sync, scan), "{rtt}");
+        // ... and the sync in chunks (TASK-0180 after).
+        for (rtt, sync) in [(3.1, 17089), (3.3, 16140), (1.7, 15904), (3.9, 23893), (4.6, 29671)] {
+            assert!(!pass1_held_main_loop(rtt, sync), "{rtt}");
         }
     }
 }

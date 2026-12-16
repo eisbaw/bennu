@@ -635,7 +635,7 @@ pub fn selftest(out: &Path, seed: u64, jobs: usize) -> Result<()> {
             Box::new(|| scenario(out, "fence-self-check", seed)),
         ),
         (
-            "8 GiB live seed: seed pass 1's bitmap walk runs off QEMU's main loop (longest echo wait under sync plus half the walk)",
+            "8 GiB live seed: seed pass 1 holds QEMU's main loop only in short steps (echo waits in it under half its sync)",
             Box::new(|| scenario(out, "seed-pass-hold", seed)),
         ),
         (
