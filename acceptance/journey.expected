@@ -445,10 +445,17 @@ fence-freeze-supervisor PASS
 partition-primary-killed PASS
 # partition-qemu-dies: the primary's QEMU is frozen, the kill stamped,
 # QEMU SIGKILLed and reaped on ack K; its supervisor, kernel and links
-# live, so heartbeats may go on. The liveness query of TASK-0072 (or the
-# silent bound, if the supervisor ends) must detect it; the fence cuts
-# the primary's links (a note after the kill). Declared standby.
+# live. Its supervisor sees the monitor close and says QEMU is gone
+# (TASK-0133): the standby claims at once (cause qemu-gone, checked with
+# its bound), the witness grants without waiting out a silence; the fence
+# cuts the primary's links (a note after the kill). Declared standby.
 partition-qemu-dies PASS
+# partition-false-qemu-gone (TASK-0133): planted supervisor that says its
+# QEMU is gone while it runs, from ack K on. The standby claims at once;
+# the witness fences the live primary before its grant, so its frames die
+# at the cut port. Declared promoted, emitters and serving standby: two
+# emitters or a promotion before the fence fails it.
+partition-false-qemu-gone PASS
 # partition-client-cut: the primary's client link cut on ack K, the rest
 # up. Heartbeats and acks flow, so nothing detects it and nobody takes
 # over: an outage. Kept run, declared promoted none, emitters none (the
