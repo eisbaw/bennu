@@ -207,7 +207,7 @@ pub fn run(out: &Path, seed: u64, scenario: &str) -> Result<()> {
         for link in topo::links_of(p) {
             rig.event(|t| RigEvent::LinkDown { t, link, after_ack: None })?;
         }
-        let lease = crate::witness::Lease::parse(&read(out, "witness-state/lease")?)?;
+        let lease = crate::witness::read_state(read(out, "witness-state/lease")?.as_bytes())?;
         ensure(lease.holder == s, || format!("round {k}: lease {lease:?} after {s} was promoted"))?;
         rig.event(|t| RigEvent::Note {
             t,

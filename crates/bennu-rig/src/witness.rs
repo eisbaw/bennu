@@ -9,8 +9,9 @@
 //! it fences the holder of `T` through the fence agent and waits for the
 //! agent's confirmation. No confirmation within the fence timeout: it
 //! refuses and keeps the lease (fail closed). The lease is written to the
-//! state file (staged, fsynced, renamed) before the grant is answered, so
-//! a restarted witness never grants the same term twice. Each connection
+//! state file and synced before the grant is answered, so a restarted
+//! witness never grants the same term twice ([`store`]: one data sync of a
+//! slot in place, TASK-0094). Each connection
 //! is served on a thread of its own with a short read timeout
 //! ([`REQUEST_TIMEOUT`]), so a silent client delays nobody; claims are
 //! decided one at a time, so two claims never race, and a `lease` read
@@ -280,21 +281,71 @@ pub struct Config {
 /// The lease from `path`, or, if there is none, `init` written there.
 /// Returns the lease and whether it was restored.
 fn load_or_init(path: &Path, init: &Lease) -> Result<(Lease, bool)> {
-    match fs::read_to_string(path) {
-        Ok(text) => Ok((Lease::parse(&text)?, true)),
+    match fs::read(path) {
+        Ok(bytes) => Ok((read_state(&bytes).map_err(|e| format!("{}: {e}", path.display()))?, true)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            store(path, init)?;
+            create_state(path, init)?;
             Ok((init.clone(), false))
         }
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
 }
 
-/// Write `lease` to `path` whole: stage, fsync, rename, fsync the directory.
-fn store(path: &Path, lease: &Lease) -> Result<()> {
+/// The state file: two fixed [`SLOT`]-byte slots, each a rendered lease,
+/// a `crc <crc32c of the lease text>` line and zero padding. Term T lives
+/// in slot T mod 2, so writing the next term never touches the slot of
+/// the current one: a write torn by a power loss leaves the current
+/// lease readable, and the torn slot fails its CRC. The file never
+/// changes size or name after it is made, so a lease write is one
+/// `pwrite` and one data sync: no rename, no directory sync (on the dev
+/// host's ZFS that halved the sync cost of a grant, TASK-0094).
+pub const SLOT: usize = 256;
+
+/// One slot's bytes for `lease`. Pure.
+fn render_slot(lease: &Lease) -> Result<[u8; SLOT]> {
+    let text = lease.render();
+    let rec = format!("{text}crc {:08x}\n", bennu_wire::crc32c::crc32c(text.as_bytes()));
+    let mut slot = [0u8; SLOT];
+    slot.get_mut(..rec.len())
+        .ok_or_else(|| format!("witness state: lease of {} bytes does not fit a slot", rec.len()))?
+        .copy_from_slice(rec.as_bytes());
+    Ok(slot)
+}
+
+/// The lease of one slot, if it is whole (its CRC matches). Pure.
+fn read_slot(slot: &[u8]) -> Option<Lease> {
+    let end = slot.iter().position(|&b| b == 0).unwrap_or(slot.len());
+    let text = std::str::from_utf8(&slot[..end]).ok()?;
+    let (lease, crc) = text.strip_suffix('\n')?.rsplit_once("\ncrc ")?;
+    let lease = format!("{lease}\n");
+    (u32::from_str_radix(crc, 16).ok()? == bennu_wire::crc32c::crc32c(lease.as_bytes()))
+        .then(|| Lease::parse(&lease).ok())
+        .flatten()
+}
+
+/// The lease a state file holds: the whole slot of the higher term
+/// (`witness-state/lease` in a rig run). Pure.
+pub fn read_state(bytes: &[u8]) -> Result<Lease> {
+    if bytes.len() != 2 * SLOT {
+        return Err(format!("witness state: {} bytes, want {}", bytes.len(), 2 * SLOT));
+    }
+    let (a, b) = bytes.split_at(SLOT);
+    match (read_slot(a), read_slot(b)) {
+        (Some(x), Some(y)) => Ok(if y.term > x.term { y } else { x }),
+        (Some(x), None) | (None, Some(x)) => Ok(x),
+        (None, None) => Err("witness state: no whole slot".into()),
+    }
+}
+
+/// Make the state file holding `lease`: staged whole, synced, renamed,
+/// directory synced, so it exists at its full size from then on.
+fn create_state(path: &Path, lease: &Lease) -> Result<()> {
+    let mut bytes = vec![0u8; 2 * SLOT];
+    let at = slot_of(lease.term);
+    bytes[at..at + SLOT].copy_from_slice(&render_slot(lease)?);
     let staging = path.with_extension("staging");
     let mut f = File::create(&staging).map_err(|e| format!("{}: {e}", staging.display()))?;
-    f.write_all(lease.render().as_bytes())
+    f.write_all(&bytes)
         .and_then(|()| f.sync_all())
         .map_err(|e| format!("{}: {e}", staging.display()))?;
     fs::rename(&staging, path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -302,6 +353,25 @@ fn store(path: &Path, lease: &Lease) -> Result<()> {
     File::open(dir)
         .and_then(|d| d.sync_all())
         .map_err(|e| format!("{}: fsync: {e}", dir.display()))
+}
+
+/// The byte offset of term `term`'s slot.
+fn slot_of(term: u64) -> usize {
+    usize::from(term % 2 == 1) * SLOT
+}
+
+/// Write `lease` into its slot of the state file in place and sync the
+/// data ([`SLOT`]); returns once it is durable. The other slot, the
+/// current lease, is not touched.
+fn store(path: &Path, lease: &Lease) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    let f = OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    f.write_all_at(&render_slot(lease)?, slot_of(lease.term) as u64)
+        .and_then(|()| f.sync_data())
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// When the witness last knew each node alive, on its own clock (PRD
@@ -894,6 +964,118 @@ mod tests {
         assert!(Lease::parse(&format!("{r}extra\n")).is_err());
         assert!(Lease::parse("bennu-witness-state 2\nterm 1\nholder a\n").is_err());
         assert!(Lease::parse("bennu-witness-state 1\nterm x\nholder a\n").is_err());
+    }
+
+    /// A fresh directory under target/ (build output: no cleanup).
+    fn scratch(what: &str) -> PathBuf {
+        let d = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-tmp")
+            .join(format!("witness-{what}-{}-{}", std::process::id(), now_ns()));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// The term durability invariant across a power loss mid-write: a
+    /// torn slot fails its CRC and the state reads as the lease before
+    /// it, never older and never garbage. A store that wrote the next
+    /// term over the current one's slot reads as the term before that.
+    #[test]
+    fn a_torn_slot_reads_as_the_lease_before_it() {
+        let dir = scratch("torn");
+        let state = dir.join("state");
+        create_state(&state, &lease(1, "primary")).unwrap();
+        for t in 2..=5 {
+            store(&state, &lease(t, if t % 2 == 0 { "standby" } else { "primary" })).unwrap();
+            assert_eq!(read_state(&fs::read(&state).unwrap()).unwrap().term, t);
+        }
+        // Term 6 torn mid-record: written through its term, the rest of
+        // the slot still term 4's (the same holder, so only the CRC tells).
+        let mut bytes = fs::read(&state).unwrap();
+        let six = render_slot(&lease(6, "standby")).unwrap();
+        let tear = "bennu-witness-state 1\nterm 6".len();
+        let at = slot_of(6);
+        bytes[at..at + tear].copy_from_slice(&six[..tear]);
+        assert_eq!(read_slot(&bytes[at..at + SLOT]), None, "the tear is a real one");
+        assert_eq!(read_state(&bytes).unwrap(), lease(5, "primary"));
+        // Both slots torn: refused, not guessed.
+        bytes[SLOT..SLOT + 4].copy_from_slice(b"xxxx");
+        bytes[..4].copy_from_slice(b"xxxx");
+        assert!(read_state(&bytes).is_err());
+        assert!(read_state(&bytes[..SLOT]).is_err(), "a short file is refused");
+    }
+
+    /// TASK-0094: a lease write is one data sync of the file in place: the
+    /// file keeps its inode and size (no staging file, no rename, so no
+    /// directory sync), and the other slot is left as it was.
+    #[test]
+    fn store_writes_its_slot_in_place() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = scratch("in-place");
+        let state = dir.join("state");
+        create_state(&state, &lease(1, "primary")).unwrap();
+        let before = fs::metadata(&state).unwrap();
+        let other = fs::read(&state).unwrap()[slot_of(1)..slot_of(1) + SLOT].to_vec();
+        store(&state, &lease(2, "standby")).unwrap();
+        let after = fs::metadata(&state).unwrap();
+        assert_eq!((after.ino(), after.len()), (before.ino(), 2 * SLOT as u64));
+        assert_eq!(fs::read(&state).unwrap()[slot_of(1)..slot_of(1) + SLOT], other[..]);
+    }
+
+    /// The lease write's cost on a real file system (TASK-0094): run with
+    /// `BENNU_STORE_BENCH=<dir on that file system> cargo test -p bennu-rig
+    /// --lib witness_store_cost -- --ignored --nocapture`. Prints each of
+    /// 10 grants' fence -> granted time (a local agent that confirms at
+    /// once), most of which is the sync.
+    #[test]
+    #[ignore]
+    fn witness_store_cost() {
+        let dir = PathBuf::from(std::env::var("BENNU_STORE_BENCH").expect("BENNU_STORE_BENCH=<dir>"));
+        fs::create_dir_all(&dir).unwrap();
+        let state = dir.join(format!("lease-{}", std::process::id()));
+        let agent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let agent_at = agent.local_addr().unwrap();
+        thread::spawn(move || {
+            for c in agent.incoming() {
+                let mut c = c.unwrap();
+                let mut line = String::new();
+                BufReader::new(&c).read_line(&mut line).unwrap();
+                let node = line.trim_end().strip_prefix("fence ").unwrap().to_string();
+                c.write_all(format!("fenced {node}\n").as_bytes()).unwrap();
+            }
+        });
+        let cfg = Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            state: state.clone(),
+            log: dir.join("log"),
+            fence_agent: agent_at,
+            init_holder: "a".into(),
+            fence_timeout: Duration::from_secs(5),
+            plant_grant_before_fence: false,
+            holder_timeout: TIMEOUT,
+            plant_grant_on_claim: false,
+        };
+        let mut l = load_or_init(&state, &lease(1, "a")).unwrap().0;
+        let silent = Some(Duration::from_secs(1));
+        let mut ms = Vec::new();
+        for _ in 0..10 {
+            let next = if l.holder == "a" { "b" } else { "a" };
+            let mut fenced = None;
+            let c = claim(l.term, next);
+            let reply = answer(&cfg, &mut l, &c, silent, &mut |n: &str| {
+                if n.starts_with("fenced ") {
+                    fenced = Some(std::time::Instant::now());
+                }
+            });
+            let t = fenced.expect("fenced").elapsed().as_secs_f64() * 1e3;
+            assert_eq!(reply, format!("granted {}", l.term));
+            ms.push(t);
+        }
+        // The last grant is what a restarted witness reads.
+        assert_eq!(load_or_init(&state, &lease(1, "a")).unwrap().0, l);
+        fs::remove_file(&state).unwrap();
+        let mut sorted = ms.clone();
+        sorted.sort_by(f64::total_cmp);
+        println!("fenced -> granted ms: {ms:.1?}; min {:.1} median {:.1} max {:.1}", sorted[0], sorted[4], sorted[9]);
     }
 
     #[test]

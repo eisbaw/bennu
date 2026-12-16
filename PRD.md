@@ -831,10 +831,13 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
    `(term, holder)` and grants `T+1` only to a claim carrying `T`, after
    its fence agent (in the switch namespace) cut the holder's ports and
    the rig logged the fence; a fence not confirmed within 2 s is a
-   refusal (fail closed). The lease is written whole before the grant is
-   answered, so a restarted witness refuses a second `T+1` (shown; on a
-   rig tmpfs, so it survives the witness process, not a host power
-   loss). The standby's detector stops acking for good (a flag set under
+   refusal (fail closed). The lease is synced to its state file before
+   the grant is answered, so a restarted witness refuses a second `T+1`
+   (shown by `fence-partition`, which kill -9s the witness with its state
+   on the run directory's ZFS). Since TASK-0094 a grant writes one slot
+   of a two-slot file in place and syncs the data (term T in slot T mod
+   2: a torn write leaves the lease before it), where it staged, synced,
+   renamed and synced the directory: one sync instead of two. The standby's detector stops acking for good (a flag set under
    the apply lock; until TASK-0109 only the lock's guard, which the
    detector dropped on return, so the old primary's next batch could be
    acked after a self-promotion: hyp H-174fae63), then claims, and
@@ -1122,7 +1125,7 @@ unless noted; the task named carries the remaining work.
 | Guest reboot under protection | done (TASK-0056) |
 | Node agent from one config file | done (TASK-0137); restarted by systemd: a killed receiver or supervisor ends the node, which comes back a standby and is re-protected (`reprotect-receiver-killed`, `failover-cycles-supervisor`, TASK-0139) |
 | Immediate takeover when QEMU dies | done on the rig (TASK-0133: the supervisor says QEMU is gone; kill -> promoted 39-82 ms at load ~57, was 388-916 ms waiting out the silent bound) |
-| Witness lease survives power loss | missing: TASK-0094 |
+| Witness lease survives power loss | done (TASK-0094): synced before the grant, one in-place slot write; fence -> granted 1.3-1.6 ms on the dev host's ZFS at load ~9 (was 2.6-3.3; under load ~110 the bare write is 19-29 ms against 41-145); the lab witness's disk: TASK-0012 |
 | Release build without fault plants | done: `bennu` and QEMU of `.#bennu` carry no plant (`just release-check`, TASK-0162) |
 | Packaging, systemd units, shipping binary name | done: `.#bennu` (`bennu`, QEMU, `bennu-node` and `bennu-witness` units), `nix copy`-able; units run under systemd in a NixOS VM (`just units-test`); no fence-agent unit until a real fence (TASK-0011) |
 | Operator status command | partial (status file: phase, degraded; TASK-0169): TASK-0142 |
