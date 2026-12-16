@@ -1,0 +1,2 @@
+gate: FAST (just e2e) | implementer-reported, not re-run by orchestrator | TASK-0173
+exit=0 wall 341 s load 111-60; tail = rtnl_lock from concurrent rigs (H-e5ead024), CPU-starvation hyp H-cf03e4d5 falsified; diagnostic only
