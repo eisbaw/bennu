@@ -2211,48 +2211,6 @@ fn start_legacy(
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reads_committed_epochs_and_the_fence() {
-        let log = "bennu-receiver-log 1\n5 committed 3 pages 1\n6 applied 3\n9 committed 4 pages \
-                   2\n";
-        assert_eq!(committed(log), vec![3, 4]);
-        let rig = "bennu-rig-log 3\nclock realtime\n10 link-down primary-up\n11 fence primary\n";
-        use crate::rig::fence_stamp;
-        assert_eq!(fence_stamp(rig, PRIMARY), Some(11));
-        assert_eq!(
-            fence_stamp("bennu-rig-log 3\n12 fence standby\n", PRIMARY),
-            None
-        );
-        let killed =
-            "bennu-rig-log 3\n9 kill primary after-ack 4\n12 note fence-after-kill primary\n";
-        assert_eq!(fence_stamp(killed, PRIMARY), Some(12));
-    }
-
-    #[test]
-    fn timing_is_from_the_fault() {
-        let log = "1 x\n1200000 detected last-heartbeat 1\n3000000 granted 2 by w\n";
-        let t = render_timing(
-            log,
-            1_000_000,
-            900_000,
-            Some(2_000_000),
-            4_000_000,
-            5_000_000,
-            None,
-        )
-        .unwrap();
-        assert!(t.contains("fault-to-last-heartbeat-ms -0.1\n"), "{t}");
-        assert!(t.contains("fault-to-detected-ms 0.2\n"), "{t}");
-        assert!(t.contains("fault-to-fenced-ms 1.0\n"), "{t}");
-        assert!(t.contains("fault-to-granted-ms 2.0\n"), "{t}");
-        assert!(t.contains("fault-to-next-reply-ms none\n"), "{t}");
-    }
-}
-
 /// A kept run's protection, written as `protection` (TASK-0136): the
 /// witness's lease at the end (a term past the first: the primary went
 /// sole), when the supervisor logged `unprotected`, and fault -> the
@@ -2324,5 +2282,47 @@ fn wait_log_line(out: &Path, file: &str, word: &str, timeout: Duration) -> Resul
             return Err(format!("{file}: no '{word}' line within {timeout:?}"));
         }
         thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_committed_epochs_and_the_fence() {
+        let log = "bennu-receiver-log 1\n5 committed 3 pages 1\n6 applied 3\n9 committed 4 pages \
+                   2\n";
+        assert_eq!(committed(log), vec![3, 4]);
+        let rig = "bennu-rig-log 3\nclock realtime\n10 link-down primary-up\n11 fence primary\n";
+        use crate::rig::fence_stamp;
+        assert_eq!(fence_stamp(rig, PRIMARY), Some(11));
+        assert_eq!(
+            fence_stamp("bennu-rig-log 3\n12 fence standby\n", PRIMARY),
+            None
+        );
+        let killed =
+            "bennu-rig-log 3\n9 kill primary after-ack 4\n12 note fence-after-kill primary\n";
+        assert_eq!(fence_stamp(killed, PRIMARY), Some(12));
+    }
+
+    #[test]
+    fn timing_is_from_the_fault() {
+        let log = "1 x\n1200000 detected last-heartbeat 1\n3000000 granted 2 by w\n";
+        let t = render_timing(
+            log,
+            1_000_000,
+            900_000,
+            Some(2_000_000),
+            4_000_000,
+            5_000_000,
+            None,
+        )
+        .unwrap();
+        assert!(t.contains("fault-to-last-heartbeat-ms -0.1\n"), "{t}");
+        assert!(t.contains("fault-to-detected-ms 0.2\n"), "{t}");
+        assert!(t.contains("fault-to-fenced-ms 1.0\n"), "{t}");
+        assert!(t.contains("fault-to-granted-ms 2.0\n"), "{t}");
+        assert!(t.contains("fault-to-next-reply-ms none\n"), "{t}");
     }
 }
