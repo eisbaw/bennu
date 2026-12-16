@@ -53,8 +53,10 @@ pub enum Driver {
     /// inside the node's).
     Netlink(Rtnl),
     /// QEMU's `filter-bennu`, on the gate's own QMP connection (which
-    /// keeps events).
-    Queue(Qmp),
+    /// keeps events). QEMU counts the epochs; `filling` is the one it
+    /// last said fills (`x-bennu-queue` at connect, then each cut's
+    /// `queue-epoch` + 1; only a cut advances it).
+    Queue { qmp: Qmp, filling: u64 },
     /// The rig's handle on a node gated by `filter-bennu`: `sch_plug` only
     /// observes, so every gate operation is refused.
     Observer,
@@ -122,7 +124,10 @@ impl Driver {
         if events {
             q.keep_events();
         }
-        Ok(Driver::Queue(q))
+        // The queue may have closed epochs for an earlier supervisor of
+        // the same QEMU (TASK-0134).
+        let filling = QueueState::parse(&q.execute(r#"{"execute": "x-bennu-queue"}"#)?)?.epoch;
+        Ok(Driver::Queue { qmp: q, filling })
     }
 }
 
@@ -189,10 +194,8 @@ impl Gate {
     }
 
     /// Take over an installed gate whose `log` holds only its install:
-    /// nobody has blocked or released yet. Anything else is refused. The
-    /// queue may have closed epochs for an earlier supervisor of the same
-    /// QEMU (TASK-0134): its filling epoch is adopted, not assumed 1.
-    pub fn attach(log: &Path, mut driver: Driver) -> Result<Gate> {
+    /// nobody has blocked or released yet. Anything else is refused.
+    pub fn attach(log: &Path, driver: Driver) -> Result<Gate> {
         let text = fs::read_to_string(log).map_err(|e| format!("{}: {e}", log.display()))?;
         let parsed = GateLog::parse(&text, &log.to_string_lossy()).map_err(|e| e.to_string())?;
         if !matches!(parsed.events.as_slice(), [(_, GateEvent::Install { .. })]) {
@@ -202,15 +205,9 @@ impl Gate {
                 parsed.events.len()
             ));
         }
-        let plug = match &mut driver {
-            Driver::Queue(q) => Plug::starting_at(
-                QueueState::parse(&q.execute(r#"{"execute": "x-bennu-queue"}"#)?)?.epoch,
-            ),
-            _ => Plug::default(),
-        };
         Ok(Gate {
             node: parsed.node,
-            plug,
+            plug: Plug::default(),
             log: Sink::append(log)?,
             driver,
         })
@@ -218,22 +215,17 @@ impl Gate {
 
     /// The node agent's supervisor (TASK-0164): QEMU's queue, installed by
     /// the node, and a `log` this supervisor creates (header and install
-    /// event) instead of reading one back. The queue may have closed
-    /// epochs for an earlier supervisor of the same QEMU: its filling
-    /// epoch is adopted from `x-bennu-queue`, as [`Gate::attach`] does.
-    pub fn create_queue(node: &str, limit: u64, log: &Path, mut driver: Driver) -> Result<Gate> {
-        let Driver::Queue(q) = &mut driver else {
+    /// event) instead of reading one back.
+    pub fn create_queue(node: &str, limit: u64, log: &Path, driver: Driver) -> Result<Gate> {
+        if !matches!(driver, Driver::Queue { .. }) {
             return Err(format!(
                 "{}: create_queue wants the queue driver",
                 log.display()
             ));
-        };
-        let plug = Plug::starting_at(
-            QueueState::parse(&q.execute(r#"{"execute": "x-bennu-queue"}"#)?)?.epoch,
-        );
+        }
         let mut g = Gate {
             node: node.to_string(),
-            plug,
+            plug: Plug::default(),
             log: Sink::create_new(log)?,
             driver,
         };
@@ -262,7 +254,7 @@ impl Gate {
                 .map(drop)
             }
             Driver::Netlink(n) => n.change(action).map_err(|e| format!("gate on {node}: {e}")),
-            Driver::Queue(_) | Driver::Observer => Err(format!(
+            Driver::Queue { .. } | Driver::Observer => Err(format!(
                 "gate on {node}: {action:?} is a sch_plug operation; filter-bennu gates this node"
             )),
         }
@@ -270,7 +262,8 @@ impl Gate {
 
     /// PoC-G: keep up to `k` closed epochs unreleased, declared in the
     /// log as `inflight <k>` (right after install, so before any cut).
-    /// Only behind the queue: sch_plug keeps one closed-epoch count.
+    /// Only behind the queue: sch_plug keeps one closed-epoch count. The
+    /// supervisor's pipeline takes no cut while `k` are unacknowledged.
     pub fn set_in_flight(&mut self, k: u64) -> Result<()> {
         if k > 1 && !self.is_queue() {
             return Err(format!(
@@ -278,14 +271,12 @@ impl Gate {
                 self.node
             ));
         }
-        self.plug
-            .set_max(usize::try_from(k).map_err(|e| e.to_string())?);
         self.append(|t| GateEvent::InFlight { t, k }).map(drop)
     }
 
     /// Whether QEMU's queue is the gate (epochs are closed by the cut).
     pub fn is_queue(&self) -> bool {
-        matches!(self.driver, Driver::Queue(_))
+        matches!(self.driver, Driver::Queue { .. })
     }
 
     /// The queue, installed passing (`status` off): switch it on, so it
@@ -305,22 +296,19 @@ impl Gate {
 
     fn queue(&mut self) -> Result<&mut Qmp> {
         match &mut self.driver {
-            Driver::Queue(q) => Ok(q),
+            Driver::Queue { qmp, .. } => Ok(qmp),
             _ => Err(format!("gate on {}: not the in-QEMU queue", self.node)),
         }
     }
 
-    /// The queue: `x-bennu-cut` closed `epoch` (its `queue-epoch`), which
-    /// must be the filling one. Logged as `block`.
+    /// The queue: `x-bennu-cut` closed `epoch` (its `queue-epoch`); the
+    /// next fills. Logged as `block`. The gate oracle judges the log, so
+    /// an epoch named before the cut that is not this one shows there.
     pub fn closed_by_cut(&mut self, epoch: u64) -> Result<()> {
-        self.queue()?;
-        let e = self.plug.block()?;
-        if e != epoch {
-            return Err(format!(
-                "gate on {}: the cut closed queue epoch {epoch}, the supervisor's filling epoch is {e}",
-                self.node
-            ));
-        }
+        let Driver::Queue { filling, .. } = &mut self.driver else {
+            return Err(format!("gate on {}: not the in-QEMU queue", self.node));
+        };
+        *filling = epoch + 1;
         self.append(|t| GateEvent::Epoch {
             t,
             mark: Mark::Block,
@@ -329,18 +317,9 @@ impl Gate {
         .map(drop)
     }
 
-    /// The queue's state, checked against the supervisor's epochs.
+    /// The queue's state (`x-bennu-queue`).
     pub fn queue_state(&mut self) -> Result<QueueState> {
-        let filling = self.plug.filling();
-        let node = self.node.clone();
-        let s = QueueState::parse(&self.queue()?.execute(r#"{"execute": "x-bennu-queue"}"#)?)?;
-        if s.epoch != filling {
-            return Err(format!(
-                "gate on {node}: filter-bennu fills epoch {}, the supervisor's filling epoch is {filling}",
-                s.epoch
-            ));
-        }
-        Ok(s)
+        QueueState::parse(&self.queue()?.execute(r#"{"execute": "x-bennu-queue"}"#)?)
     }
 
     /// The queue: the epoch of the next `X_BENNU_OUTPUT_HELD`, waiting at
@@ -388,9 +367,12 @@ impl Gate {
     }
 
     /// The epoch frames are counted into now: the one the next
-    /// [`Gate::block`] closes.
+    /// [`Gate::block`] (or, behind the queue, the next cut) closes.
     pub fn filling(&self) -> u64 {
-        self.plug.filling()
+        match &self.driver {
+            Driver::Queue { filling, .. } => *filling,
+            _ => self.plug.filling(),
+        }
     }
 
     /// Close the filling epoch (`plug block`) and return it. Refused while
@@ -406,9 +388,10 @@ impl Gate {
         Ok(epoch)
     }
 
-    /// Release `epoch`, which must be in flight (`plug release`, or
-    /// `x-bennu-release`). Logged before the gate is told. Fails if the
-    /// plug has dropped any frame (the queue never drops).
+    /// Release `epoch`, which must be in flight (`plug release`), or every
+    /// epoch up to it (`x-bennu-release`, which refuses an epoch not yet
+    /// closed). Logged before the gate is told. Fails if the plug has
+    /// dropped any frame (the queue never drops).
     pub fn release(&mut self, epoch: u64) -> Result<()> {
         self.release_planted(epoch, false)
     }
@@ -416,7 +399,9 @@ impl Gate {
     /// [`Gate::release`]; `ahead` (the queue's planted bug): QEMU also
     /// releases the filling epoch, while the log says `release <epoch>`.
     pub fn release_planted(&mut self, epoch: u64, ahead: bool) -> Result<()> {
-        self.plug.release(epoch)?;
+        if !self.is_queue() {
+            self.plug.release(epoch)?;
+        }
         self.append(|t| GateEvent::Epoch {
             t,
             mark: Mark::Release,
@@ -468,7 +453,7 @@ impl Gate {
             Driver::Tc(enter) => tc(node, enter, &gate::stats_argv(topo::Segment::Up.name()))
                 .and_then(|out| gate::parse_stats(&out)),
             Driver::Netlink(n) => n.stats(),
-            Driver::Queue(_) | Driver::Observer => {
+            Driver::Queue { .. } | Driver::Observer => {
                 Err("plug stats: filter-bennu gates this node".to_string())
             }
         }

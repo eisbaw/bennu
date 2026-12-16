@@ -2335,11 +2335,16 @@ fn cut_fork(
     if resumed {
         stopped_t = qmp::field_u64(&reply, "stopped-t")?;
     }
-    if gate.is_queue() {
-        gate.closed_by_cut(qmp::field_u64(&reply, "queue-epoch")?)?;
-        // No block step: x-bennu-cut closed the epoch while it cut.
+    // Behind the queue the epoch is the one x-bennu-cut closed (no block
+    // step: it closed it while it cut); the batch and the log name it.
+    let epoch = if gate.is_queue() {
+        let closed = qmp::field_u64(&reply, "queue-epoch")?;
+        gate.closed_by_cut(closed)?;
         blocked_t = stopped_t;
-    }
+        closed
+    } else {
+        epoch
+    };
     if hold == Some(CrashPoint::MidCut) {
         hold_at(CrashPoint::MidCut, epoch, f.parent)?;
     }
