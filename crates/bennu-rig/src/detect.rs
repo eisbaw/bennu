@@ -30,17 +30,19 @@
 //! promoted; that comes from the standby's RARP in the capture.
 
 
+use crate::phase::Phase;
 use crate::promote::Promotion;
 use crate::rig::Result;
 
-/// One heartbeat datagram: sequence number, the sender's stamp, and how
-/// long QEMU has been stalled ([`Stall`]; 0: not). Pure.
-pub fn render(seq: u64, sent_t: u64, qemu_stall_us: u64) -> String {
-    format!("hb {seq} {sent_t} {qemu_stall_us}\n")
+/// One heartbeat datagram: sequence number, the sender's stamp, how long
+/// QEMU has been stalled ([`Stall`]; 0: not), and the primary's phase
+/// ([`Phase`]). Pure.
+pub fn render(seq: u64, sent_t: u64, qemu_stall_us: u64, phase: Phase) -> String {
+    format!("hb {seq} {sent_t} {qemu_stall_us} {}\n", phase.word())
 }
 
-/// A heartbeat as sent: `(seq, sent_t, qemu_stall_us)`.
-pub type Beat = (u64, u64, u64);
+/// A heartbeat as sent: `(seq, sent_t, qemu_stall_us, phase)`.
+pub type Beat = (u64, u64, u64, Phase);
 
 /// The [`Beat`] of a heartbeat datagram. Pure.
 pub fn parse(datagram: &[u8]) -> Result<Beat> {
@@ -51,10 +53,11 @@ pub fn parse(datagram: &[u8]) -> Result<Beat> {
     };
     let w: Vec<&str> = text.trim_end().split(' ').collect();
     match w[..] {
-        ["hb", seq, t, stall] => Ok((
+        ["hb", seq, t, stall, phase] => Ok((
             num("seq", seq)?,
             num("stamp", t)?,
             num("qemu-stall", stall)?,
+            Phase::parse(phase)?,
         )),
         _ => Err(format!("not a heartbeat: '{}'", text.trim_end())),
     }
@@ -68,15 +71,17 @@ pub struct Heard {
     pub sent_t: u64,
     pub recv_t: u64,
     pub qemu_stall_us: u64,
+    pub phase: Phase,
 }
 
 impl Heard {
-    pub fn new((seq, sent_t, qemu_stall_us): Beat, recv_t: u64) -> Heard {
+    pub fn new((seq, sent_t, qemu_stall_us, phase): Beat, recv_t: u64) -> Heard {
         Heard {
             seq,
             sent_t,
             recv_t,
             qemu_stall_us,
+            phase,
         }
     }
 }
@@ -216,11 +221,12 @@ pub fn render_suspected(h: &Heard, timeout_ms: u64, cause: Cause) -> String {
 pub fn render_detected(h: &Heard, timeout_ms: u64, cause: Cause) -> String {
     format!(
         "detected last-heartbeat {} sent-t {} recv-t {} timeout-ms {timeout_ms} qemu-stall-us {} \
-         cause {}",
+         primary-phase {} cause {}",
         h.seq,
         h.sent_t,
         h.recv_t,
         h.qemu_stall_us,
+        h.phase.word(),
         cause.word()
     )
 }
@@ -266,6 +272,7 @@ pub fn parse_report(log: &str) -> Result<Option<(u64, Heard, Promotion)>> {
         sent_t: field(det, "sent-t")?,
         recv_t: field(det, "recv-t")?,
         qemu_stall_us: field(det, "qemu-stall-us")?,
+        phase: word_field(det, "primary-phase").and_then(Phase::parse)?,
     };
     let l = log
         .lines()
@@ -304,6 +311,13 @@ fn stamp(line: &str) -> Result<u64> {
 }
 
 /// The number after `key` in a `key value ...` line.
+fn word_field<'a>(line: &'a str, key: &str) -> Result<&'a str> {
+    let mut w = line.split(' ');
+    w.by_ref().find(|&k| k == key);
+    w.next()
+        .ok_or_else(|| format!("receiver.log: no word after '{key}' in '{line}'"))
+}
+
 fn field(line: &str, key: &str) -> Result<u64> {
     let mut w = line.split(' ');
     w.by_ref().find(|&k| k == key);
@@ -362,14 +376,19 @@ mod tests {
     use super::*;
 
     fn heard(seq: u64, sent_t: u64, recv_t: u64, qemu_stall_us: u64) -> Heard {
-        Heard::new((seq, sent_t, qemu_stall_us), recv_t)
+        Heard::new((seq, sent_t, qemu_stall_us, Phase::Protected), recv_t)
     }
 
     #[test]
     fn heartbeats_round_trip_and_junk_is_refused() {
-        assert_eq!(parse(render(7, 123, 45).as_bytes()).unwrap(), (7, 123, 45));
+        assert_eq!(
+            parse(render(7, 123, 45, Phase::Seeding).as_bytes()).unwrap(),
+            (7, 123, 45, Phase::Seeding)
+        );
         assert!(parse(b"hb 7 1").is_err());
-        assert!(parse(b"hb 7 1 2 extra").is_err());
+        assert!(parse(b"hb 7 1 2").is_err());
+        assert!(parse(b"hb 7 1 2 seeding extra").is_err());
+        assert!(parse(b"hb 7 1 2 sole").is_err());
         assert!(parse(b"hb 7 1 -2").is_err());
         assert!(parse(b"applied 7 1 2").is_err());
     }
@@ -466,7 +485,7 @@ mod tests {
             render_detected(&h, 50, Cause::QemuStalled),
             render_self_promoted(&p)
         );
-        assert!(log.contains(" cause qemu-stalled\n"));
+        assert!(log.contains(" primary-phase protected cause qemu-stalled\n"));
         let (t, got_h, got) = parse_report(&log).unwrap().unwrap();
         assert_eq!((t, got_h), (10, h));
         assert_eq!(

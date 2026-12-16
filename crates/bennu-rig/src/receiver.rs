@@ -1670,7 +1670,7 @@ mod tests {
         let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
         tx.connect(sock.local_addr().unwrap()).unwrap();
         tx.send(b"\x00junk").unwrap();
-        tx.send(b"hb 7 100 0").unwrap();
+        tx.send(b"hb 7 100 0 protected").unwrap();
         let mut buf = [0u8; 128];
         let h = drain_heartbeats(&sock, &mut buf).unwrap();
         assert_eq!(h.map(|h| h.seq), Some(7));

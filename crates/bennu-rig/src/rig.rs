@@ -1501,6 +1501,17 @@ impl Rig {
     /// `<node>-<name>`, a process this rig started), wait until every
     /// thread of it is stopped, then stamp `freeze` with the client ack
     /// that triggered it. The node's links stay up. Returns the stamp.
+    /// Log the plant `what` the caller just armed in `process` as the fault
+    /// on `after_ack` (TASK-0169); its stamp.
+    pub fn planted_on_ack(&mut self, process: &str, what: &str, after_ack: u64) -> Result<u64> {
+        self.event(|t| RigEvent::Plant {
+            t,
+            process: process.to_string(),
+            what: what.to_string(),
+            after_ack: Some(after_ack),
+        })
+    }
+
     pub fn freeze_on_ack(&mut self, process: &str, pid: u32, after_ack: u64) -> Result<u64> {
         freeze(pid)?;
         self.event(|t| RigEvent::Freeze {

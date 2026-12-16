@@ -224,6 +224,7 @@ use crate::mapping::Mapped;
 use crate::policy::{self, Obs, Policy, Trigger};
 use crate::qmp::{self, Qmp};
 use crate::end::End;
+use crate::phase::{self, Phase};
 use crate::rig::Result;
 /// A result whose error says how the supervisor ends ([`End`]).
 type Ended<T> = std::result::Result<T, End>;
@@ -1123,7 +1124,7 @@ fn serve(cfg: &Config) -> Ended<()> {
                 .as_ref()
                 .zip(cfg.reprotect)
                 .expect("check_config: --start sole has --term and --reprotect-ms");
-            write_status(cfg, s.term, false)?;
+            enter(cfg, Some(s.term), Phase::Unprotected)?;
             writeln!(log, "{} sole-start term {}", now_ns(), s.term)
                 .map_err(|e| format!("supervisor log: {e}"))?;
             say(&format!("unprotected {}", s.term))?;
@@ -1138,6 +1139,8 @@ fn serve(cfg: &Config) -> Ended<()> {
     // the old primary's RAM; a later one starts all zero).
     let mut seed_base = cfg.seed_base.as_deref();
     'session: loop {
+        // A session seeds its standby first: protected from the seed's ack.
+        enter(cfg, serving.as_ref().map(|s| s.term), Phase::Seeding)?;
         // TASK-0134: the QEMU may have cut for an earlier standby (this one's
         // file starts all zero). A delta rejoin keeps its tracked set instead.
         if fork.is_some() && seed_base.is_none() {
@@ -1173,7 +1176,7 @@ fn serve(cfg: &Config) -> Ended<()> {
                 // the earlier grant.
                 unprotected_since.get_or_insert(now_ns());
                 let water = (&*unacked, &*link_fd);
-                (link, acks) = go_sole(&mut gate, &link, cfg, &mut serving, term, water, &mut log)?;
+                (link, acks) = go_sole(&mut gate, &link, cfg, &mut serving, term, water, None, &mut log)?;
                 f.new_session();
                 seed_base = None;
                 continue 'session;
@@ -1181,7 +1184,6 @@ fn serve(cfg: &Config) -> Ended<()> {
         }
         let start = Instant::now();
         let mut tick = 0;
-        let mut first = true;
         let mut done = 0u64;
         let (mut last_cut, mut last_release) = (start, start);
         // PoC-G: started once the seed was acknowledged.
@@ -1214,12 +1216,12 @@ fn serve(cfg: &Config) -> Ended<()> {
                         None => thread::sleep(due.saturating_duration_since(Instant::now())),
                     }
                     Wait {
-                        trigger: if first { Trigger::Seed } else { Trigger::Tick },
+                        trigger: if PHASE.get() == Phase::Seeding { Trigger::Seed } else { Trigger::Tick },
                         skipped,
                         held: None,
                     }
                 }
-                _ if first => Wait {
+                _ if PHASE.get() == Phase::Seeding => Wait {
                     trigger: Trigger::Seed,
                     skipped: 0,
                     held: None,
@@ -1235,7 +1237,7 @@ fn serve(cfg: &Config) -> Ended<()> {
                         }
                         Ok(Some(pre.next))
                     };
-                    wait_for_cut(
+                    let waited =                     wait_for_cut(
                         &p,
                         &mut gate,
                         pipe.as_mut(),
@@ -1244,7 +1246,37 @@ fn serve(cfg: &Config) -> Ended<()> {
                         last_release,
                         || cfg.plant == Plant::BlindTrigger && planted.load(Ordering::SeqCst),
                         &mut round,
-                    )?
+                    );
+                    match waited {
+                        // TASK-0169: a failed self-check degrades a primary serving
+                        // under a witness: unprotected by its sole grant, reported.
+                        Err(End::SelfCheck(why))
+                            if cfg.unprotected_after.is_some() && serving.is_some() =>
+                        {
+                            let s = serving.as_ref().ok_or("degraded without a lease")?;
+                            let term = self_check_failed(s, &why, gate.filling(), cfg, &mut log)?;
+                            // A planted blind trigger fires once.
+                            planted.store(false, Ordering::SeqCst);
+                            unprotected_since.get_or_insert(now_ns());
+                            let water = (&*unacked, &*link_fd);
+                            (link, acks) = go_sole(
+                                &mut gate,
+                                &link,
+                                cfg,
+                                &mut serving,
+                                term,
+                                water,
+                                Some(&why),
+                                &mut log,
+                            )?;
+                            if let Some(f) = fork.as_mut() {
+                                f.new_session();
+                            }
+                            seed_base = None;
+                            continue 'session;
+                        }
+                        r => r?,
+                    }
                 }
             };
             if !holding && done == hold_before {
@@ -1290,7 +1322,7 @@ fn serve(cfg: &Config) -> Ended<()> {
                         dev: cfg.keep_dev.as_deref(),
                         ram: cfg.keep_ram.as_deref(),
                     };
-                    let (r, b) = cut_fork(&mut qmp, &mut gate, &cfg.file, f, plants, keep, hold)?;
+                    let (r, b) = cut_fork(&mut qmp, &mut gate, &cfg.file, f, PHASE.get() == Phase::Seeding, plants, keep, hold)?;
                     (r, Vec::new(), Some(b))
                 }
             };
@@ -1373,7 +1405,7 @@ fn serve(cfg: &Config) -> Ended<()> {
                             granted = ask_sole(s, epoch, waited, cfg.plant, &mut log)?;
                             Ok(granted.is_some())
                         };
-                        let seed_bytes = if f.parent == 0 { b.payload.len() } else { 0 };
+                        let seed_bytes = if PHASE.get() == Phase::Seeding { b.payload.len() } else { 0 };
                         let late = cfg.unprotected_after.map(|bound| Late {
                             bound: bound + seed_allowance(seed_bytes),
                             ask: &mut ask,
@@ -1388,7 +1420,7 @@ fn serve(cfg: &Config) -> Ended<()> {
                         if let (Shipped::Sole | Shipped::Lost(_), Some(term)) = (shipped, granted) {
                             unprotected_since.get_or_insert(now_ns());
                             let water = (&*unacked, &*link_fd);
-                            (link, acks) = go_sole(&mut gate, &link, cfg, &mut serving, term, water, &mut log)?;
+                            (link, acks) = go_sole(&mut gate, &link, cfg, &mut serving, term, water, None, &mut log)?;
                             f.new_session();
                             seed_base = None;
                             continue 'session;
@@ -1457,8 +1489,7 @@ fn serve(cfg: &Config) -> Ended<()> {
                     ).into());
                 }
             }
-            if first && !early {
-                first = false;
+            if PHASE.get() == Phase::Seeding && !early {
                 if cfg.inflight > 1 {
                     pipe = Some(Pipe::start(
                         cfg.inflight,
@@ -1467,9 +1498,7 @@ fn serve(cfg: &Config) -> Ended<()> {
                         cfg.plant == Plant::ReleaseNext,
                     )?);
                 }
-                if let Some(s) = &serving {
-                    write_status(cfg, s.term, true)?;
-                }
+                enter(cfg, serving.as_ref().map(|s| s.term), Phase::Protected)?;
                 match unprotected_since.take() {
                     None => say(&format!("ready {}", r.epoch))?,
                     Some(t0) => {
@@ -1669,7 +1698,7 @@ fn wait_for_cut(
     last_release: Instant,
     blind: impl Fn() -> bool,
     round: &mut dyn FnMut(Instant) -> Result<Option<Instant>>,
-) -> Result<Wait> {
+) -> Ended<Wait> {
     if gate.is_queue()
         && let Policy::Output { .. } = p
     {
@@ -1706,11 +1735,11 @@ fn wait_for_cut(
                     let epoch = gate.filling();
                     let ms = (now - since).as_millis();
                     say(&format!("stalled-epoch {epoch} frames {real} held-ms {ms}"))?;
-                    return Err(format!(
+                    return Err(End::SelfCheck(format!(
                         "stalled epoch {epoch}: the gate has held {real} frame(s) for {ms} ms \
                          and the output trigger did not cut (trigger saw {} held)",
                         o.held
-                    ));
+                    )));
                 }
             }
         }
@@ -1769,7 +1798,7 @@ fn wait_for_output_event(
     last_release: Instant,
     blind: impl Fn() -> bool,
     round: &mut dyn FnMut(Instant) -> Result<Option<Instant>>,
-) -> Result<Wait> {
+) -> Ended<Wait> {
     let mut seen = false;
     let mut held_since: Option<Instant> = None;
     // The first watch is one period out: an OUTPUT_HELD already queued is
@@ -1787,7 +1816,7 @@ fn wait_for_output_event(
                     let epoch = gate.filling();
                     let ms = (now - since).as_millis();
                     say(&format!("stalled-epoch {epoch} frames {real} held-ms {ms}"))?;
-                    return Err(format!(
+                    return Err(End::SelfCheck(format!(
                         "stalled epoch {epoch}: the queue has held {real} frame(s) for {ms} ms \
                          and the output trigger did not cut (trigger saw {})",
                         if seen {
@@ -1795,7 +1824,7 @@ fn wait_for_output_event(
                         } else {
                             "no held event"
                         }
-                    ));
+                    )));
                 }
             }
             next_watch = now + WATCH;
@@ -1845,7 +1874,7 @@ fn wait_for_output_event(
                 return Err(format!(
                     "X_BENNU_OUTPUT_HELD for epoch {e}, ahead of the filling epoch {}",
                     gate.filling()
-                ));
+                ).into());
             }
             _ => {}
         }
@@ -1969,6 +1998,7 @@ fn cut_fork(
     gate: &mut Gate,
     file: &Path,
     f: &mut Fork,
+    seed: bool,
     plants: ForkPlants,
     keep: Keep,
     hold: Option<CrashPoint>,
@@ -1976,7 +2006,7 @@ fn cut_fork(
     let reference = keep.reference;
     let plant = plants.clear_page;
     let epoch = gate.filling();
-    let fail_planted = f.fail_victim.is_some() && f.parent != 0;
+    let fail_planted = f.fail_victim.is_some() && !seed;
     let fused = f.fuse
         && gate.is_queue()
         && !f.cross_check
@@ -2027,7 +2057,7 @@ fn cut_fork(
         None
     };
     let mut args = format!(r#""filename": "{}""#, opt_path(file)?);
-    if f.parent == 0 {
+    if seed {
         // The standby's non-shared blocks (ROMs) start empty: the seed
         // carries them, once. Its RAM file starts all zero, unless live
         // seed passes wrote it: then a page that became zero must ship.
@@ -2065,7 +2095,7 @@ fn cut_fork(
     // The compare runs with the cross-check only (an xlz4 shadow is a base).
     let checked = f.shadow.as_deref().filter(|_| f.cross_check);
     let (early, fail) = match (f.fail_victim, checked) {
-        (Some(v), Some(sh)) if f.parent != 0 => {
+        (Some(v), Some(sh)) if !seed => {
             let c = compare(sh);
             let hit = c.2.binary_search(&v).is_ok();
             (Some(c), hit)
@@ -2157,7 +2187,7 @@ fn cut_fork(
         say(&format!("planted-clear {:#x}", p * delta::PAGE as u64))?;
     }
     let n = |k: &str| qmp::field_u64(&reply, k);
-    if f.parent != 0 && n("blocks")? > 0 {
+    if !seed && n("blocks")? > 0 {
         // A guest reset rewrote a non-shared block: QEMU shipped them all
         // again, and the standby replaces its copy (TASK-0056).
         say(&format!("reshipped-blocks {epoch} {}", n("blocks")?))?;
@@ -2175,7 +2205,7 @@ fn cut_fork(
         .and_then(|mut c| c.read_exact(&mut payload))
         .map_err(|e| format!("{}: {} bytes: {e}", file.display(), payload.len()))?;
     let dev = payload.split_off(blob_at);
-    if plants.reship_rom_byte && f.parent != 0 && n("blocks")? > 0 {
+    if plants.reship_rom_byte && !seed && n("blocks")? > 0 {
         // The blocks section ends where the frames (or the device state)
         // begin; its last byte is the last block's last.
         let at = blob_at - size("frames")? - 1;
@@ -2237,7 +2267,7 @@ fn cut_fork(
         .is_some_and(|v| shipped.pages.binary_search(&v).is_ok());
     // PoC-H: encoded against the shadow before it takes this batch.
     let planted_xor = match (&f.older_pages, f.shadow.as_deref()) {
-        (Some(older), Some(sh)) if f.parent != 0 => shipped
+        (Some(older), Some(sh)) if !seed => shipped
             .pages
             .iter()
             .rev()
@@ -2846,7 +2876,7 @@ fn start_heartbeat(
             let t = now_ns();
             let outstanding = live.pending.load(Ordering::SeqCst) != 0;
             let qemu_stall_us = stall.step(t, outstanding, live.sample());
-            let beat = crate::detect::render(seq, t, qemu_stall_us);
+            let beat = crate::detect::render(seq, t, qemu_stall_us, PHASE.get());
             if let Err(e) = sock.send_to(beat.as_bytes(), to) {
                 eprintln!("bennu-rig supervise: {name} {seq} to {to}: {e}");
             }
@@ -3124,10 +3154,19 @@ fn ask_sole(
 /// heartbeats go on, so the witness keeps hearing the holder; the caller
 /// waits for a new standby ([`wait_for_standby`]) or serves on
 /// unprotected for good.
-fn serve_unprotected(gate: &mut Gate, link: &TcpStream, cfg: &Config, term: u64) -> Result<()> {
+fn serve_unprotected(
+    gate: &mut Gate,
+    link: &TcpStream,
+    cfg: &Config,
+    term: u64,
+    degraded: Option<&str>,
+) -> Result<()> {
     gate.open()?;
     let _ = link.shutdown(std::net::Shutdown::Both);
-    write_status(cfg, term, false)?;
+    enter(cfg, Some(term), Phase::Unprotected)?;
+    if let Some(why) = degraded {
+        write_status(cfg, term, Phase::Unprotected, Some(why))?;
+    }
     say(&format!("unprotected {term}"))
 }
 
@@ -3197,9 +3236,28 @@ fn standby_lost(s: &Serving, why: &str, epoch: u64, cfg: &Config, log: &mut Sink
         say("planted-exit-on-stream-error")?;
         return Err(why.into());
     }
-    let bound = cfg
-        .unprotected_after
-        .ok_or("standby lost without --unprotected-after")?;
+    claim_sole(s, epoch, cfg, log)
+}
+
+/// TASK-0169: a self-check failed (`why`, the stall watchdog) while the
+/// primary serves under a witness: its protection cannot be trusted, so it
+/// degrades instead of ending with the gate holding. Logged
+/// `self-check-failed`; then the sole path as for a lost standby
+/// ([`claim_sole`]); the status file says `degraded`.
+fn self_check_failed(s: &Serving, why: &str, epoch: u64, cfg: &Config, log: &mut Sink) -> Ended<u64> {
+    let line = format!("self-check-failed epoch {epoch}: {why}");
+    eprintln!("bennu-rig supervise: {line}");
+    log.write_all(format!("{} {line}\n", now_ns()).as_bytes())
+        .and_then(|()| log.flush())
+        .map_err(|e| format!("supervisor log: {e}"))?;
+    claim_sole(s, epoch, cfg, log)
+}
+
+/// Hold, asking the witness for the next term at once and every
+/// `--unprotected-after` after, until it grants; the granted term. A
+/// stale-term refusal ends the supervisor ([`ask_sole`]).
+fn claim_sole(s: &Serving, epoch: u64, cfg: &Config, log: &mut Sink) -> Ended<u64> {
+    let bound = cfg.unprotected_after.ok_or("the sole path without --unprotected-after")?;
     let since = Instant::now();
     loop {
         if let Some(term) = ask_sole(s, epoch, since.elapsed(), cfg.plant, log)? {
@@ -3222,11 +3280,12 @@ fn go_sole(
     serving: &mut Option<Serving>,
     term: u64,
     (unacked, link_fd): (&AtomicU64, &AtomicI32),
+    degraded: Option<&str>,
     log: &mut Sink,
 ) -> Result<(TcpStream, BufReader<TcpStream>)> {
     unacked.store(0, Ordering::SeqCst);
     link_fd.store(-1, Ordering::SeqCst);
-    serve_unprotected(gate, link, cfg, term)?;
+    serve_unprotected(gate, link, cfg, term, degraded)?;
     // sch_plug gates hold one session: a queue only.
     let Some(retry) = cfg.reprotect.filter(|_| gate.is_queue()) else {
         loop {
@@ -3281,13 +3340,32 @@ fn wait_for_standby(
     }
 }
 
+/// This process's phase: [`enter`] is its one writer, the heartbeat
+/// threads carry it. One supervisor per process.
+static PHASE: phase::Shared = phase::Shared::new(Phase::Seeding);
+
+/// Enter phase `p`: the heartbeats carry it from now on and, serving under
+/// `term`, the status file says it ([`write_status`]).
+fn enter(cfg: &Config, term: Option<u64>, p: Phase) -> Result<()> {
+    PHASE.set(p);
+    match term {
+        Some(t) => write_status(cfg, t, p, None),
+        None => Ok(()),
+    }
+}
+
 /// The status file beside `supervisor.log` (`status`), replaced whole:
-/// `role primary`, `term <T>`, `protected yes|no` (TASK-0142's first
-/// slice). `cat` reads it.
-fn write_status(cfg: &Config, term: u64, protected: bool) -> Result<()> {
+/// `role primary`, `term <T>`, `phase <P>`, `protected yes|no` (yes in
+/// phase protected only) and, degraded, `degraded <why>` (TASK-0142's
+/// first slice, TASK-0169). `cat` reads it.
+fn write_status(cfg: &Config, term: u64, p: Phase, degraded: Option<&str>) -> Result<()> {
     let path = cfg.status.clone().unwrap_or_else(|| cfg.log.with_file_name("status"));
-    let yes = if protected { "yes" } else { "no" };
-    crate::evlog::write_status(&path, &format!("role primary\nterm {term}\nprotected {yes}\n"))
+    let yes = if p == Phase::Protected { "yes" } else { "no" };
+    let mut text = format!("role primary\nterm {term}\nphase {}\nprotected {yes}\n", p.word());
+    if let Some(why) = degraded {
+        text.push_str(&format!("degraded {}\n", why.replace('\n', " ")));
+    }
+    crate::evlog::write_status(&path, &text)
 }
 
 /// Open the replication stream with the term this primary serves under

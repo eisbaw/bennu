@@ -322,7 +322,7 @@ pub fn record(
     from: IpAddr,
     now: u64,
 ) -> Result<(String, bool)> {
-    let (_, _, stall_us) = crate::detect::parse(datagram)?;
+    let (_, _, stall_us, _) = crate::detect::parse(datagram)?;
     let node = match from {
         IpAddr::V4(ip) => topo::node_at(ip),
         IpAddr::V6(_) => None,
@@ -823,7 +823,7 @@ mod tests {
     fn heartbeats_count_from_arrival_minus_the_qemu_stall() {
         let mut a = BTreeMap::new();
         let primary: IpAddr = topo::addr("primary", topo::Segment::Wit).unwrap().into();
-        let beat = |stall_us| crate::detect::render(1, 0, stall_us);
+        let beat = |stall_us| crate::detect::render(1, 0, stall_us, crate::phase::Phase::Protected);
         let ms = 1_000_000;
         assert_eq!(
             record(&mut a, beat(0).as_bytes(), primary, 100 * ms).unwrap(),

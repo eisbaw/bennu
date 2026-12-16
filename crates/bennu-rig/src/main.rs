@@ -173,7 +173,7 @@ fn exit_code(r: &Result<(), End>) -> u8 {
         Err(End::Resync(_)) => bennu_rig::receiver::RESYNC_EXIT,
         // A primary another node took over from: come back as standby.
         Err(End::LostLease(_)) => bennu_rig::supervisor::LOST_LEASE_EXIT,
-        Err(End::Fatal(_)) => 1,
+        Err(End::SelfCheck(_) | End::Fatal(_)) => 1,
     }
 }
 

@@ -182,7 +182,7 @@ pub(crate) fn run(
             ensure(t == term, || format!("cycle {i}: unprotected under {term}, '{line}'"))?;
             let status = read(out, &format!("status-{PRIMARY}"))?;
             ensure(
-                status == format!("role primary\nterm {term}\nprotected yes\n"),
+                status == format!("role primary\nterm {term}\nphase protected\nprotected yes\n"),
                 || format!("cycle {i}: status after '{line}':\n{status}"),
             )?;
             say(&format!("reprotect cycle {i}: {line}"));
