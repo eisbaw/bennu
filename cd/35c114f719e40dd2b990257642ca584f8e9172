@@ -1,0 +1,2 @@
+gate: FAST | implementer-reported, not re-run by orchestrator | clippy
+e2e exit=0 216 s load 4; clippy -D warnings green; fmt --check still red (TASK-0179)
