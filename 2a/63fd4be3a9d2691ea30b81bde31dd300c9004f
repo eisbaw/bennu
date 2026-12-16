@@ -1,0 +1,2 @@
+gate: FAST | implementer-reported, not re-run by orchestrator | TASK-0152
+e2e first exit=1 (oracle race, fixed ad08dd0), rerun exit=0 247 s load 5-28; release-check ok; pass-1 main-loop hold 62-127 -> 26-36 ms; AC1 5/6 (TASK-0180)
