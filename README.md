@@ -128,7 +128,10 @@ same node agent is `bennu-rig node --config FILE`.
 
 - Single host only: all nodes share one kernel and CPU pool.
 - RAM-only guests, one NIC, one standby.
-- No link encryption yet (planned: a host WireGuard tunnel).
+- No link encryption in the shipping path yet. A host WireGuard tunnel
+  for replication and heartbeats was measured on the rig with no visible
+  cost (`-wg` eval cells, eval/comparison.md); the witness link and
+  refusal of spoofed traffic are open (TASK-0141).
 - The fork's checkpoint stream is not loadable by stock QEMU.
 - Real fencing (power control) is not built yet: the witness's fence
   agent is the rig's.

@@ -361,6 +361,9 @@ pub struct Ship {
     pub taildrop: Option<TailDrop>,
     /// TASK-0127: live seed passes before the first cut (`None`: none).
     pub live_seed: Option<u8>,
+    /// TASK-0141: replication, heartbeats and probe through a WireGuard
+    /// tunnel ([`crate::tunnel`]).
+    pub wg: bool,
 }
 
 /// Clean rounds before a pre-shipped page is due: the 2-bit counter's
@@ -481,6 +484,9 @@ fn run_with(
         }
     })?;
     let mut rig = Rig::build(out)?;
+    if ship.wg {
+        crate::tunnel::up(&mut rig)?;
+    }
     if let Some(ms) = ship.client_rto_min_ms {
         rig.client_rto_min(ms)?;
     }
@@ -1833,6 +1839,7 @@ pub fn eval(out: &Path, seed: u64, scenario: &str) -> Result<()> {
             live_seed: ship.live_seed,
             rejoin: None,
             reprotect: None,
+            wg: ship.wg,
         };
         return crate::fence::run_with(out, seed, scenario, crate::fence::Case::Isolate, opts);
     }
@@ -1872,7 +1879,7 @@ pub fn parse_eval(scenario: &str) -> Result<Ship> {
         format!(
             "{scenario}: want eval-<fused|unfused|periodic|pocj|fenced|zlz4|xlz4>-<txn|writer|kv>\
              [-rto5][-zlz4|-xlz4][-clear|-1g|-1g5|-1g20|-100m][-k<N>][-tau<ms>][-b<s>][-log][-a<N>]\
-             [-m<MiB>][-v<N>][-ring][-ls<N>]"
+             [-m<MiB>][-v<N>][-ring][-ls<N>][-wg]"
         )
     };
     let rest = scenario.strip_prefix("eval-").ok_or_else(want)?;
@@ -1892,6 +1899,7 @@ pub fn parse_eval(scenario: &str) -> Result<Ship> {
     let (mut tau_ms, mut background_ms) = (None, None);
     let (mut ram_mib, mut vcpus, mut ring) = (None, None, false);
     let mut live_seed = None;
+    let mut wg = false;
     for m in words {
         // TASK-0127: `ls<N>`, N live seed passes before the first cut.
         if let Some(n) = m.strip_prefix("ls") {
@@ -1930,6 +1938,8 @@ pub fn parse_eval(scenario: &str) -> Result<Ship> {
         }
         match m {
             "rto5" if rto.is_none() => rto = Some(crate::fence::RTO_MIN_CONTROL_MS),
+            // TASK-0141: the replication path through WireGuard.
+            "wg" if !wg => wg = true,
             "log" if !archive => archive = true,
             _ if kill_ack.is_none() && m.starts_with('a') => {
                 let k: u64 = m[1..].parse().map_err(|_| want())?;
@@ -2040,6 +2050,9 @@ pub fn parse_eval(scenario: &str) -> Result<Ship> {
     if let Some(n) = live_seed {
         named.push_str(&format!(" ls{n}"));
     }
+    if wg {
+        named.push_str(" wg");
+    }
     if archive && isolate.is_some() {
         return Err(format!(
             "{scenario}: log runs on the shipping path only, not pocj or fenced"
@@ -2063,6 +2076,7 @@ pub fn parse_eval(scenario: &str) -> Result<Ship> {
         archive,
         taildrop: None,
         live_seed,
+        wg,
     })
 }
 
@@ -4083,9 +4097,7 @@ pub(crate) fn stop_seed_pinger((mut c, log): (Child, PathBuf), out: &Path) -> Re
 /// The primary's replication address: what the detector's liveness probe
 /// asks (TASK-0113).
 pub(crate) fn probe_addr() -> String {
-    topo::addr(PRIMARY, topo::Segment::Repl)
-        .expect("primary has a replication address")
-        .to_string()
+    repl_addr_of(PRIMARY).to_string()
 }
 
 pub(crate) fn heartbeat_addr() -> String {
@@ -4096,7 +4108,12 @@ fn repl_addr() -> std::net::Ipv4Addr {
     repl_addr_of(STANDBY)
 }
 
+/// `node`'s replication address: on the replication segment, or the
+/// WireGuard tunnel's once a `-wg` cell brought it up ([`crate::tunnel`]).
 fn repl_addr_of(node: &str) -> std::net::Ipv4Addr {
+    if crate::tunnel::enabled() {
+        return crate::tunnel::addr(node);
+    }
     topo::addr(node, topo::Segment::Repl).expect("a data node has a replication address")
 }
 
@@ -5710,6 +5727,11 @@ mod tests {
             Some(("xlz4", "kv"))
         );
         assert_eq!(parse_eval("eval-pocj-kv").unwrap().link, None);
+        // TASK-0141: the tunnel, named in the candidate column, once.
+        let wg = parse_eval("eval-pocj-kv-wg").unwrap();
+        assert!(wg.wg && wg.isolate.is_some() && wg.eval.unwrap().0 == "pocj wg");
+        assert!(!parse_eval("eval-pocj-kv").unwrap().wg);
+        assert!(parse_eval("eval-fused-kv-wg-wg").is_err());
         let s = parse_eval("eval-fused-kv-m8192-ls2").unwrap();
         assert_eq!(
             (s.eval, s.live_seed),

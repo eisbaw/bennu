@@ -2189,3 +2189,46 @@ Reading notes.
   `poc-c-reseed-*`) now run with cap 8: at 128 MiB on veth pass 2 is
   already `small` (126-133 pages), so they still take two passes; equal,
   and the plant still names the skipped pass.
+
+## Replication through WireGuard (TASK-0141, AC 1)
+
+Cells `eval-fused-kv` and `eval-pocj-kv` against the same cells with
+`-wg`: the rig puts a WireGuard tunnel (`tunnel.rs`, kernel `wg0`, a key
+pair made per run, MTU 8920 on the 9000-byte replication segment)
+between the two data nodes, and the batch stream, its acks, the
+heartbeats and the detector's probe use the tunnel addresses (the
+receiver listens on 10.0.4.2, which exists only on `wg0`). The witness
+and fence traffic stay clear. Commit cd35c11 plus the change, seeds
+1..3 interleaved, one run at a time, host load 3.4-5.0, 48 CPUs.
+`just eval-table 3 1 "fused-kv fused-kv-wg pocj-kv pocj-kv-wg"`, 0 of
+12 runs failed. Seed = the first batch (5226 pages + device state, 21.4
+MB), first byte received to whole batch received at the standby.
+False detections = the standby's `suspected` lines before the fault;
+heartbeat gap = the largest `max-recv-us` before it.
+
+| cell | pause p50 ms | hold p50 ms | kill -> next reply ms | steady MB/s | seed MB/s | false detections | heartbeat gap max ms |
+|---|---|---|---|---|---|---|---|
+| fused kv | 1.6-3.6 | 4.7-9.6 | 213 | 26-32 | 205-495 | 0, 0, 0 | 10.1-10.7 |
+| fused kv wg | 1.8-2.4 | 5.8-8.3 | 217 | 28-30 | 175-340 | 0, 0, 0 | 10.5-12.3 |
+| pocj kv | 1.5-3.5 | 4.7-8.8 | 57-70 | 27-32 | 267-504 | 0, 0, 0 | 10.2-10.4 |
+| pocj kv wg | 1.6-3.6 | 5.2-9.6 | 59-81 | 26-32 | 306-449 | 0, 0, 0 | 10.1-10.5 |
+
+Reading notes.
+
+- **No cost shows in hold or failover at this scale.** Hold p50 and
+  kill -> next reply overlap the clear cells; the steady stream (about
+  30 MB/s, 0.5 MB per cut) is far below what the tunnel carries. Three
+  runs per cell on a loaded shared host: a difference under a
+  millisecond of hold would not show.
+- **The seed is where encryption could cost.** The fused wg seeds were
+  175-340 MB/s against 205-495 clear, but pocj wg was 306-449 against
+  267-504, so the ranges overlap and the sample says nothing firm. The
+  128 MiB seed takes 45-120 ms either way. At 8 GiB over a real NIC the
+  crypto runs on the sending and receiving cores: measure there (lab,
+  TASK-0140) before trusting this row.
+- **The tunnel did not disturb detection:** no `suspected` before the
+  fault in any run, and heartbeat gaps stay at the 10 ms period plus
+  scheduler noise (12.3 ms worst, wg).
+- One kernel and one CPU pool: veth plus WireGuard measures the
+  protocol's extra work, not a NIC's. The witness link and spoofed
+  traffic are not covered here (TASK-0141 AC 2).
