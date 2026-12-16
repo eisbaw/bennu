@@ -114,6 +114,8 @@ pub struct Rig {
     weather_nl: Option<WeatherLink>,
     /// Nodes whose tap exists (it outlives each QEMU).
     taps: std::collections::BTreeSet<String>,
+    /// Links cut and not restored since, and when ([`Rig::cut_for`]).
+    cut_since: BTreeMap<String, std::time::Instant>,
 }
 
 /// Netlink sockets on both veth ends of one link ([`Rig::weather_ready`]).
@@ -136,6 +138,7 @@ impl Rig {
             out: out.to_path_buf(),
             exe,
             holders: BTreeMap::new(),
+            cut_since: BTreeMap::new(),
             guests: BTreeMap::new(),
             captures: Vec::new(),
             commands,
@@ -580,6 +583,9 @@ impl Rig {
             topo::link(l).ok_or_else(|| format!("cut: unknown link '{l}'"))?;
         }
         self.run_stdin(topo::SWITCH, &["tc", "-batch", "-"], &cut_batch(links))?;
+        for l in links {
+            self.cut_since.insert(l.clone(), std::time::Instant::now());
+        }
         let mut last = 0;
         for (i, l) in links.iter().enumerate() {
             last = self.event(|t| RigEvent::LinkDown {
@@ -684,7 +690,13 @@ impl Rig {
             link: link.to_string(),
         })?;
         self.run(topo::SWITCH, &["tc", "qdisc", "del", "dev", link, "clsact"])?;
+        self.cut_since.remove(link);
         Ok(t)
+    }
+
+    /// How long `link` has been cut; `None` while it is up.
+    pub fn cut_for(&self, link: &str) -> Option<std::time::Duration> {
+        self.cut_since.get(link).map(|t| t.elapsed())
     }
 
     /// Delay both directions of `link` (netem shapes egress only, so it is
