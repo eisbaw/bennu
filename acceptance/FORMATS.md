@@ -259,6 +259,12 @@ clock realtime
                                      with its links up: the fault of a
                                      fence run, triggered by that client
                                      ack
+<t> plant <process> <what> after-ack <seq>
+                                     (version 3) a planted bug <what> armed
+                                     in a process of a node, named
+                                     <node>-<name>, its links up: the fault
+                                     of a kept run, triggered by that
+                                     client ack (TASK-0169)
 <t> weather <link> <label>[ after-ack <seq>]
                                      (version 3) the link's netem changed
                                      to the weather step <label> (the

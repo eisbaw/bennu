@@ -503,6 +503,25 @@ partition-old-primary-returns-late-ack-any FAIL two-emitters outcome-mismatch
 # checked in the run as fence-standby-killed (no frame before the grant,
 # one term change, client served).
 partition-repl-cut PASS
+# fence-self-check (TASK-0169): a failed self-check on a primary serving
+# under the witness. On ack K the supervisor's output trigger is blinded
+# (--plant blind-trigger, armed; rig log `plant primary-supervisor
+# blind-trigger after-ack K`): the reply held in the filling epoch is never
+# cut, and the stall watchdog fires after 1 s. The supervisor degrades: it
+# logs self-check-failed, claims the next term (granted sole), opens its
+# gate and serves on unprotected; its status says phase unprotected and
+# degraded. Re-protection is off (reprotect-ms never), so one term change.
+# Kept run, primary serves, protected no: PASS. Also checked in the run as
+# fence-standby-killed (no frame before the grant, one term change, client
+# served), and the status file.
+# fence-self-check-never: red control, declared as fence-self-check. With
+# --unprotected-after never the supervisor ends on the failed self-check
+# with its gate holding, as before TASK-0169; its node ends, the standby
+# detects, is granted and promotes: a failover the degrade avoids. The
+# standby, not the declared primary, serves: FAIL outcome-mismatch
+# (promoted, emitters) reply-not-via-promoted.
+fence-self-check PASS
+fence-self-check-never FAIL outcome-mismatch outcome-mismatch reply-not-via-promoted
 #
 # PoC-J (TASK-0081): a packet journal on the standby, so failover need not
 # wait for the client's TCP retransmit. The witness and fence journeys'
