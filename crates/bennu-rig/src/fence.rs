@@ -26,8 +26,8 @@
 //! - `fence-promote-without-grant`: planted standby, promotes first and
 //!   claims after: its RARP precedes the fence, FAIL `promoted-before-kill`.
 //! - `fence-delayed-ack`: the in-flight ack the fence exists for. The
-//!   client holds after ack K; everything the replication link carries
-//!   toward the primary is delayed [`ACK_DELAY`] (far above the detection
+//!   client holds after ack K; what the replication link carries
+//!   toward the primary but bare TCP acks is delayed [`ACK_DELAY`] (far above the detection
 //!   timeout); the client sends its last transaction; once the standby
 //!   committed (and acked) the batch holding its reply, the replication
 //!   link is cut. The ack, already in the delay queue, still reaches the
@@ -357,6 +357,14 @@ pub const RTO_MIN_CONTROL_MS: u32 = 5;
 /// after the run's last frame it could disturb. Measured fault -> RARP was
 /// well under 300 ms on a loaded host.
 pub const ACK_DELAY: Duration = Duration::from_millis(1500);
+/// The delayed-ack plant's quiet replication stream before the client's
+/// last transaction: many times its RTO (50 ms floor), so slow start
+/// after idle has shrunk the primary's window to its initial 10 segments
+/// whatever the host load, and the batch (about 260 KB) needs the
+/// standby's bare TCP acks to arrive whole. They pass the delay
+/// ([`crate::rig::delay_toward_batch`]); delayed, the batch took
+/// [`ACK_DELAY`] and the primary went sole first.
+const ACK_DELAY_QUIET: Duration = Duration::from_millis(500);
 /// The client's reply timeout in the outage cases: nothing answers, so
 /// it only bounds the run.
 const OUTAGE_REPLY_TIMEOUT_MS: u64 = 2000;
@@ -1402,7 +1410,8 @@ fn partition_links() -> Vec<String> {
 }
 
 /// The delayed-ack plant, from the client's hold after ack K: delay what
-/// the replication link carries toward the primary, release the client
+/// the replication link carries toward the primary, keep the stream quiet
+/// [`ACK_DELAY_QUIET`], release the client
 /// for its last transaction, wait until the standby committed the batch
 /// holding the reply (its ack is then in the delay), and cut the
 /// replication link as the fault on ack K. Returns that epoch and the
@@ -1415,6 +1424,7 @@ fn delay_then_partition(rig: &mut Rig, out: &Path, release: &Path, k: u64) -> Re
         text: format!("delay primary-repl toward {PRIMARY} {us} us (acks in flight)"),
     })?;
     let before = committed(&read_receiver_log(out)?).last().copied();
+    thread::sleep(ACK_DELAY_QUIET);
     write_new(release, "released\n")?;
     let deadline = Instant::now() + SUPERVISOR_TIMEOUT;
     let e = loop {
