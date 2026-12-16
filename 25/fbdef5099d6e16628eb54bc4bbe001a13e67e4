@@ -1,0 +1,4 @@
+gate: FAST | implementer-reported, not re-run by orchestrator | 2026-12-16 | just e2e exit=0, 227 s, load 13-18; release-check pass; checkpatch 0/0
+TASK-0168 part 3: gate switch-off closes the filling epoch, released only rises; plant same-epoch-switch -> reprotect-same-epoch gate INVALID (red), reprotect-cycles PASS (green); pause/hold ranges overlap master (3 runs)
+limits: plant caught by numbering, not by an early frame; one seed per journey; nix fetch cache seeded locally with fork 7d1ec8c (unpushed)
+skipped: lint; BROAD n/a
