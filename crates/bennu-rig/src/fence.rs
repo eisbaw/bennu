@@ -890,11 +890,11 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
             sole_check(out, &seen, fault_t)?;
             let log = read(out, "supervisor.log")?;
             let status = read(out, &format!("status-{PRIMARY}"))?;
-            // Reported: the log line, and the status file until a new standby
-            // is protected again (the plant fires once).
+            // Reported: the log line, and the status file until the next
+            // standby's session starts (the plant fires once).
             let reported = status.contains("\nphase unprotected\n")
                 && status.contains("\ndegraded stalled epoch ")
-                || status.contains("\nphase protected\n") && log.contains(" reprotected term 2 ");
+                || log.contains(" standby-connected ");
             ensure(log.contains(" self-check-failed ") && reported, || {
                 format!("not degraded and reported: status:\n{status}")
             })?;

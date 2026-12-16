@@ -1070,6 +1070,8 @@ fn serve(cfg: &Config) -> Ended<()> {
     // liveness query: a thread that waits for a CPU silences one
     // detector, not both. Both live in this process, so a stopped or
     // hung supervisor silences both (TASK-0110): that is a failure.
+    // What the first heartbeats say, before the first session enters its phase.
+    PHASE.set(if cfg.start_sole { Phase::Unprotected } else { Phase::Seeding });
     let _heartbeats = match cfg.heartbeat {
         Some((to, period)) => {
             let live = Arc::new(start_liveness(&cfg.vm_dir, period)?);
@@ -1250,8 +1252,12 @@ fn serve(cfg: &Config) -> Ended<()> {
                     match waited {
                         // TASK-0169: a failed self-check degrades a primary serving
                         // under a witness: unprotected by its sole grant, reported.
+                        // Not with batches pipelined (PoC-G): they would leave
+                        // unlogged; that path ends, as a lost standby ends it.
                         Err(End::SelfCheck(why))
-                            if cfg.unprotected_after.is_some() && serving.is_some() =>
+                            if cfg.unprotected_after.is_some()
+                                && serving.is_some()
+                                && pipe.is_none() =>
                         {
                             let s = serving.as_ref().ok_or("degraded without a lease")?;
                             let term = self_check_failed(s, &why, gate.filling(), cfg, &mut log)?;

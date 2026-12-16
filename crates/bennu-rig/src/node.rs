@@ -38,7 +38,8 @@
 //! overwritten (bounded logs keep the newest [`ROLE_DIRS_KEPT`]); the
 //! status file at `status` (`role`, `term`, and for a primary `phase
 //! seeding|protected|unprotected`, `protected yes|no` and, after a failed
-//! self-check, `degraded <why>`), replaced whole. Each role start reclaims what earlier
+//! self-check, `degraded <why>` until the next standby's session starts),
+//! replaced whole. Each role start reclaims what earlier
 //! incarnations left on the RAM tmpfs (`<store>/standby-*`) and keeps one
 //! earlier VM directory (`<vm-dir>-old`), TASK-0170.
 
