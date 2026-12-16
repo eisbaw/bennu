@@ -17,8 +17,9 @@
 //! ([`start_legacy`]).
 //!
 //! - `fence-partition`: the replication and witness links are cut on ack K. Detect,
-//!   fence, grant, promote; PASS. Then the witness is restarted and must
-//!   refuse a second term 2 (`witness-restart`).
+//!   fence, grant, promote; PASS. Then the witness is killed (-9) and
+//!   restarted and must refuse a second term 2 (`witness-restart`); its
+//!   state is on the run directory's file system, not a tmpfs (TASK-0094).
 //! - `fence-grant-before-fence`: planted witness, grants first and fences
 //!   [`crate::witness::PLANT_FENCE_DELAY`] later: the standby's RARP
 //!   precedes the fence, FAIL `promoted-before-kill`.
@@ -494,7 +495,15 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     } else {
         None
     };
-    rig.mount_tmpfs("witness-state")?;
+    if case == Case::Partition {
+        // TASK-0094: the journey that kill -9s and restarts the witness
+        // keeps its lease on the run directory's own file system (a
+        // synced write, as a deployed witness's), not a tmpfs.
+        let d = out.join("witness-state");
+        fs::create_dir(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+    } else {
+        rig.mount_tmpfs("witness-state")?;
+    }
     let mut wit = start_witness(&mut rig, out, witness_at, agent, plant, "")?;
     log_lease(&mut rig, out)?;
     if journal {
@@ -1649,7 +1658,7 @@ fn sole_check(out: &Path, seen: &[Seen], fault_t: u64) -> Result<()> {
     ensure(early == 0, || {
         format!("{early} guest frame(s) of {PRIMARY} after the fault and before the witness's sole grant: output before the grant")
     })?;
-    let lease = read(out, "witness-state/lease").and_then(|t| witness::Lease::parse(&t))?;
+    let lease = read(out, "witness-state/lease").and_then(|t| witness::read_state(t.as_bytes()))?;
     let want = FIRST_TERM + 1;
     let sup_log = read(out, "supervisor.log")?;
     let end = crate::trigger::scan(&read(out, "client.log")?).end;
@@ -2182,7 +2191,7 @@ mod tests {
 /// sole), when the supervisor logged `unprotected`, and fault -> the
 /// client's next reply. Information; the verdict does not read it.
 fn protection_report(out: &Path, scenario: &str, fault_t: u64) -> Result<()> {
-    let lease = read(out, "witness-state/lease").and_then(|t| witness::Lease::parse(&t))?;
+    let lease = read(out, "witness-state/lease").and_then(|t| witness::read_state(t.as_bytes()))?;
     let sole_t = stamp_of(&read(out, "supervisor.log")?, "unprotected", "term");
     let next = next_ack(out, fault_t)?;
     let ms = |t: Option<u64>| t.map_or("none".to_string(), |t| format!("{:.1}", t.saturating_sub(fault_t) as f64 / 1e6));
@@ -2226,7 +2235,7 @@ fn protection_expected(
 /// Log the witness's lease as its state file holds it now (`lease <term>
 /// <holder>`): the witness's own record, read by the rig.
 pub(crate) fn log_lease(rig: &mut Rig, out: &Path) -> Result<()> {
-    let l = read(out, "witness-state/lease").and_then(|t| witness::Lease::parse(&t))?;
+    let l = read(out, "witness-state/lease").and_then(|t| witness::read_state(t.as_bytes()))?;
     rig.event(|t| RigEvent::Lease {
         t,
         term: l.term,
