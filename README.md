@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/bennu-logo.svg" alt="Bennu" width="480"></p>
 
-[![Status: v0.1 experimental](https://img.shields.io/badge/status-v0.1_experimental-orange)](#status) [![Rust](https://img.shields.io/badge/built_with-Rust-b7410e?logo=rust)](Cargo.toml) [![QEMU fork](https://img.shields.io/badge/QEMU%2FKVM-fork-ff6600?logo=qemu&logoColor=white)](qemu-patches) [![Nix flake](https://img.shields.io/badge/Nix-flake-5277c3?logo=nixos&logoColor=white)](flake.nix)
+[![Status: v0.1 experimental](https://img.shields.io/badge/status-v0.1_experimental-orange)](#status) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) [![Rust](https://img.shields.io/badge/built_with-Rust-b7410e?logo=rust)](Cargo.toml) [![QEMU fork](https://img.shields.io/badge/QEMU%2FKVM-fork-ff6600?logo=qemu&logoColor=white)](qemu-patches) [![Nix flake](https://img.shields.io/badge/Nix-flake-5277c3?logo=nixos&logoColor=white)](flake.nix)
 
 **Bennu is [Remus](https://www.usenix.org/legacy/event/nsdi08/tech/full_papers/cully/cully.pdf), but for QEMU/KVM.** A protected VM runs on a primary host. A paused copy on a standby host is brought up to date many times a second, and nothing the guest sends leaves the host until the standby holds the checkpoint that produced it. When the primary dies, the standby resumes from that checkpoint. Clients see a pause of tens of milliseconds, not a lost transaction or a broken TCP connection.
 
@@ -142,3 +142,7 @@ Bennu protects one VM against the loss of its host, with no lost output. It is t
 - [docs/install.md](docs/install.md): the shipping package on hosts.
 - [docs/prior-art.md](docs/prior-art.md): Remus, COLO and others, with the mechanisms borrowed and traps avoided.
 - [docs/poc-figures/](docs/poc-figures/): figures of each proof of concept.
+
+## License
+
+MIT, see [LICENSE](LICENSE). The QEMU fork in `qemu/` keeps QEMU's own licenses (GPL-2.0 and others; see `qemu/COPYING` and `qemu/LICENSE`).
