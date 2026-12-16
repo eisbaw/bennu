@@ -9,3 +9,17 @@ description = "Local namespace rig: nodes, switch, link cuts, captures, kill, se
 bennu-wire = { path = "../bennu-wire" }
 bennu-pagecodec = { path = "../bennu-pagecodec" }
 bennu-harness = { path = "../bennu-harness" }
+
+[features]
+# The rig's planted bugs and faults. The shipping package (nix/bennu.nix)
+# builds `bennu` without them.
+default = ["plants"]
+plants = []
+
+[[bin]]
+name = "bennu-rig"
+path = "src/main.rs"
+
+[[bin]]
+name = "bennu"
+path = "src/bin/bennu.rs"

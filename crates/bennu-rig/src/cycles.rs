@@ -32,6 +32,17 @@
 //! (boot, first seed) nothing is judged. `failover-cycles` in the run
 //! directory holds the timing.
 //!
+//! `failover-cycles-supervisor` (TASK-0139 AC 1): each round's fault is
+//! a kill -9 of the primary's supervisor, its QEMU alive. The node agent
+//! does not handle a role killed: it stops its QEMU and ends, as under
+//! systemd, whose unit then restarts it ([`RESTART`] later, its
+//! `RestartSec`) with the same command line. The standby's detector, the
+//! witness's fence and grant promote the standby. The restarted node, its
+//! fence lifted by the rig as a rebooting fence would, reads the lease and
+//! comes back a standby, re-protected; the second round's failover is
+//! judged as the first. No operator step: the rig only kills, restarts
+//! the agent and lifts the fence.
+//!
 //! Planted (`-ignore-lease`, AC 2): the old primary comes back ignoring
 //! the lease and boots its guest as a primary (its first role only). The
 //! rig polls the returning node's QEMU, sees it running and logs it as an
@@ -62,6 +73,11 @@ use crate::topology::{self as topo, GUEST_IP, GUEST_MAC, PRIMARY, STANDBY};
 
 /// Failovers in a run (the plant stops after the second round's).
 const ROUNDS: u32 = 3;
+/// The node unit's `RestartSec` (nix/units/bennu-node.service): how long
+/// after its agent ended `failover-cycles-supervisor` starts it again.
+const RESTART: Duration = Duration::from_secs(5);
+/// Bounds the node agent's own end after its supervisor was killed.
+const NODE_END_BOUND: Duration = Duration::from_secs(10);
 /// The ack each round's kill fires on, and the transactions after it.
 const KILL_ACK: u64 = 30;
 const AFTER_KILL: u64 = 30;
@@ -88,12 +104,13 @@ struct Round {
 }
 
 pub fn run(out: &Path, seed: u64, scenario: &str) -> Result<()> {
-    let (plant, rounds) = match scenario {
-        "failover-cycles" => (false, ROUNDS),
+    let (plant, rounds, sup_kill) = match scenario {
+        "failover-cycles" => (false, ROUNDS, false),
         // TASK-0170: ten role changes, then the directories are counted.
-        "failover-cycles-5" => (false, 5),
+        "failover-cycles-5" => (false, 5, false),
         // The plant's verdict is its second round's: it stops there.
-        "failover-cycles-ignore-lease" => (true, 2),
+        "failover-cycles-ignore-lease" => (true, 2, false),
+        "failover-cycles-supervisor" => (false, 2, true),
         _ => return Err(format!("{scenario}: not a failover-cycles journey")),
     };
     let sched = journey_setup_with(out, seed, scenario, POSITIVE_REPLY_TIMEOUT_MS, HoldAt::None, |s| {
@@ -160,9 +177,15 @@ pub fn run(out: &Path, seed: u64, scenario: &str) -> Result<()> {
         let trigger = wait_kill_ack(&mut rig, &mut client, &dir, &sched)?;
         // The standby must still be paused at the kill.
         observe(&mut rig, s, &mut observed)?;
-        let kill_t = rig.kill_node_frozen(p, Some(trigger.seq))?;
         let i = handle(&mut handles, p);
-        crate::rig::stop_tree(handles[i].1.child()).map_err(|e| format!("{p} node: {e}"))?;
+        let (kill_t, ended) = if sup_kill {
+            let t = kill_supervisor(&mut rig, out, p, &mut handles[i].1, trigger.seq)?;
+            (t, Some(Instant::now()))
+        } else {
+            let t = rig.kill_node_frozen(p, Some(trigger.seq))?;
+            crate::rig::stop_tree(handles[i].1.child()).map_err(|e| format!("{p} node: {e}"))?;
+            (t, None)
+        };
         let mut row = Round { killed: p.into(), kill_t, ..Round::default() };
         row.promoted_t = wait_running(&mut rig, s, &mut observed, PROMOTED_BOUND)?;
         let st = client.wait().map_err(|e| format!("client wait: {e}"))?;
@@ -190,6 +213,10 @@ pub fn run(out: &Path, seed: u64, scenario: &str) -> Result<()> {
             t,
             text: format!("fence of {p} lifted: the witness's lease is term {} held by {s}", lease.term),
         })?;
+        if let Some(ended) = ended {
+            // systemd's RestartSec, from the agent's end.
+            std::thread::sleep(RESTART.saturating_sub(ended.elapsed()));
+        }
         row.back_t = now_ns();
         for l in topo::links_of(p) {
             rig.restore(&l)?;
@@ -265,6 +292,29 @@ pub fn run(out: &Path, seed: u64, scenario: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The fault of a `failover-cycles-supervisor` round: SIGKILL `node`'s
+/// supervisor (by its node log), its QEMU alive, stamped as the round's
+/// kill. Its node agent must end by itself, stopping its QEMU (a killed
+/// role is nothing it handles); then the guest is dead. The links stay up
+/// until the witness's fence cuts them. Returns the kill's stamp.
+fn kill_supervisor(rig: &mut Rig, out: &Path, node: &str, agent: &mut Supervisor, after_ack: u64) -> Result<u64> {
+    let pid = crate::node::last_pid(&nodes::log(out, node)?, "supervisor")
+        .ok_or_else(|| format!("node-{node}.log: no supervisor pid"))?;
+    let t = rig.event(|t| RigEvent::Kill { t, node: node.into(), after_ack: Some(after_ack) })?;
+    crate::rig::signal(pid, "KILL")?;
+    let deadline = Instant::now() + NODE_END_BOUND;
+    while crate::rig::alive(agent.child().id()) {
+        ensure(Instant::now() < deadline, || {
+            format!("the {node} node still runs {NODE_END_BOUND:?} after its supervisor was killed")
+        })?;
+        std::thread::sleep(POLL);
+    }
+    rig.remove_guest(node)?;
+    crate::rig::stop_tree(agent.child()).map_err(|e| format!("{node} node: {e}"))?;
+    rig.event(|t| RigEvent::Dead { t, node: node.into() })?;
+    Ok(t)
 }
 
 /// `<name>/`, created.

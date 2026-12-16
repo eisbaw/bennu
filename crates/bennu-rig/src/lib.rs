@@ -15,6 +15,7 @@ pub mod archive;
 pub mod artifacts;
 pub mod capture;
 pub mod checkpoint;
+pub mod cli;
 pub mod crashpoint;
 pub mod cycles;
 pub mod delta;
@@ -64,3 +65,12 @@ pub mod vm;
 pub mod waterlevel;
 pub mod weather;
 pub mod witness;
+
+/// Whether this build has the rig's planted bugs and faults (the `plants`
+/// feature, on by default; the shipping package builds without it). Plant
+/// branches test this constant first, so without the feature they fold
+/// away: `just release-check` finds none of their log words in the binary.
+pub const PLANTS: bool = cfg!(feature = "plants");
+
+/// What a build without plants says when one is asked for.
+pub const NO_PLANTS: &str = "this build has no plants (built without the plants feature)";

@@ -58,15 +58,36 @@
           "qemu/ submodule is not initialised: run `git submodule update --init qemu`";
         pkgs.callPackage ./nix/qemu.nix { qemuDir = ./qemu; };
 
+      # The rig's QEMU: the same build with the planted bugs and faults the
+      # rig's plant journeys need. The dev build (`just qemu-build`) uses it.
+      qemu-rig = qemu.override { plants = true; };
+
+      # The Rust workspace alone, so edits elsewhere do not rebuild the guest.
+      workspaceSrc = lib.fileset.toSource {
+        root = ./.;
+        fileset = lib.fileset.unions [
+          ./Cargo.toml
+          ./Cargo.lock
+          ./crates
+        ];
+      };
+
       # The RAM-only reference guest: kernel + initramfs with the static
-      # transaction server as init. Only the Rust workspace is its source.
-      guest = pkgs.callPackage ./nix/guest.nix {
+      # transaction server as init.
+      guest = pkgs.callPackage ./nix/guest.nix { inherit workspaceSrc; };
+
+      # The shipping package (no plants): `bennu`, its systemd units and
+      # the shipping QEMU; what a lab host gets by `nix copy`.
+      bennu = pkgs.callPackage ./nix/bennu.nix {
+        inherit qemu;
+        # The rig's crate embeds acceptance/ files (include_str!).
         workspaceSrc = lib.fileset.toSource {
           root = ./.;
           fileset = lib.fileset.unions [
             ./Cargo.toml
             ./Cargo.lock
             ./crates
+            ./acceptance
           ];
         };
       };
@@ -116,20 +137,32 @@
       "bennu needs Nix >= ${minNix}, found ${builtins.nixVersion}";
     {
       packages.${system} = {
-        inherit qemu guest guest-smp;
+        inherit
+          bennu
+          qemu
+          qemu-rig
+          guest
+          guest-smp
+          ;
+        default = bennu;
+        # The units under systemd in a NixOS VM: start, restart after kill -9,
+        # the lease read back by a restarted witness (`just units-test`).
+        units-test = pkgs.testers.runNixOSTest (import ./nix/units-test.nix { inherit bennu; });
       };
 
       devShells.${system}.default = pkgs.mkShell {
         # QEMU's build inputs, so `just qemu-build` uses the same toolchain.
-        inputsFrom = [ qemu ];
+        inputsFrom = [ qemu-rig ];
         # Read by `just qemu-build`: one definition for both QEMU builds.
-        QEMU_CONFIGURE_FLAGS = lib.escapeShellArgs qemu.configureFlags;
-        QEMU_SUBPROJECTS = qemu.subprojects;
+        QEMU_CONFIGURE_FLAGS = lib.escapeShellArgs qemu-rig.configureFlags;
+        QEMU_SUBPROJECTS = qemu-rig.subprojects;
         packages = [
           pkgs.just
           pkgs.git
           # QEMU's checkpatch.pl (just checkpatch)
           pkgs.perl
+          # systemd-analyze verify of the shipping units (just release-check)
+          pkgs.systemd
           hyp.packages.${system}.default
           backlog.packages.${system}.default
         ]

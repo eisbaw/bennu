@@ -243,6 +243,8 @@ pub fn run_delta(
     // The generation the standby holds (0: none yet).
     let held = Arc::new(AtomicU64::new(0));
     let armed = Arc::new(AtomicBool::new(false));
+    let plant = crate::PLANTS && plant;
+    let preship_apply_early = crate::PLANTS && preship_apply_early;
     if plant {
         watch_stdin(
             Arc::clone(&armed),
@@ -255,7 +257,7 @@ pub fn run_delta(
     }
     // PoC-J's plant: armed on its own flag, cleared once it fired.
     let reemit = Arc::new(AtomicBool::new(false));
-    if detect.as_ref().is_some_and(|d| d.plant_early_reemit) {
+    if crate::PLANTS && detect.as_ref().is_some_and(|d| d.plant_early_reemit) {
         watch_stdin(Arc::clone(&reemit), log.to_path_buf(), "early-reemit");
     }
     // Started before `listening`, so it holds every frame from the start.
@@ -445,6 +447,8 @@ fn serve(
     memory: bool,
 ) -> std::result::Result<(), StreamEnd> {
     let (plant, crash_point, armed) = plants;
+    let plant = crate::PLANTS && plant;
+    let apply_early = crate::PLANTS && apply_early;
     let (stream, peer) = listener.accept().map_err(|e| format!("accept: {e}"))?;
     crate::tcpopt::tune_replication(std::os::fd::AsRawFd::as_raw_fd(&stream))?;
     let mut reply = stream.try_clone().map_err(|e| format!("{peer}: {e}"))?;
@@ -666,7 +670,7 @@ fn serve(
         let committed_t = now_ns();
         held = h.epoch;
         held_gen.store(held, Ordering::SeqCst);
-        if !batch.frames.is_empty() && reemit.swap(false, Ordering::SeqCst) {
+        if crate::PLANTS && !batch.frames.is_empty() && reemit.swap(false, Ordering::SeqCst) {
             // Planted: emits while the primary holds authority, before
             // this ack lets the primary release the same frames.
             let n = reemit_frames(batch.frames)?;
@@ -1011,7 +1015,7 @@ fn run_detector(
             }
         };
         let Some((h, cause)) = ask else { continue };
-        if d.plant_promote_first {
+        if crate::PLANTS && d.plant_promote_first {
             break (h, cause);
         }
         // Still applying: a refusal leaves the primary served exactly as
@@ -1023,7 +1027,7 @@ fn run_detector(
                 let age = age.map_or(0, |a| u64::try_from(a.as_nanos()).unwrap_or(u64::MAX));
                 armed = now_ns().saturating_sub(age);
             }
-            Asked::Stale(lease) if d.plant_adopt_term => {
+            Asked::Stale(lease) if crate::PLANTS && d.plant_adopt_term => {
                 // Planted: carry the lease's term as if resynced, while the
                 // RAM file holds the old generation.
                 append(log, &format!("planted-adopt-term {lease}"))?;
@@ -1066,7 +1070,7 @@ fn run_detector(
         Ok::<_, String>(p)
     })?;
     append(log, &detect::render_self_promoted(&p))?;
-    if d.plant_promote_first {
+    if crate::PLANTS && d.plant_promote_first {
         // Planted: the claim, and so the fence, only after the promotion.
         claim_until_granted(&d.witness, log)?;
     }

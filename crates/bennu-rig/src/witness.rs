@@ -518,7 +518,7 @@ fn answer(
 ) -> String {
     let node = claim.node.as_str();
     // Planted: the witness's own silence is not asked.
-    let age = if cfg.plant_grant_on_claim {
+    let age = if crate::PLANTS && cfg.plant_grant_on_claim {
         Some(Duration::MAX)
     } else {
         holder_heard_age
@@ -543,7 +543,7 @@ fn answer(
                 term,
                 holder: node.to_string(),
             };
-            if cfg.plant_grant_before_fence {
+            if crate::PLANTS && cfg.plant_grant_before_fence {
                 // Planted: the lease moves and the grant goes out before
                 // the old holder is fenced.
                 if let Err(e) = store(&cfg.state, &next) {

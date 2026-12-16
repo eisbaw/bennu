@@ -24,3 +24,10 @@ opt-level = 3
 # batch framing) and the receiver's commit and apply are measured paths.
 [profile.dev.package.bennu-rig]
 opt-level = 3
+
+# The shipping package (nix/bennu.nix). Whole-program LTO also drops what
+# the shipping binary never calls, so `just release-check` can show the
+# rig's plant words are absent from it.
+[profile.release]
+lto = "fat"
+codegen-units = 1
