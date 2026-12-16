@@ -1,0 +1,3 @@
+gate: FAST | implementer-reported, not re-run by orchestrator | 2026-12-16 | just e2e exit=0, 303 s, load 20->62; one PRD sentence reworded after e2e start
+investigation, no code fix: partition-qemu-dies ~220 ms = client TCP RTO (request lost at dead QEMU); journal on (pocj-qemu-dies) 22-36 ms (4 runs); RTO floor 5 ms 30-55 ms (4 runs); H-255253da supported
+new scenarios not in e2e; journal injection checked by hand only
