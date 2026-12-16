@@ -1,0 +1,3 @@
+gate: FAST | implementer-reported, not re-run by orchestrator | 2026-12-16 | just e2e exit=0, 238 s, load 33.0->16.3
+TASK-0182: partition-old-primary-returns-late-ack-any 9/15 capture errors before -> 0/25 after (load 82-141); -late-ack 5/5; partition-old-primary-returns 5/5
+skipped: lint (advisory); BROAD n/a
