@@ -415,7 +415,20 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     // that crossed just before the cut releases one more epoch after it).
     // Re-protection (TASK-0138): the client parks at the kill until the
     // cycles before it are done.
-    let hold = if delayed || outage || opts.reprotect.is_some() {
+    // A node that serves through the checker's reference instant can have
+    // a reply in flight at it: its frame captured just before, the
+    // client's ack just after, read as INVALID ack-before-reply-frame.
+    // Exposed: a plant whose standby serves before the fence (the fence
+    // lands at any phase of its replies), and a standby-side fault the
+    // primary serves on through (a reply crosses whenever the rig is slow
+    // to fire it). The client holds after ack K and is released once the
+    // reference instant is logged: the fence, or the fault.
+    let fence_late = matches!(case, Case::GrantBeforeFence | Case::PromoteBeforeGrant);
+    let standby_side = matches!(
+        case,
+        Case::StandbyKilled { .. } | Case::ReceiverKilled { .. }
+    );
+    let hold = if delayed || outage || fence_late || standby_side || opts.reprotect.is_some() {
         HoldAt::KillAck
     } else {
         HoldAt::None
@@ -771,6 +784,14 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         "{scenario}: fault on ack {} at {fault_t}",
         trigger.seq
     ));
+    if standby_side && opts.reprotect.is_none() {
+        // Before the status check: going unprotected may need a held reply.
+        write_new(&release, "released\n")?;
+    } else if fence_late {
+        let l = wait_log_line(out, "rig.log", "fence", DETECT_PROMOTE_TIMEOUT)?;
+        say(&format!("{scenario}: client released after '{l}'"));
+        write_new(&release, "released\n")?;
+    }
     if let Some(before) = status_before {
         status_check(&rig, out, scenario, before, fault_t)?;
     }
