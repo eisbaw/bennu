@@ -3,11 +3,11 @@ id: TASK-0182
 title: >-
   partition-old-primary-returns: rig reads vm-primary/emit.pcap after the old
   primary's node re-roled and moved it to vm-primary-old
-status: In Progress
+status: Done
 assignee:
   - '@claude'
 created_date: '2026-12-16T08:48:41Z'
-updated_date: '2026-12-16T10:20:09Z'
+updated_date: '2026-12-16T10:24:31Z'
 labels:
   - hardening
   - flake
@@ -36,3 +36,9 @@ Fix: fence.rs start() hard-links vm-primary/emit.pcap to <out>/emit-primary.pcap
 Also found: on master a re-roled run that did NOT error read the NEW standby QEMU's header-only (24 B) emit.pcap: the gate oracle then said FAIL unknown-frame, emitted 0 (e.g. flakeB/sib-partition-old-primary-returns-late-ack/run-501), hidden because the gate oracle is informational outside re-protection runs. With the fix those runs give gate PASS (emitted 29, run 2101).
 Repro (bennu-rig scenario, 64 burners): master partition-old-primary-returns-late-ack-any 9/15 'vm-primary/emit.pcap: No such file' (load 98-116; every re-roled run). Fixed: 0/25 capture errors (16 re-roled, load 82-141), link size = first QEMU's dump in all 35 runs; late-ack 5/5 PASS, partition-old-primary-returns 5/5 PASS (load 63-82). One fixed run (seed 2003, load 127) errored on an extra reason query-failed: separate, recorded in hyp H-3431ffb8 / E-4f1c00dc. Data: scratchpad/flake182/{before-load,after-load,after-late,after-returns}/summary
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+The rig hard-links the primary QEMU's filter-dump to <out>/emit-primary.pcap at ready and judges the link, so a node that re-roles (vm-primary -> vm-primary-old) no longer leaves the oracle reading a missing file or the new standby QEMU's empty dump. Repro late-ack-any under 64 burners: master 9/15 errors (load 98-116), fixed 0/25 capture errors (16 re-roled, load 82-141) plus late-ack 5/5 and partition-old-primary-returns 5/5 PASS. Gate: just e2e exit 0, 238 s, load 33->16. Separate query-failed seen once (hyp H-3431ffb8).
+<!-- SECTION:FINAL_SUMMARY:END -->
