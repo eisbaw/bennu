@@ -156,9 +156,14 @@ pub fn node_of(link_name: &str) -> Option<&'static str> {
     link(link_name).map(|l| l.node)
 }
 
-/// The node whose link has address `ip`.
+/// The node whose link, or WireGuard tunnel ([`crate::tunnel`]), has
+/// address `ip`.
 pub fn node_at(ip: Ipv4Addr) -> Option<&'static str> {
-    links().into_iter().find(|l| l.addr == Some(ip)).map(|l| l.node)
+    links()
+        .into_iter()
+        .find(|l| l.addr == Some(ip))
+        .map(|l| l.node)
+        .or_else(|| crate::tunnel::node_at(ip))
 }
 
 /// Address of `node` on `segment`.

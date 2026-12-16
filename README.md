@@ -116,6 +116,24 @@ On the host, link the unit you need from
   $BENNU_WITNESS_ARGS` from `/etc/bennu/witness.env`; its lease lives in
   `/var/lib/bennu`.
 
+Link security is the hosts' job: put both data hosts and the witness on
+one WireGuard mesh (static keys), give every address in `node.conf`
+(`listen`, `peer`, `heartbeat`, `peer-heartbeat`, `probe`, `witness`)
+and the witness's `--listen` as a tunnel address, and on each of the
+three hosts drop packets for a tunnel address that did not come out of
+the tunnel (Linux accepts them on any interface otherwise):
+
+```
+nft add table inet bennu-tunnel
+nft add chain inet bennu-tunnel input '{ type filter hook input priority 0; policy accept; }'
+nft add rule inet bennu-tunnel input ip daddr 10.0.4.0/24 iifname != '{ "wg0", "lo" }' counter drop
+```
+
+with your tunnel's subnet and interface. The rig runs exactly this
+(`crates/bennu-rig/src/tunnel.rs`); its `forge-*` checks show a forged
+heartbeat, claim or batch ack from a clear segment unheard with the rule
+and accepted without it.
+
 `bennu status --config /etc/bennu/node.conf` prints the node's role,
 term, phase and newest acknowledged checkpoint with its age; it exits 1
 when a primary is unprotected, seeding or degraded.
@@ -128,10 +146,10 @@ same node agent is `bennu-rig node --config FILE`.
 
 - Single host only: all nodes share one kernel and CPU pool.
 - RAM-only guests, one NIC, one standby.
-- No link encryption in the shipping path yet. A host WireGuard tunnel
-  for replication and heartbeats was measured on the rig with no visible
-  cost (`-wg` eval cells, eval/comparison.md); the witness link and
-  refusal of spoofed traffic are open (TASK-0141).
+- The protocols themselves are unauthenticated. Link security is the
+  hosts' WireGuard tunnel (see below), shown on the rig only: the
+  shipping package does not set up the tunnel or its filter, keys are
+  static, and the fence agent's link is not covered.
 - The fork's checkpoint stream is not loadable by stock QEMU.
 - Real fencing (power control) is not built yet: the witness's fence
   agent is the rig's.

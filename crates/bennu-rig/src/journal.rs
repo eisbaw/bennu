@@ -282,7 +282,7 @@ impl RawLink {
         Ok(())
     }
 
-    fn recv(&self, buf: &mut [u8]) -> Result<usize> {
+    pub(crate) fn recv(&self, buf: &mut [u8]) -> Result<usize> {
         // SAFETY: `buf` is valid and writable for its length.
         let n = unsafe { recv(self.fd.as_raw_fd(), buf.as_mut_ptr(), buf.len(), 0) };
         usize::try_from(n)
