@@ -431,9 +431,8 @@ able to reproduce and debug from that directory alone.
 
 `just e2e` runs `just test` and adds simulated failover; it must pass before
 every commit, and runs outside the Nix sandbox (it needs `/dev/kvm` and
-namespaces). `just lint` does not block commits (decision 11). The e2e
-recipe still runs lint first, so a lint failure stops that recipe until the
-Justfile drops the dependency. `nix flake check` covers lint and unit tests
+namespaces). `just lint` does not block commits (decision 11) and
+`just e2e` does not run it. `nix flake check` covers lint and unit tests
 only. Lab results gate milestones, not commits. Acceptance tests live in
 `acceptance/` and are changed in their own commits, so a fix cannot quietly
 weaken the test that caught the bug; `just lint` flags a commit that mixes

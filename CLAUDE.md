@@ -20,7 +20,7 @@ invariants, decisions, and the development and test workflow. Then read
 ## Workflow
 
 - Dev environment: `nix develop` (flake). Run Justfile recipes inside it.
-- `just e2e` (which runs lint and test first) must pass before every commit.
+- `just e2e` (which runs `just test` first; `just lint` is advisory) must pass before every commit.
 - QEMU is a git submodule (see PRD pitfalls on flakes and submodules). Use
   `just qemu-build` for incremental development builds.
 - The fork is `qemu-bennu.git` beside this repo's origin (`.gitmodules`
