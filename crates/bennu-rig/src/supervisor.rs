@@ -405,6 +405,11 @@ pub enum Plant {
     /// it serves on unprotected under that term without asking
     /// (`planted-open-without-grant <T>`). From the start, not armed.
     OpenWithoutGrant,
+    /// TASK-0133: once armed by `false-qemu-gone` on stdin, both
+    /// heartbeats say QEMU is gone ([`crate::detect::QEMU_GONE`]) while it
+    /// runs. The standby claims at once; the witness must fence the live
+    /// primary before its grant: one emitter.
+    FalseQemuGone,
 }
 
 /// The field `--plant dev-field` changes: the 16550 scratch register of
@@ -430,6 +435,7 @@ impl Plant {
             Plant::BlindTrigger => Some("blind-trigger"),
             Plant::ReleaseAhead => Some("release-ahead"),
             Plant::FailFused => Some("fail-fused"),
+            Plant::FalseQemuGone => Some("false-qemu-gone"),
             Plant::None
             | Plant::DropPage
             | Plant::ClearDirtyBit
@@ -961,8 +967,30 @@ struct ForkBatch {
 /// supervisor holds is that QEMU's).
 pub fn run(cfg: &Config) -> Ended<()> {
     match serve(cfg) {
-        Err(End::Fatal(e)) if crate::qmp::closed_seen() => Err(End::PrimaryGone(e)),
+        Err(End::Fatal(e)) if crate::qmp::closed_seen() => {
+            last_gasp(cfg);
+            Err(End::PrimaryGone(e))
+        }
         r => r,
+    }
+}
+
+/// QEMU is gone: say so to the standby and the witness from this thread
+/// before the process exits, so they claim and grant at once instead of
+/// waiting out a silence (TASK-0133). The heartbeat threads say the same
+/// from the close on, but sleep between sends and end with the process.
+/// Best effort: a lost datagram costs the silent bound, as before.
+fn last_gasp(cfg: &Config) {
+    let Some((to, _)) = cfg.heartbeat else { return };
+    let beat = crate::detect::render(0, now_ns(), crate::detect::QEMU_GONE, PHASE.get());
+    let sock = match UdpSocket::bind("0.0.0.0:0") {
+        Ok(s) => s,
+        Err(e) => return eprintln!("bennu-rig supervise: last gasp: socket: {e}"),
+    };
+    for a in std::iter::once(to).chain(cfg.witness_heartbeat) {
+        if let Err(e) = sock.send_to(beat.as_bytes(), a) {
+            eprintln!("bennu-rig supervise: last gasp to {a}: {e}");
+        }
     }
 }
 
@@ -1072,12 +1100,18 @@ fn serve(cfg: &Config) -> Ended<()> {
     // hung supervisor silences both (TASK-0110): that is a failure.
     // What the first heartbeats say, before the first session enters its phase.
     PHASE.set(if cfg.start_sole { Phase::Unprotected } else { Phase::Seeding });
+    let planted = Arc::new(AtomicBool::new(false));
+    if let Some(word) = cfg.plant.stdin_word() {
+        watch_stdin(Arc::clone(&planted), word);
+    }
+    let fake_gone = (cfg.plant == Plant::FalseQemuGone).then(|| Arc::clone(&planted));
     let _heartbeats = match cfg.heartbeat {
         Some((to, period)) => {
             let live = Arc::new(start_liveness(&cfg.vm_dir, period)?);
-            let mut g = vec![start_heartbeat("heartbeat", to, period, Arc::clone(&live))];
+            let first = start_heartbeat("heartbeat", to, period, Arc::clone(&live), fake_gone.clone());
+            let mut g = vec![first];
             if let Some(w) = cfg.witness_heartbeat {
-                g.push(start_heartbeat("witness-heartbeat", w, period, live));
+                g.push(start_heartbeat("witness-heartbeat", w, period, live, fake_gone));
             }
             g.into_iter().collect::<Result<Vec<_>>>()?
         }
@@ -1098,10 +1132,6 @@ fn serve(cfg: &Config) -> Ended<()> {
         migrate_params.trim()
     )
     .map_err(|e| format!("supervisor log: {e}"))?;
-    let planted = Arc::new(AtomicBool::new(false));
-    if let Some(word) = cfg.plant.stdin_word() {
-        watch_stdin(Arc::clone(&planted), word);
-    }
     let crash_armed = Arc::new(AtomicBool::new(false));
     if cfg.crash_point.is_some() {
         watch_stdin(Arc::clone(&crash_armed), crashpoint::ARM);
@@ -2844,11 +2874,17 @@ impl Drop for HeartbeatGuard {
 /// periods after the previous one is logged with what the thread did in
 /// between ([`describe_gap`]); the returned guard logs the silence since
 /// the last send when [`run`] returns.
+///
+/// Once a monitor of this process saw QEMU close it, each heartbeat says
+/// QEMU is gone ([`crate::detect::QEMU_GONE`], TASK-0133), so the standby
+/// and the witness need not wait out a silence; `fake_gone` (the
+/// `false-qemu-gone` plant, armed) says so while QEMU runs.
 fn start_heartbeat(
     name: &'static str,
     to: SocketAddr,
     period: Duration,
     live: Arc<Liveness>,
+    fake_gone: Option<Arc<AtomicBool>>,
 ) -> Result<HeartbeatGuard> {
     let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("{name} socket: {e}"))?;
     let pin = match std::env::var("BENNU_PIN_HEARTBEAT") {
@@ -2881,7 +2917,13 @@ fn start_heartbeat(
             seq += 1;
             let t = now_ns();
             let outstanding = live.pending.load(Ordering::SeqCst) != 0;
-            let qemu_stall_us = stall.step(t, outstanding, live.sample());
+            let gone = crate::qmp::closed_seen()
+                || fake_gone.as_ref().is_some_and(|f| f.load(Ordering::SeqCst));
+            let qemu_stall_us = if gone {
+                crate::detect::QEMU_GONE
+            } else {
+                stall.step(t, outstanding, live.sample())
+            };
             let beat = crate::detect::render(seq, t, qemu_stall_us, PHASE.get());
             if let Err(e) = sock.send_to(beat.as_bytes(), to) {
                 eprintln!("bennu-rig supervise: {name} {seq} to {to}: {e}");

@@ -134,6 +134,11 @@ pub enum Case {
     PrimaryKilled,
     /// The primary's QEMU dies, its supervisor, kernel and links live.
     QemuDies,
+    /// TASK-0133, planted: on ack K the primary's supervisor says QEMU
+    /// is gone while it runs (`--plant false-qemu-gone`). The standby
+    /// claims at once; the witness fences the live primary before its
+    /// grant: promoted, one emitter.
+    FalseQemuGone,
     /// The primary's client link cut: the primary keeps authority, no
     /// one detects it (an outage).
     ClientCut,
@@ -682,6 +687,12 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
             crate::rig::stop_tree(recv.child()).map_err(|e| format!("standby node: {e}"))?;
             t
         }
+        Case::FalseQemuGone => {
+            // Stamped first: nothing the plant causes can precede the fault.
+            let t = rig.planted_on_ack(&format!("{PRIMARY}-supervisor"), "false-qemu-gone", trigger.seq)?;
+            sup.arm("false-qemu-gone")?;
+            t
+        }
         Case::SelfCheck { .. } => {
             sup.arm("blind-trigger")?;
             rig.planted_on_ack(&format!("{PRIMARY}-supervisor"), "blind-trigger", trigger.seq)?
@@ -816,6 +827,7 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         Case::Partition
         | Case::OldPrimaryReturns { .. }
         | Case::QemuDies
+        | Case::FalseQemuGone
         | Case::PrimaryKilled
         | Case::Weather { failover: true }
         | Case::DelayedAck { fence: true }
@@ -952,6 +964,9 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     if let Case::Freeze(what) = case {
         freeze_check(out, scenario, what, fault_t)?;
     }
+    if matches!(case, Case::QemuDies | Case::FalseQemuGone) {
+        gone_check(out, scenario, fault_t)?;
+    }
     if let Some(t) = blip_t {
         refused_then_promoted(out, scenario, t, fault_t)?;
     }
@@ -1076,6 +1091,35 @@ fn freeze_check(out: &Path, scenario: &str, what: Frozen, fault_t: u64) -> Resul
             )
         },
     )
+}
+
+/// `partition-qemu-dies` (TASK-0133): the standby put the fault to the
+/// witness (its `suspected` line, before the fence) for cause `qemu-gone`,
+/// within [`crate::detect::HOLDER_TIMEOUT`] plus [`FREEZE_SLACK`]: the
+/// supervisor's notice, not a silence, ended the wait. Writes
+/// `gone-timing`.
+fn gone_check(out: &Path, scenario: &str, fault_t: u64) -> Result<()> {
+    let log = read_receiver_log(out)?;
+    let line = log
+        .lines()
+        .find(|l| l.contains(" suspected "))
+        .ok_or("receiver.log: no suspected line")?;
+    let t: u64 = line
+        .split(' ')
+        .next()
+        .and_then(|t| t.parse().ok())
+        .ok_or_else(|| format!("receiver.log: no stamp in '{line}'"))?;
+    let cause = line.rsplit(' ').next().unwrap_or_default();
+    let ms = t.saturating_sub(fault_t) / 1_000_000;
+    let bound = crate::timers::HOLDER_TIMEOUT + FREEZE_SLACK;
+    let text = format!("cause {cause}\nfault-to-suspected-ms {ms}\nbound-ms {}\n", bound.as_millis());
+    write_new(&out.join("gone-timing"), &text)?;
+    say(&format!("{scenario}: {}", text.replace('\n', "; ")));
+    let want = crate::detect::Cause::QemuGone.word();
+    ensure(cause == want, || format!("QEMU died: suspected for cause '{cause}', want '{want}': {line}"))?;
+    ensure(t >= fault_t && u128::from(ms) <= bound.as_millis(), || {
+        format!("QEMU died at {fault_t}: suspected at {t} ({ms} ms), bound {} ms", bound.as_millis())
+    })
 }
 
 /// [`Opts::blip_first`]: between the outage (at `blip_t`) and the fault
@@ -1879,6 +1923,8 @@ impl NodeOpts {
             Some("blind-trigger")
         } else if case == (Case::ReceiverKilled { exit: true }) {
             Some("exit-on-stream-error")
+        } else if case == Case::FalseQemuGone {
+            Some("false-qemu-gone")
         } else if case == (Case::OldPrimaryReturns { open: true }) {
             Some("open-without-grant")
         } else if matches!(case, Case::ReturnsLateAck { any: true } | Case::DelayedAck { .. }) {

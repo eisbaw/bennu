@@ -942,14 +942,15 @@ fn run_detector(
     let mut term = d.witness.term;
     let (heard, cause) = loop {
         let now = now_ns();
-        // A hung QEMU under a live supervisor. Judged only once a
-        // generation is held: the seed's cut holds QEMU's main loop for
-        // as long as it copies all of RAM.
+        // A hung QEMU under a live supervisor, or a gone one (asked at
+        // once). Judged only once a generation is held: the seed's cut
+        // holds QEMU's main loop for as long as it copies all of RAM.
         let stalled = last
             .filter(|h| detect::qemu_stalled(h))
             .filter(|_| held.load(Ordering::SeqCst) > 0 && now >= armed.saturating_add(timeout_ns));
         let ask = if let Some(h) = stalled {
-            Some((h, detect::Cause::QemuStalled))
+            let gone = detect::qemu_gone(&h);
+            Some((h, if gone { detect::Cause::QemuGone } else { detect::Cause::QemuStalled }))
         } else {
             let timed = last.map(|h| detect::Heard {
                 recv_t: h.recv_t.max(armed),
@@ -985,7 +986,7 @@ fn run_detector(
                     // the detector was late. Expire only on an empty socket.
                     if let Some(late) = drain_heartbeats(&d.sock, &mut buf)? {
                         append(log, &detect::render_late(&h, &late))?;
-                        last = Some(late);
+                        last = Some(detect::newest(last, late));
                         None
                     } else {
                         let sent = early.take().filter(|e| Some(e.window) == window);
@@ -1093,7 +1094,7 @@ fn wait_heartbeat(
             if let Some(line) = last.and_then(|p| gaps.add(&p, &h)) {
                 append(log, &line)?;
             }
-            *last = Some(h);
+            *last = Some(detect::newest(*last, h));
             Ok(())
         }
         Err(e)
@@ -1216,7 +1217,7 @@ fn drain_heartbeats(sock: &UdpSocket, buf: &mut [u8]) -> Result<Option<detect::H
     let mut newest = None;
     let r = loop {
         match sock.recv(buf) {
-            Ok(n) => newest = heard(&buf[..n]).or(newest),
+            Ok(n) => newest = heard(&buf[..n]).map(|h| detect::newest(newest, h)).or(newest),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => break Ok(newest),
             Err(e) => break Err(format!("heartbeat socket: {e}")),
         }

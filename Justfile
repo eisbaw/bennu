@@ -724,10 +724,11 @@ parked seed="1": qemu-bin guest
 
 # TASK-0172, outside the e2e budget: plants whose safety class e2e bites with another plant.
 # poc-c-ack-before-publication (e2e: crash-ack-before-commit) and poc-e-release-ahead (e2e:
-# silence-bg-none-2s-release-ahead, poc-e-queue-passthrough). Each asserts its expected verdict,
+# silence-bg-none-2s-release-ahead, poc-e-queue-passthrough), partition-false-qemu-gone (a false
+# QEMU-gone notice; e2e: fence-grant-before-fence bites the fence it relies on). Each asserts its expected verdict,
 # then is re-judged from its directory alone
 plants seed="1": qemu-bin guest
-    just _expected plants {{ seed }} poc-c-ack-before-publication poc-e-release-ahead
+    just _expected plants {{ seed }} poc-c-ack-before-publication poc-e-release-ahead partition-false-qemu-gone
 
 # Run each scenario once in target/<kind>/<stamp>/ with SEED, assert its expected outcome and
 # re-judge any verdict from its directory alone; exit 1 naming each that did not
