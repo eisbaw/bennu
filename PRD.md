@@ -181,7 +181,10 @@ and the standby writes them straight into its file, which holds no
 generation yet), then the first cut ships what the last pass left. At
 8 GiB the first protected cut pauses 3.8-16.4 ms instead of 7.9-10.5 s,
 and the whole seed takes about 1 s instead of 8.6-11.4. A setting, not
-the default.
+the default. N is a cap (TASK-0155): passes go on until one is small
+(256 pages), stops shrinking (the guest's hot set) or reaches N; the
+first cut then carries 0-24 pages at 1 Gbit and 290-1100 at 100 Mbit,
+and pauses 4-22 ms either way.
 A fenced old primary can rejoin as the new primary's standby by delta
 (TASK-0116): its RAM differs from the promoted generation only in the
 pages it dirtied since its last cut plus what that cut carried
@@ -1111,7 +1114,7 @@ unless noted; the task named carries the remaining work.
 | Partition-safe promotion: witness, fence, one emitter (milestone 4) | done on the rig; real fence: TASK-0011, TASK-0012 |
 | Primary serves on unprotected when the standby is lost (decision 15) | done on the rig (TASK-0136; `just repl-partition`: 10 replication-only partitions, one holder each) |
 | Re-protection after standby loss and after failover | done (about 2.2 s at 128 MiB) |
-| Seeding at size over a real link | partial: TASK-0155, TASK-0152 |
+| Seeding at size over a real link | partial: live seed passes until small or not shrinking, first-cut pause 4-22 ms over 100 Mbit and 1 Gbit at 8 GiB, within 3x steady or named (TASK-0155); pass 1 holds QEMU's main loop 111-135 ms at 8 GiB: TASK-0152 |
 | Guest reboot under protection | done (TASK-0056) |
 | Node agent from one config file | done (TASK-0137); restart rules: TASK-0139 |
 | Immediate takeover when QEMU dies | done on the rig (TASK-0133: the supervisor says QEMU is gone; kill -> promoted 39-82 ms at load ~57, was 388-916 ms waiting out the silent bound) |

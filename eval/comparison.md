@@ -2147,3 +2147,45 @@ sampled every 0.5 ms. `partition-qemu-dies`, 128 MiB, debug build, ms:
 - e2e already runs the promotion-timed journeys one at a time
   (TASK-0172). A dedicated host has no rig churn; whether a real host's
   network changes ever hold RTNL that long is a lab question.
+
+## Live seed until it converges (TASK-0155)
+
+`--live-seed N` is now a cap: passes go on until one finds at most 256
+pages (`small`), finds no fewer than the pass before (`not-shrinking`),
+or reaches N (`cap`); `supervisor.log` says which (`seed-end`). Before
+= `ls2` (two passes, as before), after = `ls8`, same binary (with cap 2
+the rule runs the same two passes). 8 GiB, 1 vCPU, SMP guest, debug
+build, seeds 1..3 interleaved, one run at a time, host load 41-100. The
+replication link shaped by netem (new eval modifier `100m`). First cut:
+pages it carried, pause (stop .. resumed), ms; steady pause p50 of the
+same run.
+
+| cell | passes after (pages each) | end | first-cut pages ls2 -> ls8 | first-cut pause ls2 -> ls8 | steady pause p50 |
+|---|---|---|---|---|---|
+| kv, 1 Gbit | 40k, 1.4k, 170-210 | small | 151-194 -> 0-24 | 4.9-11.6 -> 4.2-10.1 | 4.0-7.4 |
+| kv, 100 Mbit | 40k, 2.6k, 920, 440-570, ~300 ... | small (1), not-shrinking (2) | 913-1024 -> 287-321 | 10.4-18.9 -> 8.5-19.1 | 3.6-13.1 |
+| writer, 100 Mbit | 40k, 1.2-1.5k, then ~1.1k flat | not-shrinking at pass 5 | 1099-1113 -> 1100-1102 | 6.2-9.3 -> 9.7-21.8 | 6.0-15.4 |
+
+Reading notes.
+
+- **The guessed unbounded first-cut pause did not show.** What a pass
+  leaves dirty saturates at the guest's hot set (writer about 1100
+  pages, kv 300-2600 depending on the pass's length), whatever the
+  link's speed, and copying a thousand pages at the cut costs about a
+  millisecond. The pause is the cut's fixed cost plus host noise, before
+  and after.
+- **The loop does its job where a set still shrinks:** kv's first cut
+  carries 3x fewer pages at 100 Mbit and nearly none at 1 Gbit. On the
+  writer it stops at pass 5 and says `not-shrinking`: a hot set larger
+  than a pass's worth cannot be seeded away, only cut.
+- After within 3x the steady p50, or named: every ls8 run but one; the
+  writer at 100 Mbit seed 3 (21.8 against 6.3 ms) ended `not-shrinking`.
+- **The 100 Mbit cells do not hold a steady state.** kv and writer
+  replicate more than 100 Mbit carries, so acks slow down: writer runs
+  never reached the kill ack (client too slow, exit 1), and kv seed 1
+  hit the rig schedule's witness blip with a lease read in flight
+  (TASK-0175). The seed and the first cut come before either.
+- The oracle journeys (`poc-c-live-seed-oracle`, `-skip-pass`,
+  `poc-c-reseed-*`) now run with cap 8: at 128 MiB on veth pass 2 is
+  already `small` (126-133 pages), so they still take two passes; equal,
+  and the plant still names the skipped pass.
