@@ -76,8 +76,10 @@ One shared host, about 3 runs per cell, as min–max ranges. The details are in 
 | Back to protected after losing the standby | about 1.6–2.3 s |
 | Replication bandwidth with XOR + lz4 | 0.3–1 MB/s on the test workloads |
 | Replication through WireGuard | no measurable change on the rig |
+| Guest throughput lost, CPU-bound benchmark (load 16–21) | none measurable at one background cut a second; 10–15 % at 20 cuts/s |
+| Guest throughput lost, benchmark rewriting 64 MiB–2 GiB nonstop (default policy, load 11–22) | 0–13 % (64 MiB), 32–34 % (512 MiB), 13–30 % (2 GiB); stopped 1–8 % of the time in cuts of 9–17 ms, 68–91 ms, 0.2–0.3 s; 67–450 MB/s replicated, raw |
 
-Compared with the Remus paper (2008 hardware): it ran at 25 ms epochs, achieved 43–100 ms under load, and took about 1 s to fail over. Bennu cuts on output instead of on a timer. Not yet measured: guest throughput on a CPU- and memory-heavy benchmark, and anything on two physical hosts.
+Compared with the Remus paper (2008 hardware): it ran at 25 ms epochs, achieved 43–100 ms under load, and took about 1 s to fail over. Bennu cuts on output instead of on a timer. Not yet measured: anything on two physical hosts. A guest that rewrites hundreds of MiB between cuts holds its output for a second or more per batch (512 MiB: about 1 s; 2 GiB: 4–7 s).
 
 ## Install
 

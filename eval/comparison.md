@@ -2321,3 +2321,93 @@ Reading notes.
   their longest wait reaches half of pass 1's `sync-us` (held whole:
   0.65-0.93; in chunks: 0.11-0.22, load 3-88). Old fork: red (24.3 ms
   against a 26 ms sync, load ~45); new fork: green (4.5 against 20).
+
+## Guest throughput: CPU and memory benchmark, and the cut's page copy in parallel (TASK-0184)
+
+The guest runs `bennu_bench` (crates/bennu-guest `bench.rs`), a thread
+that never sleeps: `cpu` (an xorshift loop in registers, millions of
+iterations/s) or `mem<MiB>` (overwrites every byte of a buffer of that
+size, pass after pass; MB written/s). The rate is taken on the host
+clock from `work.log` (the rig stamps each work line as it reaches the
+console): kvmclock stands still while the cut has the VM stopped, so a
+rate on the guest's clock hides the pauses (hyp H-a86b2974: 17.5 % of
+host time missing on the guest's clock, 16.9 % paused; the eval table's
+older "guest work/s" column has this bias).
+
+Cells (`just bench-table`): unprotected = `bench-<w>` (the fork's QEMU,
+RAM in a shared tmpfs file, no supervisor, no tracking); protected =
+`measure-<bg|periodic>-<w>`, no client, so `bg` (the default output-bg)
+cuts only in the background (1 s after the last cut, one batch in
+flight) and `periodic` ticks every 50 ms (ticks are skipped while a
+batch is in flight, so with big batches it runs back to back). 30 s
+window after 5 s warmup; one vCPU; raw pages over the clear veth link.
+3 runs per cell, interleaved. Before = fork 6049deb1 (one writev),
+after = fork 7b8d59d5 (four threads, below); load 16-21 (before) and
+11-22 (after), 48 CPUs (Xeon E5-2697 v2, no PML). Slowdown = 1 - protected
+/ unprotected, over the extremes of both ranges. cpu was run before only:
+its cuts (24-44 pages) stay on the one-writev path.
+
+| workload (guest RAM) | policy | fork | unprotected work/s | protected work/s | slowdown | cut pause p50 ms | paused % | pages/batch | cuts/s | repl. MB/s |
+|---|---|---|---|---|---|---|---|---|---|---|
+| cpu (128 MiB) | bg | before | 377-398 | 376-398 | none measurable | 2.1-3.9 | 0.2-0.4 | 44 | 1.0 | 0.18 |
+| cpu (128 MiB) | periodic | before | 377-398 | about 340 | 10-15 % | 2.1-6.1 | 4.5-19 | 24 | 20 | 2.0 |
+| mem64 (128 MiB) | bg | before | 5303-5567 | about 4842 | 9-13 % | 28-31 | 2.9-3.2 | 16.4k | 1.0 | 67 |
+| mem64 (128 MiB) | bg | after | 5138-5583 | 4877-5395 | 0-13 % | 9-17 | 0.9-2.0 | 16.4k | 1.0 | 67 |
+| mem64 (128 MiB) | periodic | before | 5303-5567 | about 3596 | 32-35 % | 25-32 | 15-16 | 16.4k | 4.9-5.5 | 330-368 |
+| mem64 (128 MiB) | periodic | after | 5138-5583 | 2711-3876 | 25-51 % | 10-14 | 6.9-9.3 | 16.4k | 5.7-6.3 | 382-427 |
+| mem512 (1 GiB) | bg | before | 5225-5375 | 3185-3379 | 35-41 % | 186-246 | 16-18 | 131k | 0.73-0.83 | 395-449 |
+| mem512 (1 GiB) | bg | after | 5265-5407 | about 3590 | 32-34 % | 68-91 | 6.7-8.1 | 131k | 0.73-0.83 | 395-449 |
+| mem512 (1 GiB) | periodic | before | 5225-5375 | 3007-3364 | 36-44 % | 184-223 | 13-16 | 131k | 0.60-0.83 | 323-449 |
+| mem512 (1 GiB) | periodic | after | 5265-5407 | 3256-3693 | 30-40 % | 68-87 | 6.8-7.7 | 131k | 0.80-0.87 | 431-467 |
+| mem2048 (3 GiB) | bg | before | 3801-4923 | 3059-3378 | 11-38 % | 712-822 | 11-13 | 525k | 0.13-0.17 | 287-359 |
+| mem2048 (3 GiB) | bg | after | 4287-4972 | 3475-3743 | 13-30 % | 219-323 | about 3.7 | 525k | 0.13-0.17 | 287-359 |
+| mem2048 (3 GiB) | periodic | before | 3801-4923 | 3051-3233 | 15-38 % | 712-904 | 8.6-14 | 525k | 0.10-0.17 | 216-359 |
+| mem2048 (3 GiB) | periodic | after | 4287-4972 | 3083-3918 | 9-38 % | 217-460 | 3.0-5.5 | 525k | 0.07-0.20 | 144-431 |
+
+QEMU's page copy (`copy-us` p50, non-seed cuts, per run): mem64 22-29
+-> 6.5-10.6 ms, mem512 180-226 -> 65-85 ms, mem2048 697-884 -> 203-429
+ms. A full cycle (cut to release, what a reply would wait) is
+untouched by the change: mem512 1.0-1.6 s, mem2048 4.0-7.2 s, mostly the
+supervisor's seal (0.26-0.36 s at 512 MiB, 1.0-1.8 s at 2 GiB) and
+ship+ack (0.65-0.95 s, 2.6-5.6 s).
+
+Reading notes.
+
+- **A CPU-bound guest pays only the pauses.** About 2-4 ms per cut
+  under this load (device save about 0.8 ms of it); at one background
+  cut a second that is not measurable, at 20 cuts/s (periodic) 10-15 %.
+- **A memory-bound guest pays twice.** The pause was nearly all page
+  copy: one writev of every dirty page into the tmpfs cut file, about
+  2.3 GB/s, 95 % of the pause at 512 MiB and 2 GiB. And with the
+  pauses at 7-8 % after the fix, mem512 still writes 32-34 % slower
+  than unprotected: the rest is presumably KVM's dirty logging (a
+  write-protect fault per page re-dirtied after each clear; this host
+  has no PML). Inferred, not measured: hyp H-ff1e68a8. It is not in
+  Bennu's code; a host with PML, or fewer cuts, is the lever.
+- **The fix: four threads through a mapping.** tmpfs takes the inode
+  lock on every write(2): pwrite of 512 MiB from 1, 2, 4 or 8 threads
+  took about 170 ms each in a microbenchmark on this host, while memcpy
+  into a shared mapping of the same file took 174, 89, 47 and 40 ms.
+  The fork now copies a cut of 16 MiB or more of index and pages by four
+  threads through a mapping kept between cuts (growth fallocated first,
+  so a full tmpfs fails the cut instead of raising SIGBUS); smaller cuts
+  keep the writev. copy-us fell 2.1-3.5x at 512 MiB (hyp H-b1f52372),
+  the pause 186-246 -> 68-91 ms, the paused share about 2.3x; mem512's
+  rate under output-bg rose from 3185-3379 to about 3590 MB/s.
+  periodic mem64 got more cuts per second (4.9-5.5 -> 5.7-6.3) with
+  the shorter pause, hence more re-dirty faults: its rate did not
+  improve and its range is wide.
+- **Output under a memory-heavy guest is slow.** Each batch of 512 MiB
+  takes about a second to seal, ship and acknowledge, 2 GiB 4-7 s, and
+  output is held that long. With such a guest from boot, the
+  transaction client's first connect failed on ARP (three tries a
+  second apart) in a silence run: replies wait for whole-working-set
+  batches. Not a throughput number, but the bigger cost for a service.
+- The seed cut (about 20 MiB at 128 MiB RAM) also takes the parallel
+  path: every e2e oracle journey checks the mapped copy byte for byte,
+  and `poc-c-oracle` checks the split (`check_copy_threads`; red against
+  a fork built without the parallel path).
+- Limits: one host, all three nodes on it; one vCPU; the shared host
+  was loaded (11-22) and the 2 GiB unprotected baseline varied 3.8-5.0
+  GB/s; replication bandwidth here is a veth, not a NIC (2 GiB batches
+  would need about 4 s each at 1 Gbit).
