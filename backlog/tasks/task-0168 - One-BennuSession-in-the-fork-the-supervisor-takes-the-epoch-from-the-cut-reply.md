@@ -3,11 +3,11 @@ id: TASK-0168
 title: >-
   One BennuSession in the fork; the supervisor takes the epoch from the cut
   reply
-status: In Progress
+status: Done
 assignee:
   - '@claude'
 created_date: '2026-12-15T19:46:33Z'
-updated_date: '2026-12-16T14:12:45Z'
+updated_date: '2026-12-16T14:48:11Z'
 labels:
   - tidy
 dependencies: []
@@ -38,4 +38,6 @@ Part 1 (fork-only, qemu 3d8dbed): blocks_shipped, last_cut, countdown(+_pages) a
 Part 1 gate: just e2e exit 0, 249 s, load 2.8-3.9; release-check OK. Part 2 not started (stopped: it grows): besides Plug/closed_by_cut/queue_state, the supervisor reads gate.filling() at about ten hot-path sites (epoch naming before a cut, held-event comparison in the output trigger, self-check, planted-late-hold, the record of each cut); without a supervisor counter each must take the epoch from QEMU (x-bennu-queue or the last cut reply + 1). grep 'gate.filling()' crates/bennu-rig/src/supervisor.rs. Plan it as its own task with the held-event comparison first.
 
 Part 2 (branch task-0168-queue-epoch, no fork change): behind filter-bennu the supervisor keeps no epoch counter. Driver::Queue carries the filling epoch as QEMU last said it (x-bennu-queue at connect, then each cut's queue-epoch + 1); cut_fork names batch, record and cont by the epoch the cut closed. Removed Plug::starting_at/set_max, Plug's K-deep queue (now Option<u64>, sch_plug only), the closed_by_cut/queue_state equality checks and the adoption in attach/create_queue. Unacked cuts above --inflight: already refused by the pipeline (no cut while K in flight) and judged by the gate oracle; nothing added. Fork::new_session is the standby's RAM/dev base, not an epoch counter: left. Bite: mutant filling = queue-epoch -> poc-d-periodic gate oracle 'gate.log line 12: stop 1 given twice'; poc-c/poc-d-output stop on the output trigger check; clean green. AC journeys poc-c-reseed-oracle, rejoin-delta/full/delta-failover, failover-cycles ok (seed 1). eval fused-txn/kv x3 vs master: pause/hold p50 ranges overlap (load 7-11/48). just e2e exit 0, 255 s, load 4.4-7.2. Gaps: re-seed oracle alone does not see epoch names; pocg-* fail on master too (no ready line), hyp E-a0b49467. hyp H-9bec9c16 supported. Parts 3 and 4 remain.
+
+Part 3 (qemu 7d1ec8c, merge 25fbdef): a gate mode switch is an epoch boundary. Switching filter-bennu off releases and closes the filling epoch E and flushes every filter; switching on changes nothing, so the released watermark only rises (it was lowered to E-1 on re-hold). A re-protected session holds in E+1 and its first cut closes E+1. Gate oracle: an open ends the epoch it closes (FORMATS gate log, Re-protection); a block of the opened epoch is bad-evidence. Supervisor: reads the filling epoch back after an open, logs no open for a queue that never held (qom-get status). Statics left as three statics, not a struct: they have no reset, so a struct buys nothing. Plant: --plant same-epoch-switch sets x-plant-same-epoch (old switch); reprotect-same-epoch gives gate oracle INVALID block 17: blocks go up by one (red), reprotect-cycles PASS (green). Also ok seed 1: poc-c-late-hold, reprotect-receiver-killed, reprotect-witness-return, failover-cycles, rejoin-delta-failover. just e2e exit 0, 227 s, load 13-18; release-check OK (fingerprints extended). eval fused-txn/kv x3, master vs branch on the same QEMU binary: pause/hold p50 ranges overlap. hyp H-31e66f6c supported. Part 4 (session id in cut replies and hello): closed by decision, part 2 left no gap for it to close. Not pushed (owner rule): fork bennu 7d1ec8c and master 25fbdef are local only; the flake fetches the gitlink from origin, so a clean checkout cannot build until the fork commit is pushed.
 <!-- SECTION:NOTES:END -->
