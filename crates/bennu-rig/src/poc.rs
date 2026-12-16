@@ -5917,17 +5917,20 @@ mod tests {
     }
 }
 
-/// TASK-0152: whether the seed's longest echo wait sat out seed pass 1's
-/// bitmap walk, i.e. the walk held QEMU's main loop. Held, the longest
-/// wait is the whole command (sync plus walk, within a few ms); off the
-/// main loop it is about the sync alone. Half the walk on top of the
-/// sync separates the two whatever the host load stretches. Pure.
-pub(crate) fn walk_held_main_loop(max_rtt_ms: f64, sync_us: u64, scan_us: u64) -> bool {
-    max_rtt_ms * 1000.0 >= (sync_us + scan_us / 2) as f64
+/// TASK-0152, TASK-0180: whether the seed's longest echo wait sat out
+/// seed pass 1's dirty sync or bitmap walk, i.e. either held QEMU's main
+/// loop. Held whole, the sync (mostly `KVM_CLEAR_DIRTY_LOG` of every
+/// page) is one wait of about `sync_us`, and the walk a longer one; in
+/// chunks with the main loop running in between, the longest wait is a
+/// small part of the sync. Measured at 8 GiB: held, the wait was 0.67-0.93
+/// of the sync (load 4-65); in chunks 0.1-0.49 (load 3-80, the top end
+/// host jitter). Three fifths separates the two. Pure.
+pub(crate) fn pass1_held_main_loop(max_rtt_ms: f64, sync_us: u64) -> bool {
+    max_rtt_ms * 1000.0 >= sync_us as f64 * 0.6
 }
 
 /// `seed-pass-hold`: the 8 GiB live-seed cell, then
-/// [`walk_held_main_loop`] on its `seed-hold` and seed pass 1.
+/// [`pass1_held_main_loop`] on its `seed-hold` and seed pass 1.
 pub fn seed_pass_hold(out: &Path, seed: u64) -> Result<()> {
     eval(out, seed, "eval-fused-kv-m8192-ls2")?;
     let rtt: f64 = read(out, "seed-hold")?
@@ -5948,27 +5951,32 @@ pub fn seed_pass_hold(out: &Path, seed: u64) -> Result<()> {
             .ok_or_else(|| format!("seed-pass 1: no {k} in '{pass1}'"))
     };
     let (sync, scan) = (field("sync-us")?, field("scan-us")?);
-    let msg = format!("longest echo wait {rtt:.1} ms; seed pass 1 sync {} ms, walk {} ms", sync / 1000, scan / 1000);
-    ensure(!walk_held_main_loop(rtt, sync, scan), || {
-        format!("seed pass 1's bitmap walk held the main loop: {msg}")
+    let msg = format!(
+        "longest echo wait {rtt:.1} ms; seed pass 1 sync {} ms, walk {} ms",
+        sync / 1000,
+        scan / 1000
+    );
+    ensure(!pass1_held_main_loop(rtt, sync), || {
+        format!("seed pass 1's dirty sync or walk held the main loop: {msg}")
     })?;
-    say(&format!("seed-pass-hold: the walk ran off the main loop: {msg}"));
+    say(&format!("seed-pass-hold: sync and walk ran beside the main loop: {msg}"));
     Ok(())
 }
 
 #[cfg(test)]
 mod seed_pass_hold_tests {
-    use super::walk_held_main_loop;
+    use super::pass1_held_main_loop;
 
     #[test]
     fn measured_runs_split_by_the_rule() {
-        // TASK-0152 at 8 GiB: before the fix (rtt, sync, scan) ...
-        for (rtt, sync, scan) in [(126.0, 36021, 89095), (54.9, 15554, 44434), (60.0, 19820, 43587)] {
-            assert!(walk_held_main_loop(rtt, sync, scan), "{rtt}");
+        // 8 GiB (rtt ms, sync us): the walk on the main loop (TASK-0152
+        // before), then the sync whole (TASK-0180 before) ...
+        for (rtt, sync) in [(126.0, 36021), (54.9, 15554), (60.0, 19820), (37.1, 36245), (19.3, 25708), (26.8, 35240), (32.7, 35998), (16.8, 25849)] {
+            assert!(pass1_held_main_loop(rtt, sync), "{rtt}");
         }
-        // ... and after.
-        for (rtt, sync, scan) in [(37.1, 36245, 96065), (19.3, 25708, 78787)] {
-            assert!(!walk_held_main_loop(rtt, sync, scan), "{rtt}");
+        // ... and the sync in chunks (TASK-0180 after).
+        for (rtt, sync) in [(3.1, 17089), (3.3, 16140), (1.7, 15904), (8.6, 23893), (13.5, 27430)] {
+            assert!(!pass1_held_main_loop(rtt, sync), "{rtt}");
         }
     }
 }
