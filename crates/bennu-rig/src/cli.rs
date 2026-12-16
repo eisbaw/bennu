@@ -121,6 +121,9 @@ internal (run by the rig inside its namespaces):
       ICMP echoes to IP one at a time until killed, one line each in FILE
   bennu-rig claim --witness ADDR --term T --node NAME
       one claim of term T+1; prints the witness's reply
+  bennu-rig status --config FILE | --file STATUS
+      the node's status file with the ack's age; exit 0 for a standby or a
+      protected primary, else 1 (TASK-0142)
 Output directories must not exist yet: evidence is never overwritten.";
 
 const SHIPPING_USAGE: &str = "\
@@ -135,6 +138,9 @@ usage:
       the witness, in a third failure domain (unit bennu-witness.service)
   bennu claim --witness ADDR --term T --node NAME
       one claim of term T+1; prints the witness's reply
+  bennu status --config FILE | --file STATUS
+      the node's status (role, term, phase, newest acked epoch and its
+      age); exit 0 for a standby or a protected primary, else 1
 internal (run by the node agent): bennu supervise ..., bennu receive ...";
 
 /// Which binary runs: the rig (every subcommand) or the shipping `bennu`.
@@ -206,6 +212,7 @@ fn shipping(cmd: &str, rest: &[String]) -> Option<Result<(), End>> {
         "supervise" => cmd_supervise(rest).map_err(End::from).and_then(|r| r),
         "receive" => cmd_receive(rest).map_err(End::from).and_then(|r| r),
         "claim" => cmd_claim(rest).map_err(End::from),
+        "status" => cmd_status(rest),
         _ => return None,
     })
 }
@@ -1122,6 +1129,28 @@ fn cmd_weather_report(args: &[String]) -> Result<(), String> {
 }
 
 /// The node agent (see `node.rs`).
+/// `status --config FILE | --file STATUS` ([`crate::status`]).
+fn cmd_status(args: &[String]) -> Result<(), End> {
+    let o = options(args, &["config", "file"])?;
+    let path = match (o.get("config"), o.get("file")) {
+        (Some(c), None) => {
+            let text = std::fs::read_to_string(c).map_err(|e| format!("{c}: {e}"))?;
+            crate::node::parse(&text)?.status
+        }
+        (None, Some(f)) => PathBuf::from(f),
+        _ => return Err(End::from("give one of --config FILE and --file STATUS".to_string())),
+    };
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let (out, healthy) = crate::status::render(&text, bennu_harness::text::now_ns())
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    print!("{out}");
+    if healthy {
+        Ok(())
+    } else {
+        Err(End::from(format!("{}: not healthy", path.display())))
+    }
+}
+
 fn cmd_node(args: &[String]) -> Result<(), String> {
     let o = options(args, &["config"])?;
     let path = absolute(&required(&o, "config")?)?;

@@ -628,6 +628,9 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         Ok(a) => a,
         Err(e) => return Err(sup.explain(e)),
     };
+    // TASK-0142: the operator's view before the standby is lost.
+    let watch_status = matches!(case, Case::StandbyKilled { unprotected: false } | Case::ReceiverKilled { exit: false });
+    let status_before = if watch_status { Some(status_cmd(&rig, out)?) } else { None };
     // The fault, on ack K.
     let mut delayed_epoch = None;
     let fault_t = match case {
@@ -721,6 +724,9 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         "{scenario}: fault on ack {} at {fault_t}",
         trigger.seq
     ));
+    if let Some(before) = status_before {
+        status_check(&rig, out, scenario, before, fault_t)?;
+    }
     if outage || opts.reprotect.is_some() {
         write_new(&release, "released\n")?;
     }
@@ -1646,6 +1652,67 @@ fn stamp_of(log: &str, word: &str, with: &str) -> Option<u64> {
 /// the fault plus [`OUTAGE_GRACE`] and before the witness's `sole` note;
 /// the witness's lease is term 2, the primary; the supervisor logged
 /// `unprotected term 2`; the client was served to the end.
+/// Bounds the primary's status saying unprotected after its standby was
+/// lost (TASK-0142 AC 1).
+const STATUS_UNPROTECTED_BOUND: Duration = Duration::from_secs(2);
+
+/// `bennu-rig status --file status-primary`: whether it exited 0, and
+/// what it printed.
+fn status_cmd(rig: &Rig, out: &Path) -> Result<(bool, String)> {
+    let file = out.join(format!("status-{PRIMARY}"));
+    let o = std::process::Command::new(rig.exe())
+        .args(["status", "--file"])
+        .arg(&file)
+        .output()
+        .map_err(|e| format!("{} status: {e}", rig.exe().display()))?;
+    Ok((o.status.success(), String::from_utf8_lossy(&o.stdout).into_owned()))
+}
+
+/// TASK-0142: the primary's status said protected (exit 0) before the
+/// standby was lost, says unprotected within [`STATUS_UNPROTECTED_BOUND`]
+/// of the fault (exit 1), and its newest acked epoch is the newest acked
+/// epoch of `supervisor.log`, which poc-report reads. Writes `status-check`.
+fn status_check(rig: &Rig, out: &Path, scenario: &str, before: (bool, String), fault_t: u64) -> Result<()> {
+    ensure(before.0 && before.1.contains("\nphase protected\n"), || {
+        format!("status before the fault: exit 0 and protected wanted:\n{}", before.1)
+    })?;
+    let file = out.join(format!("status-{PRIMARY}"));
+    let deadline = Instant::now() + STATUS_UNPROTECTED_BOUND;
+    let seen_t = loop {
+        let text = fs::read_to_string(&file).unwrap_or_default();
+        if crate::status::phase(&text).as_deref() == Some("unprotected") {
+            break bennu_harness::text::now_ns();
+        }
+        ensure(Instant::now() < deadline, || {
+            format!("status not unprotected within {STATUS_UNPROTECTED_BOUND:?} of the fault:\n{text}")
+        })?;
+        thread::sleep(Duration::from_millis(5));
+    };
+    let after = status_cmd(rig, out)?;
+    ensure(!after.0 && after.1.contains("\nphase unprotected\n"), || {
+        format!("status after the fault: exit 1 and unprotected wanted:\n{}", after.1)
+    })?;
+    let logged = epoch_records(out)?
+        .iter()
+        .filter(|r| r.acked_t.is_some())
+        .map(|r| r.epoch)
+        .max();
+    let shown = crate::status::acked(&after.1);
+    ensure(shown.is_some() && shown == logged, || {
+        format!("status acked {shown:?}, supervisor.log's newest acked epoch {logged:?}")
+    })?;
+    let ms = seen_t.saturating_sub(fault_t) as f64 / 1e6;
+    let text = format!(
+        "before exit 0\n{}fault -> unprotected-ms {ms:.1}\nafter exit 1\n{}acked {} = supervisor.log\n",
+        before.1,
+        after.1,
+        shown.unwrap_or(0)
+    );
+    write_new(&out.join("status-check"), &text)?;
+    say(&format!("{scenario}: status protected before, unprotected {ms:.1} ms after the fault, acked {} as logged", shown.unwrap_or(0)));
+    Ok(())
+}
+
 fn sole_check(out: &Path, seen: &[Seen], fault_t: u64) -> Result<()> {
     let grace = u64::try_from(OUTAGE_GRACE.as_nanos()).map_err(|e| e.to_string())?;
     let wlog = read(out, "witness.log")?;

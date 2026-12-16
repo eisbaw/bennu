@@ -161,6 +161,9 @@ pub(crate) fn run(
         say(&format!("reprotect cycle {i}: standby lost on ack {ack}; {line}"));
         let protected_at_kill = !in_seed;
         let node_back_t = now_ns();
+        // TASK-0142: the primary's status, watched from before the node
+        // comes back, must read seeding, then protected.
+        let phases = watch_phases(out.join(format!("status-{PRIMARY}")));
         if r.witness_return {
             // Its agent started a fresh standby on the resync by itself.
             recv.wait_line("listening", REPROTECTED_BOUND)
@@ -183,9 +186,15 @@ pub(crate) fn run(
             let seen_t = now_ns();
             let (t, ms) = (word_after(&line, "reprotected")?, word_after(&line, "unprotected-ms")?);
             ensure(t == term, || format!("cycle {i}: unprotected under {term}, '{line}'"))?;
+            let seen = phases.join().map_err(|_| "status watcher panicked".to_string())?;
+            let words: Vec<&str> = seen.iter().map(|(p, _)| p.as_str()).collect();
+            ensure(words.ends_with(&["seeding", "protected"]), || {
+                format!("cycle {i}: the primary's status read {words:?} during the rejoin, want seeding then protected")
+            })?;
+            say(&format!("reprotect cycle {i}: status read {}", words.join(" -> ")));
             let status = read(out, &format!("status-{PRIMARY}"))?;
             ensure(
-                status == format!("role primary\nterm {term}\nphase protected\nprotected yes\n"),
+                crate::status::protected_primary(&status, term),
                 || format!("cycle {i}: status after '{line}':\n{status}"),
             )?;
             say(&format!("reprotect cycle {i}: {line}"));
@@ -401,6 +410,32 @@ pub(crate) fn restart_standby(rig: &mut Rig, out: &Path, cut: bool) -> Result<Su
     node.wait_line("listening", REPROTECTED_BOUND)
         .map_err(|e| format!("{STANDBY} node: {e}"))?;
     Ok(node)
+}
+
+/// Bounds [`watch_phases`].
+const PHASE_WATCH: Duration = Duration::from_secs(30);
+
+/// On a thread: the phases the status file at `path` reads, each change
+/// with its stamp, polled every millisecond until it reads protected
+/// after seeding (or [`PHASE_WATCH`] passed).
+fn watch_phases(path: PathBuf) -> thread::JoinHandle<Vec<(String, u64)>> {
+    thread::spawn(move || {
+        let deadline = Instant::now() + PHASE_WATCH;
+        let mut seen: Vec<(String, u64)> = Vec::new();
+        while Instant::now() < deadline {
+            if let Some(p) = fs::read_to_string(&path).ok().and_then(|t| crate::status::phase(&t))
+                && seen.last().is_none_or(|(q, _)| *q != p)
+            {
+                let done = p == "protected" && seen.iter().any(|(q, _)| q == "seeding");
+                seen.push((p, now_ns()));
+                if done {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        seen
+    })
 }
 
 /// The receiver log of `node`'s newest role, by its node log.

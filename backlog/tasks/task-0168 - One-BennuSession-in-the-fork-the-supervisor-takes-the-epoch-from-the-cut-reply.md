@@ -6,6 +6,7 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-15T19:46:33Z'
+updated_date: '2026-12-16T04:39:05Z'
 labels:
   - tidy
 dependencies: []
@@ -23,3 +24,9 @@ Source: Fable 5.2 MPED fragile-code review of c360bd3 (2026-12-15), read from co
 <!-- AC:BEGIN -->
 - [ ] #1 Re-seed, rejoin and failover-cycles journeys PASS with the supervisor holding no epoch counter of its own; fork has one session struct
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+forward-carried from TASK-0139/0162: x-bennu-cut and x-bennu-release now take boxed QAPI argument structs (BennuCutArgs, BennuReleaseArgs) so their plant members can be conditional on CONFIG_BENNU_PLANTS; a session id echoed in cut replies goes into BennuCut (a plain member). The rig's plant journeys need the dev build (--enable-bennu-plants).
+<!-- SECTION:NOTES:END -->

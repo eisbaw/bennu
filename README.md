@@ -114,6 +114,10 @@ On the host, link the unit you need from
   $BENNU_WITNESS_ARGS` from `/etc/bennu/witness.env`; its lease lives in
   `/var/lib/bennu`.
 
+`bennu status --config /etc/bennu/node.conf` prints the node's role,
+term, phase and newest acknowledged checkpoint with its age; it exits 1
+when a primary is unprotected, seeding or degraded.
+
 `just release-check` shows the package holds no plant, and `just
 units-test` runs both units under systemd in a NixOS VM. In the rig the
 same node agent is `bennu-rig node --config FILE`.
