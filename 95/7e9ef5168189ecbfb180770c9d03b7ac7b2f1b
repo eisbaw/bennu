@@ -1,0 +1,3 @@
+gate: FAST (just e2e) | implementer-reported, not re-run by orchestrator | TASK-0136 AC2
+exit=0 wall 217 s load 6-14; repl partition 10/10 one holder; open-without-grant plant FAIL two-emitters 3/3 vs twin pass 3/3
+skipped: parked/plants/crash-sweep/rejoin (moved out of e2e by TASK-0172, run once by implementer)
