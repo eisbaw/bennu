@@ -11,7 +11,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const BIN: &str = env!("CARGO_BIN_EXE_bennu-rig");
 
 fn fresh_dir(name: &str) -> PathBuf {
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("node-config-{name}-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -68,10 +71,16 @@ fn preship_with_xlz4_pages_is_refused_at_start_naming_it() {
     let c = node(&config(&dir, "supervise --pages xlz4 --preship 5,1\n"));
     let (code, err) = ended(c, Duration::from_secs(10)).expect("the node ends at start");
     assert_eq!(code, 1, "{err}");
-    assert!(err.contains("the supervisor refuses this config") && err.contains("--preship R,K"), "{err}");
+    assert!(
+        err.contains("the supervisor refuses this config") && err.contains("--preship R,K"),
+        "{err}"
+    );
     assert!(err.contains("raw pages"), "{err}");
     let log = std::fs::read_to_string(dir.join("node-primary.log")).unwrap();
-    assert!(!log.contains(" lease"), "asked the witness before refusing:\n{log}");
+    assert!(
+        !log.contains(" lease"),
+        "asked the witness before refusing:\n{log}"
+    );
 }
 
 #[test]
@@ -80,7 +89,10 @@ fn two_batches_in_flight_with_preship_is_refused_at_start_naming_it() {
     let c = node(&config(&dir, "supervise --inflight 2 --preship 5,1\n"));
     let (code, err) = ended(c, Duration::from_secs(10)).expect("the node ends at start");
     assert_eq!(code, 1, "{err}");
-    assert!(err.contains("--preship R,K") && err.contains("--inflight 1"), "{err}");
+    assert!(
+        err.contains("--preship R,K") && err.contains("--inflight 1"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -89,7 +101,10 @@ fn an_unknown_config_key_is_refused_naming_its_line() {
     let c = node(&config(&dir, "inflight 2\n"));
     let (code, err) = ended(c, Duration::from_secs(10)).expect("the node ends at start");
     assert_eq!(code, 1, "{err}");
-    assert!(err.contains("unknown key") && err.contains("'inflight 2'"), "{err}");
+    assert!(
+        err.contains("unknown key") && err.contains("'inflight 2'"),
+        "{err}"
+    );
 }
 
 #[test]

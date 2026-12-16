@@ -160,7 +160,9 @@ impl Commits {
     /// A record for up to `k` batches in flight (PoC-G; 0 counts as 1).
     pub fn new(k: u64) -> Commits {
         Commits {
-            keep: usize::try_from(k.max(1)).unwrap_or(usize::MAX).saturating_add(1),
+            keep: usize::try_from(k.max(1))
+                .unwrap_or(usize::MAX)
+                .saturating_add(1),
             recent: VecDeque::new(),
         }
     }

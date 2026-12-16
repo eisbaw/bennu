@@ -97,7 +97,9 @@ pub fn resident<M: Monitor>(
     start: (&'static str, u64),
     mark: impl FnOnce(&mut M) -> Result<u64>,
 ) -> Result<Promotion> {
-    let l = prepare_resident(m, store, None, ram, log, blocks, snapshot, false, resave, start)?;
+    let l = prepare_resident(
+        m, store, None, ram, log, blocks, snapshot, false, resave, start,
+    )?;
     cont(m, l, mark)
 }
 
@@ -236,7 +238,9 @@ fn counters(task: &Path) -> Option<Counters> {
 /// [`Counters`] of every thread of process `pid`, by thread id.
 fn threads(pid: u64) -> Vec<(u64, Counters)> {
     let dir = PathBuf::from(format!("/proc/{pid}/task"));
-    let Ok(entries) = std::fs::read_dir(&dir) else { return Vec::new() };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
     entries
         .filter_map(|e| {
             let e = e.ok()?;
@@ -255,10 +259,16 @@ fn sample_blocked(pid: u64, done: &std::sync::atomic::AtomicBool) -> Vec<(String
     while !done.load(std::sync::atomic::Ordering::SeqCst) {
         let state = std::fs::read_to_string(task.join("stat"))
             .ok()
-            .and_then(|s| s.rsplit_once(')').and_then(|(_, r)| r.split_whitespace().next().map(str::to_string)));
+            .and_then(|s| {
+                s.rsplit_once(')')
+                    .and_then(|(_, r)| r.split_whitespace().next().map(str::to_string))
+            });
         if matches!(state.as_deref(), Some("S" | "D")) {
-            let w = std::fs::read_to_string(task.join("wchan")).unwrap_or_else(|_| "unknown".into());
-            *seen.entry(format!("{}{}", state.unwrap_or_default(), w.trim())).or_default() += 1;
+            let w =
+                std::fs::read_to_string(task.join("wchan")).unwrap_or_else(|_| "unknown".into());
+            *seen
+                .entry(format!("{}{}", state.unwrap_or_default(), w.trim()))
+                .or_default() += 1;
         }
         thread::sleep(BLOCKED_SAMPLE);
     }
@@ -302,7 +312,10 @@ pub fn render_load_stat(
     };
     let (mut main, mut other, mut faults) = (Counters::default(), Counters::default(), (0, 0));
     for &(tid, a) in after {
-        let b = before.iter().find(|(t, _)| *t == tid).map_or_else(Counters::default, |x| x.1);
+        let b = before
+            .iter()
+            .find(|(t, _)| *t == tid)
+            .map_or_else(Counters::default, |x| x.1);
         let d = delta(a, b);
         faults = (faults.0 + d.minflt, faults.1 + d.majflt);
         if tid == pid {
@@ -500,12 +513,29 @@ mod tests {
     fn load_stat_splits_the_main_thread_and_counts_new_threads_from_zero() {
         let stat = "42 (qemu-system-x86) S 1 2 3 4 5 6 700 8 9 10 11 12";
         let c = parse_counters("5000 3000 7\n", stat).unwrap();
-        assert_eq!(c, Counters { cpu_ns: 5000, wait_ns: 3000, minflt: 700, majflt: 9 });
+        assert_eq!(
+            c,
+            Counters {
+                cpu_ns: 5000,
+                wait_ns: 3000,
+                minflt: 700,
+                majflt: 9
+            }
+        );
         assert!(parse_counters("5000\n", stat).is_none());
-        let k = |cpu, wait, min, maj| Counters { cpu_ns: cpu, wait_ns: wait, minflt: min, majflt: maj };
+        let k = |cpu, wait, min, maj| Counters {
+            cpu_ns: cpu,
+            wait_ns: wait,
+            minflt: min,
+            majflt: maj,
+        };
         let ms = 1_000_000;
         let before = [(10, k(0, 0, 100, 1)), (11, k(5 * ms, 0, 0, 0))];
-        let after = [(10, k(2 * ms, 6 * ms, 150, 3)), (11, k(6 * ms, ms, 0, 0)), (12, k(ms, 0, 4, 0))];
+        let after = [
+            (10, k(2 * ms, 6 * ms, 150, 3)),
+            (11, k(6 * ms, ms, 0, 0)),
+            (12, k(ms, 0, 4, 0)),
+        ];
         let me = Some((k(0, 0, 0, 0), k(ms, 2 * ms, 0, 0)));
         assert_eq!(
             render_load_stat(10 * ms, 10, &before, &after, me),

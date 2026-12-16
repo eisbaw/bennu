@@ -367,7 +367,12 @@ pub fn fake(
             }
         }
     });
-    let mut q = Qmp::over(ours, crate::evlog::Sink::from_file(File::create("/dev/null").unwrap(), Path::new("/dev/null")), "fake QEMU").unwrap();
+    let mut q = Qmp::over(
+        ours,
+        crate::evlog::Sink::from_file(File::create("/dev/null").unwrap(), Path::new("/dev/null")),
+        "fake QEMU",
+    )
+    .unwrap();
     q.reply_timeout = reply_timeout;
     (q, rx)
 }
@@ -402,7 +407,15 @@ mod tests {
     fn a_reset_and_an_eof_both_read_as_closed() {
         for unread in [false, true] {
             let (ours, qemu) = UnixStream::pair().unwrap();
-            let mut q = Qmp::over(ours, crate::evlog::Sink::from_file(File::create("/dev/null").unwrap(), Path::new("/dev/null")), "gate QMP").unwrap();
+            let mut q = Qmp::over(
+                ours,
+                crate::evlog::Sink::from_file(
+                    File::create("/dev/null").unwrap(),
+                    Path::new("/dev/null"),
+                ),
+                "gate QMP",
+            )
+            .unwrap();
             if unread {
                 q.writer.write_all(b"{}\n").unwrap();
             }

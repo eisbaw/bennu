@@ -56,7 +56,9 @@ use bennu_harness::text::now_ns;
 
 use crate::delta::PAGE;
 use crate::oracle;
-use crate::poc::{SupArgs, read_index, start_receiver_on, start_supervisor, stop_receiver, wait_applied};
+use crate::poc::{
+    SupArgs, read_index, start_receiver_on, start_supervisor, stop_receiver, wait_applied,
+};
 use crate::rig::{Result, Rig, write_new};
 use crate::scenarios::{ensure, say};
 use crate::topology::{GUEST_IP, GUEST_MAC, PRIMARY, STANDBY};
@@ -93,7 +95,12 @@ pub fn parse(name: &str) -> Result<(&'static str, crate::qemu::Knobs)> {
         "rejoin-full",
         "rejoin-delta-failover",
     ];
-    let want = || format!("{name}: want one of {} or rejoin-<delta|full>-m<MiB>", BASES.join(", "));
+    let want = || {
+        format!(
+            "{name}: want one of {} or rejoin-<delta|full>-m<MiB>",
+            BASES.join(", ")
+        )
+    };
     let mut knobs = crate::qemu::Knobs::default();
     if let Some(b) = BASES.into_iter().find(|b| *b == name) {
         return Ok((b, knobs));
@@ -292,7 +299,10 @@ pub fn rejoin(
     };
     let log = std::fs::read_to_string(dir.join("supervisor.log"))
         .map_err(|e| format!("{}/supervisor.log: {e}", dir.display()))?;
-    let seed: Vec<&str> = log.lines().filter(|l| l.starts_with("seed-pass ")).collect();
+    let seed: Vec<&str> = log
+        .lines()
+        .filter(|l| l.starts_with("seed-pass "))
+        .collect();
     let field = |l: &str, k: &str| -> u64 {
         let w: Vec<&str> = l.split(' ').collect();
         w.iter()
@@ -337,7 +347,9 @@ pub fn rejoin(
     );
     write_new(&dir.join("result"), &text)?;
     say(&format!("rejoin: {}", text.replace('\n', "; ")));
-    ensure(seed_pages > 0, || format!("rejoin vacuous: nothing seeded\n{text}"))?;
+    ensure(seed_pages > 0, || {
+        format!("rejoin vacuous: nothing seeded\n{text}")
+    })?;
     ensure(differ.is_empty(), || {
         format!("the rejoined standby differs from the new primary at the first cut\n{text}")
     })?;
@@ -358,7 +370,9 @@ fn second_failover(
     recv: &mut std::process::Child,
     sup: &mut crate::poc::Supervisor,
 ) -> Result<()> {
-    use crate::scenarios::{POSITIVE_REPLY_TIMEOUT_MS, fresh_nonce, query_node_to, spawn_journey_client, wait_kill_ack};
+    use crate::scenarios::{
+        POSITIVE_REPLY_TIMEOUT_MS, fresh_nonce, query_node_to, spawn_journey_client, wait_kill_ack,
+    };
     let mut sched = journey.sched.clone();
     sched.faults.clear();
     let manifest = bennu_harness::manifest::Manifest {
@@ -382,7 +396,10 @@ fn second_failover(
     let trigger = wait_kill_ack(rig, &mut client, dir, &sched).map_err(|e| sup.explain(e))?;
     let kill_t = rig.kill_node(STANDBY, Some(trigger.seq))?;
     let st = sup.end()?;
-    say(&format!("second failover: new primary killed on ack {}; supervisor {st}", trigger.seq));
+    say(&format!(
+        "second failover: new primary killed on ack {}; supervisor {st}",
+        trigger.seq
+    ));
     // The fence's cut is lifted; the replication link is up since the rejoin.
     for l in crate::topology::links_of(PRIMARY)
         .into_iter()
@@ -422,7 +439,10 @@ fn second_failover(
         .collect();
     let end = log.end().map(|(_, r, d)| (r, d.to_string()));
     let acks = log.acks().count();
-    let next = log.acks().find(|a| a.0 > kill_t).map(|a| (a.0 - kill_t) / 1_000_000);
+    let next = log
+        .acks()
+        .find(|a| a.0 > kill_t)
+        .map(|a| (a.0 - kill_t) / 1_000_000);
     let text = format!(
         "bennu-second-failover 1\nkill-on-ack {}\npromoted-epoch {}\nclient-exit {status}\n\
          client-end {:?}\nacks {acks}\nkill-to-next-reply-ms {next:?}\nmissing {}\n{}",
@@ -459,7 +479,10 @@ mod tests {
 
     #[test]
     fn names_size_the_guest() {
-        assert_eq!(parse("rejoin-delta").unwrap().1, crate::qemu::Knobs::default());
+        assert_eq!(
+            parse("rejoin-delta").unwrap().1,
+            crate::qemu::Knobs::default()
+        );
         let (b, k) = parse("rejoin-full-m8192").unwrap();
         assert_eq!((b, k.machine.ram_mib), ("rejoin-full", 8192));
         assert!(parse("rejoin-falsify-m8192").is_err());

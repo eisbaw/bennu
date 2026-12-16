@@ -38,7 +38,13 @@ pub fn phase(text: &str) -> Option<String> {
 
 /// The newest acked epoch a status file says.
 pub fn acked(text: &str) -> Option<u64> {
-    parse(text).ok()?.get("acked")?.split(' ').next()?.parse().ok()
+    parse(text)
+        .ok()?
+        .get("acked")?
+        .split(' ')
+        .next()?
+        .parse()
+        .ok()
 }
 
 /// Whether a status file says: primary of `term`, protected, not
@@ -61,15 +67,28 @@ pub fn render(text: &str, now_ns: u64) -> Result<(String, bool), String> {
     for (k, v) in &m {
         out.push_str(&format!("{k} {v}\n"));
     }
-    if let Some(t) = m.get("acked").and_then(|a| a.split(' ').nth(1)).and_then(|t| t.parse::<u64>().ok()) {
-        out.push_str(&format!("ack-age-ms {}\n", now_ns.saturating_sub(t) / 1_000_000));
+    if let Some(t) = m
+        .get("acked")
+        .and_then(|a| a.split(' ').nth(1))
+        .and_then(|t| t.parse::<u64>().ok())
+    {
+        out.push_str(&format!(
+            "ack-age-ms {}\n",
+            now_ns.saturating_sub(t) / 1_000_000
+        ));
     }
     let healthy = match m["role"].as_str() {
         "standby" => true,
-        "primary" => m.get("protected").map(String::as_str) == Some("yes") && !m.contains_key("degraded"),
+        "primary" => {
+            m.get("protected").map(String::as_str) == Some("yes") && !m.contains_key("degraded")
+        }
         r => return Err(format!("status: role '{r}'")),
     };
-    out.push_str(if healthy { "healthy yes\n" } else { "healthy no\n" });
+    out.push_str(if healthy {
+        "healthy yes\n"
+    } else {
+        "healthy no\n"
+    });
     Ok((out, healthy))
 }
 
@@ -82,7 +101,10 @@ mod tests {
         let p = "role primary\nterm 2\nphase protected\nprotected yes\nacked 41 1000000000\n";
         let (out, ok) = render(p, 1_250_000_000).unwrap();
         assert!(ok);
-        assert!(out.contains("ack-age-ms 250\n") && out.ends_with("healthy yes\n"), "{out}");
+        assert!(
+            out.contains("ack-age-ms 250\n") && out.ends_with("healthy yes\n"),
+            "{out}"
+        );
         assert_eq!(acked(p), Some(41));
         assert_eq!(phase(p).as_deref(), Some("protected"));
         assert!(render("role standby\nterm 2\n", 0).unwrap().1);
@@ -103,8 +125,20 @@ mod tests {
     #[test]
     fn a_damaged_file_is_refused_by_name() {
         assert!(render("", 0).unwrap_err().contains("no 'role'"));
-        assert!(render("role primary\nrole standby\n", 0).unwrap_err().contains("twice"));
-        assert!(render("role\n", 0).unwrap_err().contains("want <key> <value>"));
-        assert!(render("role leader\n", 0).unwrap_err().contains("role 'leader'"));
+        assert!(
+            render("role primary\nrole standby\n", 0)
+                .unwrap_err()
+                .contains("twice")
+        );
+        assert!(
+            render("role\n", 0)
+                .unwrap_err()
+                .contains("want <key> <value>")
+        );
+        assert!(
+            render("role leader\n", 0)
+                .unwrap_err()
+                .contains("role 'leader'")
+        );
     }
 }

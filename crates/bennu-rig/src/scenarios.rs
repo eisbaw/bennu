@@ -198,12 +198,20 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
         "poc-c-fail-after-clear" => crate::poc::tracking(out, name, Tracking::FailAfterClear),
         "poc-c-migrate-refused" => crate::poc::tracking(out, name, Tracking::MigrateRefused),
         "poc-c-reboot" => crate::poc::run(out, seed, name, Mode::Reboot, C_CHECKED),
-        "poc-c-reboot-protected" => {
-            crate::poc::run(out, seed, name, Mode::RebootProtected { plant_rom: false }, C_CHECKED)
-        }
-        "poc-c-reship-rom-byte" => {
-            crate::poc::run(out, seed, name, Mode::RebootProtected { plant_rom: true }, C_CHECKED)
-        }
+        "poc-c-reboot-protected" => crate::poc::run(
+            out,
+            seed,
+            name,
+            Mode::RebootProtected { plant_rom: false },
+            C_CHECKED,
+        ),
+        "poc-c-reship-rom-byte" => crate::poc::run(
+            out,
+            seed,
+            name,
+            Mode::RebootProtected { plant_rom: true },
+            C_CHECKED,
+        ),
         "poc-c-dev-field" => crate::poc::run(out, seed, name, Mode::DevField, C_CHECKED),
         "poc-c-drop-vq" => crate::poc::run(out, seed, name, Mode::DropVq, C_CHECKED),
         "poc-c-late-hold" => crate::poc::late_hold(out, seed, name),
@@ -332,10 +340,13 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
         "fence-standby-killed-unprotected" => {
             crate::fence::run(out, seed, name, Fence::StandbyKilled { unprotected: true })
         }
-        "failover-cycles" | "failover-cycles-5" | "failover-cycles-ignore-lease" | "failover-cycles-supervisor" => {
-            crate::cycles::run(out, seed, name)
+        "failover-cycles"
+        | "failover-cycles-5"
+        | "failover-cycles-ignore-lease"
+        | "failover-cycles-supervisor" => crate::cycles::run(out, seed, name),
+        "failover-restart-now" | "failover-restart-now-fresh-boot" => {
+            crate::cycles::run_restart_now(out, seed, name)
         }
-        "failover-restart-now" | "failover-restart-now-fresh-boot" => crate::cycles::run_restart_now(out, seed, name),
         "node-log-full" | "node-log-full-complete" | "witness-silent-client" | "node-tunnel" => {
             crate::nodefault::run(out, seed, name)
         }

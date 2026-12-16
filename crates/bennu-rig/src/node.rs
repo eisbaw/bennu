@@ -167,7 +167,10 @@ pub fn parse(text: &str) -> Result<Config> {
             continue;
         }
         let bad = |why: &str| format!("config line {}: {why}: '{line}'", i + 1);
-        let (k, v) = l.split_once(' ').map(|(k, v)| (k, v.trim())).ok_or_else(|| bad("want <key> <value>"))?;
+        let (k, v) = l
+            .split_once(' ')
+            .map(|(k, v)| (k, v.trim()))
+            .ok_or_else(|| bad("want <key> <value>"))?;
         match k {
             "qemu-arg" => qemu.push(v.to_string()),
             "supervise" => sup.extend(v.split_whitespace().map(String::from)),
@@ -183,13 +186,19 @@ pub fn parse(text: &str) -> Result<Config> {
             _ => return Err(bad("unknown key")),
         }
     }
-    let req = |k: &str| one.get(k).copied().ok_or_else(|| format!("config: '{k}' is required"));
+    let req = |k: &str| {
+        one.get(k)
+            .copied()
+            .ok_or_else(|| format!("config: '{k}' is required"))
+    };
     let sock = |k: &str| -> Result<SocketAddr> {
         let v = req(k)?;
         v.parse().map_err(|e| format!("config: {k} {v}: {e}"))
     };
     let num = |k: &str, default: u64| -> Result<u64> {
-        one.get(k).map_or(Ok(default), |v| v.parse().map_err(|e| format!("config: {k} {v}: {e}")))
+        one.get(k).map_or(Ok(default), |v| {
+            v.parse().map_err(|e| format!("config: {k} {v}: {e}"))
+        })
     };
     if qemu.is_empty() {
         return Err("config: no qemu-arg (the binary first)".into());
@@ -200,7 +209,11 @@ pub fn parse(text: &str) -> Result<Config> {
         Some(_) if !crate::PLANTS => return Err(format!("config: plant: {}", crate::NO_PLANTS)),
         Some("ignore-lease") => (true, false),
         Some("fresh-boot") => (false, true),
-        Some(p) => return Err(format!("config: plant {p}: known: ignore-lease, fresh-boot")),
+        Some(p) => {
+            return Err(format!(
+                "config: plant {p}: known: ignore-lease, fresh-boot"
+            ));
+        }
     };
     Ok(Config {
         name: bennu_harness::text::parse_name(req("name")?)?,
@@ -272,8 +285,12 @@ pub fn booted_name(name: &str) -> String {
 fn record_boot(record: &Path, term: u64) -> Result<()> {
     let at = |e: std::io::Error| format!("{}: {e}", record.display());
     let mut f = File::create(record).map_err(at)?;
-    writeln!(f, "booted term {term} at {}", now_ns()).and_then(|()| f.sync_all()).map_err(at)?;
-    let dir = record.parent().ok_or_else(|| format!("{}: no directory", record.display()))?;
+    writeln!(f, "booted term {term} at {}", now_ns())
+        .and_then(|()| f.sync_all())
+        .map_err(at)?;
+    let dir = record
+        .parent()
+        .ok_or_else(|| format!("{}: no directory", record.display()))?;
     File::open(dir).and_then(|d| d.sync_all()).map_err(at)
 }
 
@@ -282,21 +299,36 @@ fn record_boot(record: &Path, term: u64) -> Result<()> {
 pub fn supervise_args(cfg: &Config, term: u64, logs: &Path) -> Vec<String> {
     let p = |p: &Path| p.to_string_lossy().into_owned();
     let mut a: Vec<String> = [
-        "--vm-dir", &p(&cfg.vm_dir),
-        "--gate-log", &p(&logs.join("gate.log")),
-        "--standby", &cfg.peer.to_string(),
-        "--file", &p(&cfg.store.join("cut")),
-        "--log", &p(&logs.join("supervisor.log")),
-        "--ram", &p(&cfg.ram_file),
-        "--capture", "cut",
-        "--gate", "queue",
-        "--heartbeat", &cfg.peer_heartbeat.to_string(),
-        "--heartbeat-ms", &cfg.heartbeat_ms.to_string(),
-        "--witness-heartbeat", &cfg.witness.to_string(),
-        "--term", &term.to_string(),
-        "--node", &cfg.name,
-        "--status", &p(&cfg.status),
-        "--logs", &cfg.logs,
+        "--vm-dir",
+        &p(&cfg.vm_dir),
+        "--gate-log",
+        &p(&logs.join("gate.log")),
+        "--standby",
+        &cfg.peer.to_string(),
+        "--file",
+        &p(&cfg.store.join("cut")),
+        "--log",
+        &p(&logs.join("supervisor.log")),
+        "--ram",
+        &p(&cfg.ram_file),
+        "--capture",
+        "cut",
+        "--gate",
+        "queue",
+        "--heartbeat",
+        &cfg.peer_heartbeat.to_string(),
+        "--heartbeat-ms",
+        &cfg.heartbeat_ms.to_string(),
+        "--witness-heartbeat",
+        &cfg.witness.to_string(),
+        "--term",
+        &term.to_string(),
+        "--node",
+        &cfg.name,
+        "--status",
+        &p(&cfg.status),
+        "--logs",
+        &cfg.logs,
     ]
     .iter()
     .map(|s| s.to_string())
@@ -316,17 +348,28 @@ pub fn supervise_args(cfg: &Config, term: u64, logs: &Path) -> Vec<String> {
 pub fn receive_args(cfg: &Config, store: &Path, logs: &Path) -> Vec<String> {
     let p = |p: &Path| p.to_string_lossy().into_owned();
     let mut a: Vec<String> = [
-        "--listen", &cfg.listen.to_string(),
-        "--dir", &p(store),
-        "--log", &p(&logs.join("receiver.log")),
-        "--ram", &p(&cfg.ram_file),
-        "--heartbeat", &cfg.heartbeat.to_string(),
-        "--heartbeat-timeout-ms", &cfg.detect_timeout_ms.to_string(),
-        "--vm-dir", &p(&cfg.vm_dir),
-        "--witness", &cfg.witness.to_string(),
-        "--term", "lease",
-        "--node", &cfg.name,
-        "--logs", &cfg.logs,
+        "--listen",
+        &cfg.listen.to_string(),
+        "--dir",
+        &p(store),
+        "--log",
+        &p(&logs.join("receiver.log")),
+        "--ram",
+        &p(&cfg.ram_file),
+        "--heartbeat",
+        &cfg.heartbeat.to_string(),
+        "--heartbeat-timeout-ms",
+        &cfg.detect_timeout_ms.to_string(),
+        "--vm-dir",
+        &p(&cfg.vm_dir),
+        "--witness",
+        &cfg.witness.to_string(),
+        "--term",
+        "lease",
+        "--node",
+        &cfg.name,
+        "--logs",
+        &cfg.logs,
     ]
     .iter()
     .map(|s| s.to_string())
@@ -392,13 +435,14 @@ pub fn roles(log: &str) -> Vec<(u64, String, u64, PathBuf)> {
         .collect()
 }
 
-
 /// The pid of the newest `<what> pid <n>` line of a node log. Pure.
 pub fn last_pid(log: &str, what: &str) -> Option<u32> {
-    log.lines().rev().find_map(|l| match l.split(' ').collect::<Vec<_>>()[..] {
-        [_, w, "pid", n] if w == what => n.parse().ok(),
-        _ => None,
-    })
+    log.lines()
+        .rev()
+        .find_map(|l| match l.split(' ').collect::<Vec<_>>()[..] {
+            [_, w, "pid", n] if w == what => n.parse().ok(),
+            _ => None,
+        })
 }
 
 /// Run the node until something it does not handle ends it (see the
@@ -416,13 +460,25 @@ pub fn run(cfg: &Config, config_path: &Path) -> Result<()> {
         let booted = record.exists();
         let role = decide(cfg, &lease, first, booted);
         first = false;
-        if crate::PLANTS && cfg.plant_ignore_lease && role == Role::Primary && lease.holder != cfg.name {
+        if crate::PLANTS
+            && cfg.plant_ignore_lease
+            && role == Role::Primary
+            && lease.holder != cfg.name
+        {
             log.line(&format!("planted-ignore-lease holder {}", lease.holder))?;
         }
         if booted && cfg.role == Role::Primary && lease.holder == cfg.name {
             // The lease still names this node, whose guest died with it.
-            let what = if crate::PLANTS && cfg.plant_fresh_boot { "planted-fresh-boot" } else { "booted-before" };
-            log.line(&format!("{what} term {} record {}", lease.term, record.display()))?;
+            let what = if crate::PLANTS && cfg.plant_fresh_boot {
+                "planted-fresh-boot"
+            } else {
+                "booted-before"
+            };
+            log.line(&format!(
+                "{what} term {} record {}",
+                lease.term,
+                record.display()
+            ))?;
         }
         if role == Role::Primary {
             record_boot(&record, lease.term)?;
@@ -505,7 +561,13 @@ fn serve_primary(cfg: &Config, lease: &witness::Lease, log: &mut NodeLog) -> Res
 /// Run the supervisor on this node's QEMU under `term` (`sole`: no standby
 /// yet, a promoted node's) until it lost the lease (returns why, for the
 /// next role); anything else is an error.
-fn protect(cfg: &Config, term: u64, sole: bool, mut kids: Kids, log: &mut NodeLog) -> Result<String> {
+fn protect(
+    cfg: &Config,
+    term: u64,
+    sole: bool,
+    mut kids: Kids,
+    log: &mut NodeLog,
+) -> Result<String> {
     let logs = role_dir(cfg, &PRIMARY_FILES, log)?;
     log.line(&render_role(Role::Primary, term, &logs))?;
     // gate.log: the supervisor creates it (TASK-0164).
@@ -536,7 +598,13 @@ fn serve_standby(cfg: &Config, term: u64, log: &mut NodeLog) -> Result<String> {
     // Paused until promoted, and promoted only on the witness's grant to
     // this node: its output may pass from then on.
     prepare(cfg, Role::Standby, false)?;
-    let recv = spawn_role(&mut kids, "receive", &receive_args(cfg, &store, &logs), &logs, log)?;
+    let recv = spawn_role(
+        &mut kids,
+        "receive",
+        &receive_args(cfg, &store, &logs),
+        &logs,
+        log,
+    )?;
     match kids.wait()? {
         Ended::Role(st) if st.code() == Some(receiver::RESYNC_EXIT.into()) => {
             log.line(&format!("receiver exited {st}: resync-needed"))?;
@@ -548,7 +616,10 @@ fn serve_standby(cfg: &Config, term: u64, log: &mut NodeLog) -> Result<String> {
             // node: the lease names it, under the granted term.
             let lease = witness::lease_within(cfg.witness, PROMOTED_LEASE)?;
             if lease.holder != cfg.name {
-                let e = format!("the receiver ended {st}, but the lease is {} held by {}", lease.term, lease.holder);
+                let e = format!(
+                    "the receiver ended {st}, but the lease is {} held by {}",
+                    lease.term, lease.holder
+                );
                 let _ = log.line(&format!("end {e}"));
                 return Err(e);
             }
@@ -590,7 +661,13 @@ fn role_dir(cfg: &Config, files: &[&str], log: &mut NodeLog) -> Result<PathBuf> 
             .map_err(|e| format!("{}: {e}", cfg.dir.display()))?
             .filter_map(|e| e.ok())
             .filter(|e| e.path().is_dir())
-            .filter_map(|e| e.file_name().to_string_lossy().strip_prefix(&prefix)?.parse::<usize>().ok())
+            .filter_map(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .strip_prefix(&prefix)?
+                    .parse::<usize>()
+                    .ok()
+            })
             .max()
             .unwrap_or(1);
         highest + 1
@@ -613,8 +690,13 @@ fn fresh_store(cfg: &Config, log: &mut NodeLog) -> Result<PathBuf> {
     fs::create_dir_all(&cfg.store).map_err(|e| format!("{}: {e}", cfg.store.display()))?;
     let entries = fs::read_dir(&cfg.store).map_err(|e| format!("{}: {e}", cfg.store.display()))?;
     for e in entries {
-        let p = e.map_err(|e| format!("{}: {e}", cfg.store.display()))?.path();
-        if p.is_dir() && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("standby-")) {
+        let p = e
+            .map_err(|e| format!("{}: {e}", cfg.store.display()))?
+            .path();
+        if p.is_dir()
+            && p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("standby-"))
+        {
             reclaim(&p, log)?;
         }
     }
@@ -644,7 +726,8 @@ fn start_qemu(cfg: &Config, role: Role, log: &mut NodeLog) -> Result<Child> {
         // One earlier QEMU's directory is kept, as `<vm-dir>-old`.
         let old = PathBuf::from(format!("{}-old", dir.display()));
         reclaim(&old, log)?;
-        fs::rename(dir, &old).map_err(|e| format!("{} -> {}: {e}", dir.display(), old.display()))?;
+        fs::rename(dir, &old)
+            .map_err(|e| format!("{} -> {}: {e}", dir.display(), old.display()))?;
     }
     fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     if let Some(parent) = cfg.ram_file.parent() {
@@ -661,7 +744,9 @@ fn start_qemu(cfg: &Config, role: Role, log: &mut NodeLog) -> Result<Child> {
         .map_err(|e| format!("{}/qemu.cmdline: {e}", dir.display()))?;
     let err = dir.join("qemu.stderr");
     let f = File::create(&err).map_err(|e| format!("{}: {e}", err.display()))?;
-    let f2 = f.try_clone().map_err(|e| format!("{}: {e}", err.display()))?;
+    let f2 = f
+        .try_clone()
+        .map_err(|e| format!("{}: {e}", err.display()))?;
     let mut child = Command::new(&argv[0])
         .args(&argv[1..])
         .current_dir(dir)
@@ -678,7 +763,10 @@ fn start_qemu(cfg: &Config, role: Role, log: &mut NodeLog) -> Result<Child> {
             break p;
         }
         if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
-            return Err(format!("QEMU exited {st}: {}", fs::read_to_string(&err).unwrap_or_default()));
+            return Err(format!(
+                "QEMU exited {st}: {}",
+                fs::read_to_string(&err).unwrap_or_default()
+            ));
         }
         if Instant::now() > deadline {
             let _ = child.kill();
@@ -711,7 +799,10 @@ fn wait_booted(cfg: &Config, line: &str, qemu: &mut Child) -> Result<()> {
             return Err(format!("QEMU exited {st} before the guest booted"));
         }
         if Instant::now() > deadline {
-            return Err(format!("no console line '{line}' within {BOOT:?} ({})", console.display()));
+            return Err(format!(
+                "no console line '{line}' within {BOOT:?} ({})",
+                console.display()
+            ));
         }
         thread::sleep(POLL);
     }
@@ -726,7 +817,12 @@ fn prepare(cfg: &Config, role: Role, holding: bool) -> Result<()> {
     let deadline = Instant::now() + QEMU_START;
     let transcript = cfg.vm_dir.join("qmp-node.log");
     let mut q = loop {
-        match qmp::Qmp::connect(&cfg.vm_dir, qmp::SUPERVISOR_SOCKET, &transcript, "QEMU (node)") {
+        match qmp::Qmp::connect(
+            &cfg.vm_dir,
+            qmp::SUPERVISOR_SOCKET,
+            &transcript,
+            "QEMU (node)",
+        ) {
             Ok(q) => break q,
             Err(e) if Instant::now() > deadline => return Err(e),
             Err(_) => thread::sleep(POLL),
@@ -749,9 +845,19 @@ fn prepare(cfg: &Config, role: Role, holding: bool) -> Result<()> {
 /// log under the node's policy) and to the node's own stderr. Through a
 /// pipe the node reads, never a file of the role's: `eprintln!` panics
 /// when its write fails (a full file system). Returns the role's name.
-fn spawn_role(kids: &mut Kids, sub: &str, args: &[String], logs: &Path, log: &mut NodeLog) -> Result<&'static str> {
+fn spawn_role(
+    kids: &mut Kids,
+    sub: &str,
+    args: &[String],
+    logs: &Path,
+    log: &mut NodeLog,
+) -> Result<&'static str> {
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-    let name = if sub == "supervise" { "supervisor" } else { "receiver" };
+    let name = if sub == "supervise" {
+        "supervisor"
+    } else {
+        "receiver"
+    };
     let err = logs.join(format!("{name}.stderr"));
     let mut sink = crate::evlog::Sink::create_new(&err)?;
     let mut child = Command::new(&exe)
@@ -812,7 +918,9 @@ impl Kids {
     fn stop(&mut self) -> Result<()> {
         let role = self.role.take().map(|(c, _)| c);
         for mut c in [role, self.qemu.take()].into_iter().flatten() {
-            c.kill().and_then(|()| c.wait().map(drop)).map_err(|e| format!("stop child: {e}"))?;
+            c.kill()
+                .and_then(|()| c.wait().map(drop))
+                .map_err(|e| format!("stop child: {e}"))?;
         }
         Ok(())
     }
@@ -851,7 +959,9 @@ impl NodeLog {
     fn line(&mut self, text: &str) -> Result<()> {
         let line = format!("{} {text}\n", now_ns());
         let _ = write!(std::io::stderr(), "node: {line}");
-        self.0.write_all(line.as_bytes()).map_err(|e| format!("node log: {e}"))
+        self.0
+            .write_all(line.as_bytes())
+            .map_err(|e| format!("node log: {e}"))
     }
 }
 
@@ -882,7 +992,10 @@ supervise --live-seed 2
 ";
 
     fn lease(term: u64, holder: &str) -> witness::Lease {
-        witness::Lease { term, holder: holder.into() }
+        witness::Lease {
+            term,
+            holder: holder.into(),
+        }
     }
 
     #[test]
@@ -909,11 +1022,23 @@ supervise --live-seed 2
         let c = parse(CONFIG).unwrap();
         assert_eq!(decide(&c, &lease(1, "primary"), true, false), Role::Primary);
         assert_eq!(decide(&c, &lease(2, "standby"), true, false), Role::Standby);
-        let s = Config { role: Role::Standby, ..c.clone() };
+        let s = Config {
+            role: Role::Standby,
+            ..c.clone()
+        };
         assert_eq!(decide(&s, &lease(3, "primary"), true, false), Role::Standby);
-        let planted = Config { plant_ignore_lease: true, ..c };
-        assert_eq!(decide(&planted, &lease(2, "standby"), true, true), Role::Primary);
-        assert_eq!(decide(&planted, &lease(2, "standby"), false, false), Role::Standby);
+        let planted = Config {
+            plant_ignore_lease: true,
+            ..c
+        };
+        assert_eq!(
+            decide(&planted, &lease(2, "standby"), true, true),
+            Role::Primary
+        );
+        assert_eq!(
+            decide(&planted, &lease(2, "standby"), false, false),
+            Role::Standby
+        );
     }
 
     #[test]
@@ -922,12 +1047,29 @@ supervise --live-seed 2
         // Restarted before the standby took over, after a promotion of its
         // own, or after going sole: the lease names it, no fresh guest.
         for t in [1, 3, 4] {
-            assert_eq!(decide(&c, &lease(t, "primary"), true, true), Role::Standby, "term {t}");
-            assert_eq!(decide(&c, &lease(t, "primary"), false, true), Role::Standby, "term {t}");
+            assert_eq!(
+                decide(&c, &lease(t, "primary"), true, true),
+                Role::Standby,
+                "term {t}"
+            );
+            assert_eq!(
+                decide(&c, &lease(t, "primary"), false, true),
+                Role::Standby,
+                "term {t}"
+            );
         }
-        let planted = Config { plant_fresh_boot: true, ..c };
-        assert_eq!(decide(&planted, &lease(1, "primary"), false, true), Role::Primary);
-        assert_eq!(decide(&planted, &lease(2, "standby"), true, true), Role::Standby);
+        let planted = Config {
+            plant_fresh_boot: true,
+            ..c
+        };
+        assert_eq!(
+            decide(&planted, &lease(1, "primary"), false, true),
+            Role::Primary
+        );
+        assert_eq!(
+            decide(&planted, &lease(2, "standby"), true, true),
+            Role::Standby
+        );
     }
 
     #[test]
@@ -946,7 +1088,11 @@ supervise --live-seed 2
         fs::create_dir_all(&d).unwrap();
         let r = d.join(booted_name("primary"));
         record_boot(&r, 7).unwrap();
-        assert!(fs::read_to_string(&r).unwrap().starts_with("booted term 7 at "));
+        assert!(
+            fs::read_to_string(&r)
+                .unwrap()
+                .starts_with("booted term 7 at ")
+        );
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -956,7 +1102,11 @@ supervise --live-seed 2
         let (p, s) = (qemu_argv(&c, Role::Primary), qemu_argv(&c, Role::Standby));
         assert_eq!(s[..p.len()], p[..]);
         assert_eq!(s[p.len()..], ["-incoming", "defer"]);
-        assert!(p.ends_with(&["-pidfile".to_string(), PIDFILE.to_string(), "-S".to_string()]));
+        assert!(p.ends_with(&[
+            "-pidfile".to_string(),
+            PIDFILE.to_string(),
+            "-S".to_string()
+        ]));
     }
 
     #[test]
@@ -986,7 +1136,10 @@ supervise --live-seed 2
                    7 role standby term 2 logs /out/standby-2\n8 qemu pid 12\n";
         let r = roles(log);
         assert_eq!(r.len(), 2);
-        assert_eq!(r[1], (7, "standby".into(), 2, PathBuf::from("/out/standby-2")));
+        assert_eq!(
+            r[1],
+            (7, "standby".into(), 2, PathBuf::from("/out/standby-2"))
+        );
         assert_eq!(last_pid(log, "qemu"), Some(12));
         assert_eq!(last_pid(log, "receiver"), Some(11));
         assert_eq!(last_pid(log, "supervisor"), None);

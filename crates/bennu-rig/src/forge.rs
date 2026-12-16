@@ -200,7 +200,14 @@ pub fn unhex(s: &str) -> Result<Vec<u8>> {
 
 unsafe extern "C" {
     fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
-    fn sendto(fd: i32, buf: *const u8, len: usize, flags: i32, addr: *const SockaddrIn, alen: u32) -> isize;
+    fn sendto(
+        fd: i32,
+        buf: *const u8,
+        len: usize,
+        flags: i32,
+        addr: *const SockaddrIn,
+        alen: u32,
+    ) -> isize;
 }
 
 #[repr(C)]
@@ -219,7 +226,10 @@ fn raw_send(packet: &[u8]) -> Result<()> {
     const SOCK_CLOEXEC: i32 = 0o2000000;
     const IPPROTO_RAW: i32 = 255;
     if packet.len() < 20 {
-        return Err(format!("raw-send: {} bytes is no IPv4 packet", packet.len()));
+        return Err(format!(
+            "raw-send: {} bytes is no IPv4 packet",
+            packet.len()
+        ));
     }
     // SAFETY: plain socket(2); the result is checked and owned below.
     let fd = unsafe { socket(AF_INET, SOCK_RAW | SOCK_CLOEXEC, IPPROTO_RAW) };
@@ -236,10 +246,21 @@ fn raw_send(packet: &[u8]) -> Result<()> {
     };
     // SAFETY: `packet` and `sa` are valid for the lengths given.
     let n = unsafe {
-        sendto(fd.as_raw_fd(), packet.as_ptr(), packet.len(), 0, &sa, std::mem::size_of::<SockaddrIn>() as u32)
+        sendto(
+            fd.as_raw_fd(),
+            packet.as_ptr(),
+            packet.len(),
+            0,
+            &sa,
+            std::mem::size_of::<SockaddrIn>() as u32,
+        )
     };
     if n != packet.len() as isize {
-        return Err(format!("raw send of {} bytes: {}", packet.len(), io::Error::last_os_error()));
+        return Err(format!(
+            "raw send of {} bytes: {}",
+            packet.len(),
+            io::Error::last_os_error()
+        ));
     }
     Ok(())
 }
@@ -282,7 +303,8 @@ fn serve(at: SocketAddr) -> Result<()> {
     let l = TcpListener::bind(at).map_err(|e| format!("bind {at}: {e}"))?;
     println!("listening");
     let (mut s, _) = l.accept().map_err(|e| format!("accept {at}: {e}"))?;
-    s.write_all(b"committed 1\n").map_err(|e| format!("send: {e}"))?;
+    s.write_all(b"committed 1\n")
+        .map_err(|e| format!("send: {e}"))?;
     let mut buf = vec![0u8; 65536];
     loop {
         let n = link.recv(&mut buf)?;
@@ -294,7 +316,9 @@ fn serve(at: SocketAddr) -> Result<()> {
             break;
         }
     }
-    io::stdin().read_to_end(&mut Vec::new()).map_err(|e| format!("stdin: {e}"))?;
+    io::stdin()
+        .read_to_end(&mut Vec::new())
+        .map_err(|e| format!("stdin: {e}"))?;
     drop(s);
     Ok(())
 }
@@ -320,7 +344,11 @@ fn wait_line(rx: &Receiver<String>, prefix: &str, within: Duration, what: &str) 
         match rx.recv_timeout(left) {
             Ok(l) if l.starts_with(prefix) => return Ok(l),
             Ok(_) => continue,
-            Err(e) => return Err(format!("{what}: no '{prefix}' line within {within:?} ({e})")),
+            Err(e) => {
+                return Err(format!(
+                    "{what}: no '{prefix}' line within {within:?} ({e})"
+                ));
+            }
         }
     }
 }
@@ -348,7 +376,17 @@ fn forger_routes(rig: &mut Rig) -> Result<()> {
         let via = topo::addr(n, topo::Segment::Repl)
             .or_else(|| topo::addr(n, topo::Segment::Wit))
             .expect("a mesh node has a clear address");
-        rig.run(SWITCH, &["ip", "route", "add", &format!("{}/32", tunnel::addr(n)), "via", &via.to_string()])?;
+        rig.run(
+            SWITCH,
+            &[
+                "ip",
+                "route",
+                "add",
+                &format!("{}/32", tunnel::addr(n)),
+                "via",
+                &via.to_string(),
+            ],
+        )?;
     }
     Ok(())
 }
@@ -368,7 +406,13 @@ fn beats(from: &str, seq: u64, n: u64) -> Result<Vec<Vec<u8>>> {
     let src = SocketAddr::from((tunnel::addr(from), BEAT_PORT));
     let dst = crate::fence::witness_addr();
     (seq..seq + n)
-        .map(|k| udp(src, dst, crate::detect::render(k, now_ns(), 0, Phase::Protected).as_bytes()))
+        .map(|k| {
+            udp(
+                src,
+                dst,
+                crate::detect::render(k, now_ns(), 0, Phase::Protected).as_bytes(),
+            )
+        })
         .collect()
 }
 
@@ -385,7 +429,10 @@ fn tunnel_rig(out: &Path) -> Result<Rig> {
 fn dropped_since(rig: &mut Rig, node: &str, before: u64, at_least: u64) -> Result<u64> {
     let now = tunnel::dropped(rig, node)?;
     ensure(now >= before + at_least, || {
-        format!("{node}'s source filter counted {} dropped, want at least {at_least}: the forgery never reached it", now - before)
+        format!(
+            "{node}'s source filter counted {} dropped, want at least {at_least}: the forgery never reached it",
+            now - before
+        )
     })?;
     Ok(now - before)
 }
@@ -416,13 +463,17 @@ fn heartbeat(out: &Path) -> Result<()> {
         ensure(log_has(out, "witness.log", &genuine, SHOW), || {
             "filter on: a heartbeat through the tunnel was not heard either".to_string()
         })?;
-        say(&format!("forge-heartbeat: filter on: {BEATS} forged heartbeats unheard ({n} dropped); one through the tunnel heard"));
+        say(&format!(
+            "forge-heartbeat: filter on: {BEATS} forged heartbeats unheard ({n} dropped); one through the tunnel heard"
+        ));
         tunnel::unfilter(&mut rig, WITNESS)?;
         send(&mut rig, SWITCH, &beats(PRIMARY, BEATS + 1, BEATS)?)?;
         ensure(log_has(out, "witness.log", &forged_heard, SHOW), || {
             "filter off: the witness did not hear the forged heartbeats either: the check cannot bite".to_string()
         })?;
-        say("forge-heartbeat: filter off: the witness took the forged heartbeats for the primary (the check bites)");
+        say(
+            "forge-heartbeat: filter off: the witness took the forged heartbeats for the primary (the check bites)",
+        );
         Ok(())
     })();
     let _ = witness.kill();
@@ -445,21 +496,37 @@ fn claim(out: &Path) -> Result<()> {
         thread::sleep(crate::witness::HOLDER_TIMEOUT * 4);
         let exe = rig.exe().to_string_lossy().into_owned();
         let at = crate::fence::witness_addr().to_string();
-        let argv = [exe.as_str(), "claim", "--witness", &at, "--term", "1", "--node", STANDBY];
+        let argv = [
+            exe.as_str(),
+            "claim",
+            "--witness",
+            &at,
+            "--term",
+            "1",
+            "--node",
+            STANDBY,
+        ];
         let before = tunnel::dropped(&mut rig, WITNESS)?;
         let refused = rig.run(SWITCH, &argv);
-        ensure(refused.is_err(), || format!("filter on: the forged claim was answered: {refused:?}"))?;
+        ensure(refused.is_err(), || {
+            format!("filter on: the forged claim was answered: {refused:?}")
+        })?;
         let n = dropped_since(&mut rig, WITNESS, before, 1)?;
         let lease = crate::poc::read(out, "witness-state/lease")
             .and_then(|t| crate::witness::read_state(t.as_bytes()))?;
         ensure(lease.term == 1 && lease.holder == PRIMARY, || {
             format!("filter on: the lease moved to {lease:?}")
         })?;
-        say(&format!("forge-claim: filter on: the forged claim went unheard ({n} dropped), lease 1 {PRIMARY}"));
+        say(&format!(
+            "forge-claim: filter on: the forged claim went unheard ({n} dropped), lease 1 {PRIMARY}"
+        ));
         tunnel::unfilter(&mut rig, WITNESS)?;
         let granted = rig.run(SWITCH, &argv)?;
         ensure(granted.starts_with("granted 2"), || {
-            format!("filter off: the forged claim got '{}', want a grant: the check cannot bite", granted.trim())
+            format!(
+                "filter off: the forged claim got '{}', want a grant: the check cannot bite",
+                granted.trim()
+            )
         })?;
         say("forge-claim: filter off: the forged claim was granted term 2 (the check bites)");
         Ok(())
@@ -473,12 +540,20 @@ fn ack(out: &Path) -> Result<()> {
     let mut rig = tunnel_rig(out)?;
     let exe = rig.exe().to_string_lossy().into_owned();
     let at = SocketAddr::from((tunnel::addr(STANDBY), crate::poc::RECEIVER_PORT)).to_string();
-    let mut server = rig.spawn_piped(STANDBY, &[&exe, "ack-stream", "serve", &at], &out.join("ack-serve.stderr"))?;
+    let mut server = rig.spawn_piped(
+        STANDBY,
+        &[&exe, "ack-stream", "serve", &at],
+        &out.join("ack-serve.stderr"),
+    )?;
     let mut reader: Option<Child> = None;
     let r = (|| {
         let served = lines(server.stdout.take().expect("piped"));
         wait_line(&served, "listening", SHOW, "ack-stream serve")?;
-        let c = reader.insert(rig.spawn_piped(PRIMARY, &[&exe, "ack-stream", "read", &at], &out.join("ack-read.stderr"))?);
+        let c = reader.insert(rig.spawn_piped(
+            PRIMARY,
+            &[&exe, "ack-stream", "read", &at],
+            &out.join("ack-read.stderr"),
+        )?);
         let read = lines(c.stdout.take().expect("piped"));
         wait_line(&read, "line committed 1", SHOW, "ack-stream read")?;
         let template = wait_line(&served, "template ", SHOW, "ack-stream serve")?;
@@ -487,7 +562,9 @@ fn ack(out: &Path) -> Result<()> {
         let before = tunnel::dropped(&mut rig, PRIMARY)?;
         send(&mut rig, SWITCH, std::slice::from_ref(&forged))?;
         let none = wait_line(&read, "line ", QUIET, "ack-stream read");
-        ensure(none.is_err(), || format!("filter on: the primary read a forged line: {none:?}"))?;
+        ensure(none.is_err(), || {
+            format!("filter on: the primary read a forged line: {none:?}")
+        })?;
         let n = dropped_since(&mut rig, PRIMARY, before, 1)?;
         say(&format!(
             "forge-ack: filter on: '{FORGED_ACK}' as {} -> {} seq {} unread ({n} dropped)",
@@ -499,8 +576,12 @@ fn ack(out: &Path) -> Result<()> {
         send(&mut rig, SWITCH, std::slice::from_ref(&forged))?;
         let got = wait_line(&read, "line ", SHOW, "filter off: the forged ack")
             .map_err(|e| format!("{e}: the check cannot bite"))?;
-        ensure(got == format!("line {FORGED_ACK}"), || format!("filter off: read '{got}', want the forged ack"))?;
-        say(&format!("forge-ack: filter off: the primary read '{FORGED_ACK}' from the forged segment (the check bites)"));
+        ensure(got == format!("line {FORGED_ACK}"), || {
+            format!("filter off: read '{got}', want the forged ack")
+        })?;
+        say(&format!(
+            "forge-ack: filter off: the primary read '{FORGED_ACK}' from the forged segment (the check bites)"
+        ));
         Ok(())
     })();
     // The server holds the stream until its stdin ends.
@@ -522,7 +603,12 @@ mod tests {
 
     #[test]
     fn udp_checksums_verify() {
-        let p = udp(a("10.0.4.1:40000"), a("10.0.4.3:4450"), b"hb 1 2 0 protected\n").unwrap();
+        let p = udp(
+            a("10.0.4.1:40000"),
+            a("10.0.4.3:4450"),
+            b"hb 1 2 0 protected\n",
+        )
+        .unwrap();
         assert_eq!(p.len(), 20 + 8 + 19);
         // A correct header and a correct segment both sum to all ones.
         assert_eq!(sum(&p[..20], 0), 0xffff);
@@ -547,14 +633,30 @@ mod tests {
         };
         let p = next_segment(&t, b"committed 666\n").unwrap();
         let n = parse_tcp(&p).unwrap();
-        assert_eq!(n, Tcp { seq: 1012, payload_len: 14, ..t.clone() });
+        assert_eq!(
+            n,
+            Tcp {
+                seq: 1012,
+                payload_len: 14,
+                ..t.clone()
+            }
+        );
         assert_eq!(p[20 + 13], 0x18, "PSH|ACK");
         assert_eq!(sum(&p[..20], 0), 0xffff);
         let seg = &p[20..];
         let mut pseudo = vec![10, 0, 4, 2, 10, 0, 4, 1, 0, IPPROTO_TCP];
         pseudo.extend((seg.len() as u16).to_be_bytes());
         assert_eq!(sum(seg, sum(&pseudo, 0)), 0xffff);
-        assert!(next_segment(&Tcp { options: vec![1], ..t }, b"x").is_err());
+        assert!(
+            next_segment(
+                &Tcp {
+                    options: vec![1],
+                    ..t
+                },
+                b"x"
+            )
+            .is_err()
+        );
     }
 
     #[test]

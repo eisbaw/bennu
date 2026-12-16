@@ -214,17 +214,17 @@ use bennu_harness::gate::Mark;
 use bennu_harness::text::now_ns;
 use bennu_wire::crc32c::crc32c;
 
-use crate::evlog::Sink;
 use crate::checkpoint::{self, EpochRecord};
 use crate::crashpoint::{self, CrashPoint};
 use crate::delta;
 use crate::devdelta;
+use crate::end::End;
+use crate::evlog::Sink;
 use crate::gate_io::{Driver, Gate};
 use crate::mapping::Mapped;
+use crate::phase::{self, Phase};
 use crate::policy::{self, Obs, Policy, Trigger};
 use crate::qmp::{self, Qmp};
-use crate::end::End;
-use crate::phase::{self, Phase};
 use crate::rig::Result;
 /// A result whose error says how the supervisor ends ([`End`]).
 type Ended<T> = std::result::Result<T, End>;
@@ -577,7 +577,11 @@ impl Config {
     /// The plant this run arms; [`Plant::None`] in a build without plants,
     /// a constant there, so every plant branch folds away.
     pub fn plant(&self) -> Plant {
-        if crate::PLANTS { self.plant } else { Plant::None }
+        if crate::PLANTS {
+            self.plant
+        } else {
+            Plant::None
+        }
     }
 }
 
@@ -1119,7 +1123,11 @@ fn serve(cfg: &Config) -> Ended<()> {
     };
     // TASK-0138, `--start sole`: a promoted node's primary has no standby
     // yet; it serves on under its term until a standby answers.
-    let link = if cfg.start_sole { None } else { Some(connect_receiver(cfg.standby)?) };
+    let link = if cfg.start_sole {
+        None
+    } else {
+        Some(connect_receiver(cfg.standby)?)
+    };
     // TASK-0148: the queue's waterlevel, the in-flight batch's wait and the
     // replication socket's retransmission timer.
     let unacked: crate::waterlevel::Unacked = Default::default();
@@ -1130,14 +1138,23 @@ fn serve(cfg: &Config) -> Ended<()> {
     );
     if gate.is_queue() && cfg.waterlevel {
         let log = cfg.log.with_file_name("queue.log");
-        crate::waterlevel::start(&cfg.vm_dir, &log, Arc::clone(&unacked), Arc::clone(&link_fd))?;
+        crate::waterlevel::start(
+            &cfg.vm_dir,
+            &log,
+            Arc::clone(&unacked),
+            Arc::clone(&link_fd),
+        )?;
     }
     // Two senders, each on its own thread and socket, sharing one
     // liveness query: a thread that waits for a CPU silences one
     // detector, not both. Both live in this process, so a stopped or
     // hung supervisor silences both (TASK-0110): that is a failure.
     // What the first heartbeats say, before the first session enters its phase.
-    PHASE.set(if cfg.start_sole { Phase::Unprotected } else { Phase::Seeding });
+    PHASE.set(if cfg.start_sole {
+        Phase::Unprotected
+    } else {
+        Phase::Seeding
+    });
     let planted = Arc::new(AtomicBool::new(false));
     if let Some(word) = cfg.plant().stdin_word() {
         watch_stdin(Arc::clone(&planted), word);
@@ -1146,10 +1163,22 @@ fn serve(cfg: &Config) -> Ended<()> {
     let _heartbeats = match cfg.heartbeat {
         Some((to, period)) => {
             let live = Arc::new(start_liveness(&cfg.vm_dir, period)?);
-            let first = start_heartbeat("heartbeat", to, period, Arc::clone(&live), fake_gone.clone());
+            let first = start_heartbeat(
+                "heartbeat",
+                to,
+                period,
+                Arc::clone(&live),
+                fake_gone.clone(),
+            );
             let mut g = vec![first];
             if let Some(w) = cfg.witness_heartbeat {
-                g.push(start_heartbeat("witness-heartbeat", w, period, live, fake_gone));
+                g.push(start_heartbeat(
+                    "witness-heartbeat",
+                    w,
+                    period,
+                    live,
+                    fake_gone,
+                ));
             }
             g.into_iter().collect::<Result<Vec<_>>>()?
         }
@@ -1240,13 +1269,24 @@ fn serve(cfg: &Config) -> Ended<()> {
             if let Some(why) = lost {
                 // No generation on the standby yet; the sole path anyway,
                 // so the lost standby can never be continued (TASK-0157).
-                let s = serving.as_ref().ok_or("unprotected-after without a lease")?;
+                let s = serving
+                    .as_ref()
+                    .ok_or("unprotected-after without a lease")?;
                 let term = standby_lost(s, &why, 0, cfg, &mut log)?;
                 // A re-protection that failed in its seed: unprotected since
                 // the earlier grant.
                 unprotected_since.get_or_insert(now_ns());
                 let water = (&*unacked, &*link_fd);
-                (link, acks) = go_sole(&mut gate, &link, cfg, &mut serving, term, water, None, &mut log)?;
+                (link, acks) = go_sole(
+                    &mut gate,
+                    &link,
+                    cfg,
+                    &mut serving,
+                    term,
+                    water,
+                    None,
+                    &mut log,
+                )?;
                 f.new_session();
                 seed_base = None;
                 continue 'session;
@@ -1286,7 +1326,11 @@ fn serve(cfg: &Config) -> Ended<()> {
                         None => thread::sleep(due.saturating_duration_since(Instant::now())),
                     }
                     Wait {
-                        trigger: if PHASE.get() == Phase::Seeding { Trigger::Seed } else { Trigger::Tick },
+                        trigger: if PHASE.get() == Phase::Seeding {
+                            Trigger::Seed
+                        } else {
+                            Trigger::Tick
+                        },
                         skipped,
                         held: None,
                     }
@@ -1307,7 +1351,7 @@ fn serve(cfg: &Config) -> Ended<()> {
                         }
                         Ok(Some(pre.next))
                     };
-                    let waited =                     wait_for_cut(
+                    let waited = wait_for_cut(
                         &p,
                         &mut gate,
                         pipe.as_mut(),
@@ -1396,7 +1440,16 @@ fn serve(cfg: &Config) -> Ended<()> {
                         dev: cfg.keep_dev.as_deref(),
                         ram: cfg.keep_ram.as_deref(),
                     };
-                    let (r, b) = cut_fork(&mut qmp, &mut gate, &cfg.file, f, PHASE.get() == Phase::Seeding, plants, keep, hold)?;
+                    let (r, b) = cut_fork(
+                        &mut qmp,
+                        &mut gate,
+                        &cfg.file,
+                        f,
+                        PHASE.get() == Phase::Seeding,
+                        plants,
+                        keep,
+                        hold,
+                    )?;
                     (r, Vec::new(), Some(b))
                 }
             };
@@ -1475,11 +1528,17 @@ fn serve(cfg: &Config) -> Ended<()> {
                         let epoch = r.epoch;
                         let mut granted = None;
                         let mut ask = |waited: Duration| {
-                            let s = serving.as_ref().ok_or("unprotected-after without a lease")?;
+                            let s = serving
+                                .as_ref()
+                                .ok_or("unprotected-after without a lease")?;
                             granted = ask_sole(s, epoch, waited, cfg.plant(), &mut log)?;
                             Ok(granted.is_some())
                         };
-                        let seed_bytes = if PHASE.get() == Phase::Seeding { b.payload.len() } else { 0 };
+                        let seed_bytes = if PHASE.get() == Phase::Seeding {
+                            b.payload.len()
+                        } else {
+                            0
+                        };
                         let late = cfg.unprotected_after.map(|bound| Late {
                             bound: bound + seed_allowance(seed_bytes),
                             ask: &mut ask,
@@ -1488,13 +1547,24 @@ fn serve(cfg: &Config) -> Ended<()> {
                             &mut link, &mut acks, &b.header, &b.payload, &mut r, stall, hold, late,
                         )?;
                         if let Shipped::Lost(why) = &shipped {
-                            let s = serving.as_ref().ok_or("unprotected-after without a lease")?;
+                            let s = serving
+                                .as_ref()
+                                .ok_or("unprotected-after without a lease")?;
                             granted = Some(standby_lost(s, why, epoch, cfg, &mut log)?);
                         }
                         if let (Shipped::Sole | Shipped::Lost(_), Some(term)) = (shipped, granted) {
                             unprotected_since.get_or_insert(now_ns());
                             let water = (&*unacked, &*link_fd);
-                            (link, acks) = go_sole(&mut gate, &link, cfg, &mut serving, term, water, None, &mut log)?;
+                            (link, acks) = go_sole(
+                                &mut gate,
+                                &link,
+                                cfg,
+                                &mut serving,
+                                term,
+                                water,
+                                None,
+                                &mut log,
+                            )?;
                             f.new_session();
                             seed_base = None;
                             continue 'session;
@@ -1555,7 +1625,10 @@ fn serve(cfg: &Config) -> Ended<()> {
                 }
                 if !matches!(
                     cfg.plant(),
-                    Plant::ClearDirtyBit | Plant::FailAfterClear | Plant::SkipSeedPass | Plant::NoRestart
+                    Plant::ClearDirtyBit
+                        | Plant::FailAfterClear
+                        | Plant::SkipSeedPass
+                        | Plant::NoRestart
                 ) {
                     return Err(format!(
                         "cross-check: epoch {}: {} page(s) changed since the last cut but not \
@@ -1563,7 +1636,8 @@ fn serve(cfg: &Config) -> Ended<()> {
                         r.epoch,
                         b.missed.len(),
                         delta::describe(&b.missed, 20)
-                    ).into());
+                    )
+                    .into());
                 }
             }
             if PHASE.get() == Phase::Seeding && !early {
@@ -1589,7 +1663,10 @@ fn serve(cfg: &Config) -> Ended<()> {
                             r.epoch
                         )
                         .map_err(|e| format!("supervisor log: {e}"))?;
-                        say(&format!("reprotected {term} epoch {} unprotected-ms {ms}", r.epoch))?;
+                        say(&format!(
+                            "reprotected {term} epoch {} unprotected-ms {ms}",
+                            r.epoch
+                        ))?;
                     }
                 }
             }
@@ -1952,7 +2029,8 @@ fn wait_for_output_event(
                 return Err(format!(
                     "X_BENNU_OUTPUT_HELD for epoch {e}, ahead of the filling epoch {}",
                     gate.filling()
-                ).into());
+                )
+                .into());
             }
             _ => {}
         }
@@ -2558,7 +2636,11 @@ pub fn check_config(cfg: &Config) -> Result<()> {
         }
     }
     if cfg.start_sole
-        && !(fork && cfg.gate == GateKind::Queue && cfg.serving.is_some() && cfg.reprotect.is_some() && cfg.inflight == 1)
+        && !(fork
+            && cfg.gate == GateKind::Queue
+            && cfg.serving.is_some()
+            && cfg.reprotect.is_some()
+            && cfg.inflight == 1)
     {
         return Err("--start sole needs --capture cut, --gate queue, --term (with its witness), --reprotect-ms and --inflight 1".into());
     }
@@ -2788,7 +2870,12 @@ fn send_batch_bounded(
                     break 'ship true;
                 }
                 match link.write(&part[off..]) {
-                    Ok(0) => return Ok(Shipped::Lost(format!("ship batch {}: connection closed", r.epoch))),
+                    Ok(0) => {
+                        return Ok(Shipped::Lost(format!(
+                            "ship batch {}: connection closed",
+                            r.epoch
+                        )));
+                    }
                     Ok(n) => off += n,
                     Err(e) if timed_out(&e) || e.kind() == ErrorKind::Interrupted => {}
                     Err(e) => return Ok(Shipped::Lost(format!("ship batch {}: {e}", r.epoch))),
@@ -2802,7 +2889,12 @@ fn send_batch_bounded(
             }
             let mut byte = [0u8; 64];
             match acks.read(&mut byte) {
-                Ok(0) => return Ok(Shipped::Lost(format!("ack of batch {}: connection closed", r.epoch))),
+                Ok(0) => {
+                    return Ok(Shipped::Lost(format!(
+                        "ack of batch {}: connection closed",
+                        r.epoch
+                    )));
+                }
                 Ok(n) => {
                     ack.extend_from_slice(&byte[..n]);
                     if ack.ends_with(b"\n") {
@@ -3103,7 +3195,11 @@ fn retry_cut(
     } else {
         After::Cont
     };
-    let extra = if after == After::Resumed { r#", "resume": true"# } else { "" };
+    let extra = if after == After::Resumed {
+        r#", "resume": true"#
+    } else {
+        ""
+    };
     let r = qmp
         .execute_unbounded(&cut(extra))
         .map_err(|e2| format!("epoch {epoch}: x-bennu-cut failed twice: {first}; then {e2}"))?;
@@ -3237,7 +3333,10 @@ fn ask_sole(
             format!("sole-refused epoch {epoch} unacked-ms {ms} {why}"),
             Ok(None),
         ),
-        Err(e) => (format!("sole-failed epoch {epoch} unacked-ms {ms} {e}"), Ok(None)),
+        Err(e) => (
+            format!("sole-failed epoch {epoch} unacked-ms {ms} {e}"),
+            Ok(None),
+        ),
     };
     eprintln!("bennu-rig supervise: {line}");
     log.write_all(format!("{} {line}\n", now_ns()).as_bytes())
@@ -3283,25 +3382,38 @@ fn serve_unprotected(
 /// a fence lifted within the holder timeout would let out is not
 /// covered). Cut capture with one batch in flight only: pipelining
 /// (`--inflight`) and the PoC-A2 delta path release unchecked.
-fn still_holder(s: &Serving, epoch: u64, waited: Duration, cfg: &Config, log: &mut Sink) -> Ended<()> {
+fn still_holder(
+    s: &Serving,
+    epoch: u64,
+    waited: Duration,
+    cfg: &Config,
+    log: &mut Sink,
+) -> Ended<()> {
     if waited <= crate::witness::HOLDER_TIMEOUT {
         return Ok(());
     }
     let ms = waited.as_millis();
     loop {
         let (line, out) = match crate::witness::lease(s.witness, crate::timers::SOLE_CLAIM) {
-            Ok(l) if l.term == s.term && l.holder == s.node => {
-                (format!("lease-checked epoch {epoch} acked-ms {ms}"), Some(Ok(())))
-            }
+            Ok(l) if l.term == s.term && l.holder == s.node => (
+                format!("lease-checked epoch {epoch} acked-ms {ms}"),
+                Some(Ok(())),
+            ),
             Ok(l) => (
-                format!("lease-lost epoch {epoch} acked-ms {ms} term {} holder {}", l.term, l.holder),
+                format!(
+                    "lease-lost epoch {epoch} acked-ms {ms} term {} holder {}",
+                    l.term, l.holder
+                ),
                 Some(Err(End::LostLease(format!(
                     "the ack of epoch {epoch} came after {ms} ms; serving as {} under \
                      term {}, but the witness's lease is term {} held by {}",
                     s.node, s.term, l.term, l.holder
                 )))),
             ),
-            Err(e) => (format!("lease-failed epoch {epoch} acked-ms {ms} {e}"), None),
+            Err(e) => (
+                format!("lease-failed epoch {epoch} acked-ms {ms} {e}"),
+                None,
+            ),
         };
         log.write_all(format!("{} {line}\n", now_ns()).as_bytes())
             .and_then(|()| log.flush())
@@ -3342,7 +3454,13 @@ fn standby_lost(s: &Serving, why: &str, epoch: u64, cfg: &Config, log: &mut Sink
 /// degrades instead of ending with the gate holding. Logged
 /// `self-check-failed`; then the sole path as for a lost standby
 /// ([`claim_sole`]); the status file says `degraded`.
-fn self_check_failed(s: &Serving, why: &str, epoch: u64, cfg: &Config, log: &mut Sink) -> Ended<u64> {
+fn self_check_failed(
+    s: &Serving,
+    why: &str,
+    epoch: u64,
+    cfg: &Config,
+    log: &mut Sink,
+) -> Ended<u64> {
     let line = format!("self-check-failed epoch {epoch}: {why}");
     eprintln!("bennu-rig supervise: {line}");
     log.write_all(format!("{} {line}\n", now_ns()).as_bytes())
@@ -3355,7 +3473,9 @@ fn self_check_failed(s: &Serving, why: &str, epoch: u64, cfg: &Config, log: &mut
 /// `--unprotected-after` after, until it grants; the granted term. A
 /// stale-term refusal ends the supervisor ([`ask_sole`]).
 fn claim_sole(s: &Serving, epoch: u64, cfg: &Config, log: &mut Sink) -> Ended<u64> {
-    let bound = cfg.unprotected_after.ok_or("the sole path without --unprotected-after")?;
+    let bound = cfg
+        .unprotected_after
+        .ok_or("the sole path without --unprotected-after")?;
     let since = Instant::now();
     loop {
         if let Some(term) = ask_sole(s, epoch, since.elapsed(), cfg.plant(), log)? {
@@ -3455,7 +3575,9 @@ const STATUS_EVERY: Duration = Duration::from_secs(1);
 /// per [`STATUS_EVERY`] (serving under `term` only: a status file names one).
 fn note_acked(cfg: &Config, term: Option<u64>, epoch: u64, t: u64) -> Result<()> {
     let due = {
-        let mut a = ACKED.lock().map_err(|_| "status: lock poisoned".to_string())?;
+        let mut a = ACKED
+            .lock()
+            .map_err(|_| "status: lock poisoned".to_string())?;
         a.0 = Some((epoch, t));
         let due = a.1.is_none_or(|w| w.elapsed() >= STATUS_EVERY);
         if due {
@@ -3484,10 +3606,19 @@ fn enter(cfg: &Config, term: Option<u64>, p: Phase) -> Result<()> {
 /// phase protected only) and, degraded, `degraded <why>` (TASK-0142's
 /// first slice, TASK-0169). `cat` reads it.
 fn write_status(cfg: &Config, term: u64, p: Phase, degraded: Option<&str>) -> Result<()> {
-    let path = cfg.status.clone().unwrap_or_else(|| cfg.log.with_file_name("status"));
+    let path = cfg
+        .status
+        .clone()
+        .unwrap_or_else(|| cfg.log.with_file_name("status"));
     let yes = if p == Phase::Protected { "yes" } else { "no" };
-    let mut text = format!("role primary\nterm {term}\nphase {}\nprotected {yes}\n", p.word());
-    let acked = ACKED.lock().map_err(|_| "status: lock poisoned".to_string())?.0;
+    let mut text = format!(
+        "role primary\nterm {term}\nphase {}\nprotected {yes}\n",
+        p.word()
+    );
+    let acked = ACKED
+        .lock()
+        .map_err(|_| "status: lock poisoned".to_string())?
+        .0;
     if let Some((e, t)) = acked {
         text.push_str(&format!("acked {e} {t}\n"));
     }
@@ -3679,11 +3810,14 @@ mod tests {
     #[test]
     fn a_retried_cut_resumes_only_a_vm_it_stopped() {
         // The same unknown text for both: only the VM's state decides.
-        let error = r#"{"error": {"class": "GenericError", "desc": "x-bennu-cut: some reworded failure"}}"#;
+        let error =
+            r#"{"error": {"class": "GenericError", "desc": "x-bennu-cut: some reworded failure"}}"#;
         let paused = r#"{"return": {"status": "paused", "running": false}}"#;
         let io = r#"{"return": {"status": "io-error", "running": false}}"#;
         let running = r#"{"return": {"status": "running", "running": true}}"#;
-        let cmd = |extra: &str| format!(r#"{{"execute": "x-bennu-cut", "arguments": {{"filename": "c"{extra}}}}}"#);
+        let cmd = |extra: &str| {
+            format!(r#"{{"execute": "x-bennu-cut", "arguments": {{"filename": "c"{extra}}}}}"#)
+        };
         for (status, fused, want) in [
             (paused, true, After::Stopped),
             (io, true, After::Stopped),
@@ -3700,7 +3834,11 @@ mod tests {
             let (_, after) = retry_cut(&mut q, 3, fused, &cmd, &e).unwrap();
             assert_eq!(after, want, "{status}");
             let retried = asked.try_iter().last().unwrap();
-            assert_eq!(retried.contains("resume"), want == After::Resumed, "{retried}");
+            assert_eq!(
+                retried.contains("resume"),
+                want == After::Resumed,
+                "{retried}"
+            );
         }
     }
 

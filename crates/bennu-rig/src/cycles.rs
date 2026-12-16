@@ -114,7 +114,14 @@ pub fn run(out: &Path, seed: u64, scenario: &str) -> Result<()> {
         _ => return Err(format!("{scenario}: not a failover-cycles journey")),
     };
     let plant_line = plant.then_some("plant ignore-lease");
-    let Pair { sched, mut rig, harness, primary, standby, witness: _wit } = start_pair(out, seed, scenario, plant_line)?;
+    let Pair {
+        sched,
+        mut rig,
+        harness,
+        primary,
+        standby,
+        witness: _wit,
+    } = start_pair(out, seed, scenario, plant_line)?;
     let mut handles = [(PRIMARY, primary), (STANDBY, standby)];
     let handle = |h: &mut [(&str, Supervisor); 2], n: &str| -> usize {
         h.iter().position(|(m, _)| *m == n).expect("a data node")
@@ -135,12 +142,23 @@ pub fn run(out: &Path, seed: u64, scenario: &str) -> Result<()> {
             min_acks_before_kill: KILL_ACK,
             primary: p.into(),
             standbys: vec![s.into()],
-            links: topo::links_of(p).into_iter().map(|l| (l, p.to_string())).collect(),
+            links: topo::links_of(p)
+                .into_iter()
+                .map(|l| (l, p.to_string()))
+                .collect(),
             crash_point: None,
             expect: None,
         };
         write_new(&dir.join("manifest"), &manifest.render())?;
-        let mut client = spawn_journey_client(&mut rig, &harness, &dir, &manifest, &sched, POSITIVE_REPLY_TIMEOUT_MS, None)?;
+        let mut client = spawn_journey_client(
+            &mut rig,
+            &harness,
+            &dir,
+            &manifest,
+            &sched,
+            POSITIVE_REPLY_TIMEOUT_MS,
+            None,
+        )?;
         let trigger = wait_kill_ack(&mut rig, &mut client, &dir, &sched)?;
         // The standby must still be paused at the kill.
         observe(&mut rig, s, &mut observed)?;
@@ -153,11 +171,18 @@ pub fn run(out: &Path, seed: u64, scenario: &str) -> Result<()> {
             crate::rig::stop_tree(handles[i].1.child()).map_err(|e| format!("{p} node: {e}"))?;
             (t, None)
         };
-        let mut row = Round { killed: p.into(), kill_t, ..Round::default() };
+        let mut row = Round {
+            killed: p.into(),
+            kill_t,
+            ..Round::default()
+        };
         row.promoted_t = wait_running(&mut rig, s, &mut observed, PROMOTED_BOUND)?;
         let st = client.wait().map_err(|e| format!("client wait: {e}"))?;
         query_node(&mut rig, &harness, &dir, s, None)?;
-        say(&format!("{scenario}: round {k}: {p} killed on ack {}, client {st}", trigger.seq));
+        say(&format!(
+            "{scenario}: round {k}: {p} killed on ack {}, client {st}",
+            trigger.seq
+        ));
         if k == rounds && plant {
             rows.push(row);
             windows.push((dir, (log_from, None)));
@@ -166,19 +191,35 @@ pub fn run(out: &Path, seed: u64, scenario: &str) -> Result<()> {
         // The next window starts here, with the old node's return (after
         // the last round, a rig log no checker judges). Its links are
         // still cut: said first, so the window's frames are judged so.
-        let next = round_dir(out, &if k < rounds { format!("failover-{}", k + 1) } else { "last-return".into() })?;
+        let next = round_dir(
+            out,
+            &if k < rounds {
+                format!("failover-{}", k + 1)
+            } else {
+                "last-return".into()
+            },
+        )?;
         let t = rig.switch_log(&next.join("rig.log"))?;
         windows.push((dir, (log_from, Some(t))));
         log_from = t;
         observed.clear();
         for link in topo::links_of(p) {
-            rig.event(|t| RigEvent::LinkDown { t, link, after_ack: None })?;
+            rig.event(|t| RigEvent::LinkDown {
+                t,
+                link,
+                after_ack: None,
+            })?;
         }
         let lease = crate::witness::read_state(read(out, "witness-state/lease")?.as_bytes())?;
-        ensure(lease.holder == s, || format!("round {k}: lease {lease:?} after {s} was promoted"))?;
+        ensure(lease.holder == s, || {
+            format!("round {k}: lease {lease:?} after {s} was promoted")
+        })?;
         rig.event(|t| RigEvent::Note {
             t,
-            text: format!("fence of {p} lifted: the witness's lease is term {} held by {s}", lease.term),
+            text: format!(
+                "fence of {p} lifted: the witness's lease is term {} held by {s}",
+                lease.term
+            ),
         })?;
         if let Some(ended) = ended {
             // systemd's RestartSec, from the agent's end.
@@ -199,19 +240,37 @@ pub fn run(out: &Path, seed: u64, scenario: &str) -> Result<()> {
         row.reprotected_t = now_ns();
         row.term = word_after(&line, "reprotected")?;
         row.unprotected_ms = word_after(&line, "unprotected-ms")?;
-        ensure(row.term == lease.term, || format!("round {k}: re-protected under {}, the lease is {}", row.term, lease.term))?;
+        ensure(row.term == lease.term, || {
+            format!(
+                "round {k}: re-protected under {}, the lease is {}",
+                row.term, lease.term
+            )
+        })?;
         let status = read(out, &format!("status-{s}"))?;
         ensure(crate::status::protected_primary(&status, row.term), || {
             format!("round {k}: {s}'s status after '{line}':\n{status}")
         })?;
         if plant {
-            let refused = format!("supervisor exited exit status: {}: lost the lease", crate::supervisor::LOST_LEASE_EXIT);
-            ensure(observed.contains(&p) && nodes::log(out, p)?.contains(&refused), || {
-                format!("plant void: {p} not seen running ({observed:?}) or no '{refused}' in its node log")
-            })?;
-            say(&format!("{scenario}: planted {p} ran its own guest against lease {}; its supervisor was refused by the lease; back as standby", lease.term));
+            let refused = format!(
+                "supervisor exited exit status: {}: lost the lease",
+                crate::supervisor::LOST_LEASE_EXIT
+            );
+            ensure(
+                observed.contains(&p) && nodes::log(out, p)?.contains(&refused),
+                || {
+                    format!(
+                        "plant void: {p} not seen running ({observed:?}) or no '{refused}' in its node log"
+                    )
+                },
+            )?;
+            say(&format!(
+                "{scenario}: planted {p} ran its own guest against lease {}; its supervisor was refused by the lease; back as standby",
+                lease.term
+            ));
         }
-        say(&format!("{scenario}: round {k}: {p} back as standby; {s} {line}"));
+        say(&format!(
+            "{scenario}: round {k}: {p} back as standby; {s} {line}"
+        ));
         rows.push(row);
         let i = handle(&mut handles, p);
         handles[i].1 = back;
@@ -241,7 +300,9 @@ pub fn run(out: &Path, seed: u64, scenario: &str) -> Result<()> {
     write_new(&out.join("failover-cycles"), &render(&rows))?;
     let dirs = count_dirs(out)?;
     write_new(&out.join("dirs"), &dirs)?;
-    say(&format!("{scenario}: directories left after {rounds} rounds:\n{dirs}"));
+    say(&format!(
+        "{scenario}: directories left after {rounds} rounds:\n{dirs}"
+    ));
     say(&format!("{scenario}:\n{}", render(&rows)));
     for (k, exit, text) in &verdicts {
         say(&format!("{scenario}: round {k}: exit {exit:?}\n{text}"));
@@ -249,13 +310,18 @@ pub fn run(out: &Path, seed: u64, scenario: &str) -> Result<()> {
     if plant {
         let (_, exit, text) = verdicts.last().expect("two rounds");
         let want = format!("reason promoted-before-kill {PRIMARY} query-status at ");
-        ensure(*exit == Some(1) && text.lines().any(|l| l.starts_with(&want)), || {
-            format!("plant not caught: round 2 verdict (exit {exit:?}):\n{text}")
-        })?;
-        say(&format!("{scenario}: the returning node serving against the lease is caught: {want}..."));
+        ensure(
+            *exit == Some(1) && text.lines().any(|l| l.starts_with(&want)),
+            || format!("plant not caught: round 2 verdict (exit {exit:?}):\n{text}"),
+        )?;
+        say(&format!(
+            "{scenario}: the returning node serving against the lease is caught: {want}..."
+        ));
     } else {
         for (k, exit, text) in &verdicts {
-            ensure(*exit == Some(0), || format!("round {k}: not PASS (exit {exit:?}):\n{text}"))?;
+            ensure(*exit == Some(0), || {
+                format!("round {k}: not PASS (exit {exit:?}):\n{text}")
+            })?;
         }
     }
     Ok(())
@@ -276,12 +342,19 @@ struct Pair {
 /// primary's config), start the fence agent, the witness and both node
 /// agents, and wait until the primary's guest booted and is protected.
 fn start_pair(out: &Path, seed: u64, scenario: &str, primary_extra: Option<&str>) -> Result<Pair> {
-    let sched = journey_setup_with(out, seed, scenario, POSITIVE_REPLY_TIMEOUT_MS, HoldAt::None, |s| {
-        // No drawn link blips: the rounds' kills and returns are the faults.
-        s.faults.clear();
-        s.kill_after_ack = KILL_ACK;
-        s.transactions = KILL_ACK + AFTER_KILL;
-    })?;
+    let sched = journey_setup_with(
+        out,
+        seed,
+        scenario,
+        POSITIVE_REPLY_TIMEOUT_MS,
+        HoldAt::None,
+        |s| {
+            // No drawn link blips: the rounds' kills and returns are the faults.
+            s.faults.clear();
+            s.kill_after_ack = KILL_ACK;
+            s.transactions = KILL_ACK + AFTER_KILL;
+        },
+    )?;
     let mut rig = Rig::build(out)?;
     let harness = harness(&rig)?;
     let knobs = crate::qemu::Knobs::default();
@@ -290,28 +363,46 @@ fn start_pair(out: &Path, seed: u64, scenario: &str, primary_extra: Option<&str>
         let ram = rig.mount_tmpfs_sized(&format!("{node}-ram"), &tmpfs)?;
         let spec = nodes::Spec {
             node,
-            role: if node == PRIMARY { crate::node::Role::Primary } else { crate::node::Role::Standby },
+            role: if node == PRIMARY {
+                crate::node::Role::Primary
+            } else {
+                crate::node::Role::Standby
+            },
             ram_dir: &ram,
             knobs,
             supervise: Vec::new(),
             receive: Vec::new(),
-            extra: primary_extra.filter(|_| node == PRIMARY).map(String::from).into_iter().collect(),
+            extra: primary_extra
+                .filter(|_| node == PRIMARY)
+                .map(String::from)
+                .into_iter()
+                .collect(),
             log_dir: None,
         };
         nodes::write(&rig, out, &spec)?;
     }
     let agent = rig.start_fence_agent(false)?;
     rig.mount_tmpfs("witness-state")?;
-    let witness = crate::fence::start_witness(&mut rig, out, crate::fence::witness_addr(), agent, None, "")?;
+    let witness =
+        crate::fence::start_witness(&mut rig, out, crate::fence::witness_addr(), agent, None, "")?;
     crate::fence::log_lease(&mut rig, out)?;
     let mut standby = nodes::start(&mut rig, out, STANDBY)?;
-    standby.wait_line("listening", SUPERVISOR_TIMEOUT).map_err(|e| format!("{STANDBY} node: {e}"))?;
+    standby
+        .wait_line("listening", SUPERVISOR_TIMEOUT)
+        .map_err(|e| format!("{STANDBY} node: {e}"))?;
     let t0 = Instant::now();
     let mut primary = nodes::start(&mut rig, out, PRIMARY)?;
     rig.wait_booted(PRIMARY, GUEST_IP, knobs, t0)?;
     let ready = primary.wait_line("ready", SUPERVISOR_TIMEOUT)?;
     say(&format!("{scenario}: both nodes up; {PRIMARY}: {ready}"));
-    Ok(Pair { sched, rig, harness, primary, standby, witness })
+    Ok(Pair {
+        sched,
+        rig,
+        harness,
+        primary,
+        standby,
+        witness,
+    })
 }
 
 /// Bounds the restarted node's role choice.
@@ -337,8 +428,14 @@ pub fn run_restart_now(out: &Path, seed: u64, scenario: &str) -> Result<()> {
         _ => return Err(format!("{scenario}: not a restart-now journey")),
     };
     let (p, s) = (PRIMARY, STANDBY);
-    let Pair { sched, mut rig, harness, mut primary, mut standby, witness: _wit } =
-        start_pair(out, seed, scenario, plant.then_some("plant fresh-boot"))?;
+    let Pair {
+        sched,
+        mut rig,
+        harness,
+        mut primary,
+        mut standby,
+        witness: _wit,
+    } = start_pair(out, seed, scenario, plant.then_some("plant fresh-boot"))?;
     let dir = round_dir(out, "failover-1")?;
     let from = rig.switch_log(&dir.join("rig.log"))?;
     let manifest = Manifest {
@@ -346,12 +443,23 @@ pub fn run_restart_now(out: &Path, seed: u64, scenario: &str) -> Result<()> {
         min_acks_before_kill: KILL_ACK,
         primary: p.into(),
         standbys: vec![s.into()],
-        links: topo::links_of(p).into_iter().map(|l| (l, p.to_string())).collect(),
+        links: topo::links_of(p)
+            .into_iter()
+            .map(|l| (l, p.to_string()))
+            .collect(),
         crash_point: None,
         expect: None,
     };
     write_new(&dir.join("manifest"), &manifest.render())?;
-    let mut client = spawn_journey_client(&mut rig, &harness, &dir, &manifest, &sched, POSITIVE_REPLY_TIMEOUT_MS, None)?;
+    let mut client = spawn_journey_client(
+        &mut rig,
+        &harness,
+        &dir,
+        &manifest,
+        &sched,
+        POSITIVE_REPLY_TIMEOUT_MS,
+        None,
+    )?;
     let trigger = wait_kill_ack(&mut rig, &mut client, &dir, &sched)?;
     let mut observed: Vec<&str> = Vec::new();
     observe(&mut rig, s, &mut observed)?;
@@ -369,10 +477,15 @@ pub fn run_restart_now(out: &Path, seed: u64, scenario: &str) -> Result<()> {
         if let Some((_, role, term, _)) = roles.get(roles_before) {
             break (role.clone(), *term);
         }
-        ensure(Instant::now() < deadline, || format!("{p} node: no role chosen within {ROLE_BOUND:?} of its restart"))?;
+        ensure(Instant::now() < deadline, || {
+            format!("{p} node: no role chosen within {ROLE_BOUND:?} of its restart")
+        })?;
         std::thread::sleep(POLL);
     };
-    say(&format!("{scenario}: {p} restarted at once, chose role {} term {}", role.0, role.1));
+    say(&format!(
+        "{scenario}: {p} restarted at once, chose role {} term {}",
+        role.0, role.1
+    ));
     if plant {
         // The fresh guest runs before any boot line: QEMU is continued at
         // once behind an open gate (the lease names the node).
@@ -380,9 +493,14 @@ pub fn run_restart_now(out: &Path, seed: u64, scenario: &str) -> Result<()> {
         rig.restore(&wit_link)?;
         let planted = nodes::log(out, p)?.contains(&format!("planted-fresh-boot term {}", role.1));
         ensure(ran.is_ok() && role.0 == "primary" && planted, || {
-            format!("plant void: {p} chose {role:?}, planted-fresh-boot logged: {planted}, its QEMU running: {ran:?}")
+            format!(
+                "plant void: {p} chose {role:?}, planted-fresh-boot logged: {planted}, its QEMU running: {ran:?}"
+            )
         })?;
-        say(&format!("{scenario}: planted {p} booted a fresh guest under term {} while {s} held the state", role.1));
+        say(&format!(
+            "{scenario}: planted {p} booted a fresh guest under term {} while {s} held the state",
+            role.1
+        ));
         let _ = client.wait();
         crate::rig::stop_tree(back.child())?;
         crate::rig::stop_tree(standby.child())?;
@@ -396,18 +514,28 @@ pub fn run_restart_now(out: &Path, seed: u64, scenario: &str) -> Result<()> {
         if observe(&mut rig, s, &mut observed).unwrap_or(false) {
             break now_ns();
         }
-        ensure(Instant::now() < deadline, || format!("{s} not running within {PROMOTED_BOUND:?} of the kill"))?;
+        ensure(Instant::now() < deadline, || {
+            format!("{s} not running within {PROMOTED_BOUND:?} of the kill")
+        })?;
         std::thread::sleep(POLL);
     };
     let st = client.wait().map_err(|e| format!("client wait: {e}"))?;
     query_node(&mut rig, &harness, &dir, s, None)?;
-    say(&format!("{scenario}: {p} killed on ack {}, {s} promoted, client {st}", trigger.seq));
+    say(&format!(
+        "{scenario}: {p} killed on ack {}, {s} promoted, client {st}",
+        trigger.seq
+    ));
     // The witness fenced the restarted node: lifted once the lease moved.
     let lease = crate::witness::read_state(read(out, "witness-state/lease")?.as_bytes())?;
-    ensure(lease.holder == s, || format!("lease {lease:?} after {s} was promoted"))?;
+    ensure(lease.holder == s, || {
+        format!("lease {lease:?} after {s} was promoted")
+    })?;
     rig.event(|t| RigEvent::Note {
         t,
-        text: format!("fence of {p} lifted: the witness's lease is term {} held by {s}", lease.term),
+        text: format!(
+            "fence of {p} lifted: the witness's lease is term {} held by {s}",
+            lease.term
+        ),
     })?;
     // The judged window ends with the kill complete (the restarted node's
     // links still cut by the witness's fence); the return is logged on.
@@ -420,10 +548,15 @@ pub fn run_restart_now(out: &Path, seed: u64, scenario: &str) -> Result<()> {
         // The node replaces its standby QEMU on the resync: a closed
         // monitor is no QEMU to see, the next one is asked next time.
         let _ = observe(&mut rig, p, &mut observed);
-        if let Some(l) = standby.poll_line("reprotected").map_err(|e| format!("{s} node: {e}"))? {
+        if let Some(l) = standby
+            .poll_line("reprotected")
+            .map_err(|e| format!("{s} node: {e}"))?
+        {
             break l;
         }
-        ensure(Instant::now() < deadline, || format!("{s}: not re-protected within {REPROTECTED_BOUND:?}"))?;
+        ensure(Instant::now() < deadline, || {
+            format!("{s}: not re-protected within {REPROTECTED_BOUND:?}")
+        })?;
         std::thread::sleep(POLL);
     };
     let seen = rig.stop_captures()?;
@@ -433,13 +566,21 @@ pub fn run_restart_now(out: &Path, seed: u64, scenario: &str) -> Result<()> {
     let tail: Vec<_> = seen.iter().filter(|f| f.t >= until).cloned().collect();
     let two = crate::capture::two_emitters(&tail, GUEST_MAC);
     ensure(two.is_none(), || format!("return: two emitters {two:?}"))?;
-    say(&format!("{scenario}: {s} {line}; promoted {} ms after the kill\n{verdict}", promoted_t.saturating_sub(kill_t) / 1_000_000));
+    say(&format!(
+        "{scenario}: {s} {line}; promoted {} ms after the kill\n{verdict}",
+        promoted_t.saturating_sub(kill_t) / 1_000_000
+    ));
     let node_log = nodes::log(out, p)?;
-    ensure(role.0 == "standby" && node_log.contains(&format!("booted-before term {}", role.1)), || {
-        format!("{p} restarted as {role:?}; its node log:\n{node_log}")
+    ensure(
+        role.0 == "standby" && node_log.contains(&format!("booted-before term {}", role.1)),
+        || format!("{p} restarted as {role:?}; its node log:\n{node_log}"),
+    )?;
+    ensure(!observed.contains(&p), || {
+        format!("{p}'s QEMU ran after its restart: a second guest")
     })?;
-    ensure(!observed.contains(&p), || format!("{p}'s QEMU ran after its restart: a second guest"))?;
-    ensure(exit == Some(0), || format!("not PASS (exit {exit:?}):\n{verdict}"))?;
+    ensure(exit == Some(0), || {
+        format!("not PASS (exit {exit:?}):\n{verdict}")
+    })?;
     for h in [&mut back, &mut standby] {
         crate::rig::stop_tree(h.child())?;
     }
@@ -451,10 +592,20 @@ pub fn run_restart_now(out: &Path, seed: u64, scenario: &str) -> Result<()> {
 /// kill. Its node agent must end by itself, stopping its QEMU (a killed
 /// role is nothing it handles); then the guest is dead. The links stay up
 /// until the witness's fence cuts them. Returns the kill's stamp.
-fn kill_supervisor(rig: &mut Rig, out: &Path, node: &str, agent: &mut Supervisor, after_ack: u64) -> Result<u64> {
+fn kill_supervisor(
+    rig: &mut Rig,
+    out: &Path,
+    node: &str,
+    agent: &mut Supervisor,
+    after_ack: u64,
+) -> Result<u64> {
     let pid = crate::node::last_pid(&nodes::log(out, node)?, "supervisor")
         .ok_or_else(|| format!("node-{node}.log: no supervisor pid"))?;
-    let t = rig.event(|t| RigEvent::Kill { t, node: node.into(), after_ack: Some(after_ack) })?;
+    let t = rig.event(|t| RigEvent::Kill {
+        t,
+        node: node.into(),
+        after_ack: Some(after_ack),
+    })?;
     crate::rig::signal(pid, "KILL")?;
     let deadline = Instant::now() + NODE_END_BOUND;
     while crate::rig::alive(agent.child().id()) {
@@ -465,7 +616,10 @@ fn kill_supervisor(rig: &mut Rig, out: &Path, node: &str, agent: &mut Supervisor
     }
     rig.remove_guest(node)?;
     crate::rig::stop_tree(agent.child()).map_err(|e| format!("{node} node: {e}"))?;
-    rig.event(|t| RigEvent::Dead { t, node: node.into() })?;
+    rig.event(|t| RigEvent::Dead {
+        t,
+        node: node.into(),
+    })?;
     Ok(t)
 }
 
@@ -478,7 +632,11 @@ pub(crate) fn round_dir(out: &Path, name: &str) -> Result<PathBuf> {
 
 /// Whether `node`'s QEMU runs, by the rig's own monitor; if so and not
 /// yet in `observed`, log it as an observed promotion now.
-pub(crate) fn observe<'a>(rig: &mut Rig, node: &'a str, observed: &mut Vec<&'a str>) -> Result<bool> {
+pub(crate) fn observe<'a>(
+    rig: &mut Rig,
+    node: &'a str,
+    observed: &mut Vec<&'a str>,
+) -> Result<bool> {
     let r = rig.qmp(node, r#"{"execute": "query-status"}"#)?;
     if qmp::field(&r, "status")? != "running" {
         return Ok(false);
@@ -496,13 +654,20 @@ pub(crate) fn observe<'a>(rig: &mut Rig, node: &'a str, observed: &mut Vec<&'a s
 }
 
 /// Poll `node`'s QEMU until it runs ([`observe`]); the stamp it was seen.
-pub(crate) fn wait_running<'a>(rig: &mut Rig, node: &'a str, observed: &mut Vec<&'a str>, bound: Duration) -> Result<u64> {
+pub(crate) fn wait_running<'a>(
+    rig: &mut Rig,
+    node: &'a str,
+    observed: &mut Vec<&'a str>,
+    bound: Duration,
+) -> Result<u64> {
     let deadline = Instant::now() + bound;
     loop {
         if observe(rig, node, observed).unwrap_or(false) {
             return Ok(now_ns());
         }
-        ensure(Instant::now() < deadline, || format!("{node} not running within {bound:?} of the kill"))?;
+        ensure(Instant::now() < deadline, || {
+            format!("{node} not running within {bound:?} of the kill")
+        })?;
         std::thread::sleep(POLL);
     }
 }
@@ -520,10 +685,16 @@ fn watch_return<'a>(
     loop {
         // No QEMU yet, or one being replaced: nothing to see.
         let _ = observe(rig, node, observed);
-        if back.poll_line("listening").map_err(|e| format!("{node} node: {e}"))?.is_some() {
+        if back
+            .poll_line("listening")
+            .map_err(|e| format!("{node} node: {e}"))?
+            .is_some()
+        {
             return Ok(());
         }
-        ensure(Instant::now() < deadline, || format!("{node} node: no receiver listening within {bound:?}"))?;
+        ensure(Instant::now() < deadline, || {
+            format!("{node} node: no receiver listening within {bound:?}")
+        })?;
         std::thread::sleep(POLL);
     }
 }
@@ -535,21 +706,30 @@ fn durable(windows: &[(PathBuf, (u64, Option<u64>))]) -> Result<()> {
     use bennu_harness::client_log::ClientLog;
     use bennu_harness::ids::{Difference, compare};
     use bennu_harness::query::{QueryOutcome, QueryResult};
-    let file = |d: &Path, f: &str| fs::read_to_string(d.join(f)).map_err(|e| format!("{}/{f}: {e}", d.display()));
+    let file = |d: &Path, f: &str| {
+        fs::read_to_string(d.join(f)).map_err(|e| format!("{}/{f}: {e}", d.display()))
+    };
     for (k, (dir, _)) in windows.iter().enumerate().skip(1) {
         let q = QueryResult::parse(&file(dir, "query")?, "query").map_err(|e| e.to_string())?;
         let QueryOutcome::Records(records) = &q.outcome else {
             return Err(format!("round {}: query {:?}", k + 1, q.outcome));
         };
         for (j, (earlier, _)) in windows[..k].iter().enumerate() {
-            let c = ClientLog::parse(&file(earlier, "client.log")?, "client.log").map_err(|e| e.to_string())?;
+            let c = ClientLog::parse(&file(earlier, "client.log")?, "client.log")
+                .map_err(|e| e.to_string())?;
             let missing: Vec<String> = compare(&c, records)
                 .into_iter()
                 .filter(|d| matches!(d, Difference::Missing(_)))
                 .map(|d| d.line())
                 .collect();
             ensure(missing.is_empty(), || {
-                format!("round {}'s promoted node lacks {} ID(s) acknowledged in round {}: {}", k + 1, missing.len(), j + 1, missing[0])
+                format!(
+                    "round {}'s promoted node lacks {} ID(s) acknowledged in round {}: {}",
+                    k + 1,
+                    missing.len(),
+                    j + 1,
+                    missing[0]
+                )
             })?;
         }
     }
@@ -574,10 +754,17 @@ pub(crate) fn no_rig_promotion(out: &Path) -> Result<()> {
     let cmds: Vec<String> = read(out, "commands.log")?
         .lines()
         .filter(|l| {
-            [PRIMARY, STANDBY].iter().any(|n| l.starts_with(&format!("{n}: qmp ")))
-                && ["\"cont\"", "migrate-incoming", "x-bennu-load-blocks", "announce-self"]
-                    .iter()
-                    .any(|c| l.contains(c))
+            [PRIMARY, STANDBY]
+                .iter()
+                .any(|n| l.starts_with(&format!("{n}: qmp ")))
+                && [
+                    "\"cont\"",
+                    "migrate-incoming",
+                    "x-bennu-load-blocks",
+                    "announce-self",
+                ]
+                .iter()
+                .any(|c| l.contains(c))
         })
         .map(String::from)
         .collect();
@@ -613,24 +800,43 @@ fn count_dirs(out: &Path) -> Result<String> {
     let mut s = String::new();
     let mut over = Vec::new();
     for node in [PRIMARY, STANDBY] {
-        let stores = names(&out.join(format!("{node}-ram")))?.iter().filter(|n| n.starts_with("standby-")).count();
-        let old = top.iter().filter(|n| n.starts_with(&format!("vm-{node}-old"))).count();
+        let stores = names(&out.join(format!("{node}-ram")))?
+            .iter()
+            .filter(|n| n.starts_with("standby-"))
+            .count();
+        let old = top
+            .iter()
+            .filter(|n| n.starts_with(&format!("vm-{node}-old")))
+            .count();
         let roles = top
             .iter()
-            .filter(|n| n.strip_prefix(&format!("{node}-")).is_some_and(|k| k.parse::<u32>().is_ok()))
+            .filter(|n| {
+                n.strip_prefix(&format!("{node}-"))
+                    .is_some_and(|k| k.parse::<u32>().is_ok())
+            })
             .count();
-        s.push_str(&format!("{node} stores {stores} vm-old {old} role-dirs {roles}\n"));
+        s.push_str(&format!(
+            "{node} stores {stores} vm-old {old} role-dirs {roles}\n"
+        ));
         if stores > 1 || old > 1 || roles > crate::node::ROLE_DIRS_KEPT {
             over.push(node);
         }
     }
-    ensure(over.is_empty(), || format!("unbounded directories on {over:?}:\n{s}"))?;
+    ensure(over.is_empty(), || {
+        format!("unbounded directories on {over:?}:\n{s}")
+    })?;
     Ok(s)
 }
 
 /// The timing table. Pure.
 fn render(rows: &[Round]) -> String {
-    let ms = |a: u64, b: u64| if a == 0 || b == 0 { "-".to_string() } else { format!("{:.1}", b.saturating_sub(a) as f64 / 1e6) };
+    let ms = |a: u64, b: u64| {
+        if a == 0 || b == 0 {
+            "-".to_string()
+        } else {
+            format!("{:.1}", b.saturating_sub(a) as f64 / 1e6)
+        }
+    };
     let mut s = String::from(
         "bennu-failover-cycles 1\n# round killed term kill->promoted-ms back->listening-ms \
          listening->reprotected-ms promoted->reprotected-ms new-primary-unprotected-ms\n",
@@ -645,7 +851,11 @@ fn render(rows: &[Round]) -> String {
             ms(r.back_t, r.listening_t),
             ms(r.listening_t, r.reprotected_t),
             ms(r.promoted_t, r.reprotected_t),
-            if r.reprotected_t == 0 { "-".to_string() } else { r.unprotected_ms.to_string() },
+            if r.reprotected_t == 0 {
+                "-".to_string()
+            } else {
+                r.unprotected_ms.to_string()
+            },
         ));
     }
     s

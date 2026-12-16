@@ -252,10 +252,14 @@ pub fn parse_scenario(scenario: &str) -> Result<(&str, bool, Option<Plant>)> {
             return Err(format!("{scenario}: the release-on-send plant needs -kill"));
         }
         (Some(Plant::AdoptTerm), _) if !kill || name != "data-down" => {
-            return Err(format!("{scenario}: the adopt-term plant is for data-down-kill"));
+            return Err(format!(
+                "{scenario}: the adopt-term plant is for data-down-kill"
+            ));
         }
         (Some(Plant::GrantOnClaim | Plant::Never), true) => {
-            return Err(format!("{scenario}: the grant-on-claim plant is for ride-outs"));
+            return Err(format!(
+                "{scenario}: the grant-on-claim plant is for ride-outs"
+            ));
         }
         _ => {}
     }
@@ -371,7 +375,11 @@ mod tests {
         for seed in 1..=8 {
             let s = time_bursts(seed);
             assert_eq!(s, time_bursts(seed), "the seed fixes the schedule");
-            assert!((20..=40).contains(&(s.len() / 2)), "{seed}: {} bursts", s.len() / 2);
+            assert!(
+                (20..=40).contains(&(s.len() / 2)),
+                "{seed}: {} bursts",
+                s.len() / 2
+            );
             for p in s.chunks(2) {
                 let (down, up) = (&p[0], &p[1]);
                 assert_eq!((down.netem.as_str(), up.netem.as_str()), (DOWN, ""));
@@ -423,7 +431,6 @@ mod tests {
     }
 }
 
-
 /// A step's apply slower than this is flagged in the report: its outage
 /// length is then known only to within the apply.
 pub const SLOW_STEP_MS: f64 = 5.0;
@@ -456,7 +463,16 @@ pub fn applied(rig_log: &str) -> Vec<Applied> {
         .filter_map(|l| {
             let w: Vec<&str> = l.split(' ').collect();
             match w[..] {
-                [_, "note", "weather-step", label, "before-t", b, "after-t", a] => Some(Applied {
+                [
+                    _,
+                    "note",
+                    "weather-step",
+                    label,
+                    "before-t",
+                    b,
+                    "after-t",
+                    a,
+                ] => Some(Applied {
                     label: label.to_string(),
                     before: b.parse().ok()?,
                     after: a.parse().ok()?,
@@ -642,8 +658,16 @@ mod step_tests {
         assert_eq!(
             s,
             [
-                Applied { label: "down".into(), before: 5, after: 10 },
-                Applied { label: "up".into(), before: 19_000_000, after: 20_000_000 },
+                Applied {
+                    label: "down".into(),
+                    before: 5,
+                    after: 10
+                },
+                Applied {
+                    label: "up".into(),
+                    before: 19_000_000,
+                    after: 20_000_000
+                },
             ]
         );
         assert_eq!(outages(&s), [(18.99999, 19.999995)]);
@@ -656,7 +680,10 @@ mod step_tests {
             steps,
         };
         let t = steps_table(&[run(s), run(vec![])]);
-        assert!(t.contains("| weather-outage-20 | 2 | 2 | 1 | 19.0..20.0 | 1.000 | 0 |"), "{t}");
+        assert!(
+            t.contains("| weather-outage-20 | 2 | 2 | 1 | 19.0..20.0 | 1.000 | 0 |"),
+            "{t}"
+        );
         assert_eq!(steps_table(&[run(vec![])]), "");
     }
 }
