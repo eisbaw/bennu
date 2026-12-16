@@ -28,7 +28,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 124] = [
+pub const NAMES: [&str; 125] = [
     "gate-kernel",
     "gate",
     "gate-early-release",
@@ -124,6 +124,7 @@ pub const NAMES: [&str; 124] = [
     "forge-claim",
     "forge-ack",
     "seed-pass-hold",
+    "witness-flap-heals",
     "failover-cycles-ignore-lease",
     "fence-witness-unreachable",
     "fence-freeze-qemu",
@@ -340,6 +341,7 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
         }
         "forge-heartbeat" | "forge-claim" | "forge-ack" => crate::forge::run(out, name),
         "seed-pass-hold" => crate::poc::seed_pass_hold(out, seed),
+        "witness-flap-heals" => crate::poc::witness_flap_heals(out, seed),
         "partition-old-primary-returns-late-ack" => {
             crate::fence::run(out, seed, name, Fence::ReturnsLateAck { any: false })
         }
@@ -1112,6 +1114,9 @@ pub(crate) fn wait_kill_ack(
     let bound = KILL_TRIGGER_TIMEOUT.max(Duration::from_millis(200) * sched.kill_after_ack as u32);
     let deadline = Instant::now() + bound;
     let mut pending = sched.faults.iter().peekable();
+    // Witness links this wait cut: each heals on its restore ack or after
+    // [`schedule::FLAP_MAX`], whichever comes first.
+    let mut flapped: Vec<&str> = Vec::new();
     loop {
         // The client creates its log once connected; until then, no acks.
         let text = match fs::read_to_string(&client_log) {
@@ -1126,8 +1131,18 @@ pub(crate) fn wait_kill_ack(
         // twice when the client ran ahead of the poll.
         while let Some(f) = pending.next_if(|f| f.after_ack <= acks.min(sched.kill_after_ack)) {
             match &f.action {
-                Action::Cut(l) => rig.cut(l).map(drop)?,
+                Action::Cut(l) => {
+                    rig.cut(l)?;
+                    flapped.push(l);
+                }
+                // Healed on time already.
+                Action::Restore(l) if rig.cut_for(l).is_none() => {}
                 Action::Restore(l) => rig.restore(l).map(drop)?,
+            }
+        }
+        for l in &flapped {
+            if rig.cut_for(l).is_some_and(|d| d >= schedule::FLAP_MAX) {
+                rig.restore(l)?;
             }
         }
         if acks >= sched.kill_after_ack {

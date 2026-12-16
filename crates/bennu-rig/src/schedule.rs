@@ -3,7 +3,8 @@
 //! always gives the same schedule and a run can be replayed from its seed.
 //!
 //! Every fault is event-triggered: it fires on the client's n-th
-//! acknowledgement, never at a wall-clock time.
+//! acknowledgement, never at a wall-clock time. A witness flap also heals
+//! after [`FLAP_MAX`] cut, so its end never waits for a held reply.
 
 use std::fmt::Write as _;
 
@@ -21,6 +22,14 @@ pub const PAYLOAD_BYTES: (u64, u64) = (16, 512);
 pub const REPL_DELAY_US: (u64, u64) = (0, 2_000);
 /// Witness link flaps per run.
 pub const WITNESS_FLAPS: (u64, u64) = (0, 2);
+/// The longest a witness flap stays cut: it heals on its restore ack or
+/// after this, whichever comes first (TASK-0175). A restore that waited
+/// for its ack alone could deadlock the run: a primary whose acks take
+/// over the holder timeout reads the lease before each release, so with
+/// its witness link cut no reply is released and no further ack comes
+/// (PRD decision 15 holds output by design). Longer than the witness's
+/// holder timeout (50 ms), so the witness does lose the node.
+pub const FLAP_MAX: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// Netem shaping for one link, applied on both veth ends (netem shapes
 /// egress only).
