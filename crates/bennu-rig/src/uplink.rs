@@ -2,9 +2,10 @@
 //! primary cut from its clients while its replication and witness links
 //! live is an outage nobody detects: heartbeats, acks and the probe all
 //! flow. So the supervisor watches its uplink and, once the carrier has
-//! been down for [`UPLINK_DOWN`], stops heartbeating to the standby and
-//! the witness ([`watch`]); both then see the silence of a hung
-//! supervisor and the ordinary claim, fence and promotion follow. The
+//! been down for [`UPLINK_DOWN`], steps down ([`watch`]): its heartbeats to
+//! the standby and the witness say so ([`crate::detect::UPLINK_GONE`],
+//! TASK-0183), which both take as a gone QEMU, at once, and the ordinary
+//! claim, fence and promotion follow. The
 //! standby's claim carries its own uplink's carrier, and the witness
 //! grants another node's claim only with it up (`witness.rs`): a standby
 //! that cannot reach the clients either is no better a primary.
@@ -119,7 +120,7 @@ pub fn watch(
                         (true, _) => "carrier up, heartbeats on".to_string(),
                         (false, false) => "carrier down".to_string(),
                         (false, true) => format!(
-                            "down {} ms: stepping down, heartbeats stop",
+                            "down {} ms: stepping down, heartbeats say so",
                             UPLINK_DOWN.as_millis()
                         ),
                     };

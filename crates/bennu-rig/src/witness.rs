@@ -423,8 +423,9 @@ fn store(path: &Path, lease: &Lease) -> Result<()> {
 /// a supervisor that keeps sending for a hung QEMU does not keep it
 /// alive. The node is the one whose link has the sender's address. In
 /// memory only: a restarted witness has heard nobody. A heartbeat that
-/// says QEMU is gone ([`crate::detect::QEMU_GONE`], TASK-0133) makes the
-/// node long silent at once, and beats its sender stamped no later are
+/// says the primary steps down ([`crate::detect::notice`]: QEMU gone,
+/// TASK-0133, or its client uplink down, TASK-0183) makes the node long
+/// silent at once, and beats its sender stamped no later are
 /// ignored (two sender threads: their datagrams may cross).
 #[derive(Debug, Clone, Default)]
 pub struct Heard(Arc<Mutex<BTreeMap<String, Seen>>>);
@@ -454,7 +455,7 @@ pub fn record(
     let t = now.saturating_sub(stall_us.saturating_mul(1000));
     let first = !alive.contains_key(node);
     let e = alive.entry(node.to_string()).or_default();
-    if stall_us == crate::detect::QEMU_GONE {
+    if crate::detect::notice(stall_us).is_some() {
         e.alive = 0;
         e.gone_sent = e.gone_sent.max(Some(sent_t));
     } else if e.gone_sent.is_none_or(|g| sent_t > g) {
@@ -1087,6 +1088,26 @@ mod tests {
                 gone_sent: Some(101 * ms)
             }
         );
+    }
+
+    /// TASK-0183: an uplink notice ends the holder at once as a gone one
+    /// does; a beat sent later (the carrier back) makes it alive again.
+    #[test]
+    fn an_uplink_notice_ends_the_holder_at_once_until_a_later_beat() {
+        let mut a = BTreeMap::new();
+        let primary: IpAddr = topo::addr("primary", topo::Segment::Wit).unwrap().into();
+        let beat = |sent, stall_us| {
+            crate::detect::render(1, sent, stall_us, crate::phase::Phase::Protected)
+        };
+        let ms = 1_000_000;
+        record(&mut a, beat(99 * ms, 0).as_bytes(), primary, 100 * ms).unwrap();
+        let down = crate::detect::UPLINK_GONE;
+        record(&mut a, beat(101 * ms, down).as_bytes(), primary, 102 * ms).unwrap();
+        assert_eq!(a["primary"].alive, 0);
+        record(&mut a, beat(100 * ms, 0).as_bytes(), primary, 103 * ms).unwrap();
+        assert_eq!(a["primary"].alive, 0);
+        record(&mut a, beat(110 * ms, 0).as_bytes(), primary, 111 * ms).unwrap();
+        assert_eq!(a["primary"].alive, 111 * ms);
     }
 
     #[test]

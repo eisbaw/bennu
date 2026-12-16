@@ -11,7 +11,7 @@
 //! | [`PROBE_DEADLINE`] | 10 ms | standby | the ICMP probe's answer; sent this long before the timeout expires |
 //! | [`SILENT_BOUND`] | 200 ms | standby | silence an answering kernel may cover (a hung supervisor) |
 //! | [`QEMU_STALL`] | 200 ms | standby | a liveness query QEMU leaves unanswered |
-//! | [`UPLINK_DOWN`] | 50 ms | supervisor | its client uplink's carrier down before it stops heartbeating |
+//! | [`UPLINK_DOWN`] | 50 ms | supervisor | its client uplink's carrier down before it steps down (its heartbeats say so) |
 //! | [`FENCE_TIMEOUT`] | 2 s | witness | the fence agent's confirmation; a standby's claim waits twice that |
 //! | [`SOLE_CLAIM`] | 300 ms | supervisor | its sole claim and its lease reads at the witness |
 //! | [`UNPROTECTED_AFTER`] | 1 s | supervisor | a batch's wait for its ack before the sole claim; the re-ask period |
@@ -41,9 +41,9 @@ pub const SILENT_BOUND: Duration = Duration::from_millis(200);
 /// is a hung QEMU.
 pub const QEMU_STALL: Duration = SILENT_BOUND;
 /// How long the primary's client uplink may lose its carrier before its
-/// supervisor stops heartbeating (`uplink.rs`): a flap shorter than this
-/// is ridden out. Failover on a dead uplink then takes this plus
-/// [`SILENT_BOUND`] (the probe is still answered) plus the fence.
+/// supervisor steps down and says so in its heartbeats (`uplink.rs`): a
+/// flap shorter than this is ridden out. Failover on a dead uplink then
+/// takes this plus a heartbeat period plus the fence.
 pub const UPLINK_DOWN: Duration = HOLDER_TIMEOUT;
 /// How long the witness waits for the fence agent's confirmation before
 /// it refuses the claim. On the rig a fence is one spawned `tc`, which

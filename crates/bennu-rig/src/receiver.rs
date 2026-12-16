@@ -998,21 +998,17 @@ fn run_detector(
     let mut term = d.witness.term;
     let (heard, cause) = loop {
         let now = now_ns();
-        // A hung QEMU under a live supervisor, or a gone one (asked at
-        // once). Judged only once a generation is held: the seed's cut
-        // holds QEMU's main loop for as long as it copies all of RAM.
+        // A hung QEMU under a live supervisor, or a stepped-down primary
+        // (a notice: asked at once). Judged only once a generation is
+        // held: the seed's cut holds QEMU's main loop for as long as it
+        // copies all of RAM.
         let stalled = last
             .filter(detect::qemu_stalled)
             .filter(|_| held.load(Ordering::SeqCst) > 0 && now >= armed.saturating_add(timeout_ns));
         let ask = if let Some(h) = stalled {
-            let gone = detect::qemu_gone(&h);
             Some((
                 h,
-                if gone {
-                    detect::Cause::QemuGone
-                } else {
-                    detect::Cause::QemuStalled
-                },
+                detect::notice(h.qemu_stall_us).unwrap_or(detect::Cause::QemuStalled),
             ))
         } else {
             let timed = last.map(|h| detect::Heard {
