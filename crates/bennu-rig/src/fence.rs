@@ -144,7 +144,12 @@ pub enum Case {
     PrimaryWitnessCut,
     /// As `Partition`; once the standby promoted, every link of the
     /// fenced old primary is restored while the client runs on.
-    OldPrimaryReturns,
+    /// `open`: planted supervisor that opens its gate without the
+    /// witness's grant (`--plant open-without-grant`, TASK-0136): its
+    /// guest's frames follow the promoted standby's, two emitters.
+    OldPrimaryReturns {
+        open: bool,
+    },
     /// Network weather on the replication link (TASK-0128, `weather.rs`):
     /// the scenario's schedule starts on ack K (its first step the
     /// fault); `failover` is what its case declares.
@@ -349,6 +354,11 @@ const WEATHER_EARLY_ACK: u64 = 2;
 /// Transactions after ack K in `partition-old-primary-returns`: at the
 /// journey client's pace, about a second of traffic after the heal.
 const RETURN_TRANSACTIONS: u64 = 60;
+/// Bounds the planted old primary's gate opening after the heal: its
+/// replication stream's next retransmit meets the standby's close.
+const PLANT_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+/// Lets frames released at the switch reach its capture.
+const CAPTURE_SETTLE: Duration = Duration::from_millis(500);
 /// The ack of the first standby loss in a `reprotect-*` journey.
 const REPROTECT_FIRST_ACK: u64 = 12;
 /// Transactions after the kill in a `reprotect-*` journey.
@@ -419,7 +429,7 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
             // its restore waits for acks that never come.
             s.faults.clear();
         }
-        if case == Case::OldPrimaryReturns {
+        if matches!(case, Case::OldPrimaryReturns { .. }) {
             // The client runs on well past the heal, so a returning
             // primary that emits meets its traffic.
             s.transactions = s.kill_after_ack + RETURN_TRANSACTIONS;
@@ -597,7 +607,7 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         Case::Partition
         | Case::GrantBeforeFence
         | Case::PromoteBeforeGrant
-        | Case::OldPrimaryReturns => rig.cut_all_on_ack(&partition_links(), trigger.seq)?,
+        | Case::OldPrimaryReturns { .. } => rig.cut_all_on_ack(&partition_links(), trigger.seq)?,
         Case::PrimaryKilled | Case::StaleKilled { .. } => {
             rig.kill_node_frozen(PRIMARY, Some(trigger.seq))?
         }
@@ -683,13 +693,30 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     } else {
         None
     };
-    if matches!(case, Case::OldPrimaryReturns | Case::ReturnsLateAck { .. }) {
+    if case == (Case::OldPrimaryReturns { open: true }) {
+        // The plant's client ends on the promoted standby, and the standby
+        // is queried, before the heal: once the old primary emits, the
+        // switch may send the client or the query to it, which adds a
+        // varying count of missing IDs to the two emitters.
+        let st = client.wait().map_err(|e| format!("client wait: {e}"))?;
+        say(&format!("{scenario}: client {st} before the heal"));
+        query_node(&mut rig, &harness, out, STANDBY, None)?;
+    }
+    if matches!(case, Case::OldPrimaryReturns { .. } | Case::ReturnsLateAck { .. }) {
         // The fenced old primary comes back: every link restored while
         // the client runs on (its port cut by the fence included).
         for l in topo::links_of(PRIMARY) {
             rig.restore(&l)?;
         }
         say(&format!("{scenario}: old primary's links restored"));
+        if case == (Case::OldPrimaryReturns { open: true }) {
+            // Its replication stream ends on the heal (the standby closed it):
+            // the planted supervisor opens its gate on that, not on a grant.
+            let l = wait_log_line(out, "supervisor.log", "planted-open-without-grant", PLANT_OPEN_TIMEOUT)?;
+            say(&format!("{scenario}: supervisor {l}"));
+            // What it released reaches the switch capture.
+            thread::sleep(CAPTURE_SETTLE);
+        }
     }
     if case == Case::WitnessUnreachable {
         // A claim was tried and failed; the detector holds, unpromoted.
@@ -721,7 +748,7 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         Outcome::PrimaryServes => Some(PRIMARY),
         Outcome::Outage => None,
     };
-    if let Some(node) = serving {
+    if let Some(node) = serving.filter(|_| case != (Case::OldPrimaryReturns { open: true })) {
         query_node(&mut rig, &harness, out, node, None)?;
     }
     // The delayed ack reaches the primary, which then releases the reply:
@@ -770,7 +797,7 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     let fence_t = crate::rig::fence_stamp(&read(out, "rig.log")?, PRIMARY);
     match case {
         Case::Partition
-        | Case::OldPrimaryReturns
+        | Case::OldPrimaryReturns { .. }
         | Case::QemuDies
         | Case::PrimaryKilled
         | Case::Weather { failover: true }
@@ -817,6 +844,20 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
             "{scenario}: the primary got the delayed ack of epoch {e} {} ms after the standby's \
              RARP and released {tried} frame(s) after the fence",
             (acked_t - r) / 1_000_000
+        ));
+    }
+    if case == (Case::OldPrimaryReturns { open: true }) {
+        // The plant bit: the old primary opened its gate on no grant; the
+        // witness never named it sole.
+        let sup_log = read(out, "supervisor.log")?;
+        let wlog = read(out, "witness.log")?;
+        ensure(
+            sup_log.contains(" planted-open-without-grant ")
+                && stamp_of(&wlog, "sole", PRIMARY).is_none(),
+            || "plant void: no planted-open-without-grant, or a sole grant to the primary".into(),
+        )?;
+        say(&format!(
+            "{scenario}: the old primary opened its gate without a grant"
         ));
     }
     match case {
@@ -1797,6 +1838,8 @@ impl NodeOpts {
             Some("stale-hello")
         } else if case == (Case::ReceiverKilled { exit: true }) {
             Some("exit-on-stream-error")
+        } else if case == (Case::OldPrimaryReturns { open: true }) {
+            Some("open-without-grant")
         } else if matches!(case, Case::ReturnsLateAck { any: true } | Case::DelayedAck { .. }) {
             // fence-delayed-ack judges the fence alone: without the lease
             // check (TASK-0158) the late ack releases, and the fence must
@@ -1845,6 +1888,12 @@ impl NodeOpts {
         }
         if weather == Some(crate::weather::Plant::Never) {
             n.extra.push("unprotected-after never".into());
+        }
+        if case == (Case::OldPrimaryReturns { open: true }) {
+            // Only the stream's end on the heal opens the planted gate, after
+            // the client ended: never the bound while cut, whose frames the
+            // fence drops.
+            n.extra.push(format!("unprotected-after {}", PLANT_OPEN_TIMEOUT.as_millis() * 2));
         }
         if matches!(case, Case::ReturnsLateAck { .. }) {
             // Past the delayed ack: the old primary's sole claim, refused
@@ -2088,4 +2137,20 @@ pub(crate) fn log_lease(rig: &mut Rig, out: &Path) -> Result<()> {
         holder: l.holder,
     })
     .map(drop)
+}
+
+/// The first line of `<out>/<file>` whose event (after the stamp) is
+/// `word`, waiting up to `timeout` for it.
+fn wait_log_line(out: &Path, file: &str, word: &str, timeout: Duration) -> Result<String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let text = fs::read_to_string(out.join(file)).unwrap_or_default();
+        if let Some(l) = text.lines().find(|l| l.split(' ').nth(1) == Some(word)) {
+            return Ok(l.to_string());
+        }
+        if Instant::now() > deadline {
+            return Err(format!("{file}: no '{word}' line within {timeout:?}"));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
 }

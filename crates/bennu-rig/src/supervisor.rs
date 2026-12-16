@@ -396,6 +396,11 @@ pub enum Plant {
     /// TASK-0158: an ack releases its epoch however long it waited, without
     /// reading the lease first. From the start, not armed.
     ReleaseOnAnyAck,
+    /// TASK-0136: where the primary would ask the witness for the next term
+    /// (its batch unacked past `--unprotected-after`, or the standby lost),
+    /// it serves on unprotected under that term without asking
+    /// (`planted-open-without-grant <T>`). From the start, not armed.
+    OpenWithoutGrant,
 }
 
 /// The field `--plant dev-field` changes: the 16550 scratch register of
@@ -437,7 +442,8 @@ impl Plant {
             | Plant::NoRestart
             | Plant::StaleHello
             | Plant::ExitOnStreamError
-            | Plant::ReleaseOnAnyAck => None,
+            | Plant::ReleaseOnAnyAck
+            | Plant::OpenWithoutGrant => None,
         }
     }
 }
@@ -1351,7 +1357,7 @@ pub fn run(cfg: &Config) -> Result<()> {
                         let mut granted = None;
                         let mut ask = |waited: Duration| {
                             let s = serving.as_ref().ok_or("unprotected-after without a lease")?;
-                            granted = ask_sole(s, epoch, waited, &mut log)?;
+                            granted = ask_sole(s, epoch, waited, cfg.plant, &mut log)?;
                             Ok(granted.is_some())
                         };
                         let seed_bytes = if f.parent == 0 { b.payload.len() } else { 0 };
@@ -3054,8 +3060,23 @@ pub use crate::timers::{REPROTECT_RETRY, UNPROTECTED_AFTER};
 /// again a bound later). A stale-term refusal means the standby was
 /// granted the term (this primary is fenced): an error, the supervisor
 /// ends holding.
-fn ask_sole(s: &Serving, epoch: u64, waited: Duration, log: &mut Sink) -> Result<Option<u64>> {
+fn ask_sole(
+    s: &Serving,
+    epoch: u64,
+    waited: Duration,
+    plant: Plant,
+    log: &mut Sink,
+) -> Result<Option<u64>> {
     let ms = waited.as_millis();
+    if plant == Plant::OpenWithoutGrant {
+        let t = s.term + 1;
+        let line = format!("planted-open-without-grant {t} epoch {epoch} unacked-ms {ms}");
+        say(&line)?;
+        log.write_all(format!("{} {line}\n", now_ns()).as_bytes())
+            .and_then(|()| log.flush())
+            .map_err(|e| format!("supervisor log: {e}"))?;
+        return Ok(Some(t));
+    }
     let r = crate::witness::claim(s.witness, s.term, &s.node, crate::timers::SOLE_CLAIM);
     let (line, out) = match r {
         Ok(crate::witness::Reply::Granted(t)) if t == s.term + 1 => (
@@ -3167,7 +3188,7 @@ fn standby_lost(s: &Serving, why: &str, epoch: u64, cfg: &Config, log: &mut Sink
         .ok_or("standby lost without --unprotected-after")?;
     let since = Instant::now();
     loop {
-        if let Some(term) = ask_sole(s, epoch, since.elapsed(), log)? {
+        if let Some(term) = ask_sole(s, epoch, since.elapsed(), cfg.plant, log)? {
             return Ok(term);
         }
         thread::sleep(bound);

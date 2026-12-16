@@ -463,6 +463,7 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
         Some("stale-hello") => bennu_rig::supervisor::Plant::StaleHello,
         Some("exit-on-stream-error") => bennu_rig::supervisor::Plant::ExitOnStreamError,
         Some("release-on-any-ack") => bennu_rig::supervisor::Plant::ReleaseOnAnyAck,
+        Some("open-without-grant") => bennu_rig::supervisor::Plant::OpenWithoutGrant,
         Some(p) => {
             return Err(format!(
                 "--plant {p}: known: early-release, drop-page, stall-mid-ship, clear-dirty-bit, \

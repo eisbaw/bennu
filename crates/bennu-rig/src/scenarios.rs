@@ -28,7 +28,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 112] = [
+pub const NAMES: [&str; 113] = [
     "gate-kernel",
     "gate",
     "gate-early-release",
@@ -127,6 +127,7 @@ pub const NAMES: [&str; 112] = [
     "partition-witness-killed",
     "partition-primary-witness-cut",
     "partition-old-primary-returns",
+    "partition-old-primary-returns-open-without-grant",
     "partition-old-primary-returns-late-ack",
     "partition-old-primary-returns-late-ack-any",
     "partition-repl-cut",
@@ -377,7 +378,10 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
             crate::fence::run(out, seed, name, Fence::PrimaryWitnessCut)
         }
         "partition-old-primary-returns" => {
-            crate::fence::run(out, seed, name, Fence::OldPrimaryReturns)
+            crate::fence::run(out, seed, name, Fence::OldPrimaryReturns { open: false })
+        }
+        "partition-old-primary-returns-open-without-grant" => {
+            crate::fence::run(out, seed, name, Fence::OldPrimaryReturns { open: true })
         }
         "partition-repl-cut" => crate::fence::run(out, seed, name, Fence::ReplCut),
         n if n.starts_with("weather-") => {
