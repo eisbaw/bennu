@@ -16,6 +16,10 @@ pub enum End {
     /// The primary's QEMU closed its monitor: the primary ended (the rig
     /// or the host killed it), not an error of the supervisor.
     PrimaryGone(String),
+    /// A self-check failed (the stall watchdog): the protection cannot be
+    /// trusted. Serving under a witness the supervisor degrades instead
+    /// (unprotected, reported); without one it ends, holding.
+    SelfCheck(String),
     /// Anything else: an error.
     Fatal(String),
 }
@@ -24,7 +28,11 @@ impl End {
     /// The text, whatever the kind.
     pub fn why(&self) -> &str {
         match self {
-            End::Resync(w) | End::LostLease(w) | End::PrimaryGone(w) | End::Fatal(w) => w,
+            End::Resync(w)
+            | End::LostLease(w)
+            | End::PrimaryGone(w)
+            | End::SelfCheck(w)
+            | End::Fatal(w) => w,
         }
     }
 
@@ -34,6 +42,7 @@ impl End {
             End::Resync(_) => "resync-needed",
             End::LostLease(_) => "lost-lease",
             End::PrimaryGone(_) => "primary-gone",
+            End::SelfCheck(_) => "self-check",
             End::Fatal(_) => "error",
         }
     }

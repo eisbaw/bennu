@@ -760,6 +760,16 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
     `standby-lost` and asks at once, not after the bound; a receiver
     killed with its links up -> next reply 12-13 ms. With `never` a
     stream error still ends the supervisor, holding.
+    Errors by class (TASK-0169): standby lost -> unprotected through the
+    witness (above); primary lost (its QEMU closed the monitor) -> the
+    supervisor ends; a failed self-check (the stall watchdog) -> it
+    degrades the same way, logs `self-check-failed` and its status says
+    `degraded <why>`, instead of ending with the gate held (on a node
+    that ended in a failover; `fence-self-check`, red control
+    `fence-self-check-never`). The supervisor owns the phase (seeding,
+    protected, unprotected); the heartbeat and the status file carry it.
+    Role outcomes travel as a value (`end.rs`), mapped to exit codes once
+    in `main.rs` (TASK-0167).
     An ack is no proof of the lease (TASK-0158, H-f99f0c4f): one that
     waited past the witness's 50 ms holder timeout may have crossed a
     failover whose fence was lifted since, so before releasing on it the
@@ -1100,7 +1110,7 @@ unless noted; the task named carries the remaining work.
 | Witness lease survives power loss | missing: TASK-0094 |
 | Release build without fault plants | missing: TASK-0162 |
 | Packaging, systemd units, shipping binary name | missing: TASK-0139 |
-| Operator status command | partial (status file): TASK-0142 |
+| Operator status command | partial (status file: phase, degraded; TASK-0169): TASK-0142 |
 | Link security | missing: TASK-0141 |
 | Two physical hosts, power pulled; p99 failover (milestones 3, 5) | missing, blocked on lab hardware: TASK-0011, TASK-0012, TASK-0140 |
 

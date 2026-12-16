@@ -207,7 +207,7 @@ pub fn run(out: &Path, seed: u64, scenario: &str) -> Result<()> {
         row.unprotected_ms = word_after(&line, "unprotected-ms")?;
         ensure(row.term == lease.term, || format!("round {k}: re-protected under {}, the lease is {}", row.term, lease.term))?;
         let status = read(out, &format!("status-{s}"))?;
-        ensure(status == format!("role primary\nterm {}\nprotected yes\n", row.term), || {
+        ensure(status == format!("role primary\nterm {}\nphase protected\nprotected yes\n", row.term), || {
             format!("round {k}: {s}'s status after '{line}':\n{status}")
         })?;
         if plant {

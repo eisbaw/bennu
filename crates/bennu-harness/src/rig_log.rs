@@ -72,6 +72,15 @@ pub enum RigEvent {
         process: String,
         after_ack: Option<u64>,
     },
+    /// A planted bug `what` armed in `process` (named <node>-<name>) with its
+    /// links up: the fault of a kept run, triggered by that client ack
+    /// (TASK-0169).
+    Plant {
+        t: u64,
+        process: String,
+        what: String,
+        after_ack: Option<u64>,
+    },
     /// The link's netem changed to the weather step `label` (version 3;
     /// the run's `weather` schedule says what it is). `after_ack`: this
     /// step is the run's fault, triggered by that client ack.
@@ -127,6 +136,7 @@ impl RigEvent {
             | RigEvent::LinkDown { t, .. }
             | RigEvent::LinkUp { t, .. }
             | RigEvent::Freeze { t, .. }
+            | RigEvent::Plant { t, .. }
             | RigEvent::Weather { t, .. }
             | RigEvent::Lease { t, .. }
             | RigEvent::Promoted { t, .. }
@@ -142,6 +152,7 @@ impl RigEvent {
             RigEvent::Kill { after_ack, .. }
             | RigEvent::LinkDown { after_ack, .. }
             | RigEvent::Freeze { after_ack, .. }
+            | RigEvent::Plant { after_ack, .. }
             | RigEvent::Weather { after_ack, .. } => *after_ack,
             _ => None,
         }
@@ -165,6 +176,12 @@ impl RigEvent {
                 process,
                 after_ack,
             } => format!("{t} freeze {process}{}\n", trigger(after_ack)),
+            RigEvent::Plant {
+                t,
+                process,
+                what,
+                after_ack,
+            } => format!("{t} plant {process} {what}{}\n", trigger(after_ack)),
             RigEvent::Weather {
                 t,
                 link,
@@ -204,6 +221,7 @@ impl RigEvent {
             RigEvent::LinkDown { .. }
             | RigEvent::LinkUp { .. }
             | RigEvent::Freeze { .. }
+            | RigEvent::Plant { .. }
             | RigEvent::Weather { .. }
             | RigEvent::Lease { .. }
             | RigEvent::Note { .. } => None,
@@ -310,6 +328,11 @@ impl RigLog {
                 ..
             }
             | RigEvent::Freeze {
+                t,
+                after_ack: Some(seq),
+                ..
+            }
+            | RigEvent::Plant {
                 t,
                 after_ack: Some(seq),
                 ..
@@ -521,6 +544,20 @@ fn parse_event(line: &str, version: u32) -> Result<RigEvent, String> {
                 )),
             }
         }
+        "plant" => {
+            only(3)?;
+            match args.split(' ').collect::<Vec<_>>()[..] {
+                [p, w, "after-ack", s] => Ok(RigEvent::Plant {
+                    t,
+                    process: text::parse_name(p)?,
+                    what: text::parse_name(w)?,
+                    after_ack: Some(text::parse_u64(s)?),
+                }),
+                _ => Err(format!(
+                    "'plant' takes <process> <what> after-ack <seq>, found '{args}'"
+                )),
+            }
+        }
         "weather" => {
             only(3)?;
             let toks: Vec<&str> = args.split(' ').collect();
@@ -708,6 +745,12 @@ mod tests {
                 link: "primary-repl".into(),
                 label: "clear".into(),
                 after_ack: None,
+            },
+            RigEvent::Plant {
+                t: 13,
+                process: "primary-supervisor".into(),
+                what: "blind-trigger".into(),
+                after_ack: Some(3),
             },
         ]);
         for l in [log(2, v2), log(VERSION, v3)] {

@@ -171,6 +171,16 @@ pub enum Case {
     StaleKilled {
         adopt: bool,
     },
+    /// TASK-0169: a failed self-check. The supervisor's output trigger is
+    /// blinded on ack K (`--plant blind-trigger`, armed): the held reply is
+    /// never cut and the stall watchdog fires. The primary degrades: the
+    /// witness's sole grant, the gate open, `degraded` in its status, and
+    /// it serves on. `never` (`--unprotected-after never`): it ends
+    /// holding instead, as before; its node ends and the standby takes
+    /// over: declared as the degrade, it must fail.
+    SelfCheck {
+        never: bool,
+    },
     /// TASK-0136: the replication link alone cut for good on ack K, both
     /// nodes and the witness up: the standby's claims are refused (the
     /// witness hears the primary), the primary goes sole and serves on,
@@ -192,9 +202,12 @@ enum Outcome {
 impl Case {
     fn outcome(self) -> Outcome {
         match self {
-            Case::WitnessUnreachable | Case::ClientCut | Case::StaleKilled { .. } => Outcome::Outage,
+            Case::WitnessUnreachable
+            | Case::ClientCut
+            | Case::StaleKilled { .. } => Outcome::Outage,
             Case::StandbyKilled { .. }
             | Case::ReceiverKilled { .. }
+            | Case::SelfCheck { .. }
             | Case::ReplCut
             | Case::WitnessKilled
             | Case::PrimaryWitnessCut
@@ -669,6 +682,10 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
             crate::rig::stop_tree(recv.child()).map_err(|e| format!("standby node: {e}"))?;
             t
         }
+        Case::SelfCheck { .. } => {
+            sup.arm("blind-trigger")?;
+            rig.planted_on_ack(&format!("{PRIMARY}-supervisor"), "blind-trigger", trigger.seq)?
+        }
         Case::ReceiverKilled { .. } => {
             let t = crate::reprotect::kill_receiver(&mut rig, out, &mut recv, Some(trigger.seq))?;
             say(&format!("{scenario}: the standby's node ended after its receiver"));
@@ -868,6 +885,28 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
             if case == (Case::ReceiverKilled { exit: false }) {
                 lost_then_sole(out)?;
             }
+        }
+        Case::SelfCheck { never: false } => {
+            sole_check(out, &seen, fault_t)?;
+            let log = read(out, "supervisor.log")?;
+            let status = read(out, &format!("status-{PRIMARY}"))?;
+            // Reported: the log line, and the status file until the next
+            // standby's session starts (the plant fires once).
+            let reported = status.contains("\nphase unprotected\n")
+                && status.contains("\ndegraded stalled epoch ")
+                || log.contains(" standby-connected ");
+            ensure(log.contains(" self-check-failed ") && reported, || {
+                format!("not degraded and reported: status:\n{status}")
+            })?;
+            say(&format!("{scenario}: degraded and reported: {}", status.trim_end().replace('\n', "; ")));
+        }
+        Case::SelfCheck { never: true } => {
+            let log = read(out, "supervisor.log")?;
+            ensure(
+                !log.contains(" self-check-failed ") && !log.contains(" unprotected term "),
+                || "--unprotected-after never: the supervisor degraded".into(),
+            )?;
+            say(&format!("{scenario}: ended on the failed self-check, holding"));
         }
         Case::ReceiverKilled { exit: true } => {
             let log = read(out, "supervisor.log")?;
@@ -1836,6 +1875,8 @@ impl NodeOpts {
             Some("early-release")
         } else if opts.reprotect.is_some_and(|r| r.stale_hello) {
             Some("stale-hello")
+        } else if matches!(case, Case::SelfCheck { .. }) {
+            Some("blind-trigger")
         } else if case == (Case::ReceiverKilled { exit: true }) {
             Some("exit-on-stream-error")
         } else if case == (Case::OldPrimaryReturns { open: true }) {
@@ -1852,6 +1893,11 @@ impl NodeOpts {
         };
         if let Some(p) = plant {
             sup("--plant", p.into());
+        }
+        if matches!(case, Case::SelfCheck { .. }) {
+            // Output only: a background cut would release what the blinded
+            // trigger holds before the watchdog's bound.
+            sup("--policy", "output".into());
         }
         if matches!(case, Case::DelayedAck { .. } | Case::ReturnsLateAck { .. }) {
             // The delayed ack needs the one cut the reply triggers, and no
@@ -1885,6 +1931,9 @@ impl NodeOpts {
         };
         if let Some(p) = plant {
             recv("--plant", p.into());
+        }
+        if case == (Case::SelfCheck { never: true }) {
+            n.extra.push("unprotected-after never".into());
         }
         if weather == Some(crate::weather::Plant::Never) {
             n.extra.push("unprotected-after never".into());
@@ -2117,6 +2166,7 @@ fn protection_expected(
         _ => match case {
             Case::StandbyKilled { .. }
             | Case::ReceiverKilled { .. }
+            | Case::SelfCheck { .. }
             | Case::ReplCut
             | Case::StaleKilled { .. } => false,
             Case::Weather { .. } => weather.is_none_or(|(c, plant)| {

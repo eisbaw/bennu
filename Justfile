@@ -689,6 +689,31 @@ repl-partition n="10": qemu-bin guest
     echo "runs in $dir; $bad failed"
     [ "$bad" -eq 0 ]
 
+# TASK-0169, outside the e2e budget (e2e runs fence-self-check once): a failed self-check on a primary
+# serving under the witness, N runs each. fence-self-check (the trigger blinded on ack K, the stall
+# watchdog fires: the primary degrades to unprotected through the witness, reports, serves on:
+# PASS) and its red control fence-self-check-never (it ends holding as before; its node ends and
+# the standby takes over: FAIL). Each asserts its verdict
+self-check n="3": qemu-bin guest
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build --workspace --locked
+    dir="target/self-check/$(date +%Y%m%dT%H%M%S)-$$"
+    mkdir -p "$dir"
+    bad=0
+    for r in $(seq 1 {{ n }}); do
+        for s in fence-self-check fence-self-check-never; do
+            if target/debug/bennu-rig scenario "$s" --out "$dir/$s-r$r" --seed "$r" >"$dir/$s-r$r.log" 2>&1; then
+                echo "$s run $r: $(grep -h '^verdict' "$dir/$s-r$r/verdict") $(grep -h 'degraded and reported' "$dir/$s-r$r.log" | cut -c1-120)"
+            else
+                bad=$((bad + 1))
+                echo "$s run $r: failed, see $dir/$s-r$r.log" >&2
+            fi
+        done
+    done
+    echo "runs in $dir; $bad failed"
+    [ "$bad" -eq 0 ]
+
 # TASK-0172, outside the e2e budget: journeys of parked or opt-in PoC paths, moved out of e2e
 # (shipping path: PoC-C cuts, the queue, raw pages). PoC-A full checkpoints (poc, its early
 # release), PoC-A2 delta batches (journey, kill mid-ship, oracle, dropped page), PoC-H xlz4 pages

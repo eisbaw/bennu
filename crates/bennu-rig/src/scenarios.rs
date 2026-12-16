@@ -28,7 +28,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 113] = [
+pub const NAMES: [&str; 115] = [
     "gate-kernel",
     "gate",
     "gate-early-release",
@@ -131,6 +131,8 @@ pub const NAMES: [&str; 113] = [
     "partition-old-primary-returns-late-ack",
     "partition-old-primary-returns-late-ack-any",
     "partition-repl-cut",
+    "fence-self-check",
+    "fence-self-check-never",
     "fence-isolate-rto5",
     "pocj-isolate",
     "pocj-isolate-rto5",
@@ -384,6 +386,10 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
             crate::fence::run(out, seed, name, Fence::OldPrimaryReturns { open: true })
         }
         "partition-repl-cut" => crate::fence::run(out, seed, name, Fence::ReplCut),
+        "fence-self-check" => crate::fence::run(out, seed, name, Fence::SelfCheck { never: false }),
+        "fence-self-check-never" => {
+            crate::fence::run(out, seed, name, Fence::SelfCheck { never: true })
+        }
         n if n.starts_with("weather-") => {
             let (w, kill, plant) = crate::weather::parse_scenario(n)?;
             let case = if kill && w == "data-down" {
