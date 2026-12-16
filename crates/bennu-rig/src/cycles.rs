@@ -75,7 +75,7 @@ use crate::topology::{self as topo, GUEST_IP, GUEST_MAC, PRIMARY, STANDBY};
 const ROUNDS: u32 = 3;
 /// The node unit's `RestartSec` (nix/units/bennu-node.service): how long
 /// after its agent ended `failover-cycles-supervisor` starts it again.
-const RESTART: Duration = Duration::from_secs(1);
+const RESTART: Duration = Duration::from_secs(5);
 /// Bounds the node agent's own end after its supervisor was killed.
 const NODE_END_BOUND: Duration = Duration::from_secs(10);
 /// The ack each round's kill fires on, and the transactions after it.
@@ -363,6 +363,8 @@ pub fn run_restart_now(out: &Path, seed: u64, scenario: &str) -> Result<()> {
     let mut back = nodes::start(&mut rig, out, p)?;
     let deadline = Instant::now() + ROLE_BOUND;
     let role = loop {
+        // No QEMU yet, or a standby's paused one: seen only if it runs.
+        let _ = observe(&mut rig, p, &mut observed);
         let roles = crate::node::roles(&nodes::log(out, p)?);
         if let Some((_, role, term, _)) = roles.get(roles_before) {
             break (role.clone(), *term);
@@ -376,8 +378,9 @@ pub fn run_restart_now(out: &Path, seed: u64, scenario: &str) -> Result<()> {
         // once behind an open gate (the lease names the node).
         let ran = wait_running(&mut rig, p, &mut observed, PROMOTED_BOUND);
         rig.restore(&wit_link)?;
-        ensure(ran.is_ok() && role.0 == "primary", || {
-            format!("plant void: {p} chose {role:?}, its QEMU running: {ran:?}")
+        let planted = nodes::log(out, p)?.contains(&format!("planted-fresh-boot term {}", role.1));
+        ensure(ran.is_ok() && role.0 == "primary" && planted, || {
+            format!("plant void: {p} chose {role:?}, planted-fresh-boot logged: {planted}, its QEMU running: {ran:?}")
         })?;
         say(&format!("{scenario}: planted {p} booted a fresh guest under term {} while {s} held the state", role.1));
         let _ = client.wait();
@@ -386,7 +389,16 @@ pub fn run_restart_now(out: &Path, seed: u64, scenario: &str) -> Result<()> {
         return Ok(());
     }
     rig.restore(&wit_link)?;
-    let promoted_t = wait_running(&mut rig, s, &mut observed, PROMOTED_BOUND)?;
+    // The restarted node is watched too, here and up to its re-seeding.
+    let deadline = Instant::now() + PROMOTED_BOUND;
+    let promoted_t = loop {
+        let _ = observe(&mut rig, p, &mut observed);
+        if observe(&mut rig, s, &mut observed).unwrap_or(false) {
+            break now_ns();
+        }
+        ensure(Instant::now() < deadline, || format!("{s} not running within {PROMOTED_BOUND:?} of the kill"))?;
+        std::thread::sleep(POLL);
+    };
     let st = client.wait().map_err(|e| format!("client wait: {e}"))?;
     query_node(&mut rig, &harness, &dir, s, None)?;
     say(&format!("{scenario}: {p} killed on ack {}, {s} promoted, client {st}", trigger.seq));
@@ -397,8 +409,8 @@ pub fn run_restart_now(out: &Path, seed: u64, scenario: &str) -> Result<()> {
         t,
         text: format!("fence of {p} lifted: the witness's lease is term {} held by {s}", lease.term),
     })?;
-    // The judged window ends with the kill complete (links still cut);
-    // the return is logged on, judged by no checker.
+    // The judged window ends with the kill complete (the restarted node's
+    // links still cut by the witness's fence); the return is logged on.
     let until = rig.switch_log(&round_dir(out, "return")?.join("rig.log"))?;
     for l in topo::links_of(p) {
         rig.restore(&l)?;
@@ -415,6 +427,10 @@ pub fn run_restart_now(out: &Path, seed: u64, scenario: &str) -> Result<()> {
     let seen = rig.stop_captures()?;
     rig.write_guest_frames_window(&seen, &[PRIMARY, STANDBY], &dir, (from, Some(until)))?;
     let (exit, verdict) = check(&harness, &dir)?;
+    // The return, judged by no checker: no second node delivered guest frames.
+    let tail: Vec<_> = seen.iter().filter(|f| f.t >= until).cloned().collect();
+    let two = crate::capture::two_emitters(&tail, GUEST_MAC);
+    ensure(two.is_none(), || format!("return: two emitters {two:?}"))?;
     say(&format!("{scenario}: {s} {line}; promoted {} ms after the kill\n{verdict}", promoted_t.saturating_sub(kill_t) / 1_000_000));
     let node_log = nodes::log(out, p)?;
     ensure(role.0 == "standby" && node_log.contains(&format!("booted-before term {}", role.1)), || {

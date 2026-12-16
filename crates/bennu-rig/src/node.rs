@@ -421,7 +421,7 @@ pub fn run(cfg: &Config, config_path: &Path) -> Result<()> {
         }
         if booted && cfg.role == Role::Primary && lease.holder == cfg.name {
             // The lease still names this node, whose guest died with it.
-            let what = if crate::PLANTS && role == Role::Primary { "planted-fresh-boot" } else { "booted-before" };
+            let what = if crate::PLANTS && cfg.plant_fresh_boot { "planted-fresh-boot" } else { "booted-before" };
             log.line(&format!("{what} term {} record {}", lease.term, record.display()))?;
         }
         if role == Role::Primary {

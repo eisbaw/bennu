@@ -108,7 +108,7 @@ On the host, link the unit you need from
 - `bennu-node.service` on each data host: `bennu node --config
   /etc/bennu/node.conf` (the format is in `crates/bennu-rig/src/node.rs`;
   its `qemu-arg` lines name the packaged QEMU). It restarts on failure
-  after 1 s. A node boots a fresh guest only once, recorded in
+  after 5 s. A node boots a fresh guest only once, recorded in
   `<dir>/node-<name>.booted`: restarted, it comes back as a standby and
   the other node, which holds the guest's state, takes over. To start
   over with a fresh guest after both nodes lost it, move that file away.

@@ -120,7 +120,7 @@ Every design choice and test traces back to one of these.
   each standby a fresh all-zero RAM file, the receiver does not, since
   the parked delta rejoin keeps the old one). Anything else ends the node, after it stopped its
   children: restarting it is the host's job (`bennu-node.service`,
-  `Restart=on-failure` after 1 s; TASK-0139). A node boots a fresh guest
+  `Restart=on-failure` after 5 s; TASK-0139). A node boots a fresh guest
   only once (`<dir>/node-<name>.booted`, synced before QEMU starts): one
   that restarts comes back a standby even while the lease still names it,
   its guest having died with it, and the standby that holds the state
