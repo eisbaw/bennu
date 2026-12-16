@@ -28,18 +28,19 @@ let
     "-device"
     "virtio-net-pci,netdev=net0,romfile="
   ]
-  ++ builtins.concatMap
-    (s: [
-      "-qmp"
-      (sock s)
-    ])
-    [
-      "qmp.sock"
-      "supervisor.sock"
-      "gate.sock"
-      "liveness.sock"
-      "queue.sock"
-    ];
+  ++
+    builtins.concatMap
+      (s: [
+        "-qmp"
+        (sock s)
+      ])
+      [
+        "qmp.sock"
+        "supervisor.sock"
+        "gate.sock"
+        "liveness.sock"
+        "queue.sock"
+      ];
   nodeConf = ''
     name b
     role standby
@@ -60,10 +61,12 @@ in
 {
   name = "bennu-units";
   nodes.machine = _: {
-    systemd.packages = [ bennu ];
-    # NixOS ignores a packaged unit's [Install]; this is its WantedBy.
-    systemd.services.bennu-node.wantedBy = [ "multi-user.target" ];
-    systemd.services.bennu-witness.wantedBy = [ "multi-user.target" ];
+    systemd = {
+      packages = [ bennu ];
+      # NixOS ignores a packaged unit's [Install]; this is its WantedBy.
+      services.bennu-node.wantedBy = [ "multi-user.target" ];
+      services.bennu-witness.wantedBy = [ "multi-user.target" ];
+    };
     environment.etc."bennu/node.conf".text = nodeConf;
     environment.etc."bennu/witness.env".text = ''
       BENNU_WITNESS_ARGS=--listen 127.0.0.1:7000 --state /var/lib/bennu/witness.state --log /var/log/bennu/witness.log --fence-agent 127.0.0.1:7001 --init-holder a
