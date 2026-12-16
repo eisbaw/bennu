@@ -122,6 +122,7 @@ Work is tracked for humans and coding agents alike. Read [PRD.md](PRD.md) first,
 
 - One host only: every node shares one kernel and CPU pool, so the timings are not from real NICs.
 - RAM-only guests, one NIC, one standby.
+- A guest that rewrites hundreds of MiB between cuts holds its replies for the whole batch: about 1 s per 512 MiB on the rig. Nothing throttles the guest yet (TASK-0185).
 - Real fencing (power control) isn't built yet; the witness's fence agent is the rig's. Lab hardware is the next step.
 - The protocols are unauthenticated. Link security is the hosts' WireGuard mesh plus a source filter, shown on the rig. The package doesn't set them up, keys are static, and the fence agent's link isn't covered.
 - Stock QEMU can't load the fork's checkpoint stream.
