@@ -14,7 +14,8 @@ pkg=$1 rig_bennu=$2 rig_qemu=$3
 # Every plant that acts logs a `planted-` word or passes a QMP plant
 # argument; the names are what turns one on.
 rust_words=(planted- early-release ack-before-publication promote-before-grant fresh-boot
-    grant-before-fence grant-on-claim ignore-lease release-on-send false-qemu-gone)
+    grant-before-fence grant-on-claim ignore-lease release-on-send false-qemu-gone
+    false-uplink-down)
 qemu_words=(plant-ahead plant-clear-page plant-fail-after-clear plant-drop-vq
     x-plant-passthrough)
 

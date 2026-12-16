@@ -866,6 +866,32 @@ pub struct Witness {
     pub term: u64,
     /// This standby's name in the witness's lease.
     pub node: String,
+    /// Its client uplink, whose carrier each claim carries (TASK-0132:
+    /// the witness grants another node's term only with it up).
+    pub uplink: Option<String>,
+}
+
+impl Witness {
+    /// The uplink's carrier now, as a claim carries it; unreadable is
+    /// down (said on stderr).
+    fn uplink_now(&self) -> Option<bool> {
+        self.uplink.as_deref().map(|i| {
+            crate::uplink::carrier(i).unwrap_or_else(|e| {
+                eprintln!("bennu-rig receive: {e}");
+                false
+            })
+        })
+    }
+
+    fn claim(&self, term: u64) -> Result<crate::witness::Reply> {
+        crate::witness::claim(
+            self.addr,
+            term,
+            &self.node,
+            self.uplink_now(),
+            crate::witness::FENCE_TIMEOUT * 2,
+        )
+    }
 }
 
 /// Pause between two claims the witness did not grant.
@@ -875,7 +901,7 @@ const CLAIM_RETRY: Duration = Duration::from_millis(100);
 /// (the promote-before-grant plant, which claims after promoting).
 fn claim_until_granted(w: &Witness, log: &Path) -> Result<u64> {
     loop {
-        let r = crate::witness::claim(w.addr, w.term, &w.node, crate::witness::FENCE_TIMEOUT * 2);
+        let r = w.claim(w.term);
         match r {
             Ok(crate::witness::Reply::Granted(t)) => {
                 append(log, &format!("granted {t} by {}", w.addr))?;
@@ -1229,7 +1255,7 @@ enum Asked {
 /// One claim of the next term, its answer logged (`granted`,
 /// `claim-refused`, `claim-failed`).
 fn claim_once(w: &Witness, term: u64, log: &Path) -> Result<Asked> {
-    match crate::witness::claim(w.addr, term, &w.node, crate::witness::FENCE_TIMEOUT * 2) {
+    match w.claim(term) {
         Ok(crate::witness::Reply::Granted(t)) => {
             append(log, &format!("granted {t} by {}", w.addr))?;
             Ok(Asked::Granted)

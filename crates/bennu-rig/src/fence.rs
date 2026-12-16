@@ -60,6 +60,13 @@
 //!   witness killed, the primary's witness link cut, and the fenced old
 //!   primary returning after the promotion. Cases where the primary keeps
 //!   authority are kept runs, judged from their fault.
+//! - `partition-client-cut` (TASK-0132): the primary's uplink unplugged
+//!   (carrier gone). Its supervisor stops heartbeating after
+//!   [`crate::uplink::UPLINK_DOWN`]; silent bound, claim (uplink up),
+//!   fence, grant, promote. `-standby-down`: planted, the standby's uplink
+//!   unplugged and the primary's supervisor stepping down with its own
+//!   uplink up (`--plant false-uplink-down`): the witness refuses every
+//!   claim (`uplink-down`), the standby keeps acking, the primary serves.
 
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -139,9 +146,14 @@ pub enum Case {
     /// claims at once; the witness fences the live primary before its
     /// grant: promoted, one emitter.
     FalseQemuGone,
-    /// The primary's client link cut: the primary keeps authority, no
-    /// one detects it (an outage).
+    /// TASK-0132: the primary's client link unplugged. Its supervisor
+    /// steps down; the standby, uplink up, is granted and promoted.
     ClientCut,
+    /// TASK-0132, planted: the standby's uplink unplugged, and the
+    /// primary's supervisor steps down while its own works (`--plant
+    /// false-uplink-down`). The witness refuses the standby's claims
+    /// (uplink down): no promotion, the primary keeps serving.
+    StandbyUplinkDown,
     /// The witness process killed: the primary keeps serving.
     WitnessKilled,
     /// The primary's witness link cut: the primary never talks to the
@@ -207,15 +219,14 @@ enum Outcome {
 impl Case {
     fn outcome(self) -> Outcome {
         match self {
-            Case::WitnessUnreachable | Case::ClientCut | Case::StaleKilled { .. } => {
-                Outcome::Outage
-            }
+            Case::WitnessUnreachable | Case::StaleKilled { .. } => Outcome::Outage,
             Case::StandbyKilled { .. }
             | Case::ReceiverKilled { .. }
             | Case::SelfCheck { .. }
             | Case::ReplCut
             | Case::WitnessKilled
             | Case::PrimaryWitnessCut
+            | Case::StandbyUplinkDown
             | Case::Weather { failover: false } => Outcome::PrimaryServes,
             _ => Outcome::Promoted,
         }
@@ -706,7 +717,18 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
             )?
         }
         Case::QemuDies => rig.kill_qemu_only(PRIMARY, trigger.seq)?,
-        Case::ClientCut => rig.cut_on_ack("primary-up", trigger.seq)?,
+        Case::ClientCut => rig.unplug("primary-up", Some(trigger.seq))?,
+        Case::StandbyUplinkDown => {
+            rig.unplug("standby-up", None)?;
+            // The trigger line: the plant, armed right after.
+            let t = rig.planted_on_ack(
+                &format!("{PRIMARY}-supervisor"),
+                "false-uplink-down",
+                trigger.seq,
+            )?;
+            sup.arm("false-uplink-down")?;
+            t
+        }
         Case::ReplCut => rig.cut_on_ack("primary-repl", trigger.seq)?,
         Case::PrimaryWitnessCut => rig.cut_on_ack("primary-wit", trigger.seq)?,
         Case::WitnessKilled => {
@@ -934,6 +956,7 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         | Case::OldPrimaryReturns { .. }
         | Case::QemuDies
         | Case::FalseQemuGone
+        | Case::ClientCut
         | Case::PrimaryKilled
         | Case::Weather { failover: true }
         | Case::DelayedAck { fence: true }
@@ -1079,6 +1102,9 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     }
     if matches!(case, Case::QemuDies | Case::FalseQemuGone) {
         gone_check(out, scenario, fault_t)?;
+    }
+    if matches!(case, Case::ClientCut | Case::StandbyUplinkDown) {
+        uplink_check(out, scenario, case, fault_t)?;
     }
     if let Some(t) = blip_t {
         refused_then_promoted(out, scenario, t, fault_t)?;
@@ -1241,6 +1267,64 @@ fn gone_check(out: &Path, scenario: &str, fault_t: u64) -> Result<()> {
             bound.as_millis()
         )
     })
+}
+
+/// TASK-0132: the primary's supervisor stepped down on its uplink after
+/// the fault (planted: with the uplink up), and the standby's claims
+/// carried its own uplink's carrier: up and granted (`partition-client-cut`),
+/// or down, each refused `uplink-down` and never granted
+/// (`-standby-down`; no promotion, which the checker judges too).
+fn uplink_check(out: &Path, scenario: &str, case: Case, fault_t: u64) -> Result<()> {
+    let stamp = |l: &str| l.split(' ').nth(2).and_then(|t| t.parse::<u64>().ok());
+    let err = read(out, "supervisor.stderr")?;
+    let down = err
+        .lines()
+        .filter(|l| l.contains(" uplink ") && l.contains(" stepping down"))
+        .find(|l| stamp(l).is_some_and(|t| t >= fault_t))
+        .ok_or("supervisor.stderr: no step-down on the uplink after the fault")?;
+    let planted = down.ends_with(" planted-false-uplink-down");
+    ensure(planted == (case == Case::StandbyUplinkDown), || {
+        format!("step-down planted {planted} in {case:?}: {down}")
+    })?;
+    let wlog = read(out, "witness.log")?;
+    let claims: Vec<&str> = wlog
+        .lines()
+        .filter(|l| l.contains(&format!(" claim {FIRST_TERM} {STANDBY} ")))
+        .collect();
+    let log = read_receiver_log(out)?;
+    let granted = log.lines().any(|l| l.contains(" granted "));
+    let refused = log
+        .lines()
+        .filter(|l| {
+            l.contains(&format!(
+                " claim-refused {FIRST_TERM} uplink-down {STANDBY}"
+            ))
+        })
+        .count();
+    let ok = match case {
+        Case::ClientCut => {
+            granted && !claims.is_empty() && claims.iter().all(|c| c.contains(" uplink up "))
+        }
+        _ => {
+            !granted
+                && refused > 0
+                && claims.iter().all(|c| c.contains(" uplink down "))
+                && read(out, "rig.log")?
+                    .lines()
+                    .all(|l| !l.contains(&format!(" fence {PRIMARY}")))
+        }
+    };
+    ensure(ok, || {
+        format!(
+            "{case:?}: granted {granted}, {refused} claim(s) refused uplink-down, witness saw {claims:?}"
+        )
+    })?;
+    say(&format!(
+        "{scenario}: supervisor '{}'; {} claim(s) at the witness, granted {granted}, {refused} refused uplink-down",
+        down.trim(),
+        claims.len()
+    ));
+    Ok(())
 }
 
 /// [`Opts::blip_first`]: between the outage (at `blip_t`) and the fault
@@ -1421,6 +1505,8 @@ pub(crate) fn start_witness_for_detector(
         &FIRST_TERM.to_string(),
         "--node",
         STANDBY,
+        "--uplink",
+        topo::Segment::Up.name(),
     ]
     .map(String::from)
     .to_vec();
@@ -2113,10 +2199,10 @@ fn witness_restart(
 }
 
 /// `bennu-rig claim`: one claim, its reply on stdout.
-pub fn claim_cli(at: SocketAddr, term: u64, node: &str) -> Result<()> {
+pub fn claim_cli(at: SocketAddr, term: u64, node: &str, uplink: Option<bool>) -> Result<()> {
     let r = witness::request(
         at,
-        &format!("claim {term} {node}"),
+        &witness::claim_line(term, node, uplink),
         witness::FENCE_TIMEOUT * 2,
     )?;
     print!("{r}");
@@ -2167,6 +2253,8 @@ impl NodeOpts {
             Some("exit-on-stream-error")
         } else if case == Case::FalseQemuGone {
             Some("false-qemu-gone")
+        } else if case == Case::StandbyUplinkDown {
+            Some("false-uplink-down")
         } else if case == (Case::OldPrimaryReturns { open: true }) {
             Some("open-without-grant")
         } else if matches!(
@@ -2350,6 +2438,8 @@ fn start_legacy(
         &term,
         "--node",
         STANDBY,
+        "--uplink",
+        topo::Segment::Up.name(),
         "--probe",
         &probe_to,
         "--journal",

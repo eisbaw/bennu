@@ -411,6 +411,10 @@ pub enum Plant {
     /// runs. The standby claims at once; the witness must fence the live
     /// primary before its grant: one emitter.
     FalseQemuGone,
+    /// TASK-0132: once armed by `false-uplink-down` on stdin, the uplink
+    /// watcher reads the carrier as down, so the supervisor steps down
+    /// (its heartbeats stop) while its uplink works.
+    FalseUplinkDown,
 }
 
 /// The field `--plant dev-field` changes: the 16550 scratch register of
@@ -437,6 +441,7 @@ impl Plant {
             Plant::ReleaseAhead => Some("release-ahead"),
             Plant::FailFused => Some("fail-fused"),
             Plant::FalseQemuGone => Some("false-qemu-gone"),
+            Plant::FalseUplinkDown => Some("false-uplink-down"),
             Plant::None
             | Plant::DropPage
             | Plant::ClearDirtyBit
@@ -572,6 +577,10 @@ pub struct Config {
     /// the hello of its term, as after a sole grant. Needs `serving`,
     /// `reprotect` and the queue gate.
     pub start_sole: bool,
+    /// `--uplink IF` (TASK-0132): the client uplink whose carrier this
+    /// supervisor watches; down for [`crate::uplink::UPLINK_DOWN`], both
+    /// heartbeats stop. Needs `heartbeat`.
+    pub uplink: Option<String>,
 }
 
 impl Config {
@@ -1161,15 +1170,22 @@ fn serve(cfg: &Config) -> Ended<()> {
         watch_stdin(Arc::clone(&planted), word);
     }
     let fake_gone = (cfg.plant() == Plant::FalseQemuGone).then(|| Arc::clone(&planted));
+    let fake_down = (cfg.plant() == Plant::FalseUplinkDown).then(|| Arc::clone(&planted));
     let _heartbeats = match cfg.heartbeat {
         Some((to, period)) => {
             let live = Arc::new(start_liveness(&cfg.vm_dir, period)?);
+            // TASK-0132: a dead client uplink silences both heartbeats.
+            let silent = match &cfg.uplink {
+                Some(i) => Some(crate::uplink::watch(i, period, fake_down)?),
+                None => None,
+            };
             let first = start_heartbeat(
                 "heartbeat",
                 to,
                 period,
                 Arc::clone(&live),
                 fake_gone.clone(),
+                silent.clone(),
             );
             let mut g = vec![first];
             if let Some(w) = cfg.witness_heartbeat {
@@ -1179,6 +1195,7 @@ fn serve(cfg: &Config) -> Ended<()> {
                     period,
                     live,
                     fake_gone,
+                    silent,
                 ));
             }
             g.into_iter().collect::<Result<Vec<_>>>()?
@@ -3022,12 +3039,17 @@ impl Drop for HeartbeatGuard {
 /// QEMU is gone ([`crate::detect::QEMU_GONE`], TASK-0133), so the standby
 /// and the witness need not wait out a silence; `fake_gone` (the
 /// `false-qemu-gone` plant, armed) says so while QEMU runs.
+///
+/// While `silent` is set (the client uplink is down, `uplink.rs`) it
+/// sends nothing: the supervisor steps down, and the standby and the
+/// witness see a silence.
 fn start_heartbeat(
     name: &'static str,
     to: SocketAddr,
     period: Duration,
     live: Arc<Liveness>,
     fake_gone: Option<Arc<AtomicBool>>,
+    silent: Option<Arc<AtomicBool>>,
 ) -> Result<HeartbeatGuard> {
     let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("{name} socket: {e}"))?;
     let pin = match std::env::var("BENNU_PIN_HEARTBEAT") {
@@ -3069,6 +3091,13 @@ fn start_heartbeat(
                 stall.step(t, outstanding, live.sample())
             };
             let beat = crate::detect::render(seq, t, qemu_stall_us, PHASE.get());
+            if silent.as_ref().is_some_and(|s| s.load(Ordering::SeqCst)) {
+                // Stepped down: not sent, and no gap logged when it ends.
+                prev = t;
+                let due = start + period * u32::try_from(seq).unwrap_or(u32::MAX);
+                thread::sleep(due.saturating_duration_since(Instant::now()));
+                continue;
+            }
             if let Err(e) = sock.send_to(beat.as_bytes(), to) {
                 eprintln!("bennu-rig supervise: {name} {seq} to {to}: {e}");
             }
@@ -3316,7 +3345,7 @@ fn ask_sole(
             .map_err(|e| format!("supervisor log: {e}"))?;
         return Ok(Some(t));
     }
-    let r = crate::witness::claim(s.witness, s.term, &s.node, crate::timers::SOLE_CLAIM);
+    let r = crate::witness::claim(s.witness, s.term, &s.node, None, crate::timers::SOLE_CLAIM);
     let (line, out) = match r {
         Ok(crate::witness::Reply::Granted(t)) if t == s.term + 1 => (
             format!("unprotected term {t} epoch {epoch} unacked-ms {ms}"),

@@ -576,6 +576,20 @@ impl Rig {
         self.cut_links(&[link.to_string()], Some(after_ack))
     }
 
+    /// Pull `link`'s cable (TASK-0132): its node-side end set down, so the
+    /// node sees its carrier gone (a switch-side `tc` cut leaves it up),
+    /// then the switch port cut as [`Rig::cut_on_ack`] cuts it, which
+    /// stamps the `link-down` (carrying `after_ack`, if any). The switch
+    /// end stays up, so its capture runs on.
+    pub fn unplug(&mut self, link: &str, after_ack: Option<u64>) -> Result<u64> {
+        let l = topo::link(link).ok_or_else(|| format!("unplug: unknown link '{link}'"))?;
+        self.run(
+            l.node,
+            &["ip", "link", "set", "dev", l.segment.name(), "down"],
+        )?;
+        self.cut_links(&[link.to_string()], after_ack)
+    }
+
     /// `link-down` is stamped after `tc` returned, so the logged cut window
     /// starts no earlier than the real one (FORMATS.md "Rig log").
     fn cut_links(&mut self, links: &[String], after_ack: Option<u64>) -> Result<u64> {

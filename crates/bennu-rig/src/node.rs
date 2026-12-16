@@ -115,6 +115,9 @@ pub struct Config {
     pub peer_heartbeat: SocketAddr,
     /// The peer's kernel, asked once before the witness (TASK-0113).
     pub probe: Option<Ipv4Addr>,
+    /// This host's client uplink (TASK-0132): a primary whose carrier is
+    /// down steps down, a standby's claim carries it.
+    pub uplink: String,
     pub witness: SocketAddr,
     pub heartbeat_ms: u64,
     pub detect_timeout_ms: u64,
@@ -151,7 +154,8 @@ const QEMU_START: Duration = Duration::from_secs(10);
 /// Parse a config file: one `<key> <value>` per line, `#` comments and
 /// empty lines ignored. Keys: `name`, `role primary|standby`, `dir`,
 /// `vm-dir`, `ram-file`, `ram-bytes`, `store`, `status`, `listen`, `peer`,
-/// `heartbeat`, `peer-heartbeat`, `witness` (required); `probe`,
+/// `heartbeat`, `peer-heartbeat`, `witness`, `uplink <interface>`
+/// (required); `probe`,
 /// `heartbeat-ms`, `detect-timeout-ms`, `unprotected-after`,
 /// `reprotect-ms`, `boot-line`, `logs complete|bounded`, `plant
 /// ignore-lease|fresh-boot` (at most once); `qemu-arg <arg>`
@@ -177,8 +181,8 @@ pub fn parse(text: &str) -> Result<Config> {
             "receive" => recv.extend(v.split_whitespace().map(String::from)),
             "name" | "role" | "dir" | "vm-dir" | "ram-file" | "ram-bytes" | "store" | "status"
             | "listen" | "peer" | "heartbeat" | "peer-heartbeat" | "witness" | "probe"
-            | "heartbeat-ms" | "detect-timeout-ms" | "unprotected-after" | "reprotect-ms"
-            | "plant" | "boot-line" | "logs" => {
+            | "uplink" | "heartbeat-ms" | "detect-timeout-ms" | "unprotected-after"
+            | "reprotect-ms" | "plant" | "boot-line" | "logs" => {
                 if one.insert(k, v).is_some() {
                     return Err(bad("given twice"));
                 }
@@ -241,6 +245,7 @@ pub fn parse(text: &str) -> Result<Config> {
             .map(|v| v.parse().map_err(|e| format!("config: probe {v}: {e}")))
             .transpose()?,
         witness: sock("witness")?,
+        uplink: req("uplink")?.to_string(),
         heartbeat_ms: num("heartbeat-ms", crate::poc::HEARTBEAT_MS)?,
         detect_timeout_ms: num("detect-timeout-ms", crate::poc::DETECT_TIMEOUT_MS)?,
         unprotected_after: one.get("unprotected-after").map(|s| s.to_string()),
@@ -325,6 +330,8 @@ pub fn supervise_args(cfg: &Config, term: u64, logs: &Path) -> Vec<String> {
         &term.to_string(),
         "--node",
         &cfg.name,
+        "--uplink",
+        &cfg.uplink,
         "--status",
         &p(&cfg.status),
         "--logs",
@@ -368,6 +375,8 @@ pub fn receive_args(cfg: &Config, store: &Path, logs: &Path) -> Vec<String> {
         "lease",
         "--node",
         &cfg.name,
+        "--uplink",
+        &cfg.uplink,
         "--logs",
         &cfg.logs,
     ]
@@ -984,6 +993,7 @@ peer 10.0.1.2:4445
 heartbeat 10.0.1.1:4446
 peer-heartbeat 10.0.1.2:4446
 witness 10.0.3.3:4450
+uplink up
 qemu-arg /bin/qemu
 qemu-arg -append
 qemu-arg console=ttyS0 quiet

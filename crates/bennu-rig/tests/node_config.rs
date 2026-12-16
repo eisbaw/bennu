@@ -29,7 +29,7 @@ fn config(dir: &Path, extra: &str) -> PathBuf {
         "name primary\nrole primary\ndir {d}\nvm-dir {d}/vm\nram-file {d}/guest.ram\n\
          ram-bytes 134217728\nstore {d}\nstatus {d}/status\nlisten 127.0.0.1:1\n\
          peer 127.0.0.1:2\nheartbeat 127.0.0.1:3\npeer-heartbeat 127.0.0.1:4\n\
-         witness 127.0.0.1:5\nqemu-arg /nonexistent/qemu\n{extra}"
+         witness 127.0.0.1:5\nuplink lo\nqemu-arg /nonexistent/qemu\n{extra}"
     );
     let p = dir.join("node.conf");
     std::fs::write(&p, text).unwrap();

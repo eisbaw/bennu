@@ -505,6 +505,8 @@ fn claim(out: &Path) -> Result<()> {
             "1",
             "--node",
             STANDBY,
+            "--uplink",
+            "up",
         ];
         let before = tunnel::dropped(&mut rig, WITNESS)?;
         let refused = rig.run(SWITCH, &argv);
