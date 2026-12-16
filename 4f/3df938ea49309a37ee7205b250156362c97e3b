@@ -1,0 +1,2 @@
+gate: FAST | implementer-reported, not re-run by orchestrator | TASK-0141 AC2
+e2e exit=0 231 s load med 7.7; forge-heartbeat/claim/ack red with drop->accept, green with filter; node-tunnel PASS
