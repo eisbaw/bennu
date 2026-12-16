@@ -219,10 +219,12 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
         "poc-c-drop-rom-byte" => {
             crate::poc::oracle(out, name, C_CHECKED, OraclePlant::RomByte, None)
         }
-        "poc-c-dev-delta-base" => crate::poc::dev_delta_base(out, name, C_CHECKED),
+        "poc-c-dev-delta-base" => {
+            crate::poc::wrong_base(out, name, C_CHECKED, crate::poc::WrongBase::DevState)
+        }
         "poch-oracle" => crate::poc::oracle(out, name, C_CHECKED, OraclePlant::None, Some("xlz4")),
         "poch-xor-base" => {
-            crate::poc::oracle(out, name, C_CHECKED, OraclePlant::XorBase, Some("xlz4"))
+            crate::poc::wrong_base(out, name, C_CHECKED, crate::poc::WrongBase::XorPage)
         }
         "poch-production" => crate::poc::poch_production(out, seed, name),
         "poci-pitr" => crate::poci::pitr(out, name, false),

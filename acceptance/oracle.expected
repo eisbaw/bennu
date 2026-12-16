@@ -108,13 +108,14 @@ poc-c-dev-delta-base refused-dev-state
 # poch-xor-base: planted, the first batch after the seed that carries a
 # page the batch before it also carried, with two different versions,
 # encodes its highest such page against the older version (a base the
-# standby does not hold; planted-xor-base <gpa>). The batch CRC covers the
-# encoded bytes, so nothing on the wire can tell, and the cross-check
-# sees nothing (the shadow takes the raw page). The error is sticky under
-# XOR (later deltas apply on top of the wrong page), so at the last cut
-# the oracle must name exactly that page.
+# standby does not hold; planted-xor-base <gpa> epoch <E>). The batch CRC
+# covers the encoded bytes and the cross-check sees nothing (the shadow
+# takes the raw page), and the error would be sticky under XOR (later
+# deltas apply on top of the wrong page). The standby must refuse batch E
+# before its ack, naming it, by the CRC-32C of the raw batch the header
+# carries (refused-pages, TASK-0098); E is never committed.
 poch-oracle equal
-poch-xor-base names-dropped-page
+poch-xor-base refused-pages
 #
 # PoC-I (TASK-0078), the checkpoint stream as a log
 # (crates/bennu-rig/src/poci.rs; `just poci`, not in `just e2e`).
