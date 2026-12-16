@@ -4,6 +4,7 @@ title: 'Promotion tail: device-state load takes 370-520 ms under load'
 status: To Do
 assignee: []
 created_date: '2026-12-15T22:31:46Z'
+updated_date: '2026-12-16T01:20:30Z'
 labels:
   - mvp
   - perf
@@ -22,3 +23,9 @@ COMPASS review 2026-12-16 (549de2d). The standby's device-state load at promotio
 <!-- AC:BEGIN -->
 - [ ] #1 hyp recorded with falsifier and evidence; device-load p99 at load ~100 before/after the chosen fix (~20 runs), or a falsified hypothesis with the cause named
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+forward-carried from TASK-0172: e2e now runs the timed journeys (poc-c-production among them) one at a time after a 4-wide pool; gate run 8 (load ~90, our own busy loops) still missed the 250 ms bound: last heartbeat -> RARP 261 ms.
+<!-- SECTION:NOTES:END -->
