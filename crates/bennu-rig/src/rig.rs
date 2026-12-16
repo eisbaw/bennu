@@ -1267,6 +1267,7 @@ impl Rig {
     /// With `ram`, guest RAM is a shared `memory-backend-file` on that file
     /// (created here, all zero: a delta standby starts from generation 0; put it on a tmpfs), linked as
     /// `vm-<node>/guest.ram`, so every node keeps the same command line.
+    #[allow(clippy::too_many_arguments)]
     fn start_vm(
         &mut self,
         node: &str,

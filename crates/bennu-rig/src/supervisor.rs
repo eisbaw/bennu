@@ -2071,6 +2071,7 @@ fn cut(
 /// instead of beside it.
 /// `plants.fail_fused` (`--plant fail-fused`): the fused cut itself fails
 /// the same way (`planted-fail-fused <E>`), and the retry is unfused.
+#[allow(clippy::too_many_arguments)]
 fn cut_fork(
     qmp: &mut Qmp,
     gate: &mut Gate,
@@ -3366,6 +3367,7 @@ fn claim_sole(s: &Serving, epoch: u64, cfg: &Config, log: &mut Sink) -> Ended<u6
 /// Keeps the waterlevel's view (`unacked`, `link_fd`) in step. Without
 /// re-protection it never returns: it serves on unprotected for good
 /// (the heartbeats go on).
+#[allow(clippy::too_many_arguments)]
 fn go_sole(
     gate: &mut Gate,
     link: &TcpStream,
@@ -3437,9 +3439,11 @@ fn wait_for_standby(
 /// threads carry it. One supervisor per process.
 static PHASE: phase::Shared = phase::Shared::new(Phase::Seeding);
 
+type Acked = (Option<(u64, u64)>, Option<Instant>);
+
 /// The newest acked epoch and its stamp, for the status file (`acked`),
 /// and when the status file last said it.
-static ACKED: Mutex<(Option<(u64, u64)>, Option<Instant>)> = Mutex::new((None, None));
+static ACKED: Mutex<Acked> = Mutex::new((None, None));
 /// Acks rewrite the status file at most this often (phase changes always).
 const STATUS_EVERY: Duration = Duration::from_secs(1);
 

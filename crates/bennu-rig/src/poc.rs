@@ -4498,6 +4498,7 @@ fn promote(
 
 /// PoC-A2: the rig promotes the resident standby ([`promote::resident`]),
 /// after stopping its receiver, and logs `promoted` itself.
+#[allow(clippy::too_many_arguments)]
 fn promote_resident(
     rig: &mut Rig,
     recv: &mut Child,

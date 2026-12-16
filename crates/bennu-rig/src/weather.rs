@@ -123,7 +123,7 @@ const BURST_TRANSACTIONS: u64 = 400;
 
 /// The `burst-t` schedule of `seed`. Pure.
 pub fn time_bursts(seed: u64) -> Vec<Step> {
-    let mut r = crate::schedule::SplitMix64(seed ^ 0x6275_7273_742d_74);
+    let mut r = crate::schedule::SplitMix64(seed ^ 0x0062_7572_7374_2d74);
     let mut steps = Vec::new();
     let mut t = 0;
     while t < BURST_SPAN_MS {
@@ -358,10 +358,12 @@ mod tests {
         assert_eq!(c.steps.last().unwrap().at_ms, 80);
         let f = case("flap", 1).unwrap();
         assert_eq!(f.steps.len() as u64, 2 * FLAPS);
-        assert!(
-            FLAP_DOWN_MS + 10 < 50,
-            "a flap plus one heartbeat period stays under 50 ms"
-        );
+        const {
+            assert!(
+                FLAP_DOWN_MS + 10 < 50,
+                "a flap plus one heartbeat period stays under 50 ms"
+            )
+        };
     }
 
     #[test]

@@ -950,7 +950,7 @@ fn run_detector(
         // once). Judged only once a generation is held: the seed's cut
         // holds QEMU's main loop for as long as it copies all of RAM.
         let stalled = last
-            .filter(|h| detect::qemu_stalled(h))
+            .filter(detect::qemu_stalled)
             .filter(|_| held.load(Ordering::SeqCst) > 0 && now >= armed.saturating_add(timeout_ns));
         let ask = if let Some(h) = stalled {
             let gone = detect::qemu_gone(&h);
