@@ -27,6 +27,13 @@ On the host, link the unit you need from
   `<dir>/node-<name>.booted`: restarted, it comes back as a standby and
   the other node, which holds the guest's state, takes over. To start
   over with a fresh guest after both nodes lost it, move that file away.
+  The unit sets `BENNU_HEARTBEAT_RTPRIO=10`: the heartbeat senders and
+  the standby's failure detector, and only those threads, run
+  `SCHED_FIFO` 10, so ordinary CPU load cannot delay a heartbeat past
+  the detector's timeout (a sender blocked in the kernel still can).
+  The node runs as root; on a kernel with `CONFIG_RT_GROUP_SCHED` the
+  unit's cgroup needs a real-time budget, or the node fails at start
+  naming the thread.
 - `bennu-witness.service` on the third host: `bennu witness
   $BENNU_WITNESS_ARGS` from `/etc/bennu/witness.env`; its lease lives in
   `/var/lib/bennu`.
