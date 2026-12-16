@@ -61,8 +61,9 @@
 //!   primary returning after the promotion. Cases where the primary keeps
 //!   authority are kept runs, judged from their fault.
 //! - `partition-client-cut` (TASK-0132): the primary's uplink unplugged
-//!   (carrier gone). Its supervisor stops heartbeating after
-//!   [`crate::uplink::UPLINK_DOWN`]; silent bound, claim (uplink up),
+//!   (carrier gone). Its supervisor steps down after
+//!   [`crate::uplink::UPLINK_DOWN`] and says so in its heartbeats
+//!   (TASK-0183): claim at once (uplink up),
 //!   fence, grant, promote. `-standby-down`: planted, the standby's uplink
 //!   unplugged and the primary's supervisor stepping down with its own
 //!   uplink up (`--plant false-uplink-down`): the witness refuses every
@@ -1101,7 +1102,24 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         freeze_check(out, scenario, what, fault_t)?;
     }
     if matches!(case, Case::QemuDies | Case::FalseQemuGone) {
-        gone_check(out, scenario, fault_t)?;
+        let bound = crate::timers::HOLDER_TIMEOUT + FREEZE_SLACK;
+        notice_check(
+            out,
+            scenario,
+            fault_t,
+            crate::detect::Cause::QemuGone,
+            bound,
+        )?;
+    }
+    if case == Case::ClientCut {
+        let bound = crate::timers::UPLINK_DOWN + FREEZE_SLACK;
+        notice_check(
+            out,
+            scenario,
+            fault_t,
+            crate::detect::Cause::UplinkDown,
+            bound,
+        )?;
     }
     if matches!(case, Case::ClientCut | Case::StandbyUplinkDown) {
         uplink_check(out, scenario, case, fault_t)?;
@@ -1232,12 +1250,18 @@ fn freeze_check(out: &Path, scenario: &str, what: Frozen, fault_t: u64) -> Resul
     )
 }
 
-/// `partition-qemu-dies` (TASK-0133): the standby put the fault to the
-/// witness (its `suspected` line, before the fence) for cause `qemu-gone`,
-/// within [`crate::detect::HOLDER_TIMEOUT`] plus [`FREEZE_SLACK`]: the
-/// supervisor's notice, not a silence, ended the wait. Writes
-/// `gone-timing`.
-fn gone_check(out: &Path, scenario: &str, fault_t: u64) -> Result<()> {
+/// `partition-qemu-dies` (TASK-0133, `want` `qemu-gone`) and
+/// `partition-client-cut` (TASK-0183, `primary-uplink-down`): the standby
+/// put the fault to the witness (its `suspected` line, before the fence)
+/// for cause `want` within `bound` of the fault: the supervisor's notice,
+/// not a silence, ended the wait. Writes `gone-timing`.
+fn notice_check(
+    out: &Path,
+    scenario: &str,
+    fault_t: u64,
+    want: crate::detect::Cause,
+    bound: Duration,
+) -> Result<()> {
     let log = read_receiver_log(out)?;
     let line = log
         .lines()
@@ -1250,20 +1274,19 @@ fn gone_check(out: &Path, scenario: &str, fault_t: u64) -> Result<()> {
         .ok_or_else(|| format!("receiver.log: no stamp in '{line}'"))?;
     let cause = line.rsplit(' ').next().unwrap_or_default();
     let ms = t.saturating_sub(fault_t) / 1_000_000;
-    let bound = crate::timers::HOLDER_TIMEOUT + FREEZE_SLACK;
     let text = format!(
         "cause {cause}\nfault-to-suspected-ms {ms}\nbound-ms {}\n",
         bound.as_millis()
     );
     write_new(&out.join("gone-timing"), &text)?;
     say(&format!("{scenario}: {}", text.replace('\n', "; ")));
-    let want = crate::detect::Cause::QemuGone.word();
+    let want = want.word();
     ensure(cause == want, || {
-        format!("QEMU died: suspected for cause '{cause}', want '{want}': {line}")
+        format!("notice: suspected for cause '{cause}', want '{want}': {line}")
     })?;
     ensure(t >= fault_t && u128::from(ms) <= bound.as_millis(), || {
         format!(
-            "QEMU died at {fault_t}: suspected at {t} ({ms} ms), bound {} ms",
+            "fault at {fault_t}: suspected at {t} ({ms} ms), bound {} ms",
             bound.as_millis()
         )
     })

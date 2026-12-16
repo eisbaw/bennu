@@ -961,18 +961,21 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
    the probe all flow, so nobody detected it: an outage. Now the
    supervisor watches its uplink's carrier (`uplink <if>` in the node
    config, `uplink.rs`) and, once it has been down for 50 ms
-   (`UPLINK_DOWN`), stops heartbeating to the standby and the witness.
-   Both see the silence of a hung supervisor, so the existing path runs
-   unchanged: the probe is answered, the standby claims at the silent
-   bound, the witness fences and grants. A standby's claim carries its
-   own uplink's carrier (`claim <T> <node> uplink up|down`); the witness
-   grants another node's term only with it up, so a standby cut from the
-   clients too is refused and the primary keeps the lease (its standby
-   keeps acking while refused). On the rig (`partition-client-cut`, the
-   uplink unplugged: node-side end down plus the port cut) fault to next
-   reply took 268-275 ms in 3 runs at load 16-35; the planted
-   `-standby-down` (primary steps down with its uplink up, the standby's
-   unplugged) is refused every claim and served by the primary, and
+   (`UPLINK_DOWN`), steps down and says so in its heartbeats to the
+   standby and the witness (`UPLINK_GONE`, TASK-0183), read as the
+   `qemu-gone` notice is: the standby claims at once, the witness takes
+   the primary as not heard, fences and grants. A notice is withdrawn
+   only by a later beat; a forged or stale one costs a needless failover,
+   never two emitters, since the witness fences before it grants. A
+   standby's claim carries its own uplink's carrier (`claim <T> <node>
+   uplink up|down`); the witness grants another node's term only with it
+   up, so a standby cut from the clients too is refused and the primary
+   keeps the lease (its standby keeps acking while refused). On the rig
+   (`partition-client-cut`, the uplink unplugged: node-side end down plus
+   the port cut) fault to next reply took 268-275 ms in 3 runs at load
+   16-35 with the silence, 74-79 ms with the notice (load 22-29); the
+   planted `-standby-down` (primary steps down with its uplink up, the
+   standby's unplugged) is refused every claim and served by the primary, and
    fails (reply-timeout) with the witness's check removed. Not covered:
    a live link to a dead switch or gateway beyond it (no gateway ping,
    by decision), and a flapping carrier just under the bound.

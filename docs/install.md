@@ -28,7 +28,8 @@ On the host, link the unit you need from
   the other node, which holds the guest's state, takes over. To start
   over with a fresh guest after both nodes lost it, move that file away.
   `uplink <interface>` names the host's link to the clients: a primary
-  whose carrier there is down for 50 ms stops heartbeating, so the
+  whose carrier there is down for 50 ms steps down and says so in its
+  heartbeats, so the
   standby takes over, and the witness grants a standby only while its
   own uplink has carrier. A dead switch beyond a live link is not seen.
   The unit sets `BENNU_HEARTBEAT_RTPRIO=10`: the heartbeat senders and

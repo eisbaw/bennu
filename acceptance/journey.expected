@@ -458,11 +458,12 @@ partition-qemu-dies PASS
 partition-false-qemu-gone PASS
 # partition-client-cut (TASK-0132): the primary's client link unplugged
 # on ack K (its carrier gone; the switch port cut too), the rest up. The
-# primary's supervisor sees its uplink down past the bound and stops
-# heartbeating to the standby and the witness; the probe is answered, so
-# the standby claims at the silent bound, its claim carrying its own
-# uplink up; the witness, which has not heard the primary either, fences
-# it and grants. Declared promoted, emitters and serving standby.
+# primary's supervisor sees its uplink down past the bound and steps
+# down, saying so in its heartbeats to the standby and the witness
+# (TASK-0183); the standby claims at once (cause primary-uplink-down),
+# its claim carrying its own uplink up; the witness, which takes the
+# primary as not heard, fences it and grants. Declared promoted,
+# emitters and serving standby.
 partition-client-cut PASS
 # partition-client-cut-standby-down (TASK-0132): planted. The standby's
 # client link unplugged, and on ack K the primary's supervisor steps down

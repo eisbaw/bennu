@@ -15,8 +15,9 @@
 //!   answer the probe, or stays silent for [`SILENT_BOUND`] although it
 //!   answers (a hung supervisor);
 //! - a heartbeat reports QEMU stalled for [`QEMU_STALL`] (a hung QEMU
-//!   under a live supervisor), or gone ([`QEMU_GONE`]: its monitor
-//!   closed), which is asked at once.
+//!   under a live supervisor), or a [`notice`] that the primary steps
+//!   down (QEMU gone, its monitor closed; or its client uplink down),
+//!   which is asked at once.
 //!
 //! Each is only a suspicion, put to the witness while the standby still
 //! applies: it grants only if it has not heard the primary for the
@@ -144,24 +145,38 @@ pub use crate::timers::{PROBE_DEADLINE, QEMU_STALL, SILENT_BOUND};
 /// silent.
 pub const QEMU_GONE: u64 = u64::MAX;
 
-/// Whether heartbeat `h` reports a hung QEMU ([`QEMU_STALL`]), or a gone
-/// one. Pure.
+/// The `qemu-stall-us` of a heartbeat that says the supervisor stepped
+/// down on a dead client uplink (TASK-0183, `uplink.rs`). Read as
+/// [`QEMU_GONE`] is, except that an uplink may come back: a later live
+/// beat is heard again, as a new supervisor's is after a gone QEMU.
+pub const UPLINK_GONE: u64 = u64::MAX - 1;
+
+/// Whether heartbeat `h` reports a hung QEMU ([`QEMU_STALL`]), or a
+/// stepped-down primary ([`notice`]). Pure.
 pub fn qemu_stalled(h: &Heard) -> bool {
     u128::from(h.qemu_stall_us) >= QEMU_STALL.as_micros()
 }
 
-/// Whether heartbeat `h` says QEMU is gone ([`QEMU_GONE`]). Pure.
-pub fn qemu_gone(h: &Heard) -> bool {
-    h.qemu_stall_us == QEMU_GONE
+/// The notice a heartbeat's `qemu-stall-us` carries, if any: the primary
+/// steps down because QEMU is gone ([`QEMU_GONE`]) or its client uplink
+/// is ([`UPLINK_GONE`]). The standby asks the witness at once, and the
+/// witness takes the node as long silent at once; both then decide as
+/// after a silence (the witness fences before it grants). Pure.
+pub fn notice(qemu_stall_us: u64) -> Option<Cause> {
+    match qemu_stall_us {
+        QEMU_GONE => Some(Cause::QemuGone),
+        UPLINK_GONE => Some(Cause::UplinkDown),
+        _ => None,
+    }
 }
 
 /// The heartbeat to keep as the last heard when `h` arrives after
-/// `last`: `h`, unless `last` said QEMU is gone and `h` was sent no later
-/// (datagrams from two sender threads may cross): a dead QEMU does not
-/// come back to life. Pure.
+/// `last`: `h`, unless `last` was a [`notice`] and `h` was sent no later
+/// (datagrams from two sender threads may cross): only a later beat
+/// withdraws a notice. Pure.
 pub fn newest(last: Option<Heard>, h: Heard) -> Heard {
     match last {
-        Some(l) if qemu_gone(&l) && h.sent_t <= l.sent_t => l,
+        Some(l) if notice(l.qemu_stall_us).is_some() && h.sent_t <= l.sent_t => l,
         _ => h,
     }
 }
@@ -183,6 +198,9 @@ pub enum Cause {
     QemuStalled,
     /// A heartbeat said QEMU is gone ([`QEMU_GONE`]): asked at once.
     QemuGone,
+    /// A heartbeat said the primary's client uplink is down
+    /// ([`UPLINK_GONE`]): asked at once.
+    UplinkDown,
 }
 
 impl Cause {
@@ -192,6 +210,7 @@ impl Cause {
             Cause::SilentBound => "silent-bound",
             Cause::QemuStalled => "qemu-stalled",
             Cause::QemuGone => "qemu-gone",
+            Cause::UplinkDown => "primary-uplink-down",
         }
     }
 }
@@ -442,8 +461,10 @@ mod tests {
     #[test]
     fn a_gone_heartbeat_is_stalled_and_outlives_older_ones() {
         let gone = heard(5, 100, 110, QEMU_GONE);
-        assert!(qemu_gone(&gone) && qemu_stalled(&gone));
-        assert!(!qemu_gone(&heard(5, 100, 110, 0)));
+        assert_eq!(notice(QEMU_GONE), Some(Cause::QemuGone));
+        assert!(qemu_stalled(&gone));
+        assert_eq!(notice(0), None);
+        assert_eq!(notice(u64::try_from(QEMU_STALL.as_micros()).unwrap()), None);
         let wire = render(5, 100, QEMU_GONE, Phase::Protected);
         assert_eq!(parse(wire.as_bytes()).unwrap().2, QEMU_GONE);
         // A beat sent before the gone one, arriving after it, is dropped.
@@ -456,6 +477,20 @@ mod tests {
         let older = heard(3, 50, 140, 0);
         assert_eq!(newest(Some(heard(4, 90, 100, 0)), older), older);
         assert_eq!(newest(None, older), older);
+    }
+
+    #[test]
+    fn an_uplink_notice_is_asked_at_once_and_withdrawn_by_a_later_beat() {
+        let down = heard(7, 200, 210, UPLINK_GONE);
+        assert_eq!(notice(UPLINK_GONE), Some(Cause::UplinkDown));
+        assert!(qemu_stalled(&down));
+        let wire = render(7, 200, UPLINK_GONE, Phase::Protected);
+        assert_eq!(parse(wire.as_bytes()).unwrap().2, UPLINK_GONE);
+        // A beat sent before the notice, arriving after it, is dropped;
+        // one sent after it (the carrier came back) withdraws it.
+        assert_eq!(newest(Some(down), heard(6, 199, 220, 0)), down);
+        let back = heard(8, 201, 230, 0);
+        assert_eq!(newest(Some(down), back), back);
     }
 
     #[test]

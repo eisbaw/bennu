@@ -631,7 +631,7 @@ pub fn selftest(out: &Path, seed: u64, jobs: usize) -> Result<()> {
             Box::new(|| scenario(out, "partition-qemu-dies", seed)),
         ),
         (
-            "primary's client uplink unplugged: it stops heartbeating, the standby (uplink up) is granted and promoted",
+            "primary's client uplink unplugged: it says so, the standby (uplink up) claims at once, is granted and promoted",
             Box::new(|| scenario(out, "partition-client-cut", seed)),
         ),
         (

@@ -413,7 +413,7 @@ pub enum Plant {
     FalseQemuGone,
     /// TASK-0132: once armed by `false-uplink-down` on stdin, the uplink
     /// watcher reads the carrier as down, so the supervisor steps down
-    /// (its heartbeats stop) while its uplink works.
+    /// (its heartbeats say so) while its uplink works.
     FalseUplinkDown,
 }
 
@@ -579,7 +579,7 @@ pub struct Config {
     pub start_sole: bool,
     /// `--uplink IF` (TASK-0132): the client uplink whose carrier this
     /// supervisor watches; down for [`crate::uplink::UPLINK_DOWN`], both
-    /// heartbeats stop. Needs `heartbeat`.
+    /// heartbeats say it steps down. Needs `heartbeat`.
     pub uplink: Option<String>,
 }
 
@@ -1174,8 +1174,8 @@ fn serve(cfg: &Config) -> Ended<()> {
     let _heartbeats = match cfg.heartbeat {
         Some((to, period)) => {
             let live = Arc::new(start_liveness(&cfg.vm_dir, period)?);
-            // TASK-0132: a dead client uplink silences both heartbeats.
-            let silent = match &cfg.uplink {
+            // TASK-0132: on a dead client uplink both heartbeats say so.
+            let stepped_down = match &cfg.uplink {
                 Some(i) => Some(crate::uplink::watch(i, period, fake_down)?),
                 None => None,
             };
@@ -1185,7 +1185,7 @@ fn serve(cfg: &Config) -> Ended<()> {
                 period,
                 Arc::clone(&live),
                 fake_gone.clone(),
-                silent.clone(),
+                stepped_down.clone(),
             );
             let mut g = vec![first];
             if let Some(w) = cfg.witness_heartbeat {
@@ -1195,7 +1195,7 @@ fn serve(cfg: &Config) -> Ended<()> {
                     period,
                     live,
                     fake_gone,
-                    silent,
+                    stepped_down,
                 ));
             }
             g.into_iter().collect::<Result<Vec<_>>>()?
@@ -3040,16 +3040,17 @@ impl Drop for HeartbeatGuard {
 /// and the witness need not wait out a silence; `fake_gone` (the
 /// `false-qemu-gone` plant, armed) says so while QEMU runs.
 ///
-/// While `silent` is set (the client uplink is down, `uplink.rs`) it
-/// sends nothing: the supervisor steps down, and the standby and the
-/// witness see a silence.
+/// While `stepped_down` is set (the client uplink is down, `uplink.rs`)
+/// each heartbeat says so ([`crate::detect::UPLINK_GONE`], TASK-0183):
+/// the standby and the witness take it as a gone QEMU, at once, instead
+/// of waiting out a silence. A gone QEMU wins: it does not come back.
 fn start_heartbeat(
     name: &'static str,
     to: SocketAddr,
     period: Duration,
     live: Arc<Liveness>,
     fake_gone: Option<Arc<AtomicBool>>,
-    silent: Option<Arc<AtomicBool>>,
+    stepped_down: Option<Arc<AtomicBool>>,
 ) -> Result<HeartbeatGuard> {
     let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("{name} socket: {e}"))?;
     let pin = match std::env::var("BENNU_PIN_HEARTBEAT") {
@@ -3085,19 +3086,17 @@ fn start_heartbeat(
             let outstanding = live.pending.load(Ordering::SeqCst) != 0;
             let gone = crate::qmp::closed_seen()
                 || fake_gone.as_ref().is_some_and(|f| f.load(Ordering::SeqCst));
+            let down = stepped_down
+                .as_ref()
+                .is_some_and(|s| s.load(Ordering::SeqCst));
             let qemu_stall_us = if gone {
                 crate::detect::QEMU_GONE
+            } else if down {
+                crate::detect::UPLINK_GONE
             } else {
                 stall.step(t, outstanding, live.sample())
             };
             let beat = crate::detect::render(seq, t, qemu_stall_us, PHASE.get());
-            if silent.as_ref().is_some_and(|s| s.load(Ordering::SeqCst)) {
-                // Stepped down: not sent, and no gap logged when it ends.
-                prev = t;
-                let due = start + period * u32::try_from(seq).unwrap_or(u32::MAX);
-                thread::sleep(due.saturating_duration_since(Instant::now()));
-                continue;
-            }
             if let Err(e) = sock.send_to(beat.as_bytes(), to) {
                 eprintln!("bennu-rig supervise: {name} {seq} to {to}: {e}");
             }
