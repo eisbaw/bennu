@@ -55,7 +55,7 @@ Everything the run wrote (logs, packet captures, the lease, the verdict) is in `
 - **Fused cut** (`x-bennu-cut`, in the fork). One command stops the guest, saves device state, collects the pages dirtied since the last cut and resumes the guest: a pause of a few milliseconds.
 - **Output gate** (`filter-bennu`, in the fork). Every outgoing frame is tagged with its checkpoint and released once the standby acknowledges that checkpoint. When the queue is full, new packets are dropped and TCP retransmits them.
 - **When to cut.** As soon as output is waiting, plus a background cut after 1 s of silence.
-- **Standby.** It commits each batch, acknowledges it, then applies it to a paused QEMU. A packet journal copies client traffic, so replies can be re-sent right after failover instead of waiting for TCP.
+- **Standby.** It commits each batch, acknowledges it, then applies it to a paused QEMU. On the rig, a packet journal copies client traffic, so replies can be re-sent right after failover instead of waiting for TCP. The node agent does not run it yet (it needs the client's traffic mirrored to the standby), so a client frame lost with the primary costs the client's retransmit, about 200 ms.
 - **Witness and fence.** A third node holds the lease (term, holder). The standby claims when its heartbeat detector and a kernel ping both find the primary silent, or at once when the primary reports its QEMU gone. The witness grants only if it too has stopped hearing the primary, and only after it has fenced the primary.
 - **Pages.** Raw on a local link. XOR against the last sent copy plus lz4 on a real network.
 
@@ -71,7 +71,8 @@ One shared host, about 3 runs per cell, as min–max ranges. The details are in 
 | Extra delay on each reply, clear link (median) | 2.6–5.3 ms |
 | Failover, primary host lost → standby promoted | about 61–74 ms |
 | Failover, primary's QEMU dies → standby promoted | 39–82 ms |
-| Failover → client's next reply, with the packet journal | 77–91 ms |
+| Failover → client's next reply, with the packet journal | 77–91 ms (primary isolated); 22–36 ms (QEMU dies, load 10–24) |
+| Failover → client's next reply, without the journal, a client frame lost | about 220 ms: the client's retransmit |
 | Back to protected after losing the standby | about 1.6–2.3 s |
 | Replication bandwidth with XOR + lz4 | 0.3–1 MB/s on the test workloads |
 | Replication through WireGuard | no measurable change on the rig |
