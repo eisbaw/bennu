@@ -55,6 +55,7 @@ let
     heartbeat 127.0.0.1:7102
     peer-heartbeat 127.0.0.1:7103
     witness 127.0.0.1:7000
+    uplink lo
   ''
   + builtins.concatStringsSep "" (map (a: "qemu-arg ${a}\n") qemuArgs);
 in

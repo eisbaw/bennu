@@ -30,7 +30,9 @@
 //! always precedes the grant, and the promotion it allows.
 //!
 //! Wire (TCP, one request line, one reply line, then close):
-//! - witness: `claim <T> <node>` -> `granted <T'>` | `refused <reason>`;
+//! - witness: `claim <T> <node> [uplink up|down]` -> `granted <T'>` |
+//!   `refused <reason>` (the claimant's client uplink carrier, TASK-0132:
+//!   a claim for another node's term is granted only with `uplink up`);
 //!   `lease` -> `lease <T> <holder>` (TASK-0093: a standby whose stream
 //!   ended learns that its term is behind; a new standby takes the
 //!   current term for its hello, TASK-0143);
@@ -90,11 +92,13 @@ pub enum Decision {
     Refuse(String),
 }
 
-/// A claim: the term the claimant knows, and its name.
+/// A claim: the term the claimant knows, its name, and its client
+/// uplink's carrier as it reads it (`None`: not said).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Claim {
     pub term: u64,
     pub node: String,
+    pub uplink: Option<bool>,
 }
 
 /// The witness's answer to `claim` under `lease`, given how long ago the
@@ -110,7 +114,9 @@ pub struct Claim {
 /// confers nothing new. The holder asking for the next term with the
 /// current one gets it at once, without a fence ([`Decision::Sole`]): it
 /// is alive, it asks, and a standby that missed the change can never be
-/// granted (its claims carry the old term).
+/// granted (its claims carry the old term). Another node's claim needs its
+/// uplink up (TASK-0132): a standby cut from the clients too would only
+/// turn the primary's outage into its own.
 pub fn decide(
     lease: &Lease,
     claim: &Claim,
@@ -129,6 +135,11 @@ pub fn decide(
             "stale-term claim {t} {node}, lease term {} holder {}",
             lease.term, lease.holder
         ));
+    }
+    match claim.uplink {
+        Some(true) => {}
+        Some(false) => return Decision::Refuse(format!("uplink-down {node}")),
+        None => return Decision::Refuse(format!("no-uplink {node}")),
     }
     match holder_heard_age {
         None => Decision::Refuse(format!("holder-never-heard {}", lease.holder)),
@@ -201,12 +212,28 @@ impl Lease {
 
 /// A claim request line. Pure.
 pub fn parse_claim(line: &str) -> Result<Claim> {
-    match line.trim_end().split(' ').collect::<Vec<_>>()[..] {
-        ["claim", t, node] => Ok(Claim {
-            term: t.parse().map_err(|e| format!("claim term '{t}': {e}"))?,
-            node: bennu_harness::text::parse_name(node)?,
-        }),
-        _ => Err(format!("not a claim: '{}'", line.trim_end())),
+    let w = line.trim_end().split(' ').collect::<Vec<_>>();
+    let (t, node, uplink) = match w[..] {
+        ["claim", t, node] => (t, node, None),
+        ["claim", t, node, "uplink", "up"] => (t, node, Some(true)),
+        ["claim", t, node, "uplink", "down"] => (t, node, Some(false)),
+        _ => return Err(format!("not a claim: '{}'", line.trim_end())),
+    };
+    Ok(Claim {
+        term: t.parse().map_err(|e| format!("claim term '{t}': {e}"))?,
+        node: bennu_harness::text::parse_name(node)?,
+        uplink,
+    })
+}
+
+/// A claim's request line. Pure.
+pub fn claim_line(term: u64, node: &str, uplink: Option<bool>) -> String {
+    match uplink {
+        None => format!("claim {term} {node}"),
+        Some(u) => format!(
+            "claim {term} {node} uplink {}",
+            if u { "up" } else { "down" }
+        ),
     }
 }
 
@@ -531,7 +558,8 @@ impl Shared {
             Err(e) => format!("refused bad-request {e}"),
             Ok(claim) => {
                 let _one = lock(&self.claims);
-                self.note(&format!("claim {} {} from {peer}", claim.term, claim.node));
+                let line = claim_line(claim.term, &claim.node, claim.uplink);
+                self.note(&format!("{line} from {peer}"));
                 let mut lease = lock(&self.lease).clone();
                 let age = self.heard.age(&lease.holder, now_ns());
                 let r = answer(&self.cfg, &mut lease, &claim, age, &mut |l: &str| {
@@ -725,9 +753,15 @@ pub fn parse_lease_reply(line: &str) -> Result<Lease> {
     }
 }
 
-/// A standby's claim of the term after `term`.
-pub fn claim(witness: SocketAddr, term: u64, node: &str, timeout: Duration) -> Result<Reply> {
-    parse_reply(&request(witness, &format!("claim {term} {node}"), timeout)?)
+/// A claim of the term after `term`, with the claimant's uplink carrier.
+pub fn claim(
+    witness: SocketAddr,
+    term: u64,
+    node: &str,
+    uplink: Option<bool>,
+    timeout: Duration,
+) -> Result<Reply> {
+    parse_reply(&request(witness, &claim_line(term, node, uplink), timeout)?)
 }
 
 // ---- fence agent IO -------------------------------------------------------
@@ -854,7 +888,51 @@ mod tests {
         Claim {
             term,
             node: node.into(),
+            uplink: Some(true),
         }
+    }
+
+    /// TASK-0132: another node's claim, the holder silent long enough, is
+    /// granted only with its uplink up; the holder's sole claim and a
+    /// grantee's retry need none.
+    #[test]
+    fn another_nodes_claim_needs_its_uplink_up() {
+        let l = lease(2, "primary");
+        let silent = Some(Duration::from_secs(10));
+        let with = |uplink| Claim {
+            uplink,
+            ..claim(2, "standby")
+        };
+        assert_eq!(
+            decide(&l, &with(Some(false)), silent, TIMEOUT),
+            Decision::Refuse("uplink-down standby".into())
+        );
+        assert_eq!(
+            decide(&l, &with(None), silent, TIMEOUT),
+            Decision::Refuse("no-uplink standby".into())
+        );
+        assert!(matches!(
+            decide(&l, &with(Some(true)), silent, TIMEOUT),
+            Decision::FenceThenGrant { .. }
+        ));
+        let sole = Claim {
+            uplink: None,
+            ..claim(2, "primary")
+        };
+        assert_eq!(decide(&l, &sole, None, TIMEOUT), Decision::Sole(3));
+        let retry = Claim {
+            uplink: Some(false),
+            ..claim(1, "primary")
+        };
+        assert_eq!(decide(&l, &retry, None, TIMEOUT), Decision::Regrant(2));
+        // A stale claim is named stale whatever its uplink.
+        let stale = Claim {
+            uplink: Some(false),
+            ..claim(1, "standby")
+        };
+        assert!(
+            matches!(decide(&l, &stale, silent, TIMEOUT), Decision::Refuse(w) if w.starts_with("stale-term"))
+        );
     }
 
     const TIMEOUT: Duration = Duration::from_millis(50);
@@ -1158,10 +1236,25 @@ mod tests {
 
     #[test]
     fn wire_lines_parse() {
+        let bare = Claim {
+            uplink: None,
+            ..claim(3, "standby")
+        };
+        assert_eq!(parse_claim("claim 3 standby\n").unwrap(), bare);
         assert_eq!(
-            parse_claim("claim 3 standby\n").unwrap(),
+            parse_claim("claim 3 standby uplink up\n").unwrap(),
             claim(3, "standby")
         );
+        let down = parse_claim("claim 3 standby uplink down").unwrap();
+        assert_eq!(down.uplink, Some(false));
+        for c in [bare, claim(3, "standby"), down] {
+            assert_eq!(
+                parse_claim(&claim_line(c.term, &c.node, c.uplink)).unwrap(),
+                c
+            );
+        }
+        assert!(parse_claim("claim 3 standby uplink").is_err());
+        assert!(parse_claim("claim 3 standby uplink maybe").is_err());
         assert!(parse_claim("claim standby 3").is_err());
         assert_eq!(parse_reply("granted 4\n").unwrap(), Reply::Granted(4));
         assert_eq!(

@@ -28,7 +28,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 125] = [
+pub const NAMES: [&str; 126] = [
     "gate-kernel",
     "gate",
     "gate-early-release",
@@ -134,6 +134,7 @@ pub const NAMES: [&str; 125] = [
     "partition-qemu-dies",
     "partition-false-qemu-gone",
     "partition-client-cut",
+    "partition-client-cut-standby-down",
     "partition-witness-killed",
     "partition-primary-witness-cut",
     "partition-old-primary-returns",
@@ -403,6 +404,9 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
         "partition-qemu-dies" => crate::fence::run(out, seed, name, Fence::QemuDies),
         "partition-false-qemu-gone" => crate::fence::run(out, seed, name, Fence::FalseQemuGone),
         "partition-client-cut" => crate::fence::run(out, seed, name, Fence::ClientCut),
+        "partition-client-cut-standby-down" => {
+            crate::fence::run(out, seed, name, Fence::StandbyUplinkDown)
+        }
         "partition-witness-killed" => crate::fence::run(out, seed, name, Fence::WitnessKilled),
         "partition-primary-witness-cut" => {
             crate::fence::run(out, seed, name, Fence::PrimaryWitnessCut)

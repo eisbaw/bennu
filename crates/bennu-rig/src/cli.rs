@@ -530,6 +530,7 @@ fn cmd_supervise(args: &[String]) -> Result<Result<(), End>, String> {
             "check",
             "start",
             "logs",
+            "uplink",
         ],
     )?;
     crate::evlog::set_policy(o.get("logs").map_or("complete", String::as_str))?;
@@ -578,13 +579,14 @@ fn cmd_supervise(args: &[String]) -> Result<Result<(), End>, String> {
         Some("release-on-any-ack") => crate::supervisor::Plant::ReleaseOnAnyAck,
         Some("open-without-grant") => crate::supervisor::Plant::OpenWithoutGrant,
         Some("false-qemu-gone") => crate::supervisor::Plant::FalseQemuGone,
+        Some("false-uplink-down") => crate::supervisor::Plant::FalseUplinkDown,
         Some(p) => {
             return Err(format!(
                 "--plant {p}: known: early-release, drop-page, stall-mid-ship, clear-dirty-bit, \
                  blind-trigger, fail-after-clear, dev-field, reship-rom-byte, release-ahead, dev-delta-base, \
                  fail-fused, xor-base, release-next, drop-vq, skip-seed-pass, release-on-send, \
                  late-hold, no-restart, stale-hello, exit-on-stream-error, release-on-any-ack, \
-                 open-without-grant, false-qemu-gone"
+                 open-without-grant, false-qemu-gone, false-uplink-down"
             ));
         }
     };
@@ -706,6 +708,11 @@ fn cmd_supervise(args: &[String]) -> Result<Result<(), End>, String> {
             Some("sole") => true,
             Some(v) => return Err(format!("--start {v}: want standby or sole")),
         },
+        uplink: match (o.get("uplink"), o.get("heartbeat")) {
+            (None, _) => None,
+            (Some(i), Some(_)) => Some(i.clone()),
+            (Some(_), None) => return Err("--uplink needs --heartbeat".into()),
+        },
     };
     if check {
         // The node agent's start: refuse what `run` would refuse, touch nothing.
@@ -740,6 +747,7 @@ fn cmd_receive(args: &[String]) -> Result<Result<(), End>, String> {
             "keep-generation",
             "track",
             "logs",
+            "uplink",
         ],
     )?;
     crate::evlog::set_policy(o.get("logs").map_or("complete", String::as_str))?;
@@ -764,14 +772,23 @@ fn cmd_receive(args: &[String]) -> Result<Result<(), End>, String> {
                     .parse()
                     .map_err(|e| format!("--term {t}: {e} (want a term or lease)"))?,
             };
+            let uplink = o.get("uplink").cloned();
+            if let Some(i) = &uplink {
+                // Fail at the start, not at the claim.
+                crate::uplink::carrier(i)?;
+            }
             Some(crate::receiver::Witness {
                 addr: at,
                 term,
                 node: n.clone(),
+                uplink,
             })
         }
         _ => return Err("--witness, --term and --node go together".into()),
     };
+    if witness.is_none() && o.contains_key("uplink") {
+        return Err("--uplink needs --witness".into());
+    }
     let (listen, dir, log) = (
         addr(&required(&o, "listen")?)?,
         absolute(&required(&o, "dir")?)?,
@@ -1079,12 +1096,19 @@ fn cmd_pinger(args: &[String]) -> Result<(), String> {
 }
 /// One claim to the witness (see `fence.rs`).
 fn cmd_claim(args: &[String]) -> Result<(), String> {
-    let o = options(args, &["witness", "term", "node"])?;
+    let o = options(args, &["witness", "term", "node", "uplink"])?;
     let t = required(&o, "term")?;
+    let uplink = match o.get("uplink").map(String::as_str) {
+        None => None,
+        Some("up") => Some(true),
+        Some("down") => Some(false),
+        Some(v) => return Err(format!("--uplink {v}: want up or down")),
+    };
     crate::fence::claim_cli(
         addr(&required(&o, "witness")?)?,
         t.parse().map_err(|e| format!("--term {t}: {e}"))?,
         &required(&o, "node")?,
+        uplink,
     )
 }
 

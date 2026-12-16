@@ -50,7 +50,7 @@ pub(crate) fn render(rig: &Rig, out: &Path, s: &Spec) -> Result<String> {
          ram-file {ram}\nram-bytes {bytes}\nstore {store}\nstatus {out}/status-{node}\n\
          listen {me}:{RECEIVER_PORT}\npeer {peer}:{RECEIVER_PORT}\n\
          heartbeat {me}:{hb}\npeer-heartbeat {peer}:{hb}\nprobe {peer}\nwitness {wit}\n\
-         boot-line {boot}\n",
+         uplink {uplink}\nboot-line {boot}\n",
         node = s.node,
         role = s.role.word(),
         out = out.display(),
@@ -59,6 +59,7 @@ pub(crate) fn render(rig: &Rig, out: &Path, s: &Spec) -> Result<String> {
         bytes = s.knobs.machine.ram_bytes(),
         store = s.ram_dir.display(),
         wit = crate::fence::witness_addr(),
+        uplink = topo::Segment::Up.name(),
         boot = crate::rig::GUEST_READY,
     );
     for a in rig.node_qemu_args(GUEST_IP, GUEST_MAC, s.knobs)? {

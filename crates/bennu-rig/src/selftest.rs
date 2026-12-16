@@ -631,6 +631,14 @@ pub fn selftest(out: &Path, seed: u64, jobs: usize) -> Result<()> {
             Box::new(|| scenario(out, "partition-qemu-dies", seed)),
         ),
         (
+            "primary's client uplink unplugged: it stops heartbeating, the standby (uplink up) is granted and promoted",
+            Box::new(|| scenario(out, "partition-client-cut", seed)),
+        ),
+        (
+            "planted primary stepping down while the standby's uplink is down: the witness refuses, the primary serves",
+            Box::new(|| scenario(out, "partition-client-cut-standby-down", seed)),
+        ),
+        (
             "failed self-check on a primary serving under the witness: it degrades to unprotected, reports, serves on",
             Box::new(|| scenario(out, "fence-self-check", seed)),
         ),
