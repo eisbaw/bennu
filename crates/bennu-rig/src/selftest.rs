@@ -639,6 +639,10 @@ pub fn selftest(out: &Path, seed: u64, jobs: usize) -> Result<()> {
             Box::new(|| scenario(out, "seed-pass-hold", seed)),
         ),
         (
+            "witness flap while every release reads the lease: it heals on time, the held reply goes out",
+            Box::new(|| scenario(out, "witness-flap-heals", seed)),
+        ),
+        (
             "PoC-J: primary isolated, fenced, granted; then re-emit and inject",
             Box::new(|| scenario(out, "pocj-isolate", seed)),
         ),

@@ -397,7 +397,11 @@ Recipe names are indicative; the Justfile is the authority once it exists.
 - Network faults come from namespace link control and `tc`, scripted by the
   harness, never by hand.
 - Faults are **event-triggered** (e.g. "kill after the k-th acknowledgement",
-  "cut link after record n"), never placed by wall-clock time.
+  "cut link after record n"), never placed by wall-clock time. One
+  exception heals, not places: a drawn witness flap is restored on its
+  ack or after 200 ms cut, whichever comes first, since a primary whose
+  acks are slow reads the lease before each release and would hold the
+  very reply the restore waits for (TASK-0175, `witness-flap-heals`).
 - Every run is driven by a **seed** that fixes workload, crash point and link
   schedule. Seed → schedule is a pure, unit-tested function. Reproducible means
   the same seed gives the same verdict and failure class on the local rig.

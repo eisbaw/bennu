@@ -364,6 +364,9 @@ pub struct Ship {
     /// TASK-0141: replication, heartbeats and probe through a WireGuard
     /// tunnel ([`crate::tunnel`]).
     pub wg: bool,
+    /// TASK-0175: the drawn faults replaced by one flap of `primary-wit`,
+    /// cut on ack .0 and restored on ack .1 (or on time, [`crate::schedule::FLAP_MAX`]).
+    pub witness_flap: Option<(u64, u64)>,
 }
 
 /// Clean rounds before a pre-shipped page is due: the 2-bit counter's
@@ -471,6 +474,14 @@ fn run_with(
         if let Some(k) = ship.kill_after_ack {
             s.transactions = k + (s.transactions - s.kill_after_ack);
             s.kill_after_ack = k;
+        }
+        if let Some((cut, restore)) = ship.witness_flap {
+            use crate::schedule::{Action, Fault};
+            let l = || "primary-wit".to_string();
+            s.faults = vec![
+                Fault { after_ack: cut, action: Action::Cut(l()) },
+                Fault { after_ack: restore, action: Action::Restore(l()) },
+            ];
         }
         if let Some(l) = ship.link {
             s.repl_netem = l;
@@ -2079,6 +2090,7 @@ pub fn parse_eval(scenario: &str) -> Result<Ship> {
         taildrop: None,
         live_seed,
         wg,
+        witness_flap: None,
     })
 }
 
@@ -5956,6 +5968,44 @@ pub fn seed_pass_hold(out: &Path, seed: u64) -> Result<()> {
     Ok(())
 }
 
+
+/// `witness-flap-heals` (TASK-0175): every ack waits past the holder
+/// timeout (replication round trip 60 ms), so the primary reads the lease
+/// before each release, and its witness link is cut on ack 1 with the
+/// restore drawn on ack 3. The reply after the cut is held until the
+/// witness answers again; a restore that waited for ack 3 would wait
+/// forever (the client times out). Passes when the flap healed on time
+/// before ack 3, a lease read failed in the flap, and the run passed.
+pub fn witness_flap_heals(out: &Path, seed: u64) -> Result<()> {
+    let ship = Ship {
+        kill_after_ack: Some(20),
+        witness_flap: Some((1, 3)),
+        ..parse_eval("eval-fused-kv-1g60")?
+    };
+    run_with(
+        out,
+        seed,
+        "witness-flap-heals",
+        "poc-c-production",
+        Mode::Production { fail_fused: false },
+        Variant::C { cross_check: false },
+        ship,
+    )?;
+    let stamp = |text: &str, pick: &dyn Fn(&str) -> bool| -> Option<u64> {
+        text.lines().find(|l| pick(l)).and_then(|l| l.split(' ').next()?.parse().ok())
+    };
+    let (rig, client, sup) = (read(out, "rig.log")?, read(out, "client.log")?, read(out, "supervisor.log")?);
+    let up = stamp(&rig, &|l| l.ends_with(" link-up primary-wit")).ok_or("rig.log: no link-up primary-wit")?;
+    let ack3 = stamp(&client, &|l| l.split(' ').nth(1) == Some("ack") && l.split(' ').nth(2) == Some("3"))
+        .ok_or("client.log: no ack 3")?;
+    ensure(up < ack3, || format!("primary-wit came up at {up}, after ack 3 at {ack3}: healed on its ack, not on time"))?;
+    let failed = stamp(&sup, &|l| l.contains(" lease-failed ")).ok_or("supervisor.log: no lease-failed: no release waited on the cut witness")?;
+    say(&format!(
+        "witness-flap-heals: a release waited on the cut witness (lease-failed at {failed}); primary-wit healed on time {} ms before ack 3",
+        (ack3 - up) / 1_000_000
+    ));
+    Ok(())
+}
 #[cfg(test)]
 mod seed_pass_hold_tests {
     use super::walk_held_main_loop;
