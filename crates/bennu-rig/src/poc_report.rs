@@ -265,6 +265,14 @@ pub struct PolicyRun {
     pub cpu_p50_ms: Option<f64>,
     pub enc_p50_ms: Option<f64>,
     pub chg_per_page: Option<f64>,
+    /// Pages shipped by the window's cuts, and the time the guest stood
+    /// still in them (summed [`EpochRecord::pause_ns`], an upper bound).
+    pub pages: u64,
+    pub paused_ns: u64,
+    /// A `bennu_bench` guest's work per second over the window on the
+    /// host clock (`work.log`): unlike the guest's own clock, it counts the
+    /// time the guest stood still.
+    pub host_work_per_s: Option<f64>,
     /// The epochs cut in the window, ascending.
     pub epochs: Vec<u64>,
 }
@@ -278,6 +286,13 @@ impl PolicyRun {
     }
     pub fn bytes_per_ckpt(&self) -> Option<f64> {
         (self.ckpts > 0).then(|| self.bytes as f64 / self.ckpts as f64)
+    }
+    pub fn pages_per_ckpt(&self) -> Option<f64> {
+        (self.ckpts > 0).then(|| self.pages as f64 / self.ckpts as f64)
+    }
+    /// Share of the window the guest stood still at cuts, percent.
+    pub fn paused_pct(&self) -> f64 {
+        self.paused_ns as f64 / 1e7 / self.window_s
     }
     pub fn txn_per_s(&self) -> f64 {
         self.acks as f64 / self.window_s
@@ -305,7 +320,13 @@ fn p50(mut v: Vec<f64>) -> Option<f64> {
 }
 
 /// Reduce one run. Pure.
-pub fn policy_run(measure: &str, sup_log: &str, gate_log: &str, frames: &str) -> Result<PolicyRun> {
+pub fn policy_run(
+    measure: &str,
+    sup_log: &str,
+    gate_log: &str,
+    frames: &str,
+    work_log: Option<&str>,
+) -> Result<PolicyRun> {
     let get = |k: &str| {
         measure
             .lines()
@@ -415,6 +436,9 @@ pub fn policy_run(measure: &str, sup_log: &str, gate_log: &str, frames: &str) ->
             (pages > 0)
                 .then(|| with.iter().filter_map(|r| r.chg_bytes).sum::<u64>() as f64 / pages as f64)
         },
+        pages: inside.iter().filter_map(|r| r.pages).sum(),
+        paused_ns: inside.iter().map(|r| r.pause_ns()).sum(),
+        host_work_per_s: work_log.and_then(|w| crate::bench::host_rate(w, start, end)),
         epochs: inside.iter().map(|r| r.epoch).collect(),
         triggers,
     })
@@ -447,7 +471,7 @@ pub fn policy_table(runs: &[PolicyRun]) -> String {
         "# Ranges are min..max over the runs of a cell (one value: within 5%).\n\
          # MB/s and KB/ckpt: batch bytes shipped (pages + device state + header).\n\
          # hold: guest frame tap -> switch; pause: stop sent -> cont returned.\n\
-         policy | workload | gate | runs | MB/s | KB/ckpt | ckpt/s | hold p50 ms | hold max ms | pause p50 ms | txn/s | block p50 ms | release p50 ms | cut-to-release p50 ms | save p50 ms | seal p50 ms | ship+ack p50 ms\n",
+         policy | workload | gate | runs | MB/s | KB/ckpt | ckpt/s | hold p50 ms | hold max ms | pause p50 ms | txn/s | block p50 ms | release p50 ms | cut-to-release p50 ms | save p50 ms | seal p50 ms | ship+ack p50 ms | pages/ckpt | paused % | work/s host\n",
     );
     for (p, w, g) in cells {
         let rs: Vec<&PolicyRun> = runs
@@ -456,7 +480,7 @@ pub fn policy_table(runs: &[PolicyRun]) -> String {
             .collect();
         let _ = writeln!(
             out,
-            "{p} | {w} | {g} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {}",
+            "{p} | {w} | {g} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {}",
             rs.len(),
             range(rs.iter().map(|r| r.bytes_per_s() / 1e6)),
             range(
@@ -479,6 +503,9 @@ pub fn policy_table(runs: &[PolicyRun]) -> String {
             range(rs.iter().filter_map(|r| r.save_p50_ms)),
             range(rs.iter().filter_map(|r| r.seal_p50_ms)),
             range(rs.iter().filter_map(|r| r.ship_ack_p50_ms)),
+            range(rs.iter().filter_map(|r| r.pages_per_ckpt())),
+            range(rs.iter().map(|r| r.paused_pct())),
+            range(rs.iter().filter_map(|r| r.host_work_per_s)),
         );
     }
     out
@@ -492,11 +519,13 @@ pub fn policy_report(dirs: &[&Path]) -> Result<String> {
         let read = |f: &str| {
             fs::read_to_string(d.join(f)).map_err(|e| format!("{}/{f}: {e}", d.display()))
         };
+        let work_log = read_work_log(d)?;
         let r = policy_run(
             &read("measure")?,
             &read("supervisor.log")?,
             &read("gate.log")?,
             &read("frames")?,
+            work_log.as_deref(),
         )?;
         let trig: Vec<String> = r.triggers.iter().map(|(t, n)| format!("{t} {n}")).collect();
         let _ = writeln!(
@@ -797,6 +826,16 @@ pub fn silence_table(runs: &[SilenceRun]) -> String {
     out
 }
 
+/// A run's `work.log`; `None` when it has none (only a `bennu_bench` guest
+/// stamps its work).
+fn read_work_log(d: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(d.join(crate::bench::WORK_LOG)) {
+        Ok(t) => Ok(Some(t)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}/{}: {e}", d.display(), crate::bench::WORK_LOG)),
+    }
+}
+
 /// `bennu-rig silence-report DIR...`: per-run lines, then the table.
 pub fn silence_report(dirs: &[&Path]) -> Result<String> {
     let mut runs = Vec::new();
@@ -958,6 +997,7 @@ pub fn work_rate(console: &str) -> Option<f64> {
 }
 
 /// Reduce one eval run. Pure.
+#[allow(clippy::too_many_arguments)]
 pub fn eval_run(
     measure: &str,
     sup_log: &str,
@@ -966,6 +1006,7 @@ pub fn eval_run(
     poc: &str,
     console: &str,
     receiver_log: &str,
+    work_log: Option<&str>,
 ) -> Result<EvalRun> {
     let candidate = measure
         .lines()
@@ -981,7 +1022,7 @@ pub fn eval_run(
         (Some(k), Some(a)) => Some(ms(k, a)),
         _ => None,
     };
-    let run = policy_run(measure, sup_log, gate_log, frames)?;
+    let run = policy_run(measure, sup_log, gate_log, frames, work_log)?;
     let standby: Vec<_> = standby_times(receiver_log)
         .into_iter()
         .filter(|s| run.epochs.binary_search(&s.0).is_ok())
@@ -1019,10 +1060,10 @@ pub fn eval_table(runs: &[EvalRun]) -> String {
     }
     let mut out = String::from(
         "| candidate | workload | link | runs | pause p50 ms | hold p50 ms | kill -> next reply ms | MB/s | txn/s \
-         | guest work/s | KB/cut | sup CPU ms/cut | encode ms | standby decode ms | standby apply ms \
+         | guest work/s | work/s host | paused % | KB/cut | pages/cut | sup CPU ms/cut | encode ms | standby decode ms | standby apply ms \
          | changed B/page | standby staged KB max | cuts overlapped | pre-shipped % \
          | QEMU save ms | QEMU sync ms | QEMU scan+copy ms |\n\
-         |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n",
+         |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n",
     );
     for (c, w, l) in cells {
         let rs: Vec<&EvalRun> = runs
@@ -1031,7 +1072,7 @@ pub fn eval_table(runs: &[EvalRun]) -> String {
             .collect();
         let _ = writeln!(
             out,
-            "| {c} | {w} | {l} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {c} | {w} | {l} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             rs.len(),
             range(
                 rs.iter()
@@ -1043,11 +1084,14 @@ pub fn eval_table(runs: &[EvalRun]) -> String {
             range(rs.iter().map(|r| r.run.bytes_per_s() / 1e6)),
             range(rs.iter().map(|r| r.run.txn_per_s())),
             range(rs.iter().filter_map(|r| r.work_per_s)),
+            range(rs.iter().filter_map(|r| r.run.host_work_per_s)),
+            range(rs.iter().map(|r| r.run.paused_pct())),
             range(
                 rs.iter()
                     .filter_map(|r| r.run.bytes_per_ckpt())
                     .map(|b| b / 1e3)
             ),
+            range(rs.iter().filter_map(|r| r.run.pages_per_ckpt())),
             range(rs.iter().filter_map(|r| r.run.cpu_p50_ms)),
             range(rs.iter().filter_map(|r| r.run.enc_p50_ms)),
             range(rs.iter().filter_map(|r| r.decode_p50_ms)),
@@ -1079,6 +1123,7 @@ pub fn eval_report(dirs: &[&Path]) -> Result<String> {
         let read = |f: &str| {
             fs::read_to_string(d.join(f)).map_err(|e| format!("{}/{f}: {e}", d.display()))
         };
+        let work_log = read_work_log(d)?;
         let r = eval_run(
             &read("measure")?,
             &read("supervisor.log")?,
@@ -1087,6 +1132,7 @@ pub fn eval_report(dirs: &[&Path]) -> Result<String> {
             &read("poc")?,
             &read("vm-primary/console.log")?,
             &read("receiver.log")?,
+            work_log.as_deref(),
         )?;
         let _ = writeln!(
             lines,
@@ -1346,7 +1392,7 @@ mod tests {
             500 * ms,
             2500 * ms
         );
-        let r = policy_run(&measure, &sup, &gate, &frames).unwrap();
+        let r = policy_run(&measure, &sup, &gate, &frames, None).unwrap();
         assert_eq!((r.ckpts, r.bytes, r.acks), (2, 800_000, 20));
         assert_eq!(r.triggers, vec![("output".to_string(), 2)]);
         assert!((r.window_s - 2.0).abs() < 1e-9);
@@ -1362,7 +1408,7 @@ mod tests {
             "{t}"
         );
         let bad = measure.replace("window-end-t", "window-x");
-        assert!(policy_run(&bad, &sup, &gate, &frames).is_err());
+        assert!(policy_run(&bad, &sup, &gate, &frames, None).is_err());
     }
 
     #[test]

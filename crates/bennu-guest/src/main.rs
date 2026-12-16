@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use bennu_wire::Store;
 
+mod bench;
 mod kv;
 
 /// Statically linked busybox in the initramfs; only its `ip` applet is used.
@@ -56,6 +57,9 @@ struct Config {
     /// BYTES payload to the subnet broadcast, port [`UDP_PORT`]: a steady
     /// egress stream like a tunnel's (no ARP, nobody answers). Absent: none.
     udp: Option<Udp>,
+    /// `bennu_bench=cpu|mem:MIB`: a throughput benchmark that never sleeps
+    /// ([`bench`]). Absent: none.
+    bench: Option<bench::Bench>,
 }
 
 fn parse_config(get: impl Fn(&str) -> Option<String>) -> Result<Config, String> {
@@ -101,6 +105,13 @@ fn parse_config(get: impl Fn(&str) -> Option<String>) -> Result<Config, String> 
             format!("bennu_udp={s}: want N:BYTES:MS, all > 0, BYTES <= {UDP_MAX}")
         })?),
     };
+    let bench = match get("bennu_bench") {
+        None => None,
+        Some(s) => Some(
+            bench::parse(&s)
+                .ok_or_else(|| format!("bennu_bench={s}: want cpu or mem:MIB, MIB > 0"))?,
+        ),
+    };
     let marker = match get("bennu_marker").as_deref() {
         None => false,
         Some("1") => true,
@@ -115,6 +126,7 @@ fn parse_config(get: impl Fn(&str) -> Option<String>) -> Result<Config, String> 
         kv,
         marker,
         udp,
+        bench,
     })
 }
 
@@ -345,6 +357,10 @@ fn run() -> Result<(), String> {
         );
         std::thread::spawn(move || send_udp(u, to));
     }
+    if let Some(b) = c.bench {
+        eprintln!("bennu-guest: bench: {b:?}");
+        std::thread::spawn(move || bench::run(b, report_work));
+    }
     let mut marker = c.marker.then(|| {
         let m = MarkerPage::new();
         eprintln!("bennu-guest: marker page written");
@@ -402,7 +418,8 @@ mod tests {
                 writer: None,
                 kv: None,
                 marker: false,
-                udp: None
+                udp: None,
+                bench: None
             }
         );
         let c = cfg(&[
@@ -444,6 +461,19 @@ mod tests {
         ])
         .unwrap();
         assert!(c.marker);
+        let c = cfg(&[
+            ("bennu_ip", "10.0.0.100/24"),
+            ("bennu_port", "7000"),
+            ("bennu_bench", "mem:64"),
+        ])
+        .unwrap();
+        assert_eq!(c.bench, Some(bench::Bench::Mem { mib: 64 }));
+        let bad = [
+            ("bennu_ip", "10.0.0.1/24"),
+            ("bennu_port", "1"),
+            ("bennu_bench", "mem:0"),
+        ];
+        assert!(cfg(&bad).unwrap_err().contains("bennu_bench"));
         let bad = [
             ("bennu_ip", "10.0.0.1/24"),
             ("bennu_port", "1"),

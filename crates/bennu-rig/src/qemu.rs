@@ -54,6 +54,8 @@ pub struct Vm {
     pub marker: bool,
     /// Guest UDP egress stream (`bennu_udp`), see [`Udp`].
     pub udp: Option<Udp>,
+    /// Guest throughput benchmark (`bennu_bench`), see [`Bench`].
+    pub bench: Option<Bench>,
 }
 
 /// Guest knobs set on the kernel line; [`Knobs::default`] is the plain
@@ -65,6 +67,7 @@ pub struct Knobs {
     pub kv: Option<Kv>,
     pub marker: bool,
     pub udp: Option<Udp>,
+    pub bench: Option<Bench>,
     pub machine: Machine,
 }
 
@@ -135,6 +138,15 @@ pub struct Udp {
     pub count: u32,
     pub bytes: u32,
     pub period_ms: u32,
+}
+
+/// A guest thread that never sleeps (crates/bennu-guest `bench.rs`): `Cpu`
+/// spins in registers, `Mem` overwrites a `mib`-MiB buffer pass after pass.
+/// Its work count, stamped on the host clock, is the guest's throughput.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bench {
+    Cpu,
+    Mem { mib: u32 },
 }
 
 /// Where guest RAM lives.
@@ -230,6 +242,11 @@ pub fn kernel_cmdline(vm: &Vm) -> String {
     }
     if vm.marker {
         s.push_str(" bennu_marker=1");
+    }
+    match vm.bench {
+        None => {}
+        Some(Bench::Cpu) => s.push_str(" bennu_bench=cpu"),
+        Some(Bench::Mem { mib }) => s.push_str(&format!(" bennu_bench=mem:{mib}")),
     }
     s
 }
@@ -379,6 +396,7 @@ mod tests {
             kv: None,
             marker: false,
             udp: None,
+            bench: None,
         }
     }
 
@@ -536,6 +554,10 @@ mod tests {
             threads: 4,
         });
         assert!(kernel_cmdline(&v).ends_with(" bennu_writer=16:10:16:4 bennu_marker=1"));
+        v.bench = Some(Bench::Mem { mib: 512 });
+        assert!(kernel_cmdline(&v).ends_with(" bennu_marker=1 bennu_bench=mem:512"));
+        v.bench = Some(Bench::Cpu);
+        assert!(kernel_cmdline(&v).ends_with(" bennu_marker=1 bennu_bench=cpu"));
     }
 
     #[test]

@@ -352,6 +352,7 @@ fn cmd_scenario(args: &[String]) -> Result<(), String> {
         && !name.starts_with("poc-c-live-seed-oracle-m")
         && crate::rejoin::parse(name).is_err()
         && crate::profile::parse(name).is_err()
+        && crate::bench::parse(name).is_err()
         && crate::weather::parse_scenario(name).is_err()
     {
         return Err(format!(
@@ -1139,6 +1140,7 @@ fn cmd_weather_report(args: &[String]) -> Result<(), String> {
                 &need("supervisor.log")?,
                 &need("gate.log")?,
                 &need("frames")?,
+                None,
             )?),
             Err(_) => None,
         };

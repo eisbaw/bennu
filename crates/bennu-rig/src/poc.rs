@@ -524,6 +524,15 @@ fn run_with(
         shared.then_some(primary_file.as_path()),
         shared.then_some(standby_file.as_path()),
     );
+    // A benchmark's work on the host clock, for the eval report; until the
+    // run ends (the guest stops reporting at the kill).
+    let _stamper = match (ship.eval, ship.knobs.bench) {
+        (Some(_), Some(_)) => Some(crate::bench::Stamper::start(
+            out.join(format!("vm-{PRIMARY}")).join(crate::qemu::CONSOLE),
+            out.join(crate::bench::WORK_LOG),
+        )?),
+        _ => None,
+    };
     let boot = rig.boot_vm(PRIMARY, GUEST_IP, GUEST_MAC, ship.knobs, primary_shared)?;
     let gate_kind = variant.gate();
     let (install_t, emitter) = install_gate(&mut rig, gate_kind, false)?;
@@ -1422,6 +1431,13 @@ pub enum Workload {
     /// [`SILENCE_ACK`] transactions, the client silent for a while, then
     /// [`SILENCE_AFTER`] more ([`parse_silence`]).
     Silence,
+    /// No client: a throughput benchmark runs in a guest of `ram_mib`
+    /// ([`crate::bench`]); `word` is its `cpu` or `mem<MiB>`.
+    Bench {
+        bench: crate::qemu::Bench,
+        ram_mib: u32,
+        word: &'static str,
+    },
 }
 
 impl Workload {
@@ -1431,6 +1447,7 @@ impl Workload {
             Workload::Txn => "txn",
             Workload::Writer => "writer",
             Workload::Silence => "silence",
+            Workload::Bench { word, .. } => word,
         }
     }
 }
@@ -1911,7 +1928,7 @@ pub fn shaped_link(m: &str) -> Option<crate::schedule::Netem> {
 pub fn parse_eval(scenario: &str) -> Result<Ship> {
     let want = || {
         format!(
-            "{scenario}: want eval-<fused|unfused|periodic|pocj|fenced|zlz4|xlz4>-<txn|writer|kv>\
+            "{scenario}: want eval-<fused|unfused|periodic|pocj|fenced|zlz4|xlz4>-<txn|writer|kv|cpu|mem<MiB>>\
              [-rto5][-zlz4|-xlz4][-clear|-1g|-1g5|-1g20|-100m][-k<N>][-tau<ms>][-b<s>][-log][-a<N>]\
              [-m<MiB>][-v<N>][-ring][-ls<N>][-wg]"
         )
@@ -2042,7 +2059,17 @@ pub fn parse_eval(scenario: &str) -> Result<Ship> {
                 ..crate::qemu::Knobs::default()
             },
         ),
-        _ => return Err(want()),
+        // A throughput benchmark beside the client (`bench.rs`).
+        w => match crate::bench::parse_workload(w) {
+            Some(b) => (
+                &*w.to_string().leak(),
+                crate::qemu::Knobs {
+                    bench: Some(b),
+                    ..crate::qemu::Knobs::default()
+                },
+            ),
+            None => return Err(want()),
+        },
     };
     // The candidate column: the fused path with pages is named by its
     // pages alone (as PoC-H's table did); PoC-G adds its K.
@@ -2279,9 +2306,11 @@ pub fn parse_measure(scenario: &str) -> Result<(&'static str, Workload, GateKind
         "sense" => "sense",
         "idle" => "idle",
         "output" => "output",
+        // The default policy (output-bg) has a dash of its own.
+        "bg" => "output-bg",
         p => {
             return Err(format!(
-                "{scenario}: policy {p}: known: periodic, sense, idle, output"
+                "{scenario}: policy {p}: known: periodic, sense, idle, output, bg (output-bg)"
             ));
         }
     };
@@ -2289,13 +2318,33 @@ pub fn parse_measure(scenario: &str) -> Result<(&'static str, Workload, GateKind
         "idle" => Workload::Idle,
         "txn" => Workload::Txn,
         "writer" => Workload::Writer,
-        w => {
-            return Err(format!(
-                "{scenario}: workload {w}: known: idle, txn, writer"
-            ));
-        }
+        w => parse_bench_workload(w).ok_or_else(|| {
+            format!("{scenario}: workload {w}: known: idle, txn, writer, cpu[-m<MiB>], mem<MiB>[-m<MiB>]")
+        })?,
     };
     Ok((policy, workload, gate))
+}
+
+/// `cpu` or `mem<MiB>`, then `-m<MiB>` (the guest's RAM) or nothing, as a
+/// measure workload. Pure.
+fn parse_bench_workload(w: &str) -> Option<Workload> {
+    let mut f = w.split('-');
+    let word = f.next()?;
+    let bench = crate::bench::parse_workload(word)?;
+    let ram_mib = match f.next() {
+        None => crate::qemu::RAM_MIB,
+        Some(m) => m.strip_prefix('m')?.parse().ok().filter(|n| *n > 0)?,
+    };
+    if f.next().is_some() {
+        return None;
+    }
+    // One process per run: the leak is its one label.
+    let word = &*w.to_string().leak();
+    Some(Workload::Bench {
+        bench,
+        ram_mib,
+        word,
+    })
 }
 
 /// `measure-<policy>-<workload>[-plug|-tc]` ([`parse_measure`]): a
@@ -2327,6 +2376,17 @@ pub fn measure(out: &Path, seed: u64, scenario: &str) -> Result<()> {
             background_ms: None,
             variant: "-".into(),
             checked: false,
+            bench: match workload {
+                Workload::Bench { bench, .. } => Some(bench),
+                _ => None,
+            },
+            machine: crate::qemu::Machine {
+                ram_mib: match workload {
+                    Workload::Bench { ram_mib, .. } => ram_mib,
+                    _ => crate::qemu::RAM_MIB,
+                },
+                ..crate::qemu::Machine::default()
+            },
         },
     )
 }
@@ -2366,6 +2426,8 @@ pub fn silence(out: &Path, seed: u64, scenario: &str) -> Result<()> {
             background_ms: s.background_ms,
             variant: s.variant(),
             checked: s.checked,
+            bench: None,
+            machine: crate::qemu::Machine::default(),
         },
     )
 }
@@ -2413,6 +2475,9 @@ struct Spec {
     variant: String,
     /// `cut-checked` instead of `cut`.
     checked: bool,
+    /// A throughput benchmark in the guest, and the machine.
+    bench: Option<crate::qemu::Bench>,
+    machine: crate::qemu::Machine,
 }
 
 /// `poc-e-queue-passthrough` (PoC-E): planted, the in-QEMU queue holds
@@ -2440,6 +2505,8 @@ pub fn queue_passthrough(out: &Path, seed: u64, scenario: &str) -> Result<()> {
             background_ms: None,
             variant: "-".into(),
             checked: false,
+            bench: None,
+            machine: crate::qemu::Machine::default(),
         },
     )
 }
@@ -2453,13 +2520,24 @@ fn measure_run(out: &Path, seed: u64, scenario: &str, spec: &Spec) -> Result<()>
     }
     let mut rig = Rig::build(out)?;
     let harness = harness(&rig)?;
-    let primary_ram = rig.mount_tmpfs("primary-ram")?;
-    let standby_ram = rig.mount_tmpfs("standby-ram")?;
+    let tmpfs = spec.machine.tmpfs_size();
+    let primary_ram = rig.mount_tmpfs_sized("primary-ram", &tmpfs)?;
+    let standby_ram = rig.mount_tmpfs_sized("standby-ram", &tmpfs)?;
     let (primary_file, standby_file) = (primary_ram.join(RAM), standby_ram.join(RAM));
     let knobs = crate::qemu::Knobs {
         writer: spec.writer,
         kv: spec.kv,
+        bench: spec.bench,
+        machine: spec.machine,
         ..crate::qemu::Knobs::default()
+    };
+    // A benchmark's work on the host clock, for the silence report.
+    let _stamper = match spec.bench {
+        Some(_) => Some(crate::bench::Stamper::start(
+            out.join(format!("vm-{PRIMARY}")).join(crate::qemu::CONSOLE),
+            out.join(crate::bench::WORK_LOG),
+        )?),
+        None => None,
     };
     rig.boot_vm(PRIMARY, GUEST_IP, GUEST_MAC, knobs, Some(&primary_file))?;
     let (install_t, emitter) = install_gate(&mut rig, gate_kind, passthrough)?;
@@ -2502,12 +2580,19 @@ fn measure_run(out: &Path, seed: u64, scenario: &str, spec: &Spec) -> Result<()>
         },
     )?;
     sup.wait_line("ready", SUPERVISOR_TIMEOUT)?;
+    if let Workload::Bench { .. } = workload {
+        thread::sleep(crate::bench::WARMUP);
+    }
     let start = now_ns();
     let mut silence_lines = String::new();
     let mut planted_ahead = None;
     let (end, acks) = match workload {
         Workload::Idle => {
             thread::sleep(IDLE_WINDOW);
+            (now_ns(), 0)
+        }
+        Workload::Bench { .. } => {
+            thread::sleep(crate::bench::WINDOW);
             (now_ns(), 0)
         }
         Workload::Txn | Workload::Writer | Workload::Silence => {
@@ -2595,7 +2680,7 @@ fn measure_run(out: &Path, seed: u64, scenario: &str, spec: &Spec) -> Result<()>
     }
     // An idle guest may emit nothing at all: the oracle then has nothing
     // to judge (INVALID, vacuous), which is a result, not a failure.
-    let silent = workload == Workload::Idle
+    let silent = matches!(workload, Workload::Idle | Workload::Bench { .. })
         && gate_text.contains("verdict INVALID")
         && gate_text.lines().any(|l| l == "emitted 0");
     ensure(gate_exit == Some(0) || silent, || {
@@ -2762,7 +2847,12 @@ pub fn oracle(
         crate::qemu::Knobs::default(),
         ORACLE_EPOCHS,
         None,
-    )
+    )?;
+    // The fork's copy split on every fused cut of the run (the seed's,
+    // over 16 MiB, is copied in parallel).
+    let parallel = crate::checkpoint::check_copy_threads(&epoch_records(out)?)?;
+    say(&format!("{scenario}: cuts copied in parallel: {parallel}"));
+    Ok(())
 }
 
 /// `poc-c-live-seed-oracle` / `poc-c-live-seed-skip-pass` (TASK-0127):
@@ -5724,6 +5814,35 @@ mod tests {
             parse_measure("measure-output-writer-plug").unwrap(),
             ("output", Workload::Writer, GateKind::Netlink)
         );
+        // The throughput benchmarks, under the default policy.
+        assert_eq!(
+            parse_measure("measure-bg-mem512-m1024").unwrap(),
+            (
+                "output-bg",
+                Workload::Bench {
+                    bench: crate::qemu::Bench::Mem { mib: 512 },
+                    ram_mib: 1024,
+                    word: "mem512-m1024"
+                },
+                GateKind::Queue
+            )
+        );
+        assert!(matches!(
+            parse_measure("measure-periodic-cpu").unwrap().1,
+            Workload::Bench {
+                bench: crate::qemu::Bench::Cpu,
+                ram_mib: crate::qemu::RAM_MIB,
+                ..
+            }
+        ));
+        for bad in [
+            "measure-bg-mem0",
+            "measure-bg-cpu-m0",
+            "measure-bg-cpu-x",
+            "measure-bg-cpu-m1-m2",
+        ] {
+            assert!(parse_measure(bad).is_err(), "{bad}");
+        }
         assert!(parse_measure("measure-often-txn").is_err());
         assert!(parse_measure("measure-output-busy").is_err());
         assert!(parse_measure("measure-output").is_err());
@@ -5771,6 +5890,16 @@ mod tests {
             (Some(("xlz4", "kv")), Some("xlz4"), false)
         );
         assert_eq!(parse_eval("eval-fused-kv").unwrap().pages, None);
+        // The throughput benchmarks.
+        let s = parse_eval("eval-periodic-mem512-m1024-a20").unwrap();
+        assert_eq!(s.eval, Some(("periodic m1024 v1", "mem512")));
+        assert_eq!(s.knobs.bench, Some(crate::qemu::Bench::Mem { mib: 512 }));
+        assert_eq!(s.kill_after_ack, Some(20));
+        assert_eq!(
+            parse_eval("eval-fused-cpu").unwrap().knobs.bench,
+            Some(crate::qemu::Bench::Cpu)
+        );
+        assert!(parse_eval("eval-fused-mem0").is_err());
         assert!(parse_eval("eval-zlz4-kv-rto5").is_err());
         // Shaped links, pages on the PoC-J path, K in flight.
         let s = parse_eval("eval-pocj-kv-xlz4-1g5-k2").unwrap();

@@ -343,6 +343,43 @@ eval-table n="3" first="1" cells="fused-txn fused-kv pocj-txn pocj-kv": qemu-bin
     echo "runs in $dir; $bad failed"
     [ "$bad" -eq 0 ]
 
+# Guest throughput (TASK-0184): each guest benchmark (cpu, mem<MiB>[-m<MiB>]) unprotected
+# (bench-<w>) and protected under each policy of POLICIES with no client (measure-<p>-<w>),
+# N runs, interleaved; prints the unprotected rates and the policy-report table (work/s host)
+bench-table n="3" works="cpu mem64 mem512-m1024 mem2048-m3072" policies="bg periodic": qemu-bin guest
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build --workspace --locked
+    dir="target/bench/$(date +%Y%m%dT%H%M%S)-$$"
+    mkdir -p "$dir"
+    load_before=$(cut -d' ' -f1-3 /proc/loadavg)
+    bad=0
+    for r in $(seq 1 {{ n }}); do
+        for w in {{ works }}; do
+            for s in "bench-$w" $(for p in {{ policies }}; do echo "measure-$p-$w"; done); do
+                if ! target/debug/bennu-rig scenario "$s" --out "$dir/$s-r$r" --seed "$r" >"$dir/$s-r$r.log" 2>&1; then
+                    bad=$((bad + 1))
+                    echo "$s run $r failed, see $dir/$s-r$r.log" >&2
+                fi
+            done
+        done
+    done
+    {
+        echo "Commit $(git rev-parse --short=12 HEAD)$(git diff --quiet HEAD -- crates qemu || echo ' (dirty)'), qemu $(git -C qemu rev-parse --short=12 HEAD);"
+        echo "host load (1/5/15 min) $load_before before, $(cut -d' ' -f1-3 /proc/loadavg) after, $(nproc) CPUs; $bad runs failed."
+        echo
+        echo "unprotected work/s host:"
+        for w in {{ works }}; do
+            echo "$w $(cat "$dir"/bench-"$w"-r*/bench 2>/dev/null | sed -n 's/^work-per-s-host //p' | tr '\n' ' ')"
+        done
+        echo
+        runs=$(for d in "$dir"/measure-*/; do [ -f "$d/measure" ] && echo "$d"; done)
+        # shellcheck disable=SC2086
+        target/debug/bennu-rig policy-report $runs | sed -n '/^# Ranges/,$p'
+    } | tee "$dir/table.md"
+    echo "runs in $dir; $bad failed"
+    [ "$bad" -eq 0 ]
+
 # PoC-I (TASK-0078), outside the e2e budget: point-in-time restore from the archive log
 # (poci-pitr) and its planted wrong squash order, which the oracle must name by guest address
 poci: qemu-bin guest
