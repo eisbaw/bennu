@@ -7,7 +7,7 @@ status: In Progress
 assignee:
   - '@claude'
 created_date: '2026-12-15T19:46:33Z'
-updated_date: '2026-12-16T06:44:18Z'
+updated_date: '2026-12-16T14:12:45Z'
 labels:
   - tidy
 dependencies: []
@@ -23,7 +23,7 @@ Source: Fable 5.2 MPED fragile-code review of c360bd3 (2026-12-15), read from co
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 Re-seed, rejoin and failover-cycles journeys PASS with the supervisor holding no epoch counter of its own; fork has one session struct
+- [x] #1 Re-seed, rejoin and failover-cycles journeys PASS with the supervisor holding no epoch counter of its own; fork has one session struct
 <!-- AC:END -->
 
 ## Implementation Notes
@@ -36,4 +36,6 @@ Scoping stop (orchestrator steer: keep it small, stop if it grows); nothing chan
 Part 1 (fork-only, qemu 3d8dbed): blocks_shipped, last_cut, countdown(+_pages) are one BennuSession in migration/bennu.c, reset in one place (bennu_session_reset, called by x-bennu-restart); tracking, blocker and cut file stay process state; no interface change. Bite of the single reset point: mutant reset-does-nothing -> poc-c-reseed-oracle red (x-bennu-seed-pass refused, 'first cut was taken'); clean green. filter-bennu.c's statics are part 3's (output-commit semantics).
 
 Part 1 gate: just e2e exit 0, 249 s, load 2.8-3.9; release-check OK. Part 2 not started (stopped: it grows): besides Plug/closed_by_cut/queue_state, the supervisor reads gate.filling() at about ten hot-path sites (epoch naming before a cut, held-event comparison in the output trigger, self-check, planted-late-hold, the record of each cut); without a supervisor counter each must take the epoch from QEMU (x-bennu-queue or the last cut reply + 1). grep 'gate.filling()' crates/bennu-rig/src/supervisor.rs. Plan it as its own task with the held-event comparison first.
+
+Part 2 (branch task-0168-queue-epoch, no fork change): behind filter-bennu the supervisor keeps no epoch counter. Driver::Queue carries the filling epoch as QEMU last said it (x-bennu-queue at connect, then each cut's queue-epoch + 1); cut_fork names batch, record and cont by the epoch the cut closed. Removed Plug::starting_at/set_max, Plug's K-deep queue (now Option<u64>, sch_plug only), the closed_by_cut/queue_state equality checks and the adoption in attach/create_queue. Unacked cuts above --inflight: already refused by the pipeline (no cut while K in flight) and judged by the gate oracle; nothing added. Fork::new_session is the standby's RAM/dev base, not an epoch counter: left. Bite: mutant filling = queue-epoch -> poc-d-periodic gate oracle 'gate.log line 12: stop 1 given twice'; poc-c/poc-d-output stop on the output trigger check; clean green. AC journeys poc-c-reseed-oracle, rejoin-delta/full/delta-failover, failover-cycles ok (seed 1). eval fused-txn/kv x3 vs master: pause/hold p50 ranges overlap (load 7-11/48). just e2e exit 0, 255 s, load 4.4-7.2. Gaps: re-seed oracle alone does not see epoch names; pocg-* fail on master too (no ready line), hyp E-a0b49467. hyp H-9bec9c16 supported. Parts 3 and 4 remain.
 <!-- SECTION:NOTES:END -->
