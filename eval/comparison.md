@@ -2261,8 +2261,9 @@ Reading notes.
   wait was the whole command within 10 ms; after, it is about the sync.
 - **AC (within 2x steady p99) is met in 5 of 6 runs, not all.** Fused
   seed 2 waited 37.1 ms against 2 x 15.8 = 31.6. What remains is the
-  dirty sync of the 8 GiB slot (26-36 ms), which is one
-  `KVM_GET_DIRTY_LOG` plus the bitmap sync under the BQL: TASK-0180.
+  dirty sync of the 8 GiB slot (26-36 ms), measured later to be mostly
+  `KVM_CLEAR_DIRTY_LOG`, not `KVM_GET_DIRTY_LOG`: see "Seed pass 1's
+  dirty clear in chunks" (TASK-0180).
 - The walk itself got slower (95-99 ms against 44-92) on a worker
   thread; it delays only the QMP reply, which the supervisor waits for
   anyway, and other commands of the QMP dispatcher.
@@ -2275,3 +2276,48 @@ Reading notes.
   when the longest wait reaches sync plus half the walk; on the old fork
   it failed (128.9 ms; sync 35, walk 90), on the new one it passed (35.0
   ms; sync 35, walk 95).
+
+## Seed pass 1's dirty clear in chunks (TASK-0180)
+
+After TASK-0152 the rest of seed pass 1's main-loop hold at 8 GiB was its
+"dirty sync". Split with a temporary timing print in the fork (3 runs,
+load 3.6-4.3): `memory_global_dirty_log_sync` (`KVM_GET_DIRTY_LOG` and
+the merge into QEMU's bitmap) 3.2-3.7 ms, the snapshot and clear 32.0-32.5
+ms. With manual dirty-log protect and `KVM_DIRTY_LOG_INITIALLY_SET`, the
+first `KVM_CLEAR_DIRTY_LOG` write-protects every page of the slot: that
+is the cost, about 4 ms per GiB (hyp H-1a156d6a). The fork now snapshots
+and clears 256 MiB at a time and lets the main loop run between chunks
+(a write between the sync and its chunk's clear is either in this pass
+or left set in KVM for the next sync, as before). Longest echo wait
+(`seed-hold`, pinger 10 ms apart), seed pass 1's `sync-us` (now the
+wall time of the sync and all chunks), steady hold p99 from
+`policy-report` (fused cell only; the rejoins run no client after
+`ready`). Before = fork 3d8dbed, after = 6049deb; seeds 1..3, one run at
+a time, 48 CPUs.
+
+| case | load | before: longest wait ms | before: pass 1 sync ms | after: longest wait ms | after: pass 1 sync ms | steady hold p99 ms (before; after) |
+|---|---|---|---|---|---|---|
+| eval-fused-kv-m8192-ls2 | 3-4 | 26.8, 32.7, 32.7 | 35, 36, 36 | 3.1, 3.3, 1.7 | 17, 16, 16 | 14.9, 13.0, 15.8; 11.1, 13.7, 11.6 |
+| eval-fused-kv-m8192-ls2 (seed 4) | 65-83 | 16.8 (seed 1) | 26 | 8.6 | 24 | -; 22.1 |
+| rejoin-full-m8192 | 60-77 | (TASK-0152 after, load 2-4: 29, 29, 19) | - | 7.1, 8.0, 13.5 | 26, 25, 27 | - |
+
+Reading notes.
+
+- **The clear was the hold, not the ioctl that reads the log.** The
+  read is 3-4 ms and stays under the BQL in one piece.
+- **AC (within 2x steady p99, every run) is met** in the six after-runs
+  above: the fused cell's worst is 3.3 ms against 2 x 11.1; the
+  rejoins' worst 13.5 ms at load ~65 against the fused cell's 2 x 11.1
+  at low load (the rejoin has no steady hold of its own). Before, two of
+  three fused runs missed (32.7 against 2 x 13.0 and 2 x 15.8).
+- The total of sync and clear fell from 35 to 16 ms at low load: the
+  chunked clears are cheaper in sum, not only shorter each; not
+  investigated.
+- Under load the longest wait is host jitter (8.6-13.5 ms at load
+  60-83), no longer the sync.
+- Bite: `seed-pass-hold` now judges the echoes in flight during seed
+  pass 1's command only (the run-wide longest wait includes the first
+  cut's stopped pause: 20.6 ms in a gate run at load ~80) and fails when
+  their longest wait reaches half of pass 1's `sync-us` (held whole:
+  0.65-0.93; in chunks: 0.11-0.22, load 3-88). Old fork: red (24.3 ms
+  against a 26 ms sync, load ~45); new fork: green (4.5 against 20).
