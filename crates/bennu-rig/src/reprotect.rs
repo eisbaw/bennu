@@ -29,6 +29,13 @@
 //! before its sole grant, as an old primary that lost the lease would.
 //! The new standby must refuse it naming both terms and end before it
 //! writes anything (TASK-0143 AC 1).
+//!
+//! Planted (`same-epoch-switch`): QEMU's queue switched off without
+//! closing the filling epoch E, and switched on again by lowering the
+//! released watermark below E (the behaviour before the mode switch was
+//! an epoch boundary). The re-protected session's first cut closes E,
+//! which the open already let out: the gate oracle must refuse the log
+//! (`block E: blocks go up by one`).
 
 use std::fs;
 use std::io::Read;
@@ -52,6 +59,10 @@ pub struct Reprotect {
     pub cycles: u32,
     /// Planted: the supervisor's hello carries the term before its grant.
     pub stale_hello: bool,
+    /// Planted: the queue's old mode switch (`same-epoch-switch`): the
+    /// open does not close the filling epoch, so the re-protected
+    /// session's first cut closes it, which the gate oracle must refuse.
+    pub same_epoch: bool,
     /// TASK-0093: the standby is not lost but cut off while the witness is
     /// unreachable (see [`witness_return`]).
     pub witness_return: bool,

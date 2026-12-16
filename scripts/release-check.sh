@@ -15,9 +15,9 @@ pkg=$1 rig_bennu=$2 rig_qemu=$3
 # argument; the names are what turns one on.
 rust_words=(planted- early-release ack-before-publication promote-before-grant fresh-boot
     grant-before-fence grant-on-claim ignore-lease release-on-send false-qemu-gone
-    false-uplink-down)
+    false-uplink-down same-epoch-switch)
 qemu_words=(plant-ahead plant-clear-page plant-fail-after-clear plant-drop-vq
-    x-plant-passthrough)
+    x-plant-passthrough x-plant-same-epoch)
 
 fail=0
 # absent|present FILE WORD...: each WORD must be absent from (present in) FILE.

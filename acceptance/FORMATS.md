@@ -616,13 +616,19 @@ limit <bytes>                sch_plug byte limit
 <t> release <E>              stamped just before `plug release` of E
                              queue: before `x-bennu-release` of E
 <t> open                     before `plug release_indefinite`; last event,
-                             or followed by `hold` (re-protection)
+                             or followed by `hold` (re-protection); closes
+                             the filling epoch E, whose end it is (as
+                             `cont E` ends a cut's epoch)
+                             queue: before switching `filter-bennu` off,
+                             logged only if it held; the switch releases
+                             and closes the filling epoch
 ```
 
 Epochs start at 1 and go up by one. A frame belongs to epoch E if it was
-first seen at the emitter after `cont E-1` and not after `cont E` (a frame
-stamped exactly at `cont E` is epoch E: the stamp precedes the resume).
-Frames after the last `cont` belong to the epoch after it. `cont`, not
+first seen at the emitter after the end of epoch E-1 and not after the
+end of E, an epoch's end being its `cont`, or the `open` that closed it
+(a frame stamped exactly at `cont E` is epoch E: the stamp precedes the
+resume). Frames after the last end belong to the epoch after it. `cont`, not
 `stop`, is the boundary: a frame sent before the stop may be seen at the
 emitter after it and still be counted into epoch E by the gate.
 
@@ -638,15 +644,18 @@ that stays open past the first cut gives `early-frame`. Unprotected
 frames count in `emitted` and `at-switch` only; they are never early,
 missing or held, and never make a run non-vacuous.
 
-**Re-protection (TASK-0138).** After `open` (the primary went sole
-holder, PRD decision 15) a `hold` starts a new protected stretch for a
-new standby: its epochs go on from the queue's filling epoch F (the
-epoch after the last cut), and the stretch's first cut closes F. An
-`open` lets out every frame of the epochs up to the one filling at it,
-for good: such an epoch needs no ack, and a later block does not count
-it as in flight. Frames of F first seen strictly before that `hold`
-left while the queue passed: they are unprotected, as epoch 1's before
-the first `hold`. From the `hold` on, every frame waits for its epoch's
+**Re-protection (TASK-0138, TASK-0168).** A mode switch of the queue
+is an epoch boundary, so its released watermark only rises: `open` (the
+primary went sole holder, PRD decision 15) closes the filling epoch E
+and lets out every frame of the epochs up to E for good: such an epoch
+needs no ack, and a later block does not count it as in flight. A
+`hold` after it starts a new protected stretch for a new standby in
+the epoch F = E+1 that filled while the queue passed, and the stretch's
+first cut closes F; a first cut that closes E again is `bad-evidence`
+(the epoch was let out). Frames of F first seen strictly before that
+`hold` left while the queue passed: they are unprotected, as epoch 1's
+before the first `hold`. With no `hold` after it, an `open` lets out
+the frames of F too. From the `hold` on, every frame waits for its epoch's
 ack, which the gate oracle takes from every standby's receiver log of
 the run.
 

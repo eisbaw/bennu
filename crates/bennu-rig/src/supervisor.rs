@@ -415,6 +415,12 @@ pub enum Plant {
     /// watcher reads the carrier as down, so the supervisor steps down
     /// (its heartbeats say so) while its uplink works.
     FalseUplinkDown,
+    /// The queue's old mode switch (`x-plant-same-epoch`, set before the
+    /// gate opens): opening does not close the filling epoch, and holding
+    /// again lowers the released watermark instead. A re-protected
+    /// session's first cut then closes the epoch the open let out, which
+    /// the gate oracle must refuse. From the start, not armed.
+    SameEpochSwitch,
 }
 
 /// The field `--plant dev-field` changes: the 16550 scratch register of
@@ -459,7 +465,8 @@ impl Plant {
             | Plant::StaleHello
             | Plant::ExitOnStreamError
             | Plant::ReleaseOnAnyAck
-            | Plant::OpenWithoutGrant => None,
+            | Plant::OpenWithoutGrant
+            | Plant::SameEpochSwitch => None,
         }
     }
 }
@@ -3397,7 +3404,7 @@ fn serve_unprotected(
     term: u64,
     degraded: Option<&str>,
 ) -> Result<()> {
-    gate.open()?;
+    gate.open(cfg.plant() == Plant::SameEpochSwitch)?;
     let _ = link.shutdown(std::net::Shutdown::Both);
     enter(cfg, Some(term), Phase::Unprotected)?;
     if let Some(why) = degraded {

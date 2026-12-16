@@ -407,6 +407,13 @@ fence-receiver-killed-exit FAIL reply-timeout outcome-mismatch outcome-mismatch 
 # new standby, at term 2 from the lease, must refuse it naming both terms
 # ('stale-term sender 1, receiver 2'), end non-zero, and leave its RAM
 # file all zero.
+# reprotect-same-epoch: planted (TASK-0168), judged in the run, not by
+# this file: as reprotect-cycles, one cycle, but QEMU's queue switches
+# off without closing its filling epoch E and lowers its released
+# watermark when switched on again (x-plant-same-epoch, the mode switch
+# before it became an epoch boundary). The re-protected session's first
+# cut closes E, which the open let out: the gate oracle must say INVALID
+# 'block E: blocks go up by one'.
 # reprotect-receiver-killed (TASK-0157), judged as reprotect-cycles, live
 # seed 2 passes: two cycles, the standby's receiver killed with its links
 # up each time. Cycle 1 on an ack: the primary goes sole (term 2) at once

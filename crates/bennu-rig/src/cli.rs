@@ -581,13 +581,14 @@ fn cmd_supervise(args: &[String]) -> Result<Result<(), End>, String> {
         Some("open-without-grant") => crate::supervisor::Plant::OpenWithoutGrant,
         Some("false-qemu-gone") => crate::supervisor::Plant::FalseQemuGone,
         Some("false-uplink-down") => crate::supervisor::Plant::FalseUplinkDown,
+        Some("same-epoch-switch") => crate::supervisor::Plant::SameEpochSwitch,
         Some(p) => {
             return Err(format!(
                 "--plant {p}: known: early-release, drop-page, stall-mid-ship, clear-dirty-bit, \
                  blind-trigger, fail-after-clear, dev-field, reship-rom-byte, release-ahead, dev-delta-base, \
                  fail-fused, xor-base, release-next, drop-vq, skip-seed-pass, release-on-send, \
                  late-hold, no-restart, stale-hello, exit-on-stream-error, release-on-any-ack, \
-                 open-without-grant, false-qemu-gone, false-uplink-down"
+                 open-without-grant, false-qemu-gone, false-uplink-down, same-epoch-switch"
             ));
         }
     };
