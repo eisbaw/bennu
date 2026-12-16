@@ -4,6 +4,8 @@ version = "0.1.0"
 edition.workspace = true
 publish.workspace = true
 description = "Local namespace rig: nodes, switch, link cuts, captures, kill, seed -> schedule"
+# `cargo run -p bennu-rig` (every recipe) runs the rig, not the shipping `bennu`.
+default-run = "bennu-rig"
 
 [dependencies]
 bennu-wire = { path = "../bennu-wire" }
