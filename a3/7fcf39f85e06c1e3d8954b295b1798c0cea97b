@@ -1,0 +1,2 @@
+gate: FAST | implementer-reported, not re-run by orchestrator | TASK-0175
+e2e exit=0 315 s load 21-122; witness-flap-heals red without time-based restore, 3/3 green
