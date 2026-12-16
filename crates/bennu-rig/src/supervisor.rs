@@ -3511,7 +3511,7 @@ pub fn parse_gpa(s: &str) -> Result<u64> {
 /// The host thread ids of the vCPUs from a `query-cpus-fast` reply, in
 /// order: each CPU's first `thread-id` (its `props` carry a topology
 /// `thread-id` too). Pure.
-fn vcpu_threads(reply: &str) -> Result<Vec<u64>> {
+pub(crate) fn vcpu_threads(reply: &str) -> Result<Vec<u64>> {
     let key = "\"thread-id\":";
     let segments: Vec<&str> = reply.split("\"cpu-index\":").collect();
     let ids = segments[..segments.len() - 1]

@@ -98,7 +98,7 @@ macro_rules! log_line {
 
 /// Append one line to `log` through a handle of its own (another thread's
 /// or a later step's), under the process's log policy ([`Sink`]).
-fn append_line(log: &Path, line: &str) -> Result<()> {
+pub(crate) fn append_line(log: &Path, line: &str) -> Result<()> {
     let mut f = Sink::append(log)?;
     log_line!(f, "{line}").map_err(|e| format!("{}: {e}", log.display()))
 }
