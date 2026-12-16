@@ -689,7 +689,7 @@ repl-partition n="10": qemu-bin guest
     echo "runs in $dir; $bad failed"
     [ "$bad" -eq 0 ]
 
-# TASK-0169, outside the e2e budget (e2e runs fence-self-check): a failed self-check on a primary
+# TASK-0169, outside the e2e budget (e2e runs fence-self-check once): a failed self-check on a primary
 # serving under the witness, N runs each. fence-self-check (the trigger blinded on ack K, the stall
 # watchdog fires: the primary degrades to unprotected through the witness, reports, serves on:
 # PASS) and its red control fence-self-check-never (it ends holding as before; its node ends and

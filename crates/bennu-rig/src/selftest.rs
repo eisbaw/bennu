@@ -101,7 +101,7 @@ fn expect_refusal(out: &std::process::Output, want: &str) -> Result<()> {
 
 /// Every journey scenario of the selftest: each is re-judged by
 /// [`replay_journeys`].
-const JOURNEYS: [&str; 24] = [
+const JOURNEYS: [&str; 25] = [
     "unprotected",
     "unprotected-noop-kill",
     "migration",
@@ -124,6 +124,7 @@ const JOURNEYS: [&str; 24] = [
     "fence-witness-unreachable",
     "weather-data-down-kill",
     "fence-freeze-qemu",
+    "fence-self-check",
     "pocj-isolate",
     "pocj-early-reemit",
 ];
@@ -599,6 +600,10 @@ pub fn selftest(out: &Path, seed: u64, jobs: usize) -> Result<()> {
         (
             "hung QEMU on a live primary: its stalled liveness query is detected, fenced, promoted",
             Box::new(|| scenario(out, "fence-freeze-qemu", seed)),
+        ),
+        (
+            "failed self-check on a primary serving under the witness: it degrades to unprotected, reports, serves on",
+            Box::new(|| scenario(out, "fence-self-check", seed)),
         ),
         (
             "PoC-J: primary isolated, fenced, granted; then re-emit and inject",
