@@ -1,0 +1,4 @@
+gate: FAST | implementer-reported, not re-run by orchestrator | 2026-12-16 | just e2e exit=0, 282 s (run after the local merge)
+H-3431ffb8: rig artefact (ack-delay race vs final query; bridge learned guest MAC on old primary from the planted late frame). Fix: sch_plug hold on primary-repl released after the query. Demo with +1.5 s query delay: old rig 3/3 query-failed, fixed 0/3; 15/15 late-ack-any under load declared verdict; master loop 0/40 repro
+limits: no committed test bites (race only under load); merged before e2e
+skipped: lint; BROAD n/a
