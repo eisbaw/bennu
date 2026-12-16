@@ -1,0 +1,3 @@
+gate: FAST (just e2e) | implementer-reported, not re-run by orchestrator | TASK-0094
+exit=0 wall 223 s load 6; fence->grant median 2.6-3.3 -> 1.3-1.6 ms; torn-write test bites
+known: clippy -D warnings red on pre-existing code
