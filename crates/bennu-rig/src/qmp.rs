@@ -19,6 +19,7 @@ use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::rig::Result;
@@ -47,9 +48,14 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 /// when QEMU was killed with bytes unread (the same event, raced).
 pub const CLOSED: &str = "QMP closed the connection";
 
-/// Whether `err` says QEMU closed a monitor ([`CLOSED`]). Pure.
-pub fn is_closed(err: &str) -> bool {
-    err.contains(CLOSED)
+/// Set once any monitor of this process read [`CLOSED`]: its QEMU ended.
+static CLOSED_SEEN: AtomicBool = AtomicBool::new(false);
+
+/// Whether a monitor of this process saw its QEMU close it. A process that
+/// holds monitors of one QEMU only (the supervisor) reads it as that
+/// QEMU's end.
+pub fn closed_seen() -> bool {
+    CLOSED_SEEN.load(Ordering::SeqCst)
 }
 
 /// What one line from QMP is.
@@ -200,6 +206,9 @@ impl Qmp {
             return Err(format!("{what}: QMP greeting expected, got '{greeting}'"));
         }
         q.execute(r#"{"execute": "qmp_capabilities"}"#)?;
+        // QEMU answers now: a close seen while connecting (a retried
+        // greeting) was not its end.
+        CLOSED_SEEN.store(false, Ordering::SeqCst);
         Ok(q)
     }
 
@@ -252,9 +261,13 @@ impl Qmp {
                 self.log("<-", &l);
                 Ok(Some(l))
             }
-            Ok(_) => Err(format!("{}: {CLOSED}", self.what)),
+            Ok(_) => {
+                CLOSED_SEEN.store(true, Ordering::SeqCst);
+                Err(format!("{}: {CLOSED}", self.what))
+            }
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Ok(None),
             Err(e) if e.kind() == ErrorKind::ConnectionReset => {
+                CLOSED_SEEN.store(true, Ordering::SeqCst);
                 Err(format!("{}: {CLOSED} ({e})", self.what))
             }
             Err(e) => Err(format!("{}: QMP read: {e}", self.what)),
@@ -397,7 +410,7 @@ mod tests {
             let e = q
                 .read_line_within(Some(Duration::from_secs(1)))
                 .unwrap_err();
-            assert!(is_closed(&e), "{e}");
+            assert!(e.contains(CLOSED), "{e}");
             assert_eq!(e.contains("reset"), unread, "{e}");
         }
     }

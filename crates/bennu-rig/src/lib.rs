@@ -20,6 +20,7 @@ pub mod cycles;
 pub mod delta;
 pub mod detect;
 pub mod devdelta;
+pub mod end;
 pub mod evlog;
 pub mod fence;
 pub mod gate;

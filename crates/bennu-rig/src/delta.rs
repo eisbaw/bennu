@@ -809,13 +809,16 @@ pub const STALE_STANDBY: &str = "stale-term standby";
 /// past this standby (it went sole holder, PRD decision 15), so this
 /// standby's generation predates output already released and must be
 /// seeded again, not continued.
-pub fn judge_hello(mine: Option<u64>, theirs: u64) -> Result<u64, String> {
+/// Refused: `Err((behind, why))`, `behind` when the sender is of the later
+/// term (this standby must be seeded again).
+pub fn judge_hello(mine: Option<u64>, theirs: u64) -> Result<u64, (bool, String)> {
     match mine {
         None => Ok(theirs),
         Some(m) if theirs == m => Ok(m),
-        Some(m) if theirs < m => Err(format!("stale-term sender {theirs}, receiver {m}")),
-        Some(m) => Err(format!(
-            "{STALE_STANDBY} {m}, sender {theirs}: resync needed"
+        Some(m) if theirs < m => Err((false, format!("stale-term sender {theirs}, receiver {m}"))),
+        Some(m) => Err((
+            true,
+            format!("{STALE_STANDBY} {m}, sender {theirs}: resync needed"),
         )),
     }
 }

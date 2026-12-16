@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use bennu_rig::end::End;
 use bennu_rig::{holder, scenarios, schedule, selftest, topology};
 use bennu_wire::{Frame, Store};
 
@@ -124,52 +125,67 @@ fn main() -> ExitCode {
         return usage("missing subcommand");
     };
     let r = match cmd.as_str() {
-        "selftest" => cmd_selftest(rest),
-        "scenario" => cmd_scenario(rest),
-        "preflight" if rest.is_empty() => holder::preflight(),
-        "qemu-smoke" if rest.is_empty() => cmd_qemu_smoke(),
-        "schedule" => cmd_schedule(rest),
-        "serve" => cmd_serve(rest),
-        "probe" => cmd_probe(rest),
-        "emit" => cmd_emit(rest),
-        "supervise" => cmd_supervise(rest),
-        "receive" => cmd_receive(rest),
-        "witness" => cmd_witness(rest),
-        "fence-agent" => cmd_fence_agent(rest),
-        "claim" => cmd_claim(rest),
-        "node" => cmd_node(rest),
-        "pinger" => cmd_pinger(rest),
-        "poc-report" => cmd_poc_report(rest),
-        "policy-report" => cmd_policy_report(rest),
-        "silence-report" => cmd_silence_report(rest),
-        "eval-report" => cmd_eval_report(rest),
-        "hold-split" => cmd_hold_split(rest),
-        "weather-report" => cmd_weather_report(rest),
-        "ram-diff" => cmd_ram_diff(rest),
-        "dev-diff" => cmd_dev_diff(rest),
-        "__inner" => cmd_inner(rest),
-        "__exhaust-userns" => Err(holder::exhaust_userns_then_exec(rest)),
+        "selftest" => cmd_selftest(rest).map_err(End::from),
+        "scenario" => cmd_scenario(rest).map_err(End::from),
+        "preflight" if rest.is_empty() => holder::preflight().map_err(End::from),
+        "qemu-smoke" if rest.is_empty() => cmd_qemu_smoke().map_err(End::from),
+        "schedule" => cmd_schedule(rest).map_err(End::from),
+        "serve" => cmd_serve(rest).map_err(End::from),
+        "probe" => cmd_probe(rest).map_err(End::from),
+        "emit" => cmd_emit(rest).map_err(End::from),
+        "supervise" => cmd_supervise(rest).map_err(End::from).and_then(|r| r),
+        "receive" => cmd_receive(rest).map_err(End::from).and_then(|r| r),
+        "witness" => cmd_witness(rest).map_err(End::from),
+        "fence-agent" => cmd_fence_agent(rest).map_err(End::from),
+        "claim" => cmd_claim(rest).map_err(End::from),
+        "node" => cmd_node(rest).map_err(End::from),
+        "pinger" => cmd_pinger(rest).map_err(End::from),
+        "poc-report" => cmd_poc_report(rest).map_err(End::from),
+        "policy-report" => cmd_policy_report(rest).map_err(End::from),
+        "silence-report" => cmd_silence_report(rest).map_err(End::from),
+        "eval-report" => cmd_eval_report(rest).map_err(End::from),
+        "hold-split" => cmd_hold_split(rest).map_err(End::from),
+        "weather-report" => cmd_weather_report(rest).map_err(End::from),
+        "ram-diff" => cmd_ram_diff(rest).map_err(End::from),
+        "dev-diff" => cmd_dev_diff(rest).map_err(End::from),
+        "__inner" => cmd_inner(rest).map_err(End::from),
+        "__exhaust-userns" => Err(End::from(holder::exhaust_userns_then_exec(rest))),
         "-h" | "--help" | "help" => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
         }
         other => return usage(&format!("unknown subcommand '{other}'")),
     };
-    match r {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("bennu-rig {cmd}: error: {e}");
-            if e.starts_with(bennu_rig::receiver::RESYNC) {
-                // A standby behind released output: start a fresh one.
-                return ExitCode::from(bennu_rig::receiver::RESYNC_EXIT);
-            }
-            if e.starts_with(bennu_rig::supervisor::LOST_LEASE) {
-                // A primary another node took over from: come back as standby.
-                return ExitCode::from(bennu_rig::supervisor::LOST_LEASE_EXIT);
-            }
-            ExitCode::FAILURE
-        }
+    if let Err(e) = &r {
+        eprintln!("bennu-rig {cmd}: {e}");
     }
+    ExitCode::from(exit_code(&r))
+}
+
+/// The one map from how a command ended to its exit status: what the
+/// node agent reads to decide what runs next (node.rs).
+fn exit_code(r: &Result<(), End>) -> u8 {
+    match r {
+        Ok(()) => 0,
+        // Every monitor the supervisor holds is the primary's QEMU: one
+        // closing is the primary's end (the rig killed it), not an error.
+        Err(End::PrimaryGone(_)) => 0,
+        // A standby behind released output: start a fresh one.
+        Err(End::Resync(_)) => bennu_rig::receiver::RESYNC_EXIT,
+        // A primary another node took over from: come back as standby.
+        Err(End::LostLease(_)) => bennu_rig::supervisor::LOST_LEASE_EXIT,
+        Err(End::Fatal(_)) => 1,
+    }
+}
+
+/// Ends the process as [`exit_code`] says: for a role thread that ends
+/// it (the standby's detector, which promotes while the main thread
+/// still waits on the replication stream).
+fn exit_with(r: Result<(), End>) -> ! {
+    if let Err(e) = &r {
+        eprintln!("bennu-rig receive: detector: {e}");
+    }
+    std::process::exit(exit_code(&r).into())
 }
 
 fn usage(msg: &str) -> ExitCode {
@@ -375,7 +391,8 @@ fn cmd_emit(args: &[String]) -> Result<(), String> {
 }
 
 /// PoC-A supervisor (see `supervisor.rs`).
-fn cmd_supervise(args: &[String]) -> Result<(), String> {
+/// A bad command line is the outer error; how the supervisor ended, the inner.
+fn cmd_supervise(args: &[String]) -> Result<Result<(), End>, String> {
     let o = options(
         args,
         &[
@@ -583,21 +600,14 @@ fn cmd_supervise(args: &[String]) -> Result<(), String> {
     };
     if check {
         // The node agent's start: refuse what `run` would refuse, touch nothing.
-        return bennu_rig::supervisor::check_config(&cfg);
+        return Ok(bennu_rig::supervisor::check_config(&cfg).map_err(End::from));
     }
-    match bennu_rig::supervisor::run(&cfg) {
-        // Every monitor the supervisor holds is the primary's QEMU: one
-        // closing is the primary's end (the rig killed it), not an error.
-        Err(e) if bennu_rig::qmp::is_closed(&e) => {
-            eprintln!("bennu-rig supervise: the primary ended: {e}");
-            Ok(())
-        }
-        r => r,
-    }
+    Ok(bennu_rig::supervisor::run(&cfg))
 }
 
 /// PoC-A receiver (see `receiver.rs`).
-fn cmd_receive(args: &[String]) -> Result<(), String> {
+/// A bad command line is the outer error; how the receiver ended, the inner.
+fn cmd_receive(args: &[String]) -> Result<Result<(), End>, String> {
     let o = options(
         args,
         &[
@@ -712,6 +722,7 @@ fn cmd_receive(args: &[String]) -> Result<(), String> {
                 journal,
                 plant_early_reemit: early_reemit,
                 inflight,
+                exit: exit_with,
                 probe: o
                     .get("probe")
                     .map(|a| {
@@ -755,8 +766,8 @@ fn cmd_receive(args: &[String]) -> Result<(), String> {
         {
             Err("--plant, --crash-point, --heartbeat and --archive need --ram".into())
         }
-        None => bennu_rig::receiver::run(listen, &dir, &log),
-        Some(r) => bennu_rig::receiver::run_delta(
+        None => Ok(bennu_rig::receiver::run(listen, &dir, &log).map_err(End::from)),
+        Some(r) => Ok(bennu_rig::receiver::run_delta(
             listen,
             &dir,
             &absolute(r)?,
@@ -769,7 +780,7 @@ fn cmd_receive(args: &[String]) -> Result<(), String> {
                 .map(|a| absolute(a))
                 .transpose()?
                 .as_deref(),
-        ),
+        )),
     }
 }
 
