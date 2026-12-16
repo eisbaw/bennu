@@ -1,0 +1,2 @@
+gate: FAST | implementer-reported, not re-run by orchestrator | TASK-0179
+e2e exit=0 487 s load 52-138; cargo fmt --check green; just lint still red on units-test.nix (TASK-0181)
