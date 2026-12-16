@@ -28,7 +28,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 116] = [
+pub const NAMES: [&str; 117] = [
     "gate-kernel",
     "gate",
     "gate-early-release",
@@ -113,6 +113,7 @@ pub const NAMES: [&str; 116] = [
     "reprotect-witness-return",
     "failover-cycles",
     "failover-cycles-5",
+    "failover-cycles-supervisor",
     "node-log-full",
     "node-log-full-complete",
     "witness-silent-client",
@@ -323,7 +324,7 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
         "fence-standby-killed-unprotected" => {
             crate::fence::run(out, seed, name, Fence::StandbyKilled { unprotected: true })
         }
-        "failover-cycles" | "failover-cycles-5" | "failover-cycles-ignore-lease" => {
+        "failover-cycles" | "failover-cycles-5" | "failover-cycles-ignore-lease" | "failover-cycles-supervisor" => {
             crate::cycles::run(out, seed, name)
         }
         "node-log-full" | "node-log-full-complete" | "witness-silent-client" => {

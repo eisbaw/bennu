@@ -573,6 +573,14 @@ pub struct Config {
     pub start_sole: bool,
 }
 
+impl Config {
+    /// The plant this run arms; [`Plant::None`] in a build without plants,
+    /// a constant there, so every plant branch folds away.
+    pub fn plant(&self) -> Plant {
+        if crate::PLANTS { self.plant } else { Plant::None }
+    }
+}
+
 /// PoC-F: the pre-ship rounds of the filling epoch (see `--preship`).
 struct Preship {
     period: Duration,
@@ -1067,12 +1075,12 @@ fn serve(cfg: &Config) -> Ended<()> {
                 shadow,
                 cross_check: *cross_check,
                 pages: cfg.pages,
-                older_pages: (cfg.plant == Plant::XorBase).then(HashMap::new),
+                older_pages: (cfg.plant() == Plant::XorBase).then(HashMap::new),
                 parent: 0,
                 victim: cfg.victim.map(|g| g / delta::PAGE as u64),
                 fail_victim: cfg
                     .victim
-                    .filter(|_| cfg.plant == Plant::FailAfterClear)
+                    .filter(|_| cfg.plant() == Plant::FailAfterClear)
                     .map(|g| g / delta::PAGE as u64),
                 held_dev: None,
                 older_dev: None,
@@ -1131,10 +1139,10 @@ fn serve(cfg: &Config) -> Ended<()> {
     // What the first heartbeats say, before the first session enters its phase.
     PHASE.set(if cfg.start_sole { Phase::Unprotected } else { Phase::Seeding });
     let planted = Arc::new(AtomicBool::new(false));
-    if let Some(word) = cfg.plant.stdin_word() {
+    if let Some(word) = cfg.plant().stdin_word() {
         watch_stdin(Arc::clone(&planted), word);
     }
-    let fake_gone = (cfg.plant == Plant::FalseQemuGone).then(|| Arc::clone(&planted));
+    let fake_gone = (cfg.plant() == Plant::FalseQemuGone).then(|| Arc::clone(&planted));
     let _heartbeats = match cfg.heartbeat {
         Some((to, period)) => {
             let live = Arc::new(start_liveness(&cfg.vm_dir, period)?);
@@ -1155,7 +1163,7 @@ fn serve(cfg: &Config) -> Ended<()> {
          standby {}\nmigrate-parameters {}\n",
         cfg.policy,
         cfg.gate.word(),
-        cfg.plant,
+        cfg.plant(),
         cfg.capture,
         cfg.fuse,
         cfg.standby,
@@ -1206,7 +1214,7 @@ fn serve(cfg: &Config) -> Ended<()> {
         // TASK-0134: the QEMU may have cut for an earlier standby (this one's
         // file starts all zero). A delta rejoin keeps its tracked set instead.
         if fork.is_some() && seed_base.is_none() {
-            if cfg.plant == Plant::NoRestart {
+            if cfg.plant() == Plant::NoRestart {
                 say("planted-no-restart")?;
             } else {
                 restart(&mut qmp, &mut log)?;
@@ -1226,7 +1234,7 @@ fn serve(cfg: &Config) -> Ended<()> {
                 f,
                 &cfg.file,
                 cfg.live_seed,
-                cfg.plant == Plant::SkipSeedPass,
+                cfg.plant() == Plant::SkipSeedPass,
                 &mut log,
             )?;
             if let Some(why) = lost {
@@ -1265,7 +1273,7 @@ fn serve(cfg: &Config) -> Ended<()> {
         // TASK-0135: the queue passes output until the cut it holds before
         // (the first; planted: the second), so a client is not held through
         // the seed, when no generation exists yet to fail over to.
-        let hold_before = if cfg.plant == Plant::LateHold { 1 } else { 0 };
+        let hold_before = if cfg.plant() == Plant::LateHold { 1 } else { 0 };
         let mut holding = !gate.is_queue();
         loop {
             let w = match cfg.policy {
@@ -1306,7 +1314,7 @@ fn serve(cfg: &Config) -> Ended<()> {
                         vcpu,
                         last_cut,
                         last_release,
-                        || cfg.plant == Plant::BlindTrigger && planted.load(Ordering::SeqCst),
+                        || cfg.plant() == Plant::BlindTrigger && planted.load(Ordering::SeqCst),
                         &mut round,
                     );
                     match waited {
@@ -1348,7 +1356,7 @@ fn serve(cfg: &Config) -> Ended<()> {
             if !holding && done == hold_before {
                 gate.hold()?;
                 holding = true;
-                if cfg.plant == Plant::LateHold {
+                if cfg.plant() == Plant::LateHold {
                     say(&format!("planted-late-hold {}", gate.filling()))?;
                 }
             }
@@ -1365,9 +1373,9 @@ fn serve(cfg: &Config) -> Ended<()> {
                 .filter(|_| crash_armed.load(Ordering::SeqCst));
             let last = cfg.epochs.is_some_and(|n| done + 1 >= n);
             let reference = cfg.reference.as_deref().filter(|_| last);
-            let plant_page = last && cfg.plant == Plant::ClearDirtyBit;
+            let plant_page = last && cfg.plant() == Plant::ClearDirtyBit;
             let fail_fused =
-                cfg.plant == Plant::FailFused && !failed_fused && planted.load(Ordering::SeqCst);
+                cfg.plant() == Plant::FailFused && !failed_fused && planted.load(Ordering::SeqCst);
             failed_fused |= fail_fused;
             let (mut r, mut pages, mut batch) = match fork.as_mut() {
                 None => {
@@ -1377,11 +1385,11 @@ fn serve(cfg: &Config) -> Ended<()> {
                 Some(f) => {
                     let plants = ForkPlants {
                         clear_page: plant_page,
-                        dev_field: cfg.plant == Plant::DevField,
-                        dev_delta_base: cfg.plant == Plant::DevDeltaBase,
+                        dev_field: cfg.plant() == Plant::DevField,
+                        dev_delta_base: cfg.plant() == Plant::DevDeltaBase,
                         fail_fused,
-                        drop_vq: cfg.plant == Plant::DropVq,
-                        reship_rom_byte: cfg.plant == Plant::ReshipRomByte,
+                        drop_vq: cfg.plant() == Plant::DropVq,
+                        reship_rom_byte: cfg.plant() == Plant::ReshipRomByte,
                     };
                     let keep = Keep {
                         reference,
@@ -1395,9 +1403,9 @@ fn serve(cfg: &Config) -> Ended<()> {
             // Read once the guest is stopped: a frame produced after arming
             // belongs to this epoch or a later one, so it is never shipped.
             let armed = planted.load(Ordering::SeqCst);
-            let early = armed && cfg.plant == Plant::EarlyRelease;
-            let stall = armed && cfg.plant == Plant::StallMidShip;
-            let ahead = armed && cfg.plant == Plant::ReleaseAhead && !released_ahead;
+            let early = armed && cfg.plant() == Plant::EarlyRelease;
+            let stall = armed && cfg.plant() == Plant::StallMidShip;
+            let ahead = armed && cfg.plant() == Plant::ReleaseAhead && !released_ahead;
             r.skipped = w.skipped;
             if let Some((rounds, pages, bytes)) = pre_done {
                 (r.pre_rounds, r.pre_pages, r.pre_bytes) = (Some(rounds), Some(pages), Some(bytes));
@@ -1408,7 +1416,7 @@ fn serve(cfg: &Config) -> Ended<()> {
             if delta.is_none() && fork.is_none() {
                 r.bytes = file_len(&cfg.file)?;
             }
-            if last && cfg.plant == Plant::DropPage {
+            if last && cfg.plant() == Plant::DropPage {
                 let p = pages
                     .pop()
                     .ok_or("plant void: the last batch has no changed page to drop")?;
@@ -1457,7 +1465,7 @@ fn serve(cfg: &Config) -> Ended<()> {
                     (None, Some(f), Some(b)) => {
                         r.bytes = (b.header.line().len() + b.payload.len()) as u64;
                         r.encoded_t = Some(now_ns());
-                        if cfg.plant == Plant::ReleaseOnSend {
+                        if cfg.plant() == Plant::ReleaseOnSend {
                             // Planted: out before the ack; the ack still marks.
                             r.released_t = now_ns();
                             gate.release(r.epoch)?;
@@ -1468,7 +1476,7 @@ fn serve(cfg: &Config) -> Ended<()> {
                         let mut granted = None;
                         let mut ask = |waited: Duration| {
                             let s = serving.as_ref().ok_or("unprotected-after without a lease")?;
-                            granted = ask_sole(s, epoch, waited, cfg.plant, &mut log)?;
+                            granted = ask_sole(s, epoch, waited, cfg.plant(), &mut log)?;
                             Ok(granted.is_some())
                         };
                         let seed_bytes = if PHASE.get() == Phase::Seeding { b.payload.len() } else { 0 };
@@ -1508,11 +1516,11 @@ fn serve(cfg: &Config) -> Ended<()> {
                     say(&format!("release-ahead-wait {}", r.epoch))?;
                     wait_held_filling(&mut gate, PLANT_WAIT)?;
                 }
-                if cfg.plant != Plant::ReleaseOnSend {
+                if cfg.plant() != Plant::ReleaseOnSend {
                     // TASK-0158: cut capture, one batch in flight (the path that
                     // goes sole); measured to the release, not to the ack.
                     if let (Some(s), Some(_), Some(sent)) = (&serving, &batch, r.encoded_t)
-                        && cfg.plant != Plant::ReleaseOnAnyAck
+                        && cfg.plant() != Plant::ReleaseOnAnyAck
                     {
                         let waited = Duration::from_nanos(now_ns().saturating_sub(sent));
                         still_holder(s, r.epoch, waited, cfg, &mut log)?;
@@ -1543,7 +1551,7 @@ fn serve(cfg: &Config) -> Ended<()> {
                     say(&format!("missed-page {:#x}", p * delta::PAGE as u64))?;
                 }
                 if !matches!(
-                    cfg.plant,
+                    cfg.plant(),
                     Plant::ClearDirtyBit | Plant::FailAfterClear | Plant::SkipSeedPass | Plant::NoRestart
                 ) {
                     return Err(format!(
@@ -1561,7 +1569,7 @@ fn serve(cfg: &Config) -> Ended<()> {
                         cfg.inflight,
                         &link,
                         &log,
-                        cfg.plant == Plant::ReleaseNext,
+                        cfg.plant() == Plant::ReleaseNext,
                     )?);
                 }
                 enter(cfg, serving.as_ref().map(|s| s.term), Phase::Protected)?;
@@ -1713,7 +1721,8 @@ impl Pipe {
             r.release_us = Some((now_ns() - r.released_t) / 1000);
             self.released_through = epoch;
         }
-        if self.release_next
+        if crate::PLANTS
+            && self.release_next
             && let Some(next) = self.inflight.front_mut()
             && self.released_through < next.epoch
         {
@@ -2070,9 +2079,12 @@ fn cut_fork(
     hold: Option<CrashPoint>,
 ) -> Result<(EpochRecord, ForkBatch)> {
     let reference = keep.reference;
-    let plant = plants.clear_page;
+    // Each plant read tests crate::PLANTS first, a constant, so without
+    // plants the branches go already in MIR (a struct on the stack would
+    // keep them as dead code).
+    let plant = crate::PLANTS && plants.clear_page;
     let epoch = gate.filling();
-    let fail_planted = f.fail_victim.is_some() && !seed;
+    let fail_planted = crate::PLANTS && f.fail_victim.is_some() && !seed;
     let fused = f.fuse
         && gate.is_queue()
         && !f.cross_check
@@ -2081,7 +2093,7 @@ fn cut_fork(
         && hold.is_none()
         && !plant
         && !fail_planted;
-    if plants.fail_fused && !fused {
+    if crate::PLANTS && plants.fail_fused && !fused {
         return Err(format!(
             "plant void: epoch {epoch}: --plant fail-fused armed on a cut that is not fused"
         ));
@@ -2132,7 +2144,7 @@ fn cut_fork(
             args.push_str(r#", "skip-zero": true"#);
         }
     }
-    if keep.dev.is_none() && reference.is_none() && !plants.dev_field {
+    if keep.dev.is_none() && reference.is_none() && !(crate::PLANTS && plants.dev_field) {
         args.push_str(r#", "vmdesc": false"#);
     }
     if let Some(p) = plant_page {
@@ -2144,7 +2156,7 @@ fn cut_fork(
     if f.frames {
         args.push_str(r#", "frames": true"#);
     }
-    if plants.drop_vq {
+    if crate::PLANTS && plants.drop_vq {
         args.push_str(&format!(r#", "plant-drop-vq": {DROP_VQ}"#));
         say(&format!("planted-drop-vq {DROP_VQ} epoch {epoch}"))?;
     }
@@ -2164,7 +2176,7 @@ fn cut_fork(
         (Some(v), Some(sh)) if !seed => {
             let c = compare(sh);
             let hit = c.2.binary_search(&v).is_ok();
-            (Some(c), hit)
+            (Some(c), crate::PLANTS && hit)
         }
         _ => (None, false),
     };
@@ -2174,7 +2186,7 @@ fn cut_fork(
             _ => None,
         };
         let migrate_t = now_ns();
-        let extra = match (fail, fused, plants.fail_fused) {
+        let extra = match (fail, fused, (crate::PLANTS && plants.fail_fused)) {
             (true, _, _) => r#", "plant-fail-after-clear": true"#,
             (false, true, true) => r#", "resume": true, "plant-fail-after-clear": true"#,
             (false, true, false) => r#", "resume": true"#,
@@ -2194,7 +2206,7 @@ fn cut_fork(
     // it stopped by its own failed fused cut).
     let mut cont = true;
     let (reply, completed_t) = match first {
-        Ok(r) if !fail && !plants.fail_fused => {
+        Ok(r) if !fail && !(crate::PLANTS && plants.fail_fused) => {
             resumed = fused;
             (r, completed_t)
         }
@@ -2208,7 +2220,7 @@ fn cut_fork(
                 f.fail_victim = None;
                 say(&format!("planted-fail {epoch}"))?;
             }
-            if plants.fail_fused {
+            if crate::PLANTS && plants.fail_fused {
                 say(&format!("planted-fail-fused {epoch}"))?;
             }
             let (r, after) = retry_cut(qmp, epoch, fused && !fail, &cut_cmd, &e)?;
@@ -2271,7 +2283,7 @@ fn cut_fork(
         .and_then(|mut c| c.read_exact(&mut payload))
         .map_err(|e| format!("{}: {} bytes: {e}", file.display(), payload.len()))?;
     let dev = payload.split_off(blob_at);
-    if plants.reship_rom_byte && !seed && n("blocks")? > 0 {
+    if crate::PLANTS && plants.reship_rom_byte && !seed && n("blocks")? > 0 {
         // The blocks section ends where the frames (or the device state)
         // begin; its last byte is the last block's last.
         let at = blob_at - size("frames")? - 1;
@@ -2280,7 +2292,7 @@ fn cut_fork(
     }
     keep_dev_state(keep.dev, epoch, &dev)?;
     let mut dev = dev;
-    if plants.dev_field {
+    if crate::PLANTS && plants.dev_field {
         let at = dev_field_offset(&dev)?;
         dev[at] ^= DEV_FIELD_XOR;
         say(&format!("planted-dev-field {DEV_FIELD} epoch {epoch}"))?;
@@ -2293,7 +2305,7 @@ fn cut_fork(
     let planted_dev = f
         .older_dev
         .as_ref()
-        .filter(|o| plants.dev_delta_base && Some(*o) != f.held_dev.as_ref())
+        .filter(|o| crate::PLANTS && plants.dev_delta_base && Some(*o) != f.held_dev.as_ref())
         .and_then(|older| devdelta::encode(&dev, older));
     let encoded_dev = match planted_dev {
         Some(enc) => {
@@ -2333,7 +2345,7 @@ fn cut_fork(
         .is_some_and(|v| shipped.pages.binary_search(&v).is_ok());
     // PoC-H: encoded against the shadow before it takes this batch.
     let planted_xor = match (&f.older_pages, f.shadow.as_deref()) {
-        (Some(older), Some(sh)) if !seed => shipped
+        (Some(older), Some(sh)) if crate::PLANTS && !seed => shipped
             .pages
             .iter()
             .rev()
@@ -2512,7 +2524,7 @@ pub fn check_config(cfg: &Config) -> Result<()> {
             }
         ) && cfg.gate == GateKind::Queue
             && matches!(cfg.policy, Policy::Output { .. } | Policy::Periodic { .. })
-            && matches!(cfg.plant, Plant::None | Plant::ReleaseNext)
+            && matches!(cfg.plant(), Plant::None | Plant::ReleaseNext)
             && cfg.crash_point.is_none()
             && cfg.epochs.is_none()
             && cfg.keep_ram.is_none();
@@ -2553,7 +2565,7 @@ pub fn check_config(cfg: &Config) -> Result<()> {
         // The cross-check's shadow starts all zero, not as the old RAM.
         return Err("--seed-base needs --live-seed N and --capture cut".into());
     }
-    match cfg.plant {
+    match cfg.plant() {
         Plant::SkipSeedPass if cfg.live_seed == 0 => {
             Err("--plant skip-seed-pass needs --live-seed N".into())
         }
@@ -2611,7 +2623,7 @@ pub fn check_config(cfg: &Config) -> Result<()> {
         _ if (cfg.crash_point.is_some() || cfg.keep_ram.is_some()) && !fork => {
             Err("--crash-point and --keep-ram need --capture cut or cut-checked".into())
         }
-        _ if cfg.crash_point.is_some() && cfg.plant.stdin_word().is_some() => Err(
+        _ if cfg.crash_point.is_some() && cfg.plant().stdin_word().is_some() => Err(
             "--crash-point is armed through stdin, as is this --plant: give one of them".into(),
         ),
         _ if cfg
@@ -3310,7 +3322,7 @@ fn standby_lost(s: &Serving, why: &str, epoch: u64, cfg: &Config, log: &mut Sink
     log.write_all(format!("{} {line}\n", now_ns()).as_bytes())
         .and_then(|()| log.flush())
         .map_err(|e| format!("supervisor log: {e}"))?;
-    if cfg.plant == Plant::ExitOnStreamError {
+    if cfg.plant() == Plant::ExitOnStreamError {
         say("planted-exit-on-stream-error")?;
         return Err(why.into());
     }
@@ -3338,7 +3350,7 @@ fn claim_sole(s: &Serving, epoch: u64, cfg: &Config, log: &mut Sink) -> Ended<u6
     let bound = cfg.unprotected_after.ok_or("the sole path without --unprotected-after")?;
     let since = Instant::now();
     loop {
-        if let Some(term) = ask_sole(s, epoch, since.elapsed(), cfg.plant, log)? {
+        if let Some(term) = ask_sole(s, epoch, since.elapsed(), cfg.plant(), log)? {
             return Ok(term);
         }
         thread::sleep(bound);
@@ -3372,7 +3384,7 @@ fn go_sole(
     };
     let s = serving.as_mut().ok_or("sole without a lease")?;
     s.term = term;
-    let hello_term = if cfg.plant == Plant::StaleHello {
+    let hello_term = if cfg.plant() == Plant::StaleHello {
         say(&format!("planted-stale-hello {}", term - 1))?;
         term - 1
     } else {

@@ -1,0 +1,21 @@
+# The node agent: one per data host, from /etc/bennu/node.conf (node.rs
+# documents the file). It runs QEMU, the output gate and the supervisor or
+# the standby's receiver as its children, all in this unit's cgroup.
+[Unit]
+Description=Bennu node agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=@out@/bin/bennu node --config /etc/bennu/node.conf
+Restart=on-failure
+# Longer than a failover takes (detection, the witness's fence and grant,
+# well under a second): a node whose guest died with it comes back after
+# the standby took over, and so as a standby. Restarted sooner it could
+# still hold the lease and boot a fresh guest as primary.
+RestartSec=5
+# Stopping the node stops QEMU and the role with it.
+KillMode=control-group
+
+[Install]
+WantedBy=multi-user.target

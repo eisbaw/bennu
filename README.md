@@ -90,8 +90,33 @@ just weather            # network weather matrix (loss, bursts, outages)
 just reprotect          # repeated failover and re-protection
 ```
 
-`bennu-rig node --config FILE` runs one node (primary or standby, chosen
-by the witness's lease) from a plain-text config.
+## Install (shipping package)
+
+The shipping package is `bennu` (node agent, witness and the roles the
+node runs, built without the test rig's fault plants), the fork's QEMU
+without plants, and two systemd units:
+
+```
+nix build .#bennu                                  # result/bin/bennu, result/bin/qemu-system-x86_64
+nix copy --to ssh://root@HOST .#bennu              # the whole closure to a host
+ssh root@HOST nix-env -p /nix/var/nix/profiles/bennu --set $(nix path-info .#bennu)
+```
+
+On the host, link the unit you need from
+`/nix/var/nix/profiles/bennu/lib/systemd/system/` into `/etc/systemd/system/`:
+
+- `bennu-node.service` on each data host: `bennu node --config
+  /etc/bennu/node.conf` (the format is in `crates/bennu-rig/src/node.rs`;
+  its `qemu-arg` lines name the packaged QEMU). It restarts on failure
+  after 5 s, longer than a failover takes, so a node that lost its guest
+  comes back as a standby.
+- `bennu-witness.service` on the third host: `bennu witness
+  $BENNU_WITNESS_ARGS` from `/etc/bennu/witness.env`; its lease lives in
+  `/var/lib/bennu`.
+
+`just release-check` shows the package holds no plant, and `just
+units-test` runs both units under systemd in a NixOS VM. In the rig the
+same node agent is `bennu-rig node --config FILE`.
 
 ## Known limits
 
@@ -99,4 +124,5 @@ by the witness's lease) from a plain-text config.
 - RAM-only guests, one NIC, one standby.
 - No link encryption yet (planned: a host WireGuard tunnel).
 - The fork's checkpoint stream is not loadable by stock QEMU.
-- Test-only fault plants are still compiled into the fork.
+- Real fencing (power control) is not built yet: the witness's fence
+  agent is the rig's.

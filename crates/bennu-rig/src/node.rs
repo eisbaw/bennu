@@ -210,6 +210,7 @@ pub fn parse(text: &str) -> Result<Config> {
         receive: recv,
         plant_ignore_lease: match one.get("plant").copied() {
             None => false,
+            Some(_) if !crate::PLANTS => return Err(format!("config: plant: {}", crate::NO_PLANTS)),
             Some("ignore-lease") => true,
             Some(p) => return Err(format!("config: plant {p}: known: ignore-lease")),
         },
@@ -228,7 +229,9 @@ pub fn parse(text: &str) -> Result<Config> {
 /// as primary whatever the lease says). Pure.
 pub fn decide(cfg: &Config, lease: &witness::Lease, first: bool) -> Role {
     match cfg.role {
-        Role::Primary if (first && cfg.plant_ignore_lease) || lease.holder == cfg.name => Role::Primary,
+        Role::Primary if (first && crate::PLANTS && cfg.plant_ignore_lease) || lease.holder == cfg.name => {
+            Role::Primary
+        }
         _ => Role::Standby,
     }
 }
@@ -370,7 +373,7 @@ pub fn run(cfg: &Config, config_path: &Path) -> Result<()> {
         let lease = wait_lease(cfg, &mut log)?;
         let role = decide(cfg, &lease, first);
         first = false;
-        if cfg.plant_ignore_lease && role == Role::Primary && lease.holder != cfg.name {
+        if crate::PLANTS && cfg.plant_ignore_lease && role == Role::Primary && lease.holder != cfg.name {
             log.line(&format!("planted-ignore-lease holder {}", lease.holder))?;
         }
         let next = match role {
@@ -402,7 +405,9 @@ fn check_supervise(cfg: &Config) -> Result<()> {
             let err = String::from_utf8_lossy(&out.stderr);
             return Err(format!(
                 "the supervisor refuses this config: {}",
-                err.trim().trim_start_matches("bennu-rig supervise: error: ")
+                err.trim()
+                    .trim_start_matches("bennu-rig supervise: error: ")
+                    .trim_start_matches("bennu supervise: error: ")
             ));
         }
     }
@@ -553,6 +558,8 @@ fn role_dir(cfg: &Config, files: &[&str], log: &mut NodeLog) -> Result<PathBuf> 
 /// `standby-*` removed first: their redo records sit on the RAM tmpfs,
 /// and nothing reads them once their receiver ended.
 fn fresh_store(cfg: &Config, log: &mut NodeLog) -> Result<PathBuf> {
+    // On a tmpfs it is gone after a reboot: made, not required.
+    fs::create_dir_all(&cfg.store).map_err(|e| format!("{}: {e}", cfg.store.display()))?;
     let entries = fs::read_dir(&cfg.store).map_err(|e| format!("{}: {e}", cfg.store.display()))?;
     for e in entries {
         let p = e.map_err(|e| format!("{}: {e}", cfg.store.display()))?.path();
@@ -589,6 +596,9 @@ fn start_qemu(cfg: &Config, role: Role, log: &mut NodeLog) -> Result<Child> {
         fs::rename(dir, &old).map_err(|e| format!("{} -> {}: {e}", dir.display(), old.display()))?;
     }
     fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if let Some(parent) = cfg.ram_file.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
     // Truncated first: a standby's RAM starts as generation 0, all zero.
     File::create(&cfg.ram_file)
         .and_then(|f| f.set_len(cfg.ram_bytes))
@@ -704,7 +714,7 @@ fn spawn_role(kids: &mut Kids, sub: &str, args: &[String], logs: &Path, log: &mu
         use std::io::BufRead;
         for line in std::io::BufReader::new(pipe).lines().map_while(|l| l.ok()) {
             let _ = writeln!(sink, "{line}");
-            let _ = writeln!(std::io::stderr(), "bennu-rig node: {name}: {line}");
+            let _ = writeln!(std::io::stderr(), "node: {name}: {line}");
         }
     });
     log.line(&format!("{name} pid {}", child.id()))?;
@@ -789,7 +799,7 @@ impl NodeLog {
 
     fn line(&mut self, text: &str) -> Result<()> {
         let line = format!("{} {text}\n", now_ns());
-        let _ = write!(std::io::stderr(), "bennu-rig node: {line}");
+        let _ = write!(std::io::stderr(), "node: {line}");
         self.0.write_all(line.as_bytes()).map_err(|e| format!("node log: {e}"))
     }
 }

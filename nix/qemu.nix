@@ -10,6 +10,10 @@
   runCommand,
   # The submodule checkout (a path), read at eval time for the .wrap files.
   qemuDir,
+  # The test rig's planted bugs and faults (x-bennu-cut plant-*,
+  # x-bennu-release plant-ahead, filter-bennu x-plant-passthrough). Off in
+  # the shipping build: any QMP client could open the output gate.
+  plants ? false,
   pkg-config,
   meson,
   ninja,
@@ -89,10 +93,11 @@ let
     "--enable-replication"
     "--enable-colo-proxy"
     "--audio-drv-list="
-  ];
+  ]
+  ++ lib.optional plants "--enable-bennu-plants";
 in
 stdenv.mkDerivation {
-  pname = "qemu-bennu";
+  pname = if plants then "qemu-bennu-rig" else "qemu-bennu";
   version = lib.fileContents (qemuDir + "/VERSION");
   # qemuDir is only the qemu/ subtree, so edits elsewhere never rebuild QEMU.
   # (Not cleanSource: Nix already passes only tracked files, and cleanSource
@@ -138,7 +143,7 @@ stdenv.mkDerivation {
     unset CPP
   '';
 
-  passthru = { inherit configureFlags subprojects; };
+  passthru = { inherit configureFlags subprojects plants; };
 
   meta = {
     description = "QEMU from the bennu submodule (x86_64-softmmu, KVM, COLO proxy, replication)";

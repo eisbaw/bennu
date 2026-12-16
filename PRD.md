@@ -119,7 +119,9 @@ Every design choice and test traces back to one of these.
   with an earlier receiver's records (MPED review C3, C4; the node gives
   each standby a fresh all-zero RAM file, the receiver does not, since
   the parked delta rejoin keeps the old one). Anything else ends the node, after it stopped its
-  children: restarting it is the host's job (TASK-0139). Its evidence
+  children: restarting it is the host's job (`bennu-node.service`,
+  `Restart=on-failure` after 5 s, longer than a failover, so a node that
+  lost its guest comes back a standby; TASK-0139). Its evidence
   logs, and its children's, are bounded and best effort (`logs bounded`,
   TASK-0164: rotated at 32 MiB, one older copy; a failed write is
   reported on stderr and dropped, so a full file system costs evidence,
@@ -324,8 +326,10 @@ returning after promotion.
 - QEMU changes are kept as a clean, rebasable commit series on the fork branch,
   so they can be reviewed and, if ever wanted, sent upstream.
 - Two QEMU builds from the same configure flags: an incremental out-of-tree
-  meson/ninja build for development (`just qemu-build`), and `nix build .#qemu`
-  (`just qemu-nix`, recorded commit only) for parity and lab deployment.
+  meson/ninja build for development (`just qemu-build`), and `nix build
+  .#qemu-rig` (`just qemu-nix`, recorded commit only) for parity. Both have
+  the rig's plants (`--enable-bennu-plants`); `.#qemu`, in the shipping
+  package `.#bennu`, has none (TASK-0162).
   Recipes pick the binary via `QEMU_BIN`, defaulting to the dev build.
   QEMU's meson subprojects are not in the git tree and are pre-fetched by Nix
   so the sandboxed build needs no network. The derivation is `nix/qemu.nix`;
@@ -1116,11 +1120,11 @@ unless noted; the task named carries the remaining work.
 | Re-protection after standby loss and after failover | done (about 2.2 s at 128 MiB) |
 | Seeding at size over a real link | partial: live seed passes until small or not shrinking, first-cut pause 4-22 ms over 100 Mbit and 1 Gbit at 8 GiB, within 3x steady or named (TASK-0155); pass 1 holds QEMU's main loop 111-135 ms at 8 GiB: TASK-0152 |
 | Guest reboot under protection | done (TASK-0056) |
-| Node agent from one config file | done (TASK-0137); restart rules: TASK-0139 |
+| Node agent from one config file | done (TASK-0137); restarted by systemd: a killed receiver or supervisor ends the node, which comes back a standby and is re-protected (`reprotect-receiver-killed`, `failover-cycles-supervisor`, TASK-0139) |
 | Immediate takeover when QEMU dies | done on the rig (TASK-0133: the supervisor says QEMU is gone; kill -> promoted 39-82 ms at load ~57, was 388-916 ms waiting out the silent bound) |
 | Witness lease survives power loss | missing: TASK-0094 |
-| Release build without fault plants | missing: TASK-0162 |
-| Packaging, systemd units, shipping binary name | missing: TASK-0139 |
+| Release build without fault plants | done: `bennu` and QEMU of `.#bennu` carry no plant (`just release-check`, TASK-0162) |
+| Packaging, systemd units, shipping binary name | done: `.#bennu` (`bennu`, QEMU, `bennu-node` and `bennu-witness` units), `nix copy`-able; units run under systemd in a NixOS VM (`just units-test`); no fence-agent unit until a real fence (TASK-0011) |
 | Operator status command | partial (status file: phase, degraded; TASK-0169): TASK-0142 |
 | Link security | missing: TASK-0141 |
 | Two physical hosts, power pulled; p99 failover (milestones 3, 5) | missing, blocked on lab hardware: TASK-0011, TASK-0012, TASK-0140 |

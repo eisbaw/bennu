@@ -4,8 +4,24 @@ version = "0.1.0"
 edition.workspace = true
 publish.workspace = true
 description = "Local namespace rig: nodes, switch, link cuts, captures, kill, seed -> schedule"
+# `cargo run -p bennu-rig` (every recipe) runs the rig, not the shipping `bennu`.
+default-run = "bennu-rig"
 
 [dependencies]
 bennu-wire = { path = "../bennu-wire" }
 bennu-pagecodec = { path = "../bennu-pagecodec" }
 bennu-harness = { path = "../bennu-harness" }
+
+[features]
+# The rig's planted bugs and faults. The shipping package (nix/bennu.nix)
+# builds `bennu` without them.
+default = ["plants"]
+plants = []
+
+[[bin]]
+name = "bennu-rig"
+path = "src/main.rs"
+
+[[bin]]
+name = "bennu"
+path = "src/bin/bennu.rs"

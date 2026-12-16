@@ -69,6 +69,18 @@ e2e: test qemu-gitlink-check qemu-bin guest
     timeout --kill-after=10s 10m cargo run -q --locked -p bennu-rig -- selftest --out "target/e2e/$(date +%Y%m%dT%H%M%S)-$$" \
         || { st=$?; [ "$st" -ne 124 ] || echo "error: the rig run exceeded the 10 min e2e budget" >&2; exit "$st"; }
 
+# Shipping package (.#bennu, linked at result-bennu): no plant fingerprint in its bennu or
+# QEMU while the rig builds have them all, and its systemd units pass systemd-analyze verify
+release-check: qemu-bin
+    nix build .#bennu -o result-bennu
+    cargo build --locked -p bennu-rig --bin bennu-rig
+    scripts/release-check.sh result-bennu target/debug/bennu-rig build/qemu/qemu-system-x86_64
+
+# The shipping units under systemd in a NixOS VM (nix/units-test.nix): both start, a
+# kill -9 of each is restarted, the witness reads its lease back
+units-test:
+    nix build .#units-test -L -o result-units-test
+
 # Re-judge a run from its artifact directory alone (e.g. target/e2e/<run>/unprotected);
 # exit 0 if the recorded verdict is reproduced byte for byte
 replay dir:
@@ -138,7 +150,7 @@ qemu-check:
 qemu-describe: qemu-check
     @git -C qemu describe --dirty --always --abbrev=12
 
-# Incremental QEMU build in build/qemu, same flags and subprojects as .#qemu
+# Incremental QEMU build in build/qemu, same flags and subprojects as .#qemu-rig (plants on)
 qemu-build: qemu-check
     #!/usr/bin/env bash
     set -euo pipefail
@@ -158,7 +170,8 @@ qemu-build: qemu-check
     fi
     ninja -C "$build" qemu-system-x86_64
 
-# Nix build of the qemu commit recorded in HEAD, linked at result-qemu
+# Nix build of the qemu commit recorded in HEAD with the rig's plants (.#qemu-rig, parity with
+# the dev build), linked at result-qemu
 qemu-nix: qemu-check
     #!/usr/bin/env bash
     set -euo pipefail
@@ -172,7 +185,7 @@ qemu-nix: qemu-check
         echo "Commit in qemu/, then commit the qemu gitlink here, before a Nix build." >&2
         exit 1
     fi
-    nix build .#qemu -o result-qemu
+    nix build .#qemu-rig -o result-qemu
 
 # PoC-A soak: SCENARIO (poc or poc-early-release) for seeds FIRST..FIRST+N-1,
 # one run at a time; counts runs that gave their acceptance/journey.expected
@@ -515,7 +528,9 @@ weather-short seed="1": qemu-bin guest
 # primary back as standby and re-protected by the nodes, one checker run per kill) and its plant
 # (the returning node starts as primary against the lease: FAIL promoted-before-kill), with the
 # per-round timing (`failover-cycles` files); failover-cycles-5 (ten role changes, then each node
-# must hold at most one store, one old VM directory and ROLE_DIRS_KEPT role directories: `dirs`)
+# must hold at most one store, one old VM directory and ROLE_DIRS_KEPT role directories: `dirs`);
+# failover-cycles-supervisor (each round kills the primary's supervisor: the node ends, restarts as
+# its unit would and comes back a standby, TASK-0139)
 reprotect n="3": qemu-bin guest
     #!/usr/bin/env bash
     set -euo pipefail
@@ -524,7 +539,7 @@ reprotect n="3": qemu-bin guest
     mkdir -p "$dir"
     bad=0
     for r in $(seq 1 {{ n }}); do
-        for s in poc-c-reseed-oracle poc-c-reseed-skip-pass poc-c-reseed-no-restart reprotect-cycles reprotect-witness-return reprotect-stale-hello failover-cycles failover-cycles-5 failover-cycles-ignore-lease; do
+        for s in poc-c-reseed-oracle poc-c-reseed-skip-pass poc-c-reseed-no-restart reprotect-cycles reprotect-witness-return reprotect-stale-hello failover-cycles failover-cycles-5 failover-cycles-ignore-lease failover-cycles-supervisor; do
             if target/debug/bennu-rig scenario "$s" --out "$dir/$s-r$r" --seed "$r" >"$dir/$s-r$r.log" 2>&1; then
                 echo "$s run $r: $(grep -hE '^(outcome|verdict)' "$dir/$s-r$r/oracle" "$dir/$s-r$r/verdict" 2>/dev/null | tr '\n' ' ')"
             else
