@@ -62,6 +62,7 @@ pub mod tcpopt;
 pub mod timers;
 pub mod topology;
 pub mod trigger;
+pub mod tunnel;
 pub mod vm;
 pub mod waterlevel;
 pub mod weather;

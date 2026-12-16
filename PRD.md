@@ -1135,7 +1135,7 @@ unless noted; the task named carries the remaining work.
 | Release build without fault plants | done: `bennu` and QEMU of `.#bennu` carry no plant (`just release-check`, TASK-0162) |
 | Packaging, systemd units, shipping binary name | done: `.#bennu` (`bennu`, QEMU, `bennu-node` and `bennu-witness` units), `nix copy`-able; units run under systemd in a NixOS VM (`just units-test`); no fence-agent unit until a real fence (TASK-0011) |
 | Operator status command | done: `bennu status` (role, term, phase, newest acked epoch and its age; exit 1 unless a standby or a protected primary); journeys check it reads protected -> unprotected within 2 s of a lost standby and seeding -> protected on a rejoin (TASK-0142) |
-| Link security | missing: TASK-0141 |
+| Link security | partial: replication, heartbeats and probe through a host WireGuard tunnel measured on the rig (`-wg` eval cells: hold, failover and detection unchanged within 3 runs, seed ranges overlap; eval/comparison.md); the witness link, spoofed-source refusal and the node configs on tunnel addresses: TASK-0141 AC 2 |
 | Two physical hosts, power pulled; p99 failover (milestones 3, 5) | missing, blocked on lab hardware: TASK-0011, TASK-0012, TASK-0140 |
 
 Out of MVP: more than one standby, writable disks, planned switchover

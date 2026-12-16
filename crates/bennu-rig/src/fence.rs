@@ -319,6 +319,8 @@ pub struct Opts {
     /// TASK-0116: after the journey, the old primary rejoins
     /// (`rejoin.rs`); the standby keeps its promoted generation for that.
     pub rejoin: Option<crate::rejoin::Mode>,
+    /// TASK-0141: the replication path through WireGuard ([`crate::tunnel`]).
+    pub wg: bool,
 }
 
 /// The replication outage of [`Opts::blip_first`]: past the 50 ms
@@ -462,6 +464,9 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         }
     })?;
     let mut rig = Rig::build(out)?;
+    if opts.wg {
+        crate::tunnel::up(&mut rig)?;
+    }
     if let Some(ms) = opts.client_rto_min_ms {
         rig.client_rto_min(ms)?;
     }
