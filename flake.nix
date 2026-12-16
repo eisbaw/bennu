@@ -49,8 +49,9 @@
         tcpdump
         procps
         iputils
-        # TASK-0141: the -wg eval cells' tunnel
+        # TASK-0141: the rig's WireGuard tunnel and its source filter
         wireguard-tools
+        nftables
         coreutils
       ];
 

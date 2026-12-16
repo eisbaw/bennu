@@ -1294,10 +1294,16 @@ pub(crate) fn start_witness(
 /// standby promotes only on a grant): starts both, the primary holding
 /// term [`FIRST_TERM`]. Returns the witness and the receiver's arguments
 /// that name it.
-/// The witness's address: claims over TCP, heartbeats over UDP.
+/// The witness's address: claims over TCP, heartbeats over UDP; its
+/// tunnel address once the rig brought the tunnel up ([`crate::tunnel`]).
 pub(crate) fn witness_addr() -> SocketAddr {
+    let ip = if crate::tunnel::enabled() {
+        crate::tunnel::addr(WITNESS)
+    } else {
+        topo::addr(WITNESS, topo::Segment::Wit).expect("the witness has an address")
+    };
     SocketAddr::from((
-        topo::addr(WITNESS, topo::Segment::Wit).expect("the witness has an address"),
+        ip,
         WITNESS_PORT,
     ))
 }

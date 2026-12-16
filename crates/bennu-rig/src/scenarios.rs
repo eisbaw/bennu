@@ -28,7 +28,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 119] = [
+pub const NAMES: [&str; 123] = [
     "gate-kernel",
     "gate",
     "gate-early-release",
@@ -119,6 +119,10 @@ pub const NAMES: [&str; 119] = [
     "node-log-full",
     "node-log-full-complete",
     "witness-silent-client",
+    "node-tunnel",
+    "forge-heartbeat",
+    "forge-claim",
+    "forge-ack",
     "failover-cycles-ignore-lease",
     "fence-witness-unreachable",
     "fence-freeze-qemu",
@@ -330,9 +334,10 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
             crate::cycles::run(out, seed, name)
         }
         "failover-restart-now" | "failover-restart-now-fresh-boot" => crate::cycles::run_restart_now(out, seed, name),
-        "node-log-full" | "node-log-full-complete" | "witness-silent-client" => {
+        "node-log-full" | "node-log-full-complete" | "witness-silent-client" | "node-tunnel" => {
             crate::nodefault::run(out, seed, name)
         }
+        "forge-heartbeat" | "forge-claim" | "forge-ack" => crate::forge::run(out, name),
         "partition-old-primary-returns-late-ack" => {
             crate::fence::run(out, seed, name, Fence::ReturnsLateAck { any: false })
         }

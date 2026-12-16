@@ -2230,5 +2230,8 @@ Reading notes.
   fault in any run, and heartbeat gaps stay at the 10 ms period plus
   scheduler noise (12.3 ms worst, wg).
 - One kernel and one CPU pool: veth plus WireGuard measures the
-  protocol's extra work, not a NIC's. The witness link and spoofed
-  traffic are not covered here (TASK-0141 AC 2).
+  protocol's extra work, not a NIC's. Measured with the witness and
+  fence traffic clear; since TASK-0141 AC 2 the rig's tunnel also
+  carries the witness traffic (a three-node mesh) and every node drops
+  packets for a tunnel address that did not come out of `wg0`; these
+  cells were not re-run after that change.

@@ -4110,7 +4110,7 @@ fn repl_addr() -> std::net::Ipv4Addr {
 
 /// `node`'s replication address: on the replication segment, or the
 /// WireGuard tunnel's once a `-wg` cell brought it up ([`crate::tunnel`]).
-fn repl_addr_of(node: &str) -> std::net::Ipv4Addr {
+pub(crate) fn repl_addr_of(node: &str) -> std::net::Ipv4Addr {
     if crate::tunnel::enabled() {
         return crate::tunnel::addr(node);
     }

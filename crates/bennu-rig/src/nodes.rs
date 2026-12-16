@@ -34,8 +34,9 @@ pub(crate) fn peer_of(node: &str) -> &'static str {
     if node == PRIMARY { STANDBY } else { PRIMARY }
 }
 
+/// `node`'s replication address: the tunnel's once the rig brought it up.
 fn repl(node: &str) -> std::net::Ipv4Addr {
-    topo::addr(node, topo::Segment::Repl).expect("a data node has a replication address")
+    crate::poc::repl_addr_of(node)
 }
 
 /// The config of `s.node` in run directory `out`. Pure but for the QEMU

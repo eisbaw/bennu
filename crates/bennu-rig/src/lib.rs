@@ -24,6 +24,7 @@ pub mod devdelta;
 pub mod end;
 pub mod evlog;
 pub mod fence;
+pub mod forge;
 pub mod gate;
 pub mod gate_io;
 pub mod gate_scenarios;

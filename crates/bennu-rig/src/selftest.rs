@@ -537,6 +537,22 @@ pub fn selftest(out: &Path, seed: u64, jobs: usize) -> Result<()> {
             Box::new(|| scenario(out, "poc-c-dev-delta-base", seed)),
         ),
         (
+            "forged heartbeat from outside the tunnel: unheard with the source filter, taken for the primary without it",
+            Box::new(|| scenario(out, "forge-heartbeat", seed)),
+        ),
+        (
+            "forged claim from outside the tunnel: unheard with the source filter, granted without it",
+            Box::new(|| scenario(out, "forge-claim", seed)),
+        ),
+        (
+            "forged batch ack injected from outside the tunnel: unread with the source filter, read without it",
+            Box::new(|| scenario(out, "forge-ack", seed)),
+        ),
+        (
+            "node agents with every address on the tunnel: failover PASS, the witness hears the primary through it",
+            Box::new(|| scenario(out, "node-tunnel", seed)),
+        ),
+        (
             "teardown: holder killed",
             Box::new(|| teardown(out, Victim::Holder)),
         ),

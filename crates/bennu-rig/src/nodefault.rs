@@ -26,6 +26,13 @@
 //! [`SILENT_BOUND`] and the checker must say PASS. A witness that serves
 //! one connection at a time waits out its read timeout on the silent one
 //! first (1 s before this task).
+//!
+//! The nodes through the WireGuard tunnel (TASK-0141): `node-tunnel`. The
+//! rig brings up the tunnel between both data nodes and the witness, with
+//! each node's source filter ([`crate::tunnel`]), before it writes the
+//! node configs, so every address in them (listen, peer, heartbeat,
+//! probe, witness) is a tunnel address. The same failover must PASS, and
+//! the witness must have heard the primary from its tunnel address.
 
 use std::fs;
 use std::io::Write;
@@ -64,7 +71,7 @@ pub fn run(out: &Path, seed: u64, scenario: &str) -> Result<()> {
     let (fill_logs, complete) = match scenario {
         "node-log-full" => (true, false),
         "node-log-full-complete" => (true, true),
-        "witness-silent-client" => (false, false),
+        "witness-silent-client" | "node-tunnel" => (false, false),
         _ => return Err(format!("{scenario}: not a nodefault journey")),
     };
     let sched = journey_setup_with(out, seed, scenario, POSITIVE_REPLY_TIMEOUT_MS, HoldAt::None, |s| {
@@ -73,6 +80,10 @@ pub fn run(out: &Path, seed: u64, scenario: &str) -> Result<()> {
         s.transactions = KILL_ACK + AFTER_KILL;
     })?;
     let mut rig = Rig::build(out)?;
+    let tunnel = scenario == "node-tunnel";
+    if tunnel {
+        crate::tunnel::up(&mut rig)?;
+    }
     let harness = harness(&rig)?;
     let knobs = crate::qemu::Knobs::default();
     let tmpfs = knobs.machine.tmpfs_size();
@@ -94,7 +105,10 @@ pub fn run(out: &Path, seed: u64, scenario: &str) -> Result<()> {
             extra: if complete { vec!["logs complete".into()] } else { Vec::new() },
             log_dir: dir.as_deref(),
         };
-        nodes::write(&rig, out, &spec)?;
+        let conf = nodes::write(&rig, out, &spec)?;
+        if tunnel {
+            tunnel_config(&conf, node)?;
+        }
         logs.extend(dir);
     }
     let agent = rig.start_fence_agent(false)?;
@@ -148,7 +162,7 @@ pub fn run(out: &Path, seed: u64, scenario: &str) -> Result<()> {
         }
         Err(e) => return Err(e),
     };
-    let silent = if fill_logs { None } else { Some(silent_client(&mut rig, out)?) };
+    let silent = if fill_logs || tunnel { None } else { Some(silent_client(&mut rig, out)?) };
     let mut observed = Vec::new();
     observe(&mut rig, STANDBY, &mut observed)?;
     let kill_t = rig.kill_node_frozen(PRIMARY, Some(trigger.seq))?;
@@ -185,6 +199,15 @@ pub fn run(out: &Path, seed: u64, scenario: &str) -> Result<()> {
         say(&format!("{scenario}: a silent witness connection open at the kill; kill -> promoted {ms} ms (bound {SILENT_BOUND:?})"));
         return Ok(());
     }
+    if tunnel {
+        ensure(exit == Some(0), || format!("nodes through the tunnel: not PASS (exit {exit:?}):\n{text}"))?;
+        let heard = format!("heard {PRIMARY} first from {}:", crate::tunnel::addr(PRIMARY));
+        ensure(crate::poc::read(out, "witness.log")?.contains(&heard), || {
+            format!("witness.log has no '{heard}': the primary's heartbeats did not reach the witness through the tunnel")
+        })?;
+        say(&format!("{scenario}: node configs on tunnel addresses, failover PASS, the witness heard {PRIMARY} through the tunnel"));
+        return Ok(());
+    }
     if complete {
         ensure(exit != Some(0), || format!("complete logs on a full file system passed:\n{text}"))?;
         return Ok(());
@@ -200,6 +223,26 @@ pub fn run(out: &Path, seed: u64, scenario: &str) -> Result<()> {
     say(&format!(
         "{scenario}: bounded logs: the supervisor and the receiver wrote into a full file system, said so, and served on"
     ));
+    Ok(())
+}
+
+/// Every address in `node`'s config `conf` is a tunnel address: the
+/// journey would pass on clear addresses too, so this is what it shows.
+fn tunnel_config(conf: &Path, node: &str) -> Result<()> {
+    let text = fs::read_to_string(conf).map_err(|e| format!("{}: {e}", conf.display()))?;
+    let peer = crate::nodes::peer_of(node);
+    let t = crate::tunnel::addr;
+    let want = [
+        format!("listen {}:", t(node)),
+        format!("peer {}:", t(peer)),
+        format!("heartbeat {}:", t(node)),
+        format!("peer-heartbeat {}:", t(peer)),
+        format!("probe {}\n", t(peer)),
+        format!("witness {}:", t(topo::WITNESS)),
+    ];
+    for w in &want {
+        ensure(text.contains(w.as_str()), || format!("{}: no '{}'", conf.display(), w.trim_end()))?;
+    }
     Ok(())
 }
 

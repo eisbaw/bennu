@@ -71,6 +71,8 @@ internal (run by the rig inside its namespaces):
   bennu-rig serve --listen ADDR [--chatter ADDR --tag NODE]
   bennu-rig probe --server ADDR [--timeout-ms 1000]
   bennu-rig emit --from IP --to ADDR --tag T --count N [--bytes 64]
+  bennu-rig raw-send HEX...   (raw IPv4 packets, source as given: the forge-* checks)
+  bennu-rig ack-stream serve ADDR | read ADDR   (forge-ack's stand-in stream)
   bennu-rig supervise --vm-dir DIR --gate-log FILE --standby ADDR
       --file FILE --log FILE [--ram FILE [--capture delta|cut|cut-checked]]
       [--policy periodic|sense|idle|output(default)|output-bg] [--period-ms N] [--min-gap-ms N]
@@ -228,6 +230,8 @@ fn rig(cmd: &str, rest: &[String]) -> Option<Result<(), End>> {
         "serve" => cmd_serve(rest).map_err(End::from),
         "probe" => cmd_probe(rest).map_err(End::from),
         "emit" => cmd_emit(rest).map_err(End::from),
+        "raw-send" => crate::forge::cmd_raw_send(rest).map_err(End::from),
+        "ack-stream" => crate::forge::cmd_ack_stream(rest).map_err(End::from),
         "fence-agent" => cmd_fence_agent(rest).map_err(End::from),
         "pinger" => cmd_pinger(rest).map_err(End::from),
         "poc-report" => cmd_poc_report(rest).map_err(End::from),
