@@ -1,0 +1,4 @@
+gate: FAST | implementer-reported, not re-run by orchestrator | 2026-12-16 | just e2e exit=0, 255 s, 68 checks, load 4.4->7.2 (on cb44d9f; merge with e44fe6a adds README line only)
+TASK-0168 part 2: supervisor takes epoch from QEMU in queue mode, net -50 lines; mutant (+1 forgotten) red via gate oracle (poc-d-periodic) and fail-fast check (poc-c, poc-d-output); AC journeys pass seed 1; pause/hold ranges overlap master (3 seeds)
+limits: pocg-* fail on master and branch (parked, E-a0b49467)
+skipped: lint (advisory); BROAD n/a
