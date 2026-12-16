@@ -422,16 +422,14 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     // a reply in flight at it: its frame captured just before, the
     // client's ack just after, read as INVALID ack-before-reply-frame.
     // Exposed: a plant whose standby serves before the fence (the fence
-    // lands at any phase of its replies), and a standby-side fault the
-    // primary serves on through (a reply crosses whenever the rig is slow
-    // to fire it). The client holds after ack K and is released once the
-    // reference instant is logged: the fence, or the fault.
+    // lands at any phase of its replies), and every kept run whose primary
+    // serves on through its fault (a reply crosses whenever the rig is
+    // slow to fire it). The client holds after ack K and is released once
+    // the reference instant is logged: the fence, or the fault (weather:
+    // its first step, so the client runs through the condition).
     let fence_late = matches!(case, Case::GrantBeforeFence | Case::PromoteBeforeGrant);
-    let standby_side = matches!(
-        case,
-        Case::StandbyKilled { .. } | Case::ReceiverKilled { .. }
-    );
-    let hold = if delayed || outage || fence_late || standby_side || opts.reprotect.is_some() {
+    let serves_through = case.outcome() == Outcome::PrimaryServes;
+    let hold = if delayed || outage || fence_late || serves_through || opts.reprotect.is_some() {
         HoldAt::KillAck
     } else {
         HoldAt::None
@@ -700,7 +698,12 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
                 &out.join("weather"),
                 &crate::weather::render(name, c, trigger.seq, false),
             )?;
-            apply_weather(&mut rig, &c.steps, trigger.seq)?
+            apply_weather(
+                &mut rig,
+                &c.steps,
+                trigger.seq,
+                serves_through.then_some(release.as_path()),
+            )?
         }
         Case::QemuDies => rig.kill_qemu_only(PRIMARY, trigger.seq)?,
         Case::ClientCut => rig.cut_on_ack("primary-up", trigger.seq)?,
@@ -787,7 +790,7 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         "{scenario}: fault on ack {} at {fault_t}",
         trigger.seq
     ));
-    if standby_side && opts.reprotect.is_none() {
+    if serves_through && opts.reprotect.is_none() && !matches!(case, Case::Weather { .. }) {
         // Before the status check: going unprotected may need a held reply.
         write_new(&release, "released\n")?;
     } else if fence_late {
@@ -1636,14 +1639,23 @@ fn isolate_checks(
 /// fault's trigger ack (`window_end`).
 /// Apply a weather schedule from now: the first step carries the trigger
 /// (the run's fault), each later one waits for its offset. Returns the
-/// first step's stamp.
-fn apply_weather(rig: &mut Rig, steps: &[crate::weather::Step], k: u64) -> Result<u64> {
+/// first step's stamp. `release`: the held client's release file, written
+/// once the first step is stamped.
+fn apply_weather(
+    rig: &mut Rig,
+    steps: &[crate::weather::Step],
+    k: u64,
+    release: Option<&Path>,
+) -> Result<u64> {
     let start = Instant::now();
     let mut first = None;
     for st in steps {
         let due = Duration::from_millis(st.at_ms);
         thread::sleep(due.saturating_sub(start.elapsed()));
         let t = rig.weather(crate::weather::LINK, st, first.is_none().then_some(k))?;
+        if let (None, Some(r)) = (first, release) {
+            write_new(r, "released\n")?;
+        }
         first.get_or_insert(t);
     }
     first.ok_or_else(|| "weather: an empty schedule".into())
