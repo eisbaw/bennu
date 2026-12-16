@@ -2737,9 +2737,6 @@ pub enum OraclePlant {
     Page,
     /// PoC-C: one byte of the shipped BIOS not loaded on the standby.
     RomByte,
-    /// PoC-H, `xlz4` pages: one page encoded against an older version
-    /// than the standby holds (`--plant xor-base`).
-    XorBase,
     /// Live seed: the last pass cleared in QEMU and never sent
     /// (`--plant skip-seed-pass`); every differing page must be one of it.
     SkipSeedPass,
@@ -3021,17 +3018,15 @@ fn oracle_full(
     reseed: bool,
 ) -> Result<()> {
     let planted = plant_kind == OraclePlant::Page;
-    let xor_base = plant_kind == OraclePlant::XorBase;
     let skip_pass = plant_kind == OraclePlant::SkipSeedPass;
     let no_restart = plant_kind == OraclePlant::NoRestart;
     let fork = matches!(variant, Variant::C { .. } | Variant::D { .. });
     // The planted bug and the stdout line naming its page.
-    let (plant, plant_word) = match (fork, xor_base) {
+    let (plant, plant_word) = match fork {
         _ if skip_pass => ("skip-seed-pass", "planted-skip-seed-pass"),
         _ if no_restart => ("no-restart", "planted-no-restart"),
-        (_, true) => ("xor-base", "planted-xor-base"),
-        (true, false) => ("clear-dirty-bit", "planted-clear"),
-        (false, false) => ("drop-page", "dropped-page"),
+        true => ("clear-dirty-bit", "planted-clear"),
+        false => ("drop-page", "dropped-page"),
     };
     let want = oracle_case(ORACLE_EXPECTED, case)?;
     let mut rig = Rig::build(out)?;
@@ -3064,7 +3059,7 @@ fn oracle_full(
         &SupArgs {
             ram: Some(&primary_file),
             capture: variant.capture(),
-            plant: (planted || xor_base || skip_pass || no_restart).then_some(plant),
+            plant: (planted || skip_pass || no_restart).then_some(plant),
             // A fixed epoch count, and no client: the guest emits nothing.
             policy: Some("periodic"),
             gate: Some(variant.gate().word()),
@@ -3096,7 +3091,7 @@ fn oracle_full(
     if no_restart {
         sup.wait_line(plant_word, SUPERVISOR_TIMEOUT)?;
     }
-    let dropped = if planted || xor_base {
+    let dropped = if planted {
         let l = sup.wait_line(plant_word, SUPERVISOR_TIMEOUT)?;
         Some(l.rsplit(' ').next().unwrap_or_default().to_string())
     } else {
@@ -3261,12 +3256,29 @@ fn oracle_full(
     Ok(())
 }
 
-/// `poc-c-dev-delta-base` (acceptance/oracle.expected): PoC-C batches, the
-/// supervisor's planted device-state delta against the grandparent's state
-/// from the first cut whose grandparent's state differs from the parent's (`planted-dev-delta-base <E>`). The
-/// standby must refuse batch E by the whole state's CRC-32C, naming E and
-/// its parent, and end: outcome `refused-dev-state`. Writes `oracle`.
-pub fn dev_delta_base(out: &Path, scenario: &str, variant: Variant) -> Result<()> {
+/// A delta against a base the standby does not hold, which the standby
+/// must refuse by a CRC of what it rebuilds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WrongBase {
+    /// `poc-c-dev-delta-base`: the device state against the grandparent's.
+    DevState,
+    /// `poch-xor-base` (TASK-0098): an `xlz4` page against an older
+    /// version than the standby holds.
+    XorPage,
+}
+
+/// `poc-c-dev-delta-base` / `poch-xor-base` (acceptance/oracle.expected):
+/// PoC-C batches, the supervisor's planted delta against a base the
+/// standby does not hold, from the first cut where that base differs
+/// (`planted-dev-delta-base <E>` / `planted-xor-base <gpa> epoch <E>`).
+/// The standby must refuse batch E by the CRC-32C of the whole device
+/// state, or of the raw batch, naming E (and its parent), and end:
+/// outcome `refused-dev-state` / `refused-pages`. Writes `oracle`.
+pub fn wrong_base(out: &Path, scenario: &str, variant: Variant, kind: WrongBase) -> Result<()> {
+    let (plant, plant_word, pages) = match kind {
+        WrongBase::DevState => ("dev-delta-base", "planted-dev-delta-base", None),
+        WrongBase::XorPage => ("xor-base", "planted-xor-base", Some("xlz4")),
+    };
     let want = oracle_case(ORACLE_EXPECTED, scenario)?;
     let mut rig = Rig::build(out)?;
     let primary_ram = rig.mount_tmpfs("primary-ram")?;
@@ -3290,7 +3302,7 @@ pub fn dev_delta_base(out: &Path, scenario: &str, variant: Variant) -> Result<()
         &SupArgs {
             ram: Some(&primary_file),
             capture: variant.capture(),
-            plant: Some("dev-delta-base"),
+            plant: Some(plant),
             // No client: periodic cuts a quiet guest.
             policy: Some("periodic"),
             gate: Some(variant.gate().word()),
@@ -3303,7 +3315,7 @@ pub fn dev_delta_base(out: &Path, scenario: &str, variant: Variant) -> Result<()
             heartbeat: false,
             fuse: true,
             frames: false,
-            pages: None,
+            pages,
             inflight: None,
             period_ms: None,
             preship: None,
@@ -3314,7 +3326,7 @@ pub fn dev_delta_base(out: &Path, scenario: &str, variant: Variant) -> Result<()
             background_ms: None,
         },
     )?;
-    let planted = sup.wait_line("planted-dev-delta-base", SUPERVISOR_TIMEOUT)?;
+    let planted = sup.wait_line(plant_word, SUPERVISOR_TIMEOUT)?;
     let epoch: u64 = planted
         .rsplit(' ')
         .next()
@@ -3339,15 +3351,29 @@ pub fn dev_delta_base(out: &Path, scenario: &str, variant: Variant) -> Result<()
     let _still_running = sup.wait_exit(Duration::from_secs(2)).is_err();
     let sup_end = sup.end()?;
     let err = read(out, "receiver.stderr")?;
-    let named = format!(
-        "batch {epoch}: device state (xor, against parent {})",
-        epoch - 1
-    );
-    let outcome = if !status.success() && err.contains(&named) && err.contains("crc32c") {
-        "refused-dev-state".to_string()
-    } else {
-        format!("not-refused-{epoch}")
+    let (named, refused) = match kind {
+        WrongBase::DevState => (
+            format!(
+                "batch {epoch}: device state (xor, against parent {})",
+                epoch - 1
+            ),
+            "refused-dev-state",
+        ),
+        WrongBase::XorPage => (
+            format!("batch {epoch}: pages decoded (xlz4) against parent"),
+            "refused-pages",
+        ),
     };
+    // Refused before its ack: the standby never committed E.
+    let committed = read(out, "receiver.log")?.lines().any(|l| {
+        l.split(' ').nth(1) == Some("committed") && l.split(' ').nth(2) == Some(&epoch.to_string())
+    });
+    let outcome =
+        if !status.success() && err.contains(&named) && err.contains("crc32c") && !committed {
+            refused.to_string()
+        } else {
+            format!("not-refused-{epoch}")
+        };
     let text = format!(
         "bennu-oracle 1\nplanted-epoch {epoch}\nreceiver {status}: {}\nsupervisor {sup_end}\n\
          outcome {outcome}\n",

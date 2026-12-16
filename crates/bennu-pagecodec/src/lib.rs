@@ -15,10 +15,10 @@
 //! The base of a page under `xlz4` is the version the receiver holds: on
 //! the standby its RAM file at the batch's parent generation, on the
 //! primary the shadow that models it. A wrong base decodes to a wrong
-//! page that no CRC here catches (the batch CRC covers the encoded
-//! bytes); the full-state oracle is what names it. Under `xlz4` such an
-//! error is sticky: later deltas are applied on top of the wrong page, so
-//! only a tag-2 page repairs it.
+//! page that nothing here catches, and under `xlz4` the error is sticky:
+//! later deltas are applied on top of it. The batch header carries the
+//! CRC-32C of the raw batch for that (`bennu-rig` `delta.rs`), checked
+//! after decoding and before the ack (TASK-0098).
 
 use std::fmt;
 

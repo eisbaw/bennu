@@ -119,7 +119,8 @@
 //! - `--plant xor-base` (cut, `--pages xlz4`): the first batch after the
 //!   seed with a page whose previous shipped version differs from the
 //!   one before encodes that page against the older one
-//!   (`planted-xor-base <gpa>`); only the full-state oracle can name it.
+//!   (`planted-xor-base <gpa> epoch <E>`); the standby refuses batch E by
+//!   its raw CRC (TASK-0098).
 //!
 //! `--pages raw|zlz4|xlz4` (cut; PoC-H, `bennu_pagecodec`): how a batch
 //! carries its pages, encoded after cont. raw is today's batch, byte for
@@ -353,8 +354,8 @@ pub enum Plant {
     /// page the batch before it also carried, and whose two versions
     /// differ, encodes its highest such page against the older one (the
     /// grandparent's), a base the standby does not hold
-    /// (`planted-xor-base <gpa>`). Nothing on the wire can tell; the
-    /// full-state oracle must name that address.
+    /// (`planted-xor-base <gpa> epoch <E>`). The batch CRC covers the
+    /// encoded bytes; the standby must refuse E by the raw batch's CRC.
     XorBase,
     /// PoC-G, `--inflight` above 1: on the ack of E, the supervisor also
     /// releases E+1 when it is in flight (`planted-release-next <E+1>`),
@@ -2415,6 +2416,7 @@ fn cut_fork(
             dev_crc: crc32c(&dev),
             enc: delta::Encoding::Raw,
             enc_bytes: 0,
+            raw_crc: 0,
         },
         &payload,
     )?;
@@ -2467,7 +2469,10 @@ fn cut_fork(
     }
     if let Some(p) = planted_xor {
         f.older_pages = None;
-        say(&format!("planted-xor-base {:#x}", p * delta::PAGE as u64))?;
+        say(&format!(
+            "planted-xor-base {:#x} epoch {epoch}",
+            p * delta::PAGE as u64
+        ))?;
     }
     let (header, payload, enc) = match encoded {
         Some((h, p, st, us)) => (h, p, Some((st, us))),

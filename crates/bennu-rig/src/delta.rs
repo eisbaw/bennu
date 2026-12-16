@@ -20,7 +20,7 @@
 //! Batch on the replication link, one at a time:
 //!
 //! ```text
-//! -> batch <epoch> <parent> <pages> <blocks-bytes> <blob-bytes> <crc32c> <dev> <dev-crc32c> <frames-bytes>[ <enc> <enc-bytes>]\n
+//! -> batch <epoch> <parent> <pages> <blocks-bytes> <blob-bytes> <crc32c> <dev> <dev-crc32c> <frames-bytes>[ <enc> <enc-bytes> <raw-crc32c>]\n
 //!    <pages> x u64 LE page index (ascending)
 //!    <pages> x 4096 bytes of page data, same order; or, with <enc>
 //!                   (PoC-H: zlz4 or xlz4; never written for raw),
@@ -65,7 +65,10 @@
 //! last pass left dirty, without skipping zero pages.
 //!
 //! The CRC-32C covers everything after the header line; `<dev-crc32c>`
-//! covers the whole device state (rebuilt from a delta). The receiver
+//! covers the whole device state (rebuilt from a delta), and
+//! `<raw-crc32c>` the raw batch an encoded one decodes to, so a page
+//! decoded against a base the standby does not hold is refused before
+//! the ack, not committed. The receiver
 //! refuses a batch whose parent is not the generation it holds. A
 //! committed record (the standby's `batch-<E>` file) is self-contained:
 //! the same layout with the whole device state (`raw`) and raw pages: an
@@ -196,6 +199,9 @@ pub struct Header {
     /// (0 for raw, whose length follows from `pages`).
     pub enc: Encoding,
     pub enc_bytes: u64,
+    /// PoC-H: the CRC-32C of the raw batch this encoded one decodes to
+    /// (the `crc` of its raw header); 0 for raw.
+    pub raw_crc: u32,
 }
 
 impl Header {
@@ -203,7 +209,7 @@ impl Header {
         // Raw keeps today's header, byte for byte.
         let enc = match self.enc {
             Encoding::Raw => String::new(),
-            e => format!(" {e} {}", self.enc_bytes),
+            e => format!(" {e} {} {:08x}", self.enc_bytes, self.raw_crc),
         };
         format!(
             "batch {} {} {} {} {} {:08x} {} {:08x} {}{enc}\n",
@@ -223,7 +229,8 @@ impl Header {
         let bad = || {
             format!(
                 "batch header: want 'batch <epoch> <parent> <pages> <blocks-bytes> <blob-bytes> \
-                 <crc32c> <raw|xor> <dev-crc32c> <frames-bytes> [<zlz4|xlz4> <enc-bytes>]', \
+                 <crc32c> <raw|xor> <dev-crc32c> <frames-bytes> [<zlz4|xlz4> <enc-bytes> \
+                 <raw-crc32c>]', \
                  got '{}'",
                 line.trim_end()
             )
@@ -237,11 +244,11 @@ impl Header {
         };
         let num = |s: &str| s.parse::<u64>().map_err(|_| bad());
         let hex = |s: &str| u32::from_str_radix(s, 16).map_err(|_| bad());
-        let (enc, enc_bytes) = match tail {
-            [] => (Encoding::Raw, 0),
-            [x, l] => match Encoding::parse(x) {
+        let (enc, enc_bytes, raw_crc) = match tail {
+            [] => (Encoding::Raw, 0, 0),
+            [x, l, rc] => match Encoding::parse(x) {
                 Ok(Encoding::Raw) | Err(_) => return Err(bad()),
-                Ok(x) => (x, num(l)?),
+                Ok(x) => (x, num(l)?, hex(rc)?),
             },
             _ => return Err(bad()),
         };
@@ -261,6 +268,7 @@ impl Header {
             frames: num(f)?,
             enc,
             enc_bytes,
+            raw_crc,
         })
     }
 
@@ -326,6 +334,7 @@ pub fn encode(
         frames: 0,
         enc: Encoding::Raw,
         enc_bytes: 0,
+        raw_crc: 0,
     };
     (h, payload)
 }
@@ -545,6 +554,7 @@ pub fn encode_pages<'b>(
         Header {
             enc,
             enc_bytes: if enc == Encoding::Raw { 0 } else { enc_bytes },
+            raw_crc: if enc == Encoding::Raw { 0 } else { header.crc },
             ..header.clone()
         },
         &out,
@@ -578,10 +588,20 @@ pub fn decode_pages(
         Header {
             enc: Encoding::Raw,
             enc_bytes: 0,
+            raw_crc: 0,
             ..header.clone()
         },
         &out,
     )?;
+    // The page CRC: a delta against a base the standby does not hold
+    // decodes silently to a wrong page, and later deltas build on it.
+    if h.crc != header.raw_crc {
+        return Err(format!(
+            "batch {}: pages decoded ({}) against parent {}: crc32c {:08x}, the header says \
+             {:08x}",
+            header.epoch, header.enc, header.parent, h.crc, header.raw_crc
+        ));
+    }
     Ok((h, out))
 }
 
@@ -951,6 +971,7 @@ mod tests {
             frames: 11,
             enc: Encoding::Raw,
             enc_bytes: 0,
+            raw_crc: 0,
         };
         assert_eq!(Header::parse(&h.line()), Ok(h.clone()));
         assert_eq!(h.payload_len(), Ok(2 * (8 + PAGE) + 7 + 11 + 9));
@@ -960,9 +981,17 @@ mod tests {
         let e = Header {
             enc: Encoding::Xlz4,
             enc_bytes: 100,
+            raw_crc: 0xcafe_f00d,
             ..h.clone()
         };
         assert_eq!(Header::parse(&e.line()), Ok(e.clone()));
+        assert!(
+            e.line().ends_with(" 11 xlz4 100 cafef00d\n"),
+            "{}",
+            e.line()
+        );
+        let el = e.line();
+        assert!(Header::parse(el.trim_end().trim_end_matches("cafef00d").trim_end()).is_err());
         assert_eq!(e.payload_len(), Ok(2 * 8 + 100 + 7 + 11 + 9));
         let line = h.line();
         let t = line.trim_end();
@@ -1107,6 +1136,46 @@ mod tests {
             .unwrap();
             assert_eq!((rh, rp), (raw_h.clone(), raw.clone()), "{enc}");
         }
+    }
+
+    /// TASK-0098: an xlz4 page encoded against a base other than the one
+    /// the receiver holds is refused, naming the batch, whatever its batch
+    /// CRC (which covers only the encoded bytes) says.
+    #[test]
+    fn a_wrong_xor_base_is_refused_after_decode() {
+        let mut parent = ram(4);
+        write(&mut parent, 1, 7);
+        let mut older = parent.clone();
+        write(&mut older, 1, 5);
+        let mut live = parent.clone();
+        live[PAGE + 3] = 0xee;
+        let (raw_h, raw) = encode(9, 8, &[1], &live, b"dev");
+        let page = |r: &[u8], p: u64| r[p as usize * PAGE..(p as usize + 1) * PAGE].to_vec();
+        // The sender's base is older than the receiver's parent.
+        let (h, payload, _) = encode_pages(
+            &raw_h,
+            &raw,
+            Encoding::Xlz4,
+            |_| &older[PAGE..2 * PAGE],
+            false,
+        )
+        .unwrap();
+        decode(&h, &payload).unwrap();
+        let e = decode_pages(&h, &payload, |p, buf| {
+            buf.copy_from_slice(&page(&parent, p));
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(
+            e.starts_with("batch 9: pages decoded (xlz4) against parent 8: crc32c"),
+            "{e}"
+        );
+        // The same batch decodes against the base it was encoded with.
+        decode_pages(&h, &payload, |p, buf| {
+            buf.copy_from_slice(&page(&older, p));
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]
