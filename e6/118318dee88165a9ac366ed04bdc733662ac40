@@ -1,0 +1,2 @@
+gate: FAST | implementer-reported, not re-run by orchestrator | TASK-0176
+e2e exit=0 221 s load 4-5; release-check 0; units-test 0; failover-restart-now red with rule off, green with it; post-merge flake fixed a396858
