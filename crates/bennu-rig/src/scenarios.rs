@@ -28,7 +28,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 126] = [
+pub const NAMES: [&str; 128] = [
     "gate-kernel",
     "gate",
     "gate-early-release",
@@ -132,6 +132,8 @@ pub const NAMES: [&str; 126] = [
     "fence-isolate",
     "partition-primary-killed",
     "partition-qemu-dies",
+    "pocj-qemu-dies",
+    "partition-qemu-dies-rto5",
     "partition-false-qemu-gone",
     "partition-client-cut",
     "partition-client-cut-standby-down",
@@ -402,6 +404,25 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
         "fence-freeze-qemu" => crate::fence::run(out, seed, name, Fence::Freeze(Frozen::Qemu)),
         "partition-primary-killed" => crate::fence::run(out, seed, name, Fence::PrimaryKilled),
         "partition-qemu-dies" => crate::fence::run(out, seed, name, Fence::QemuDies),
+        // Without the journal the client's request sent after QEMU died
+        // is lost at the dead tap and the next reply waits out the
+        // client's retransmit timer; these two take that timer away, by
+        // the journal's injection or by the control's rto_min.
+        "pocj-qemu-dies" | "partition-qemu-dies-rto5" => {
+            let opts = crate::fence::Opts {
+                journal: if name == "pocj-qemu-dies" {
+                    crate::fence::Journal::On
+                } else {
+                    crate::fence::Journal::Off
+                },
+                client_rto_min_ms: name
+                    .ends_with("-rto5")
+                    .then_some(crate::fence::RTO_MIN_CONTROL_MS),
+                case: Some("partition-qemu-dies"),
+                ..crate::fence::Opts::default()
+            };
+            crate::fence::run_with(out, seed, name, Fence::QemuDies, opts)
+        }
         "partition-false-qemu-gone" => crate::fence::run(out, seed, name, Fence::FalseQemuGone),
         "partition-client-cut" => crate::fence::run(out, seed, name, Fence::ClientCut),
         "partition-client-cut-standby-down" => {

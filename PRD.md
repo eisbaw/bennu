@@ -757,7 +757,16 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
     `qemu-gone`); the witness takes the node as long silent, ignores
     older beats of that sender, and fences before it grants, so a false
     notice costs a failover, never a second emitter
-    (`partition-false-qemu-gone`).
+    (`partition-false-qemu-gone`). Fault to next reply is still about
+    220 ms (220-223 in 3 runs at load 7-17, RARP at 22-31 ms): the
+    client's request sent after the kill reaches the dead tap, and
+    without the journal (not in the node path, TASK-0097) the reply waits
+    for the client's retransmit (about 214 ms after its first send).
+    `pocj-qemu-dies` (journal on) replies 22-36 ms after the fault, the
+    control `partition-qemu-dies-rto5` 30-55 ms (load 10-24; hyp
+    H-255253da). `partition-client-cut` replies sooner because its
+    request reached the guest before the unplug (one run's captures
+    checked).
     **Built: run-unprotected (TASK-0136), on by default.** The trigger is
     the age of the batch in flight (`unacked-ms`), not the oldest held
     frame: it is what the supervisor waits on (a bounded send and ack

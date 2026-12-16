@@ -4,7 +4,7 @@ title: 'PoC-J journal: lab mirror, journal-link loss and the replay bound'
 status: To Do
 assignee: []
 created_date: '2026-12-14T00:38:55Z'
-updated_date: '2026-12-14T22:21:05Z'
+updated_date: '2026-12-16T12:18:04Z'
 labels:
   - hardening
   - wave-4
@@ -30,4 +30,6 @@ The rig mirrors the client's switch port with tc mirred into a dedicated veth (s
 
 <!-- SECTION:NOTES:BEGIN -->
 Fable backlog refinement 2026-12-14: low: the MVP's first two-host run goes without the packet journal (TASK-0140): failover then waits for the client's retransmit, about 220 ms on the rig, inside the 1 s target. Revisit when a lab can mirror client frames.
+
+partition-qemu-dies measured (hyp H-255253da): fault to next reply 220-223 ms with promotion done by 22-31 ms; the rest is the client retransmitting a request that reached the dead primary tap. With the journal on (pocj-qemu-dies) 22-36 ms, injected 4-5 client frames; control partition-qemu-dies-rto5 30-55 ms. The journal is the only thing that removes this wait on the shipping path.
 <!-- SECTION:NOTES:END -->
