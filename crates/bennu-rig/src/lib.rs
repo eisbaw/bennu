@@ -56,6 +56,7 @@ pub mod rig;
 pub mod scenarios;
 pub mod schedule;
 pub mod selftest;
+pub mod status;
 pub mod supervisor;
 pub mod tcpopt;
 pub mod timers;

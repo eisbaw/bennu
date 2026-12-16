@@ -89,6 +89,9 @@ in
     machine.wait_until_succeeds(f"grep -q 'role standby term 1' {node_log}", timeout=120)
     machine.wait_until_succeeds("test -s ${vm}/qemu.pid", timeout=60)
     machine.succeed(f"grep -q 'lease 1 a' {node_log}")
+    # The operator's view of the standby (TASK-0142): healthy, exit 0.
+    out = machine.succeed("${bennu}/bin/bennu status --config /etc/bennu/node.conf")
+    assert "role standby" in out and "healthy yes" in out, out
 
     with subtest("node: kill -9 ends its QEMU and systemd restarts the node"):
         qemu = machine.succeed("cat ${vm}/qemu.pid").strip()

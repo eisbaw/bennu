@@ -1539,6 +1539,9 @@ fn serve(cfg: &Config) -> Ended<()> {
             log.write_all(r.line().as_bytes())
                 .and_then(|()| log.flush())
                 .map_err(|e| format!("supervisor log: {e}"))?;
+            if let Some(t) = r.acked_t {
+                note_acked(cfg, serving.as_ref().map(|s| s.term), r.epoch, t)?;
+            }
             if batch.as_ref().is_some_and(|b| b.carries_victim) && !early {
                 say(&format!("victim-shipped {}", r.epoch))?;
             }
@@ -3434,6 +3437,30 @@ fn wait_for_standby(
 /// threads carry it. One supervisor per process.
 static PHASE: phase::Shared = phase::Shared::new(Phase::Seeding);
 
+/// The newest acked epoch and its stamp, for the status file (`acked`),
+/// and when the status file last said it.
+static ACKED: Mutex<(Option<(u64, u64)>, Option<Instant>)> = Mutex::new((None, None));
+/// Acks rewrite the status file at most this often (phase changes always).
+const STATUS_EVERY: Duration = Duration::from_secs(1);
+
+/// Epoch `epoch` was acked at `t`: the status file says so, at most once
+/// per [`STATUS_EVERY`] (serving under `term` only: a status file names one).
+fn note_acked(cfg: &Config, term: Option<u64>, epoch: u64, t: u64) -> Result<()> {
+    let due = {
+        let mut a = ACKED.lock().map_err(|_| "status: lock poisoned".to_string())?;
+        a.0 = Some((epoch, t));
+        let due = a.1.is_none_or(|w| w.elapsed() >= STATUS_EVERY);
+        if due {
+            a.1 = Some(Instant::now());
+        }
+        due
+    };
+    match term {
+        Some(term) if due => write_status(cfg, term, PHASE.get(), None),
+        _ => Ok(()),
+    }
+}
+
 /// Enter phase `p`: the heartbeats carry it from now on and, serving under
 /// `term`, the status file says it ([`write_status`]).
 fn enter(cfg: &Config, term: Option<u64>, p: Phase) -> Result<()> {
@@ -3452,6 +3479,10 @@ fn write_status(cfg: &Config, term: u64, p: Phase, degraded: Option<&str>) -> Re
     let path = cfg.status.clone().unwrap_or_else(|| cfg.log.with_file_name("status"));
     let yes = if p == Phase::Protected { "yes" } else { "no" };
     let mut text = format!("role primary\nterm {term}\nphase {}\nprotected {yes}\n", p.word());
+    let acked = ACKED.lock().map_err(|_| "status: lock poisoned".to_string())?.0;
+    if let Some((e, t)) = acked {
+        text.push_str(&format!("acked {e} {t}\n"));
+    }
     if let Some(why) = degraded {
         text.push_str(&format!("degraded {}\n", why.replace('\n', " ")));
     }

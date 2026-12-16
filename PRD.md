@@ -1128,7 +1128,7 @@ unless noted; the task named carries the remaining work.
 | Witness lease survives power loss | done (TASK-0094): synced before the grant, one in-place slot write; fence -> granted 1.3-1.6 ms on the dev host's ZFS at load ~9 (was 2.6-3.3; under load ~110 the bare write is 19-29 ms against 41-145); the lab witness's disk: TASK-0012 |
 | Release build without fault plants | done: `bennu` and QEMU of `.#bennu` carry no plant (`just release-check`, TASK-0162) |
 | Packaging, systemd units, shipping binary name | done: `.#bennu` (`bennu`, QEMU, `bennu-node` and `bennu-witness` units), `nix copy`-able; units run under systemd in a NixOS VM (`just units-test`); no fence-agent unit until a real fence (TASK-0011) |
-| Operator status command | partial (status file: phase, degraded; TASK-0169): TASK-0142 |
+| Operator status command | done: `bennu status` (role, term, phase, newest acked epoch and its age; exit 1 unless a standby or a protected primary); journeys check it reads protected -> unprotected within 2 s of a lost standby and seeding -> protected on a rejoin (TASK-0142) |
 | Link security | missing: TASK-0141 |
 | Two physical hosts, power pulled; p99 failover (milestones 3, 5) | missing, blocked on lab hardware: TASK-0011, TASK-0012, TASK-0140 |
 
