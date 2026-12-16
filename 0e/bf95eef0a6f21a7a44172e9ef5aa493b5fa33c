@@ -1,0 +1,3 @@
+gate: FAST (just e2e) | implementer-reported, not re-run by orchestrator | TASK-0167
+exit=0 wall 196 s load 5-18; review fix 16e7fd5 (qmp closed flag)
+skipped: parked/plants/crash-sweep/rejoin (moved out of e2e by TASK-0172, run once by implementer)
