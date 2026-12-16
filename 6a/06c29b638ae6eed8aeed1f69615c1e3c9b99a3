@@ -1,0 +1,2 @@
+gate: FAST | implementer-reported, not re-run by orchestrator | H-3554be84
+e2e exit=0 247 s load 10-19; repro master 1/30, quiet-period+old delay 10/10 fail, fixed 30/30 pass
