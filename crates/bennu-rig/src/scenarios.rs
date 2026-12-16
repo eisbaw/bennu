@@ -28,7 +28,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 117] = [
+pub const NAMES: [&str; 119] = [
     "gate-kernel",
     "gate",
     "gate-early-release",
@@ -114,6 +114,8 @@ pub const NAMES: [&str; 117] = [
     "failover-cycles",
     "failover-cycles-5",
     "failover-cycles-supervisor",
+    "failover-restart-now",
+    "failover-restart-now-fresh-boot",
     "node-log-full",
     "node-log-full-complete",
     "witness-silent-client",
@@ -327,6 +329,7 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
         "failover-cycles" | "failover-cycles-5" | "failover-cycles-ignore-lease" | "failover-cycles-supervisor" => {
             crate::cycles::run(out, seed, name)
         }
+        "failover-restart-now" | "failover-restart-now-fresh-boot" => crate::cycles::run_restart_now(out, seed, name),
         "node-log-full" | "node-log-full-complete" | "witness-silent-client" => {
             crate::nodefault::run(out, seed, name)
         }

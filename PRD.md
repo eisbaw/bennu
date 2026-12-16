@@ -120,8 +120,14 @@ Every design choice and test traces back to one of these.
   each standby a fresh all-zero RAM file, the receiver does not, since
   the parked delta rejoin keeps the old one). Anything else ends the node, after it stopped its
   children: restarting it is the host's job (`bennu-node.service`,
-  `Restart=on-failure` after 5 s, longer than a failover, so a node that
-  lost its guest comes back a standby; TASK-0139). Its evidence
+  `Restart=on-failure` after 5 s; TASK-0139). A node boots a fresh guest
+  only once (`<dir>/node-<name>.booted`, synced before QEMU starts): one
+  that restarts comes back a standby even while the lease still names it,
+  its guest having died with it, and the standby that holds the state
+  takes over through the witness (TASK-0176, `failover-restart-now`:
+  restarted at once with the standby cut off from the witness, red with
+  the record ignored, `-fresh-boot`). Booting a fresh guest again, once
+  both nodes lost it, is an operator step: move the record away. The node's evidence
   logs, and its children's, are bounded and best effort (`logs bounded`,
   TASK-0164: rotated at 32 MiB, one older copy; a failed write is
   reported on stderr and dropped, so a full file system costs evidence,
@@ -1123,7 +1129,7 @@ unless noted; the task named carries the remaining work.
 | Re-protection after standby loss and after failover | done (about 2.2 s at 128 MiB) |
 | Seeding at size over a real link | partial: live seed passes until small or not shrinking, first-cut pause 4-22 ms over 100 Mbit and 1 Gbit at 8 GiB, within 3x steady or named (TASK-0155); pass 1 holds QEMU's main loop 111-135 ms at 8 GiB: TASK-0152 |
 | Guest reboot under protection | done (TASK-0056) |
-| Node agent from one config file | done (TASK-0137); restarted by systemd: a killed receiver or supervisor ends the node, which comes back a standby and is re-protected (`reprotect-receiver-killed`, `failover-cycles-supervisor`, TASK-0139) |
+| Node agent from one config file | done (TASK-0137); restarted by systemd: a killed receiver or supervisor ends the node, which comes back a standby and is re-protected (`reprotect-receiver-killed`, `failover-cycles-supervisor`, TASK-0139), also when restarted at once while the lease still names it: a node boots a fresh guest only once (`failover-restart-now`, TASK-0176) |
 | Immediate takeover when QEMU dies | done on the rig (TASK-0133: the supervisor says QEMU is gone; kill -> promoted 39-82 ms at load ~57, was 388-916 ms waiting out the silent bound) |
 | Witness lease survives power loss | done (TASK-0094): synced before the grant, one in-place slot write; fence -> granted 1.3-1.6 ms on the dev host's ZFS at load ~9 (was 2.6-3.3; under load ~110 the bare write is 19-29 ms against 41-145); the lab witness's disk: TASK-0012 |
 | Release build without fault plants | done: `bennu` and QEMU of `.#bennu` carry no plant (`just release-check`, TASK-0162) |

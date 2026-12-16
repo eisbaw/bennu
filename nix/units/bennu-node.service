@@ -9,10 +9,9 @@ Wants=network-online.target
 [Service]
 ExecStart=@out@/bin/bennu node --config /etc/bennu/node.conf
 Restart=on-failure
-# Longer than a failover takes (detection, the witness's fence and grant,
-# well under a second): a node whose guest died with it comes back after
-# the standby took over, and so as a standby. Restarted sooner it could
-# still hold the lease and boot a fresh guest as primary.
+# Not for safety: a restarted node never boots a fresh guest after its
+# first (node.rs, the boot record), however soon it comes back. 5 s keeps
+# a node that fails at once under systemd's start limit (5 in 10 s).
 RestartSec=5
 # Stopping the node stops QEMU and the role with it.
 KillMode=control-group

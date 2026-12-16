@@ -587,6 +587,14 @@ pub fn selftest(out: &Path, seed: u64, jobs: usize) -> Result<()> {
             Box::new(|| scenario(out, "reprotect-cycles", seed)),
         ),
         (
+            "primary node restarted at once while the lease names it: comes back a standby, no fresh guest; the standby takes over (checker)",
+            Box::new(|| scenario(out, "failover-restart-now", seed)),
+        ),
+        (
+            "planted node that boots a fresh guest on every start: the restarted primary runs an empty guest",
+            Box::new(|| scenario(out, "failover-restart-now-fresh-boot", seed)),
+        ),
+        (
             "partition: the fenced old primary returns after promotion and emits nothing",
             Box::new(|| scenario(out, "partition-old-primary-returns", seed)),
         ),

@@ -113,41 +113,8 @@ pub fn run(out: &Path, seed: u64, scenario: &str) -> Result<()> {
         "failover-cycles-supervisor" => (false, 2, true),
         _ => return Err(format!("{scenario}: not a failover-cycles journey")),
     };
-    let sched = journey_setup_with(out, seed, scenario, POSITIVE_REPLY_TIMEOUT_MS, HoldAt::None, |s| {
-        // No drawn link blips: the rounds' kills and returns are the faults.
-        s.faults.clear();
-        s.kill_after_ack = KILL_ACK;
-        s.transactions = KILL_ACK + AFTER_KILL;
-    })?;
-    let mut rig = Rig::build(out)?;
-    let harness = harness(&rig)?;
-    let knobs = crate::qemu::Knobs::default();
-    let tmpfs = knobs.machine.tmpfs_size();
-    for node in [PRIMARY, STANDBY] {
-        let ram = rig.mount_tmpfs_sized(&format!("{node}-ram"), &tmpfs)?;
-        let spec = nodes::Spec {
-            node,
-            role: if node == PRIMARY { crate::node::Role::Primary } else { crate::node::Role::Standby },
-            ram_dir: &ram,
-            knobs,
-            supervise: Vec::new(),
-            receive: Vec::new(),
-            extra: if plant && node == PRIMARY { vec!["plant ignore-lease".into()] } else { Vec::new() },
-            log_dir: None,
-        };
-        nodes::write(&rig, out, &spec)?;
-    }
-    let agent = rig.start_fence_agent(false)?;
-    rig.mount_tmpfs("witness-state")?;
-    let _wit = crate::fence::start_witness(&mut rig, out, crate::fence::witness_addr(), agent, None, "")?;
-    crate::fence::log_lease(&mut rig, out)?;
-    let mut standby = nodes::start(&mut rig, out, STANDBY)?;
-    standby.wait_line("listening", SUPERVISOR_TIMEOUT).map_err(|e| format!("{STANDBY} node: {e}"))?;
-    let t0 = Instant::now();
-    let mut primary = nodes::start(&mut rig, out, PRIMARY)?;
-    rig.wait_booted(PRIMARY, GUEST_IP, knobs, t0)?;
-    let ready = primary.wait_line("ready", SUPERVISOR_TIMEOUT)?;
-    say(&format!("{scenario}: both nodes up; {PRIMARY}: {ready}"));
+    let plant_line = plant.then_some("plant ignore-lease");
+    let Pair { sched, mut rig, harness, primary, standby, witness: _wit } = start_pair(out, seed, scenario, plant_line)?;
     let mut handles = [(PRIMARY, primary), (STANDBY, standby)];
     let handle = |h: &mut [(&str, Supervisor); 2], n: &str| -> usize {
         h.iter().position(|(m, _)| *m == n).expect("a data node")
@@ -292,6 +259,189 @@ pub fn run(out: &Path, seed: u64, scenario: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// A journey's two node agents, up: the primary booted and protected.
+struct Pair {
+    sched: crate::schedule::Schedule,
+    rig: Rig,
+    harness: PathBuf,
+    primary: Supervisor,
+    standby: Supervisor,
+    /// Kept for the run's length.
+    witness: (std::process::Child, String),
+}
+
+/// Configure both nodes (`primary_extra`: a line appended to the
+/// primary's config), start the fence agent, the witness and both node
+/// agents, and wait until the primary's guest booted and is protected.
+fn start_pair(out: &Path, seed: u64, scenario: &str, primary_extra: Option<&str>) -> Result<Pair> {
+    let sched = journey_setup_with(out, seed, scenario, POSITIVE_REPLY_TIMEOUT_MS, HoldAt::None, |s| {
+        // No drawn link blips: the rounds' kills and returns are the faults.
+        s.faults.clear();
+        s.kill_after_ack = KILL_ACK;
+        s.transactions = KILL_ACK + AFTER_KILL;
+    })?;
+    let mut rig = Rig::build(out)?;
+    let harness = harness(&rig)?;
+    let knobs = crate::qemu::Knobs::default();
+    let tmpfs = knobs.machine.tmpfs_size();
+    for node in [PRIMARY, STANDBY] {
+        let ram = rig.mount_tmpfs_sized(&format!("{node}-ram"), &tmpfs)?;
+        let spec = nodes::Spec {
+            node,
+            role: if node == PRIMARY { crate::node::Role::Primary } else { crate::node::Role::Standby },
+            ram_dir: &ram,
+            knobs,
+            supervise: Vec::new(),
+            receive: Vec::new(),
+            extra: primary_extra.filter(|_| node == PRIMARY).map(String::from).into_iter().collect(),
+            log_dir: None,
+        };
+        nodes::write(&rig, out, &spec)?;
+    }
+    let agent = rig.start_fence_agent(false)?;
+    rig.mount_tmpfs("witness-state")?;
+    let witness = crate::fence::start_witness(&mut rig, out, crate::fence::witness_addr(), agent, None, "")?;
+    crate::fence::log_lease(&mut rig, out)?;
+    let mut standby = nodes::start(&mut rig, out, STANDBY)?;
+    standby.wait_line("listening", SUPERVISOR_TIMEOUT).map_err(|e| format!("{STANDBY} node: {e}"))?;
+    let t0 = Instant::now();
+    let mut primary = nodes::start(&mut rig, out, PRIMARY)?;
+    rig.wait_booted(PRIMARY, GUEST_IP, knobs, t0)?;
+    let ready = primary.wait_line("ready", SUPERVISOR_TIMEOUT)?;
+    say(&format!("{scenario}: both nodes up; {PRIMARY}: {ready}"));
+    Ok(Pair { sched, rig, harness, primary, standby, witness })
+}
+
+/// Bounds the restarted node's role choice.
+const ROLE_BOUND: Duration = Duration::from_secs(10);
+
+/// `failover-restart-now` (TASK-0176): the primary node restarted at once
+/// while the lease still names it. On ack K the primary's supervisor is
+/// killed with the standby's witness link cut, so the standby cannot
+/// take over yet; the node agent ends (its QEMU with it) and is started
+/// again at once. Once it chose its role (its node log's next `role`
+/// line) the link is restored: the standby claims, the witness fences
+/// the restarted node and grants, the standby promotes; the rig lifts the
+/// fence once the lease names the standby, and the restarted node is
+/// re-seeded (`reprotected`). Judged: its QEMU never runs from the kill
+/// to the re-protection, its node log says `booted-before`, the checker
+/// PASSes. Planted (`-fresh-boot`, the boot record not asked): the
+/// restarted node boots a fresh guest under the old term, which the rig
+/// sees running.
+pub fn run_restart_now(out: &Path, seed: u64, scenario: &str) -> Result<()> {
+    let plant = match scenario {
+        "failover-restart-now" => false,
+        "failover-restart-now-fresh-boot" => true,
+        _ => return Err(format!("{scenario}: not a restart-now journey")),
+    };
+    let (p, s) = (PRIMARY, STANDBY);
+    let Pair { sched, mut rig, harness, mut primary, mut standby, witness: _wit } =
+        start_pair(out, seed, scenario, plant.then_some("plant fresh-boot"))?;
+    let dir = round_dir(out, "failover-1")?;
+    let from = rig.switch_log(&dir.join("rig.log"))?;
+    let manifest = Manifest {
+        nonce: fresh_nonce(&harness)?,
+        min_acks_before_kill: KILL_ACK,
+        primary: p.into(),
+        standbys: vec![s.into()],
+        links: topo::links_of(p).into_iter().map(|l| (l, p.to_string())).collect(),
+        crash_point: None,
+        expect: None,
+    };
+    write_new(&dir.join("manifest"), &manifest.render())?;
+    let mut client = spawn_journey_client(&mut rig, &harness, &dir, &manifest, &sched, POSITIVE_REPLY_TIMEOUT_MS, None)?;
+    let trigger = wait_kill_ack(&mut rig, &mut client, &dir, &sched)?;
+    let mut observed: Vec<&str> = Vec::new();
+    observe(&mut rig, s, &mut observed)?;
+    let wit_link = format!("{s}-{}", topo::Segment::Wit.name());
+    rig.cut(&wit_link)?;
+    let roles_before = crate::node::roles(&nodes::log(out, p)?).len();
+    let kill_t = kill_supervisor(&mut rig, out, p, &mut primary, trigger.seq)?;
+    // systemd with no RestartSec: the node again, at once.
+    let mut back = nodes::start(&mut rig, out, p)?;
+    let deadline = Instant::now() + ROLE_BOUND;
+    let role = loop {
+        // No QEMU yet, or a standby's paused one: seen only if it runs.
+        let _ = observe(&mut rig, p, &mut observed);
+        let roles = crate::node::roles(&nodes::log(out, p)?);
+        if let Some((_, role, term, _)) = roles.get(roles_before) {
+            break (role.clone(), *term);
+        }
+        ensure(Instant::now() < deadline, || format!("{p} node: no role chosen within {ROLE_BOUND:?} of its restart"))?;
+        std::thread::sleep(POLL);
+    };
+    say(&format!("{scenario}: {p} restarted at once, chose role {} term {}", role.0, role.1));
+    if plant {
+        // The fresh guest runs before any boot line: QEMU is continued at
+        // once behind an open gate (the lease names the node).
+        let ran = wait_running(&mut rig, p, &mut observed, PROMOTED_BOUND);
+        rig.restore(&wit_link)?;
+        let planted = nodes::log(out, p)?.contains(&format!("planted-fresh-boot term {}", role.1));
+        ensure(ran.is_ok() && role.0 == "primary" && planted, || {
+            format!("plant void: {p} chose {role:?}, planted-fresh-boot logged: {planted}, its QEMU running: {ran:?}")
+        })?;
+        say(&format!("{scenario}: planted {p} booted a fresh guest under term {} while {s} held the state", role.1));
+        let _ = client.wait();
+        crate::rig::stop_tree(back.child())?;
+        crate::rig::stop_tree(standby.child())?;
+        return Ok(());
+    }
+    rig.restore(&wit_link)?;
+    // The restarted node is watched too, here and up to its re-seeding.
+    let deadline = Instant::now() + PROMOTED_BOUND;
+    let promoted_t = loop {
+        let _ = observe(&mut rig, p, &mut observed);
+        if observe(&mut rig, s, &mut observed).unwrap_or(false) {
+            break now_ns();
+        }
+        ensure(Instant::now() < deadline, || format!("{s} not running within {PROMOTED_BOUND:?} of the kill"))?;
+        std::thread::sleep(POLL);
+    };
+    let st = client.wait().map_err(|e| format!("client wait: {e}"))?;
+    query_node(&mut rig, &harness, &dir, s, None)?;
+    say(&format!("{scenario}: {p} killed on ack {}, {s} promoted, client {st}", trigger.seq));
+    // The witness fenced the restarted node: lifted once the lease moved.
+    let lease = crate::witness::read_state(read(out, "witness-state/lease")?.as_bytes())?;
+    ensure(lease.holder == s, || format!("lease {lease:?} after {s} was promoted"))?;
+    rig.event(|t| RigEvent::Note {
+        t,
+        text: format!("fence of {p} lifted: the witness's lease is term {} held by {s}", lease.term),
+    })?;
+    // The judged window ends with the kill complete (the restarted node's
+    // links still cut by the witness's fence); the return is logged on.
+    let until = rig.switch_log(&round_dir(out, "return")?.join("rig.log"))?;
+    for l in topo::links_of(p) {
+        rig.restore(&l)?;
+    }
+    let deadline = Instant::now() + REPROTECTED_BOUND;
+    let line = loop {
+        observe(&mut rig, p, &mut observed)?;
+        if let Some(l) = standby.poll_line("reprotected").map_err(|e| format!("{s} node: {e}"))? {
+            break l;
+        }
+        ensure(Instant::now() < deadline, || format!("{s}: not re-protected within {REPROTECTED_BOUND:?}"))?;
+        std::thread::sleep(POLL);
+    };
+    let seen = rig.stop_captures()?;
+    rig.write_guest_frames_window(&seen, &[PRIMARY, STANDBY], &dir, (from, Some(until)))?;
+    let (exit, verdict) = check(&harness, &dir)?;
+    // The return, judged by no checker: no second node delivered guest frames.
+    let tail: Vec<_> = seen.iter().filter(|f| f.t >= until).cloned().collect();
+    let two = crate::capture::two_emitters(&tail, GUEST_MAC);
+    ensure(two.is_none(), || format!("return: two emitters {two:?}"))?;
+    say(&format!("{scenario}: {s} {line}; promoted {} ms after the kill\n{verdict}", promoted_t.saturating_sub(kill_t) / 1_000_000));
+    let node_log = nodes::log(out, p)?;
+    ensure(role.0 == "standby" && node_log.contains(&format!("booted-before term {}", role.1)), || {
+        format!("{p} restarted as {role:?}; its node log:\n{node_log}")
+    })?;
+    ensure(!observed.contains(&p), || format!("{p}'s QEMU ran after its restart: a second guest"))?;
+    ensure(exit == Some(0), || format!("not PASS (exit {exit:?}):\n{verdict}"))?;
+    for h in [&mut back, &mut standby] {
+        crate::rig::stop_tree(h.child())?;
+    }
+    no_rig_promotion(out)
 }
 
 /// The fault of a `failover-cycles-supervisor` round: SIGKILL `node`'s

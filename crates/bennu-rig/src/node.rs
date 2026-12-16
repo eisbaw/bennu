@@ -6,7 +6,20 @@
 //! for its lease (retrying every [`LEASE_RETRY`] while the witness cannot
 //! be reached: a fenced node waits there until the fence is lifted) and
 //! picks its role ([`decide`]): primary only if the config says `role
-//! primary` and the lease names this node; otherwise standby.
+//! primary`, the lease names this node and this node never booted a
+//! guest before; otherwise standby.
+//!
+//! A guest lives only in RAM, so a node that restarts has none: booting a
+//! fresh one under a lease that still names it (the standby not yet
+//! promoted, or unable to reach the witness) would emit from an empty
+//! guest and could re-seed the standby from it (TASK-0176). Every term
+//! after the first descends from a running guest (a promotion or a sole
+//! grant), so a fresh boot is right only once: the node records it in
+//! `<dir>/node-<name>.booted` ([`booted_name`], synced) before QEMU
+//! starts, and a node that finds the record comes up a standby. The
+//! standby that holds the state then fails over through the witness and
+//! re-seeds this node. Starting over with a fresh guest (both nodes lost
+//! it) is the operator's step: move the record away.
 //!
 //! - primary: QEMU starts paused, the node adds the gate (`filter-bennu`,
 //!   holding unless the lease names this node) and lets it boot, writes the gate log, and runs
@@ -112,8 +125,12 @@ pub struct Config {
     /// settings, and in a rig the plants), split at spaces.
     pub supervise: Vec<String>,
     pub receive: Vec<String>,
-    /// Planted (TASK-0138 AC 2): start in `role` whatever the lease says.
+    /// Planted (TASK-0138 AC 2): start in `role` whatever the lease (and
+    /// the boot record) says.
     pub plant_ignore_lease: bool,
+    /// Planted (TASK-0176): boot a fresh guest whenever the lease names
+    /// this node, the boot record not asked.
+    pub plant_fresh_boot: bool,
     /// A booting primary protects its guest once QEMU's console (`console.log`
     /// in the VM directory) shows a line starting with this: the seed must
     /// follow the firmware (it rewrites the ROM blocks, which a cut then
@@ -136,7 +153,8 @@ const QEMU_START: Duration = Duration::from_secs(10);
 /// `vm-dir`, `ram-file`, `ram-bytes`, `store`, `status`, `listen`, `peer`,
 /// `heartbeat`, `peer-heartbeat`, `witness` (required); `probe`,
 /// `heartbeat-ms`, `detect-timeout-ms`, `unprotected-after`,
-/// `reprotect-ms`, `boot-line`, `logs complete|bounded`, `plant ignore-lease` (at most once); `qemu-arg <arg>`
+/// `reprotect-ms`, `boot-line`, `logs complete|bounded`, `plant
+/// ignore-lease|fresh-boot` (at most once); `qemu-arg <arg>`
 /// (one argument verbatim, in order; the first is the binary),
 /// `supervise <options>` and `receive <options>` (repeatable). Unknown
 /// keys and repeats are refused, naming the line. Pure.
@@ -176,6 +194,14 @@ pub fn parse(text: &str) -> Result<Config> {
     if qemu.is_empty() {
         return Err("config: no qemu-arg (the binary first)".into());
     }
+    // The plants' names only behind PLANTS: none in a shipping build.
+    let (plant_ignore_lease, plant_fresh_boot) = match one.get("plant").copied() {
+        None => (false, false),
+        Some(_) if !crate::PLANTS => return Err(format!("config: plant: {}", crate::NO_PLANTS)),
+        Some("ignore-lease") => (true, false),
+        Some("fresh-boot") => (false, true),
+        Some(p) => return Err(format!("config: plant {p}: known: ignore-lease, fresh-boot")),
+    };
     Ok(Config {
         name: bennu_harness::text::parse_name(req("name")?)?,
         role: match req("role")? {
@@ -208,12 +234,8 @@ pub fn parse(text: &str) -> Result<Config> {
         reprotect_ms: one.get("reprotect-ms").map(|s| s.to_string()),
         supervise: sup,
         receive: recv,
-        plant_ignore_lease: match one.get("plant").copied() {
-            None => false,
-            Some(_) if !crate::PLANTS => return Err(format!("config: plant: {}", crate::NO_PLANTS)),
-            Some("ignore-lease") => true,
-            Some(p) => return Err(format!("config: plant {p}: known: ignore-lease")),
-        },
+        plant_ignore_lease,
+        plant_fresh_boot,
         boot_line: one.get("boot-line").map(|s| s.to_string()),
         logs: match one.get("logs").copied().unwrap_or("bounded") {
             l @ ("bounded" | "complete") => l.to_string(),
@@ -222,18 +244,37 @@ pub fn parse(text: &str) -> Result<Config> {
     })
 }
 
-/// The role a node takes under `lease`: primary only if configured so and
-/// the lease names it (a node another took over from comes back as a
-/// standby; a standby never boots a guest of its own). Planted
-/// `ignore_lease`: the node's `first` role is the configured one (it starts
-/// as primary whatever the lease says). Pure.
-pub fn decide(cfg: &Config, lease: &witness::Lease, first: bool) -> Role {
+/// The role a node takes under `lease`, `booted` whether it booted a guest
+/// before (its record exists): primary only if configured so, the lease
+/// names it and it never booted. A node another took over from comes back
+/// as a standby; so does one restarted while the lease still names it (its
+/// guest died with it); a standby never boots a guest of its own. Planted
+/// `ignore_lease`: the node's `first` role is the configured one, whatever
+/// the lease and the record say; planted `fresh_boot`: the record is not
+/// asked. Pure.
+pub fn decide(cfg: &Config, lease: &witness::Lease, first: bool, booted: bool) -> Role {
+    let planted_first = first && crate::PLANTS && cfg.plant_ignore_lease;
+    let may_boot = !booted || (crate::PLANTS && cfg.plant_fresh_boot);
     match cfg.role {
-        Role::Primary if (first && crate::PLANTS && cfg.plant_ignore_lease) || lease.holder == cfg.name => {
-            Role::Primary
-        }
+        Role::Primary if planted_first || (lease.holder == cfg.name && may_boot) => Role::Primary,
         _ => Role::Standby,
     }
+}
+
+/// The boot record's name in a node's `dir` ([`decide`]).
+pub fn booted_name(name: &str) -> String {
+    format!("node-{name}.booted")
+}
+
+/// Record durably that this node boots a guest under `term`: the record
+/// and its directory synced before QEMU starts, so a crash anywhere in the
+/// boot still counts as booted.
+fn record_boot(record: &Path, term: u64) -> Result<()> {
+    let at = |e: std::io::Error| format!("{}: {e}", record.display());
+    let mut f = File::create(record).map_err(at)?;
+    writeln!(f, "booted term {term} at {}", now_ns()).and_then(|()| f.sync_all()).map_err(at)?;
+    let dir = record.parent().ok_or_else(|| format!("{}: no directory", record.display()))?;
+    File::open(dir).and_then(|d| d.sync_all()).map_err(at)
 }
 
 /// The supervisor's arguments (after the subcommand) for a primary
@@ -371,10 +412,20 @@ pub fn run(cfg: &Config, config_path: &Path) -> Result<()> {
     let mut first = true;
     loop {
         let lease = wait_lease(cfg, &mut log)?;
-        let role = decide(cfg, &lease, first);
+        let record = cfg.dir.join(booted_name(&cfg.name));
+        let booted = record.exists();
+        let role = decide(cfg, &lease, first, booted);
         first = false;
         if crate::PLANTS && cfg.plant_ignore_lease && role == Role::Primary && lease.holder != cfg.name {
             log.line(&format!("planted-ignore-lease holder {}", lease.holder))?;
+        }
+        if booted && cfg.role == Role::Primary && lease.holder == cfg.name {
+            // The lease still names this node, whose guest died with it.
+            let what = if crate::PLANTS && cfg.plant_fresh_boot { "planted-fresh-boot" } else { "booted-before" };
+            log.line(&format!("{what} term {} record {}", lease.term, record.display()))?;
+        }
+        if role == Role::Primary {
+            record_boot(&record, lease.term)?;
         }
         let next = match role {
             Role::Primary => serve_primary(cfg, &lease, &mut log)?,
@@ -856,13 +907,47 @@ supervise --live-seed 2
     #[test]
     fn primary_only_with_the_lease() {
         let c = parse(CONFIG).unwrap();
-        assert_eq!(decide(&c, &lease(1, "primary"), true), Role::Primary);
-        assert_eq!(decide(&c, &lease(2, "standby"), true), Role::Standby);
+        assert_eq!(decide(&c, &lease(1, "primary"), true, false), Role::Primary);
+        assert_eq!(decide(&c, &lease(2, "standby"), true, false), Role::Standby);
         let s = Config { role: Role::Standby, ..c.clone() };
-        assert_eq!(decide(&s, &lease(3, "primary"), true), Role::Standby);
+        assert_eq!(decide(&s, &lease(3, "primary"), true, false), Role::Standby);
         let planted = Config { plant_ignore_lease: true, ..c };
-        assert_eq!(decide(&planted, &lease(2, "standby"), true), Role::Primary);
-        assert_eq!(decide(&planted, &lease(2, "standby"), false), Role::Standby);
+        assert_eq!(decide(&planted, &lease(2, "standby"), true, true), Role::Primary);
+        assert_eq!(decide(&planted, &lease(2, "standby"), false, false), Role::Standby);
+    }
+
+    #[test]
+    fn a_node_that_booted_never_boots_again_whatever_the_term() {
+        let c = parse(CONFIG).unwrap();
+        // Restarted before the standby took over, after a promotion of its
+        // own, or after going sole: the lease names it, no fresh guest.
+        for t in [1, 3, 4] {
+            assert_eq!(decide(&c, &lease(t, "primary"), true, true), Role::Standby, "term {t}");
+            assert_eq!(decide(&c, &lease(t, "primary"), false, true), Role::Standby, "term {t}");
+        }
+        let planted = Config { plant_fresh_boot: true, ..c };
+        assert_eq!(decide(&planted, &lease(1, "primary"), false, true), Role::Primary);
+        assert_eq!(decide(&planted, &lease(2, "standby"), true, true), Role::Standby);
+    }
+
+    #[test]
+    fn plants_are_named_one_at_a_time() {
+        let c = parse(&format!("{CONFIG}plant fresh-boot\n")).unwrap();
+        assert!(c.plant_fresh_boot && !c.plant_ignore_lease);
+        let e = parse(&format!("{CONFIG}plant nope\n")).unwrap_err();
+        assert!(e.contains("known: ignore-lease, fresh-boot"), "{e}");
+        let e = parse(&format!("{CONFIG}plant fresh-boot\nplant ignore-lease\n")).unwrap_err();
+        assert!(e.contains("given twice"), "{e}");
+    }
+
+    #[test]
+    fn the_boot_record_is_written_whole() {
+        let d = std::env::temp_dir().join(format!("bennu-node-record-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let r = d.join(booted_name("primary"));
+        record_boot(&r, 7).unwrap();
+        assert!(fs::read_to_string(&r).unwrap().starts_with("booted term 7 at "));
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
