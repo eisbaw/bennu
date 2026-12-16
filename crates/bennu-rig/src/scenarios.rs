@@ -28,7 +28,7 @@ use crate::topology::{
 };
 use crate::trigger;
 
-pub const NAMES: [&str; 128] = [
+pub const NAMES: [&str; 129] = [
     "gate-kernel",
     "gate",
     "gate-early-release",
@@ -109,6 +109,7 @@ pub const NAMES: [&str; 128] = [
     "fence-receiver-killed-exit",
     "reprotect-cycles",
     "reprotect-receiver-killed",
+    "reprotect-same-epoch",
     "reprotect-stale-hello",
     "reprotect-witness-return",
     "failover-cycles",
@@ -372,16 +373,18 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
         }
         "reprotect-cycles"
         | "reprotect-stale-hello"
+        | "reprotect-same-epoch"
         | "reprotect-witness-return"
         | "reprotect-receiver-killed" => {
             let stale_hello = name == "reprotect-stale-hello";
+            let same_epoch = name == "reprotect-same-epoch";
             let witness_return = name == "reprotect-witness-return";
             // TASK-0157: a receiver killed mid-run, then the returning
             // standby's receiver killed in its live seed.
             let receiver = name == "reprotect-receiver-killed";
             let opts = crate::fence::Opts {
                 reprotect: Some(crate::reprotect::Reprotect {
-                    cycles: if stale_hello || witness_return {
+                    cycles: if stale_hello || witness_return || same_epoch {
                         1
                     } else if receiver {
                         2
@@ -389,6 +392,7 @@ pub fn run(name: &str, out: &Path, seed: u64) -> Result<()> {
                         3
                     },
                     stale_hello,
+                    same_epoch,
                     witness_return,
                     receiver,
                 }),

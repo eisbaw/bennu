@@ -317,6 +317,18 @@ impl Gate {
         .map(drop)
     }
 
+    /// Whether the queue holds (`status` on).
+    fn queue_holds(&mut self) -> Result<bool> {
+        let r = self.queue()?.execute(
+            r#"{"execute": "qom-get", "arguments": {"path": "/objects/bennu-gate", "property": "status"}}"#,
+        )?;
+        match crate::qmp::field(&r, "return")? {
+            "on" => Ok(true),
+            "off" => Ok(false),
+            s => Err(format!("gate on {}: filter-bennu status {s:?}", self.node)),
+        }
+    }
+
     /// The queue's state (`x-bennu-queue`).
     pub fn queue_state(&mut self) -> Result<QueueState> {
         QueueState::parse(&self.queue()?.execute(r#"{"execute": "x-bennu-queue"}"#)?)
@@ -427,20 +439,38 @@ impl Gate {
 
     /// Open the gate for good (`plug release_indefinite`): everything held
     /// leaves. Logged before the kernel is told. Fails on any dropped frame.
-    /// A no-op on an open gate (a re-protection lost in its seed): the
-    /// gate log has one `open` per unprotected stretch.
-    pub fn open(&mut self) -> Result<()> {
+    /// A no-op on an open gate (a re-protection lost in its seed), and on
+    /// a queue that passes already (lost before its first hold): the gate
+    /// log has one `open` per held stretch that ends unprotected.
+    /// The queue: switching off closes the filling epoch (QEMU's mode
+    /// switch is an epoch boundary), so the filling epoch is read back.
+    /// `same_epoch`: the planted old switch (`x-plant-same-epoch`).
+    pub fn open(&mut self, same_epoch: bool) -> Result<()> {
         if self.plug.is_open() {
+            return Ok(());
+        }
+        if self.is_queue() && !self.queue_holds()? {
+            self.plug.open();
             return Ok(());
         }
         self.plug.open();
         self.append(|t| GateEvent::Open { t })?;
         if self.is_queue() {
+            if crate::PLANTS && same_epoch {
+                self.queue()?.execute(
+                    r#"{"execute": "qom-set", "arguments": {"path": "/objects/bennu-gate", "property": "x-plant-same-epoch", "value": true}}"#,
+                )?;
+            }
             // filter-bennu switched off: every held frame leaves, in
             // order, and later output passes (unprotected, PRD decision 15).
-            return self.queue()?.execute(
+            self.queue()?.execute(
                 r#"{"execute": "qom-set", "arguments": {"path": "/objects/bennu-gate", "property": "status", "value": "off"}}"#,
-            ).map(drop);
+            )?;
+            let epoch = self.queue_state()?.epoch;
+            if let Driver::Queue { filling, .. } = &mut self.driver {
+                *filling = epoch;
+            }
+            return Ok(());
         }
         self.change(PlugAction::ReleaseIndefinite)?;
         self.check_drops()

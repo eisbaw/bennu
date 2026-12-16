@@ -941,7 +941,22 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     say(&format!(
         "{scenario}: gate oracle (information): exit {gate_exit:?}\n{gate_text}"
     ));
-    if opts.reprotect.is_some() {
+    if opts.reprotect.is_some_and(|r| r.same_epoch) {
+        // Planted: the open let out the epoch the re-protected session's
+        // first cut closes.
+        ensure(
+            gate_exit == Some(2) && gate_text.contains(": blocks go up by one"),
+            || {
+                format!(
+                    "planted same-epoch switch: want gate oracle INVALID, a block of the epoch the open closed: {gate_text}"
+                )
+            },
+        )?;
+        say(&format!(
+            "{scenario}: planted same-epoch switch caught by the gate oracle"
+        ));
+        crate::reprotect::report(out, &seen, &cycles, OUTAGE_GRACE)?;
+    } else if opts.reprotect.is_some() {
         // Holding again after each re-protection is the point: the gate
         // oracle judges every session against its own standby's acks.
         ensure(gate_exit == Some(0), || format!("gate oracle: {gate_text}"))?;
@@ -2270,6 +2285,8 @@ impl NodeOpts {
             Some("early-release")
         } else if opts.reprotect.is_some_and(|r| r.stale_hello) {
             Some("stale-hello")
+        } else if opts.reprotect.is_some_and(|r| r.same_epoch) {
+            Some("same-epoch-switch")
         } else if matches!(case, Case::SelfCheck { .. }) {
             Some("blind-trigger")
         } else if case == (Case::ReceiverKilled { exit: true }) {

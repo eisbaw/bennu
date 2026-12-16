@@ -486,6 +486,16 @@ pub struct Epoch {
     pub cont: Option<u64>,
     pub ack: Option<u64>,
     pub release: Option<u64>,
+    /// Closed by an `open` at this stamp, not by a cut: its end, as `cont`
+    /// ends a cut's epoch.
+    pub open: Option<u64>,
+}
+
+impl Epoch {
+    /// The stamp after which frames count into the next epoch.
+    fn end(&self) -> Option<u64> {
+        self.cont.or(self.open)
+    }
 }
 
 impl Epoch {
@@ -500,21 +510,22 @@ impl Epoch {
     }
 }
 
-/// An `open`: every frame of the epochs before `filling` (the epoch
-/// filling at it) may leave from `t` on, and so may the frames of
-/// `filling` itself unless a `hold` follows (`held_again`, a
+/// An `open`: it closes the epoch filling at it (`closed`, as the queue's
+/// switch off does), and every frame of the epochs up to `closed` may
+/// leave from `t` on. So may the frames of the epoch after it, which fills
+/// while the gate is open, unless a `hold` follows (`held_again`, a
 /// re-protection, TASK-0138): from that hold on they wait for its ack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Open {
     pub t: u64,
-    pub filling: u64,
+    pub closed: u64,
     pub held_again: bool,
 }
 
 impl Open {
     /// Whether this open lets out every frame of epoch `e`.
     fn covers(&self, e: u64) -> bool {
-        e < self.filling || (e == self.filling && !self.held_again)
+        e <= self.closed || (e == self.closed + 1 && !self.held_again)
     }
 }
 
@@ -545,12 +556,13 @@ impl Timeline {
     }
 
     /// Epoch of a frame first seen at the emitter at `t`: one more than
-    /// the number of `cont` stamps strictly before it.
+    /// the number of epoch ends (`cont`, or the `open` that closed it)
+    /// strictly before it.
     pub fn epoch_of(&self, t: u64) -> u64 {
         1 + self
             .epochs
             .iter()
-            .filter(|e| e.cont.is_some_and(|c| c < t))
+            .filter(|e| e.end().is_some_and(|c| c < t))
             .count() as u64
     }
 
@@ -634,9 +646,16 @@ pub fn timeline(log: &GateLog) -> Result<Timeline, String> {
                 max_in_flight = k;
             }
             GateEvent::Open { t } => {
+                // The open closes the filling epoch: the next cut's block
+                // names the epoch after it.
+                epochs.push(Epoch {
+                    open: Some(t),
+                    ..Epoch::default()
+                });
+                blocked = epochs.len() as u64;
                 opens.push(Open {
                     t,
-                    filling: epochs.len() as u64 + 1,
+                    closed: blocked,
                     held_again: false,
                 });
                 is_open = true;
@@ -665,7 +684,7 @@ pub fn timeline(log: &GateLog) -> Result<Timeline, String> {
                         return Err(at(format!("{what} before stop or block of epoch {epoch}")));
                     }
                     if let Some(prev) = epochs.last()
-                        && prev.cont.is_none()
+                        && prev.end().is_none()
                     {
                         return Err(at(format!(
                             "{what} while the guest of epoch {} never resumed (no cont)",
@@ -954,15 +973,16 @@ mod tests {
         );
     }
 
-    /// TASK-0138: unprotected (epoch 2 never acked, let out by the open),
-    /// then held again for a new standby from epoch 3 on.
-    const REPROTECTED: &str = "10 install\n12 hold\n20 stop 1\n21 block 1\n22 cont 1\n30 ack 1\n31 release 1\n40 stop 2\n41 block 2\n42 cont 2\n60 open\n70 hold\n80 stop 3\n81 block 3\n82 cont 3\n90 ack 3\n91 release 3\n";
+    /// TASK-0138: unprotected (epoch 2 never acked, epoch 3 closed by the
+    /// open, both let out by it), then held again for a new standby from
+    /// epoch 4 on.
+    const REPROTECTED: &str = "10 install\n12 hold\n20 stop 1\n21 block 1\n22 cont 1\n30 ack 1\n31 release 1\n40 stop 2\n41 block 2\n42 cont 2\n60 open\n70 hold\n80 stop 4\n81 block 4\n82 cont 4\n90 ack 4\n91 release 4\n";
 
     #[test]
     fn a_reprotected_queue_holds_again_after_its_hold() {
-        // a: epoch 1 after its ack; b: epoch 2 at the open; c: epoch 3
-        // while open, before the re-hold (passes, excused); d: epoch 3
-        // after the re-hold, after its ack; e: epoch 4, still held.
+        // a: epoch 1 after its ack; b: epoch 2 at the open; c: epoch 4
+        // while open, before the re-hold (passes, excused); d: epoch 4
+        // after the re-hold, after its ack; e: epoch 5, still held.
         let honest = "15 emit 0000000000000001 a\n35 switch 0000000000000001 a\n45 emit 0000000000000002 b\n61 switch 0000000000000002 b\n65 emit 0000000000000003 c\n66 switch 0000000000000003 c\n75 emit 0000000000000004 d\n92 switch 0000000000000004 d\n85 emit 0000000000000005 e\n";
         let v = judge(&log(REPROTECTED), &frames(honest), None);
         assert_eq!(v.kind(), Kind::Pass, "{}", v.render());
@@ -972,7 +992,7 @@ mod tests {
             "{}",
             v.render()
         );
-        // d leaves before ack 3: the re-hold excuses only what came before it.
+        // d leaves before ack 4: the re-hold excuses only what came before it.
         let early = honest.replace(
             "92 switch 0000000000000004 d",
             "76 switch 0000000000000004 d",
@@ -980,14 +1000,14 @@ mod tests {
         let v = judge(&log(REPROTECTED), &frames(&early), None);
         assert_eq!(v.codes(), ["early-frame"], "{}", v.render());
         assert!(
-            v.reasons[0].detail.starts_with("epoch 3: frame 4 "),
+            v.reasons[0].detail.starts_with("epoch 4: frame 4 "),
             "{}",
             v.render()
         );
-        // The new standby never acks its seed (epoch 3): the open does not
+        // The new standby never acks its seed (epoch 4): the open does not
         // let out what the re-hold holds. d leaving is early; d held is
         // held, not missing.
-        let unacked = REPROTECTED.replace("90 ack 3\n91 release 3\n", "");
+        let unacked = REPROTECTED.replace("90 ack 4\n91 release 4\n", "");
         let v = judge(&log(&unacked), &frames(&early), None);
         assert_eq!(v.codes(), ["early-frame"], "{}", v.render());
         let held = honest.replace("92 switch 0000000000000004 d\n", "");
@@ -997,6 +1017,15 @@ mod tests {
         // A second hold without an open is still an error.
         let twice = REPROTECTED.replace("60 open\n", "");
         assert!(timeline(&log(&twice)).is_err());
+    }
+
+    #[test]
+    fn a_reprotected_cut_of_the_epoch_the_open_closed_is_refused() {
+        // The old mode switch (x-plant-same-epoch): the open did not close
+        // epoch 3, and the re-protected session's first cut names it.
+        let same = REPROTECTED.replace(" 4\n", " 3\n");
+        let e = timeline(&log(&same)).err().unwrap_or_default();
+        assert!(e.contains("block 3: blocks go up by one"), "{e}");
     }
 
     #[test]
@@ -1018,7 +1047,7 @@ mod tests {
         let tl = timeline(&log(HONEST)).unwrap();
         assert_eq!(tl.epoch_of(22), 1);
         assert_eq!(tl.epoch_of(23), 2);
-        assert_eq!(tl.epoch_of(99), 2);
+        assert_eq!(tl.epoch_of(99), 3);
     }
 
     #[test]

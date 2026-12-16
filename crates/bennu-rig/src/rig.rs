@@ -1786,7 +1786,7 @@ impl Rig {
 
     /// See [`Gate::open`].
     pub fn gate_open(&mut self) -> Result<()> {
-        self.gate_io()?.open()
+        self.gate_io()?.open(false)
     }
 
     /// See [`Gate::stats`].
