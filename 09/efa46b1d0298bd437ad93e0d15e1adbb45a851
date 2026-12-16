@@ -1,0 +1,4 @@
+gate: FAST | implementer-reported, not re-run by orchestrator | 2026-12-16 | just e2e exit=0, 202 s, load 8-15
+TASK-0183: partition-client-cut fault->reply 268.6-273.1 ms before -> 74.1-78.7 ms after (3+3 runs); standby-down plant still refused; notice_check red with old supervisor (silent-bound 252 ms); 2 unit tests red without fix
+limits: late stale notice can cause a needless (fenced) failover, as qemu-gone; no plant for false uplink-down with standby up
+skipped: lint (advisory); BROAD n/a
