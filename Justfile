@@ -50,7 +50,9 @@ checkpatch:
 test:
     cargo test --workspace --locked
 
-# Time budget: 10 minutes. Exceeding it is a bug, not a reason to drop checks.
+# Time budget: 480 s for the whole recipe at host load ~80 (TASK-0172); the rig run is cut
+# at 10 min. Exceeding it is a bug, not a reason to drop checks: move a journey whose bite
+# another covers into its recipe (parked, plants and the others below).
 # Rebuilds of the guest kernel (after a nix/guest/kernel.config change) and
 # of QEMU are outside the budget. `timeout` enforces it on the rig run only
 # (its process group: the holders' --kill-child then ends every rig process).
@@ -710,4 +712,40 @@ self-check n="3": qemu-bin guest
         done
     done
     echo "runs in $dir; $bad failed"
+    [ "$bad" -eq 0 ]
+
+# TASK-0172, outside the e2e budget: journeys of parked or opt-in PoC paths, moved out of e2e
+# (shipping path: PoC-C cuts, the queue, raw pages). PoC-A full checkpoints (poc, its early
+# release), PoC-A2 delta batches (journey, kill mid-ship, oracle, dropped page), PoC-H xlz4 pages
+# (oracle, wrong XOR base, under the kv writer). Each asserts its expected outcome; journeys with
+# a verdict are then re-judged from their directories alone
+parked seed="1": qemu-bin guest
+    just _expected parked {{ seed }} poc poc-early-release poc-a2 poc-a2-kill-mid-ship poc-a2-oracle poc-a2-drop-page poch-oracle poch-xor-base poch-production
+
+# TASK-0172, outside the e2e budget: plants whose safety class e2e bites with another plant.
+# poc-c-ack-before-publication (e2e: crash-ack-before-commit) and poc-e-release-ahead (e2e:
+# silence-bg-none-2s-release-ahead, poc-e-queue-passthrough). Each asserts its expected verdict,
+# then is re-judged from its directory alone
+plants seed="1": qemu-bin guest
+    just _expected plants {{ seed }} poc-c-ack-before-publication poc-e-release-ahead
+
+# Run each scenario once in target/<kind>/<stamp>/ with SEED, assert its expected outcome and
+# re-judge any verdict from its directory alone; exit 1 naming each that did not
+_expected kind seed +scenarios:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build --workspace --locked
+    dir="target/{{ kind }}/$(date +%Y%m%dT%H%M%S)-$$"
+    mkdir -p "$dir"
+    bad=0
+    for s in {{ scenarios }}; do
+        if target/debug/bennu-rig scenario "$s" --out "$dir/$s" --seed {{ seed }} >"$dir/$s.log" 2>&1 \
+            && { [ ! -f "$dir/$s/verdict" ] || target/debug/bennu-harness replay --run "$dir/$s" | grep -q '^replay reproduced '; }; then
+            echo "$s: as expected $(sed -n 's/^verdict //p' "$dir/$s/verdict" 2>/dev/null)"
+        else
+            bad=$((bad + 1))
+            echo "$s: not as expected, see $dir/$s.log" >&2
+        fi
+    done
+    echo "runs in $dir; $bad not as expected"
     [ "$bad" -eq 0 ]

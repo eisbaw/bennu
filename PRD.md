@@ -792,6 +792,14 @@ weaken the test that caught the bug; `just lint` flags a commit that mixes
     kill -> re-protected 2.1-2.2 s at 128 MiB, three cycles in a row, then
     a failover onto the re-seeded standby, checker PASS); 2 s outage: fault
     -> next reply 1.04-1.09 s against 2.70-2.73 s held.
+    A replication-only partition with both nodes up (`partition-repl-cut`,
+    10 runs, `just repl-partition`) gave one holder every time, the
+    primary under term 2, never two emitters. A primary that opens its
+    gate without the grant can emit beside the promoted standby only
+    where the witness granted that standby, which it never does while it
+    hears the primary: the plant bites on the fenced old primary
+    returning (`partition-old-primary-returns-open-without-grant`, FAIL
+    two-emitters, 3 of 3).
 
 ## Open decisions
 
@@ -1093,7 +1101,7 @@ unless noted; the task named carries the remaining work.
 | Output commit, consistent cut, whole-generation activation (milestones 1, 2) | done |
 | Failover keeps client connections, sub-second (milestone 3 behaviour) | done on the rig (77-91 ms); two hosts: TASK-0140 |
 | Partition-safe promotion: witness, fence, one emitter (milestone 4) | done on the rig; real fence: TASK-0011, TASK-0012 |
-| Primary serves on unprotected when the standby is lost (decision 15) | partial: TASK-0136 AC2 |
+| Primary serves on unprotected when the standby is lost (decision 15) | done on the rig (TASK-0136; `just repl-partition`: 10 replication-only partitions, one holder each) |
 | Re-protection after standby loss and after failover | done (about 2.2 s at 128 MiB) |
 | Seeding at size over a real link | partial: TASK-0155, TASK-0152 |
 | Guest reboot under protection | done (TASK-0056) |
