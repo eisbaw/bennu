@@ -1,0 +1,4 @@
+gate: FAST | implementer-reported, not re-run by orchestrator | 2026-12-16 | just e2e exit=0 242 s (fork commit) and exit=0 218 s (tip), load 10-18; checkpatch clean
+TASK-0184: guest throughput measured (3 runs/cell, 1 vCPU, load 11-22). Parallel cut copy (4 threads via mmap, >=16 MiB): copy-us 512 MiB 180-226 -> 65-85 ms; 2 GiB 697-884 -> 203-429 ms; mem512 paused 16-18% -> 7-8%. Bite: poc-c-oracle red against fork without parallel path (copied by 1 thread, want 4)
+limits: cpu cells not rerun after fix; output latency ~1 s per 512 MiB batch unchanged; residual slowdown attributed to KVM write-protect faults (H-ff1e68a8, untested)
+skipped: lint (advisory); BROAD n/a
