@@ -678,8 +678,30 @@ fn shadow_take(sh: &mut [u8], idx: &[u64], payload: &[u8]) {
 /// standby's buffer (64 MiB of page data), not the pass.
 const SEED_CHUNK: usize = 16384;
 
-/// Live seed (TASK-0127, `--live-seed N`): N passes over guest RAM while
-/// it runs, before the first cut. Each pass asks QEMU to clear the dirty
+/// Pages a live seed pass may leave for the first cut, which ships them
+/// with the guest stopped: about a steady cut's worth (TASK-0155).
+pub const SEED_SMALL: usize = 256;
+
+/// Why the live seed ends after pass `pass` of at most `cap`, which found
+/// `pages` dirty (the pass before: `prev`); `None`: run another. It ends
+/// once a pass is small enough for the first cut, stops shrinking (the
+/// guest dirties as fast as the link ships: more passes cannot help), or
+/// reaches the cap. Pure.
+pub fn seed_end(pass: u8, cap: u8, pages: usize, prev: Option<usize>) -> Option<&'static str> {
+    if pages <= SEED_SMALL {
+        Some("small")
+    } else if prev.is_some_and(|p| pages >= p) {
+        Some("not-shrinking")
+    } else if pass >= cap {
+        Some("cap")
+    } else {
+        None
+    }
+}
+
+/// Live seed (TASK-0127, `--live-seed N`): passes over guest RAM while
+/// it runs, before the first cut, until [`seed_end`] (N is the cap;
+/// TASK-0155), logged `seed-end <pass> reason <why> pages <n>`. Each pass asks QEMU to clear the dirty
 /// bits it holds (`x-bennu-seed-pass`; the first pass: every page) and
 /// sends those pages, read from the RAM mapping after the clear, as
 /// `seed <pass>` messages the standby writes straight into its RAM file.
@@ -712,6 +734,7 @@ fn live_seed(
     link.set_write_timeout(lost_after.map(|d| d.max(Duration::from_millis(1))))
         .map_err(|e| format!("replication socket timeout: {e}"))?;
     let idx_file = file.with_extension("seed");
+    let mut prev = None;
     for pass in 1..=passes {
         let t0 = now_ns();
         let reply = qmp.execute(&format!(
@@ -751,7 +774,8 @@ fn live_seed(
             });
         }
         let mut bytes = 0;
-        let planted = skip_last && pass == passes;
+        let end = seed_end(pass, passes, idx.len(), prev);
+        let planted = skip_last && end.is_some();
         if planted {
             if idx.is_empty() {
                 return Err(format!("plant void: seed pass {pass} found no dirty page"));
@@ -801,6 +825,12 @@ fn live_seed(
             if planted { " planted-skipped" } else { "" }
         )
         .map_err(|e| format!("supervisor log: {e}"))?;
+        if let Some(why) = end {
+            writeln!(log, "seed-end {pass} reason {why} pages {}", idx.len())
+                .map_err(|e| format!("supervisor log: {e}"))?;
+            break;
+        }
+        prev = Some(idx.len());
     }
     f.live_seeded = true;
     link.set_write_timeout(None)
@@ -3576,6 +3606,23 @@ mod tests {
     fn a_rejoin_seed_ships_each_page_once() {
         assert_eq!(union_sorted(&[1, 4, 9], &[2, 4, 10]), [1, 2, 4, 9, 10]);
         assert_eq!(union_sorted(&[], &[3]), [3]);
+    }
+
+    #[test]
+    fn a_live_seed_ends_small_not_shrinking_or_at_the_cap() {
+        let small = SEED_SMALL;
+        // Pass 1 is all of RAM; pass 2 smaller: go on.
+        assert_eq!(seed_end(1, 8, 40_000, None), None);
+        assert_eq!(seed_end(2, 8, 3_000, Some(40_000)), None);
+        // Small enough for the first cut: stop, whatever the cap.
+        assert_eq!(seed_end(3, 8, small, Some(3_000)), Some("small"));
+        assert_eq!(seed_end(3, 8, small + 1, Some(3_000)), None);
+        // The guest dirties as fast as the link ships: stop.
+        assert_eq!(seed_end(3, 8, 3_000, Some(3_000)), Some("not-shrinking"));
+        assert_eq!(seed_end(3, 8, 3_100, Some(3_000)), Some("not-shrinking"));
+        // The cap, as `--live-seed N` was before.
+        assert_eq!(seed_end(2, 2, 3_000, Some(40_000)), Some("cap"));
+        assert_eq!(seed_end(1, 1, 40_000, None), Some("cap"));
     }
 
     #[test]

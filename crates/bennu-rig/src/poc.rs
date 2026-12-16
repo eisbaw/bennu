@@ -1848,15 +1848,21 @@ pub fn eval(out: &Path, seed: u64, scenario: &str) -> Result<()> {
 }
 
 /// The eval modifier `1g<rtt ms>` (`1g`: RTT 0): netem rate 1 Gbit each
-/// way and half the round trip of delay each way. Pure.
+/// way and half the round trip of delay each way; `100m<rtt ms>` the
+/// same at 100 Mbit (TASK-0155). Pure.
 pub fn shaped_link(m: &str) -> Option<crate::schedule::Netem> {
-    let rtt_ms: u64 = match m.strip_prefix("1g")? {
+    let (rate, rtt) = if let Some(r) = m.strip_prefix("100m") {
+        (100, r)
+    } else {
+        (1000, m.strip_prefix("1g")?)
+    };
+    let rtt_ms: u64 = match rtt {
         "" => 0,
         n => n.parse().ok()?,
     };
     Some(crate::schedule::Netem {
         delay_us: rtt_ms * 1000 / 2,
-        rate_mbit: Some(1000),
+        rate_mbit: Some(rate),
     })
 }
 
@@ -1865,7 +1871,7 @@ pub fn parse_eval(scenario: &str) -> Result<Ship> {
     let want = || {
         format!(
             "{scenario}: want eval-<fused|unfused|periodic|pocj|fenced|zlz4|xlz4>-<txn|writer|kv>\
-             [-rto5][-zlz4|-xlz4][-clear|-1g|-1g5|-1g20][-k<N>][-tau<ms>][-b<s>][-log][-a<N>]\
+             [-rto5][-zlz4|-xlz4][-clear|-1g|-1g5|-1g20|-100m][-k<N>][-tau<ms>][-b<s>][-log][-a<N>]\
              [-m<MiB>][-v<N>][-ring][-ls<N>]"
         )
     };
@@ -2714,7 +2720,7 @@ pub fn oracle(
 }
 
 /// `poc-c-live-seed-oracle` / `poc-c-live-seed-skip-pass` (TASK-0127):
-/// `poc-c-oracle` after [`LIVE_SEED_PASSES`] live seed passes, with the
+/// `poc-c-oracle` after a live seed (at most [`LIVE_SEED_PASSES`] passes), with the
 /// walking writer ([`WALK`]) running through them, and the RAM compare at
 /// the first cut: right after the passes, before a later batch could
 /// repair what they missed. Planted: the last pass is never sent. The
@@ -2753,9 +2759,11 @@ pub fn live_seed_oracle(out: &Path, scenario: &str, skip_pass: bool) -> Result<(
     )
 }
 
-/// Live seed passes of the oracle journeys: the first reads all of RAM,
-/// the second what the first let the guest dirty.
-const LIVE_SEED_PASSES: u8 = 2;
+/// The live seed cap of the oracle journeys: the first pass reads all of
+/// RAM, later ones what the pass before let the guest dirty, until the
+/// set is small or stops shrinking (TASK-0155), so the oracle and the
+/// skip-pass plant judge the converging loop, not just two passes.
+const LIVE_SEED_PASSES: u8 = 8;
 
 /// `scale-oracle-m<MiB>-v<N>[-ring]` (TASK-0115): `poc-c-oracle` (cross-check
 /// at every cut, full RAM compare at the last) on a guest of that size,
