@@ -14,8 +14,9 @@ use bennu_wire::{Frame, Store};
 
 const USAGE: &str = "\
 usage:
-  bennu-rig selftest --out DIR [--seed N]
-      every rig check (needs /dev/kvm and user namespaces); exit 0 if all pass
+  bennu-rig selftest --out DIR [--seed N] [--jobs N]
+      every rig check (needs /dev/kvm and user namespaces), N at a time
+      (default 4); exit 0 if all pass
   bennu-rig scenario NAME --out DIR [--seed N]
       one scenario in its own holder; NAME: links, move, capture, hold, and
       with a VM ($BENNU_GUEST under $QEMU_BIN): guest, unprotected,
@@ -218,8 +219,14 @@ fn absolute(p: &str) -> Result<PathBuf, String> {
 }
 
 fn cmd_selftest(args: &[String]) -> Result<(), String> {
-    let o = options(args, &["out", "seed"])?;
-    selftest::selftest(&absolute(&required(&o, "out")?)?, seed(&o)?)
+    let o = options(args, &["out", "seed", "jobs"])?;
+    let jobs = o.get("jobs").map_or(Ok(selftest::JOBS), |s| {
+        s.parse::<usize>()
+            .ok()
+            .filter(|&j| j > 0)
+            .ok_or_else(|| format!("--jobs {s}: want a count of at least 1"))
+    })?;
+    selftest::selftest(&absolute(&required(&o, "out")?)?, seed(&o)?, jobs)
 }
 
 /// Preflight, create the output directory, then become the holder.
