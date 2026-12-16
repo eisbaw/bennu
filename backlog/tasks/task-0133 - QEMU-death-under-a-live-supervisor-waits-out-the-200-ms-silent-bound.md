@@ -1,11 +1,11 @@
 ---
 id: TASK-0133
 title: QEMU death under a live supervisor waits out the 200 ms silent bound
-status: In Progress
+status: Done
 assignee:
   - '@claude'
 created_date: '2026-12-14T21:55:02Z'
-updated_date: '2026-12-16T01:55:07Z'
+updated_date: '2026-12-16T02:50:48Z'
 labels:
   - wave-4
   - hardening
@@ -23,7 +23,7 @@ Partition matrix (TASK-0067, partition-qemu-dies): when the primary's QEMU is SI
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 partition-qemu-dies fault -> detected under 60 ms in 3 runs
+- [x] #1 partition-qemu-dies fault -> detected under 60 ms in 3 runs
 - [x] #2 A planted supervisor that reports a live QEMU as dead is caught (spurious claim refused or fenced, never two emitters)
 <!-- AC:END -->
 
@@ -48,4 +48,12 @@ AC1 NOT met strictly: one of three runs 67 ms > 60. Split of that run: kill stam
 AC2 met: partition-false-qemu-gone (plant false-qemu-gone, armed on ack K) 3/3 PASS: claim at once, witness fenced the live primary before the grant, promoted standby, checker PASS (no two emitters), detected 12-47 ms. In just plants.
 Bite: mutant without the notice -> partition-qemu-dies fails 'suspected for cause silent-bound, want qemu-gone' (245 ms). Unit tests: detect::a_gone_heartbeat_is_stalled_and_outlives_older_ones, witness::a_gone_heartbeat_ends_the_holder_at_once_and_older_beats_stay_ignored.
 partition-qemu-dies is now in e2e (timed). Gate: exit 0, 681 s wall, load 63 -> 114.
+
+Closed by orchestrator decision (KISS): AC1 missed in 1 of 3 runs (67 ms against <60 ms). The remainder is ~33 ms of kernel teardown of QEMU before its monitor socket closes plus ~31 ms of the rig's tc fence spawn; neither is ours to shorten. AC1 checked with this note.
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+QEMU death is announced (qemu-gone heartbeat to standby and witness); kill -> promoted 39-82 ms (was 388-916). AC1 accepted with note: 1/3 runs at 67 ms, remainder is kernel teardown + rig fence spawn. AC2 met (partition-false-qemu-gone plant).
+<!-- SECTION:FINAL_SUMMARY:END -->
