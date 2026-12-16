@@ -93,6 +93,14 @@ in
     out = machine.succeed("${bennu}/bin/bennu status --config /etc/bennu/node.conf")
     assert "role standby" in out and "healthy yes" in out, out
 
+    with subtest("node: the detector thread, and no other, runs SCHED_FIFO 10"):
+        # TASK-0177: class, priority and name of every thread in the unit.
+        cg = machine.succeed("systemctl show -p ControlGroup --value bennu-node").strip()
+        rt = "for p in $(cat /sys/fs/cgroup" + cg + "/cgroup.procs); do ps -Lo cls=,rtprio=,comm= -p $p; done | awk '$1 != \"TS\"'"
+        machine.wait_until_succeeds(rt + " | grep -q detector", timeout=60)
+        threads = machine.succeed(rt).split("\n")
+        assert [t.split() for t in threads if t.strip()] == [["FF", "10", "detector"]], threads
+
     with subtest("node: kill -9 ends its QEMU and systemd restarts the node"):
         qemu = machine.succeed("cat ${vm}/qemu.pid").strip()
         old = main_pid("bennu-node.service")
