@@ -264,7 +264,9 @@ pub enum Mode {
     /// promoted standby's non-shared blocks must equal the primary's read
     /// just before the kill. With `plant_rom` (`--plant reship-rom-byte`)
     /// they must differ in exactly the byte flipped in the re-shipped copy.
-    RebootProtected { plant_rom: bool },
+    RebootProtected {
+        plant_rom: bool,
+    },
     /// Planted (PoC-C): every batch's device state has one field changed
     /// before the seal (`--plant dev-field`); the device-state compare at
     /// promotion must name exactly that field.
@@ -479,8 +481,14 @@ fn run_with(
             use crate::schedule::{Action, Fault};
             let l = || "primary-wit".to_string();
             s.faults = vec![
-                Fault { after_ack: cut, action: Action::Cut(l()) },
-                Fault { after_ack: restore, action: Action::Restore(l()) },
+                Fault {
+                    after_ack: cut,
+                    action: Action::Cut(l()),
+                },
+                Fault {
+                    after_ack: restore,
+                    action: Action::Restore(l()),
+                },
             ];
         }
         if let Some(l) = ship.link {
@@ -1048,16 +1056,24 @@ fn run_with(
         let sb = node_blocks(&mut rig, STANDBY, &standby_ram)?;
         let report = blocks_compare(pb, &sb);
         write_new(&out.join("blocks"), &report)?;
-        let differs: Vec<&str> = report.lines().filter(|l| l.starts_with("rom-differs")).collect();
+        let differs: Vec<&str> = report
+            .lines()
+            .filter(|l| l.starts_with("rom-differs"))
+            .collect();
         if mode == (Mode::RebootProtected { plant_rom: true }) {
             // The flipped byte is the last of the last block shipped.
             let last = pb
                 .iter()
                 .map(|(name, b)| format!("rom-differs {name} +{:#x} bytes 1", b.len() - 1))
                 .collect::<Vec<_>>();
-            ensure(differs.len() == 1 && last.iter().any(|l| l == differs[0]), || {
-                format!("planted re-shipped byte not named alone by the blocks compare:\n{report}")
-            })?;
+            ensure(
+                differs.len() == 1 && last.iter().any(|l| l == differs[0]),
+                || {
+                    format!(
+                        "planted re-shipped byte not named alone by the blocks compare:\n{report}"
+                    )
+                },
+            )?;
             say(&format!(
                 "{scenario}: the blocks compare names the byte flipped in the re-shipped blocks: {}",
                 differs[0]
@@ -1073,9 +1089,7 @@ fn run_with(
     }
     match mode {
         Mode::Reboot => reboot_promoted(&mut rig, &harness, out, 1)?,
-        Mode::RebootProtected { plant_rom: false } => {
-            reboot_promoted(&mut rig, &harness, out, 2)?
-        }
+        Mode::RebootProtected { plant_rom: false } => reboot_promoted(&mut rig, &harness, out, 2)?,
         _ => {}
     }
     if mode.detects() {
@@ -1329,7 +1343,9 @@ fn reboot_primary(rig: &mut Rig, out: &Path, sup: &mut Supervisor) -> Result<()>
             .filter(|l| l.contains(crate::rig::GUEST_READY))
             .count())
     };
-    ensure(ready()? == 1, || format!("{PRIMARY}: not one boot before the reset"))?;
+    ensure(ready()? == 1, || {
+        format!("{PRIMARY}: not one boot before the reset")
+    })?;
     rig.qmp(
         PRIMARY,
         r#"{"execute": "set-action", "arguments": {"reboot": "reset"}}"#,
@@ -1366,7 +1382,12 @@ fn node_blocks(rig: &mut Rig, node: &str, scratch: &Path) -> Result<Vec<(String,
     let info = oracle::parse_ramblocks(&qmp::hmp_text(&r)?)?;
     oracle::check_block_list(&info, SHARED_BLOCK, &list)?;
     list.iter()
-        .map(|spec| Ok((spec.name.clone(), read_block(rig, node, spec, &info, scratch)?)))
+        .map(|spec| {
+            Ok((
+                spec.name.clone(),
+                read_block(rig, node, spec, &info, scratch)?,
+            ))
+        })
         .collect()
 }
 
@@ -4567,8 +4588,10 @@ pub(crate) fn detected_promotion(
     // A receiver ends once promoted; under a node agent (`recv`) only the
     // receiver ends, so its log line says it.
     let promoted = || -> bool {
-        fs::read_to_string(receiver_log(out))
-            .is_ok_and(|l| l.lines().any(|l| l.split(' ').nth(1) == Some("self-promoted")))
+        fs::read_to_string(receiver_log(out)).is_ok_and(|l| {
+            l.lines()
+                .any(|l| l.split(' ').nth(1) == Some("self-promoted"))
+        })
     };
     let st = loop {
         if let Some(st) = recv.try_wait().map_err(|e| format!("receiver: {e}"))? {
@@ -4735,10 +4758,7 @@ pub(crate) fn wait_applied(out: &Path, epoch: u64) -> Result<()> {
     let want = format!(" applied {epoch}");
     let deadline = Instant::now() + SUPERVISOR_TIMEOUT;
     loop {
-        if read_receiver_log(out)?
-            .lines()
-            .any(|l| l.ends_with(&want))
-        {
+        if read_receiver_log(out)?.lines().any(|l| l.ends_with(&want)) {
             return Ok(());
         }
         if Instant::now() > deadline {
@@ -5958,7 +5978,12 @@ pub fn seed_pass_hold(out: &Path, seed: u64) -> Result<()> {
             .and_then(|p| p[1].parse().ok())
             .ok_or_else(|| format!("seed-pass 1: no {k} in '{pass1}'"))
     };
-    let (t, sync, scan, qmp) = (field("t")?, field("sync-us")?, field("scan-us")?, field("qmp-us")?);
+    let (t, sync, scan, qmp) = (
+        field("t")?,
+        field("sync-us")?,
+        field("scan-us")?,
+        field("qmp-us")?,
+    );
     let rtt_us = crate::pinger::longest_within(&read(out, "seed-pings")?, t, t + qmp * 1000)?;
     let rtt = rtt_us as f64 / 1000.0;
     let msg = format!(
@@ -5966,14 +5991,17 @@ pub fn seed_pass_hold(out: &Path, seed: u64) -> Result<()> {
         sync / 1000,
         scan / 1000
     );
-    ensure(rtt_us > 0, || format!("no echo in flight during seed pass 1: {msg}"))?;
+    ensure(rtt_us > 0, || {
+        format!("no echo in flight during seed pass 1: {msg}")
+    })?;
     ensure(!pass1_held_main_loop(rtt, sync), || {
         format!("seed pass 1 held the main loop: {msg}")
     })?;
-    say(&format!("seed-pass-hold: seed pass 1 ran beside the main loop: {msg}"));
+    say(&format!(
+        "seed-pass-hold: seed pass 1 ran beside the main loop: {msg}"
+    ));
     Ok(())
 }
-
 
 /// `witness-flap-heals` (TASK-0175): every ack waits past the holder
 /// timeout (replication round trip 60 ms), so the primary reads the lease
@@ -5998,14 +6026,28 @@ pub fn witness_flap_heals(out: &Path, seed: u64) -> Result<()> {
         ship,
     )?;
     let stamp = |text: &str, pick: &dyn Fn(&str) -> bool| -> Option<u64> {
-        text.lines().find(|l| pick(l)).and_then(|l| l.split(' ').next()?.parse().ok())
+        text.lines()
+            .find(|l| pick(l))
+            .and_then(|l| l.split(' ').next()?.parse().ok())
     };
-    let (rig, client, sup) = (read(out, "rig.log")?, read(out, "client.log")?, read(out, "supervisor.log")?);
-    let up = stamp(&rig, &|l| l.ends_with(" link-up primary-wit")).ok_or("rig.log: no link-up primary-wit")?;
-    let ack3 = stamp(&client, &|l| l.split(' ').nth(1) == Some("ack") && l.split(' ').nth(2) == Some("3"))
-        .ok_or("client.log: no ack 3")?;
-    ensure(up < ack3, || format!("primary-wit came up at {up}, after ack 3 at {ack3}: healed on its ack, not on time"))?;
-    let failed = stamp(&sup, &|l| l.contains(" lease-failed ")).ok_or("supervisor.log: no lease-failed: no release waited on the cut witness")?;
+    let (rig, client, sup) = (
+        read(out, "rig.log")?,
+        read(out, "client.log")?,
+        read(out, "supervisor.log")?,
+    );
+    let up = stamp(&rig, &|l| l.ends_with(" link-up primary-wit"))
+        .ok_or("rig.log: no link-up primary-wit")?;
+    let ack3 = stamp(&client, &|l| {
+        l.split(' ').nth(1) == Some("ack") && l.split(' ').nth(2) == Some("3")
+    })
+    .ok_or("client.log: no ack 3")?;
+    ensure(up < ack3, || {
+        format!(
+            "primary-wit came up at {up}, after ack 3 at {ack3}: healed on its ack, not on time"
+        )
+    })?;
+    let failed = stamp(&sup, &|l| l.contains(" lease-failed "))
+        .ok_or("supervisor.log: no lease-failed: no release waited on the cut witness")?;
     say(&format!(
         "witness-flap-heals: a release waited on the cut witness (lease-failed at {failed}); primary-wit healed on time {} ms before ack 3",
         (ack3 - up) / 1_000_000
@@ -6020,11 +6062,25 @@ mod seed_pass_hold_tests {
     fn measured_runs_split_by_the_rule() {
         // 8 GiB (longest wait in pass 1 ms, sync us): the walk on the main
         // loop (TASK-0152 before), then the sync whole (TASK-0180 before) ...
-        for (rtt, sync) in [(126.0, 36021), (54.9, 15554), (60.0, 19820), (26.8, 35783), (32.7, 35240), (32.7, 35998), (16.8, 25849)] {
+        for (rtt, sync) in [
+            (126.0, 36021),
+            (54.9, 15554),
+            (60.0, 19820),
+            (26.8, 35783),
+            (32.7, 35240),
+            (32.7, 35998),
+            (16.8, 25849),
+        ] {
             assert!(pass1_held_main_loop(rtt, sync), "{rtt}");
         }
         // ... and the sync in chunks (TASK-0180 after).
-        for (rtt, sync) in [(3.1, 17089), (3.3, 16140), (1.7, 15904), (3.9, 23893), (4.6, 29671)] {
+        for (rtt, sync) in [
+            (3.1, 17089),
+            (3.3, 16140),
+            (1.7, 15904),
+            (3.9, 23893),
+            (4.6, 29671),
+        ] {
             assert!(!pass1_held_main_loop(rtt, sync), "{rtt}");
         }
     }

@@ -966,12 +966,24 @@ mod tests {
         let honest = "15 emit 0000000000000001 a\n35 switch 0000000000000001 a\n45 emit 0000000000000002 b\n61 switch 0000000000000002 b\n65 emit 0000000000000003 c\n66 switch 0000000000000003 c\n75 emit 0000000000000004 d\n92 switch 0000000000000004 d\n85 emit 0000000000000005 e\n";
         let v = judge(&log(REPROTECTED), &frames(honest), None);
         assert_eq!(v.kind(), Kind::Pass, "{}", v.render());
-        assert_eq!((v.emitted, v.at_switch, v.held), (5, 4, 1), "{}", v.render());
+        assert_eq!(
+            (v.emitted, v.at_switch, v.held),
+            (5, 4, 1),
+            "{}",
+            v.render()
+        );
         // d leaves before ack 3: the re-hold excuses only what came before it.
-        let early = honest.replace("92 switch 0000000000000004 d", "76 switch 0000000000000004 d");
+        let early = honest.replace(
+            "92 switch 0000000000000004 d",
+            "76 switch 0000000000000004 d",
+        );
         let v = judge(&log(REPROTECTED), &frames(&early), None);
         assert_eq!(v.codes(), ["early-frame"], "{}", v.render());
-        assert!(v.reasons[0].detail.starts_with("epoch 3: frame 4 "), "{}", v.render());
+        assert!(
+            v.reasons[0].detail.starts_with("epoch 3: frame 4 "),
+            "{}",
+            v.render()
+        );
         // The new standby never acks its seed (epoch 3): the open does not
         // let out what the re-hold holds. d leaving is early; d held is
         // held, not missing.

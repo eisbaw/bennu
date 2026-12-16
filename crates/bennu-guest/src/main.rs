@@ -138,14 +138,12 @@ fn parse_writer(s: &str) -> Option<Writer> {
         None => 1,
         Some(v) => v.parse().ok()?,
     };
-    (f.next().is_none() && pages > 0 && ms > 0 && span >= pages && threads > 0).then_some(
-        Writer {
-            pages,
-            ms,
-            span,
-            threads,
-        },
-    )
+    (f.next().is_none() && pages > 0 && ms > 0 && span >= pages && threads > 0).then_some(Writer {
+        pages,
+        ms,
+        span,
+        threads,
+    })
 }
 
 /// Every `w.ms` milliseconds, write one byte into each of the next
@@ -471,7 +469,10 @@ mod tests {
             broadcast(Ipv4Addr::new(10, 0, 0, 100), 24),
             Ipv4Addr::new(10, 0, 0, 255)
         );
-        assert_eq!(broadcast(Ipv4Addr::new(10, 0, 0, 100), 0), Ipv4Addr::BROADCAST);
+        assert_eq!(
+            broadcast(Ipv4Addr::new(10, 0, 0, 100), 0),
+            Ipv4Addr::BROADCAST
+        );
     }
 
     #[test]
@@ -496,7 +497,15 @@ mod tests {
         ];
         assert!(e(&bad_kv).contains("bennu_kv"));
         for w in [
-            "1024", "0:10", "1024:0", "x:1", "16:10:8", "16:10:0", "1:1:1:0", "1:1:1:1:1", "1:1:x",
+            "1024",
+            "0:10",
+            "1024:0",
+            "x:1",
+            "16:10:8",
+            "16:10:0",
+            "1:1:1:0",
+            "1:1:1:1:1",
+            "1:1:x",
         ] {
             let bad = [
                 ("bennu_ip", "10.0.0.1/24"),

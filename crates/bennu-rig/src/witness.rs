@@ -39,13 +39,13 @@
 //! Unauthenticated, like the heartbeats (a rig stand-in, not a protocol
 //! for a hostile network).
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
-use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::sync::{Arc, Mutex};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -282,7 +282,10 @@ pub struct Config {
 /// Returns the lease and whether it was restored.
 fn load_or_init(path: &Path, init: &Lease) -> Result<(Lease, bool)> {
     match fs::read(path) {
-        Ok(bytes) => Ok((read_state(&bytes).map_err(|e| format!("{}: {e}", path.display()))?, true)),
+        Ok(bytes) => Ok((
+            read_state(&bytes).map_err(|e| format!("{}: {e}", path.display()))?,
+            true,
+        )),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             create_state(path, init)?;
             Ok((init.clone(), false))
@@ -304,10 +307,18 @@ pub const SLOT: usize = 256;
 /// One slot's bytes for `lease`. Pure.
 fn render_slot(lease: &Lease) -> Result<[u8; SLOT]> {
     let text = lease.render();
-    let rec = format!("{text}crc {:08x}\n", bennu_wire::crc32c::crc32c(text.as_bytes()));
+    let rec = format!(
+        "{text}crc {:08x}\n",
+        bennu_wire::crc32c::crc32c(text.as_bytes())
+    );
     let mut slot = [0u8; SLOT];
     slot.get_mut(..rec.len())
-        .ok_or_else(|| format!("witness state: lease of {} bytes does not fit a slot", rec.len()))?
+        .ok_or_else(|| {
+            format!(
+                "witness state: lease of {} bytes does not fit a slot",
+                rec.len()
+            )
+        })?
         .copy_from_slice(rec.as_bytes());
     Ok(slot)
 }
@@ -327,7 +338,11 @@ fn read_slot(slot: &[u8]) -> Option<Lease> {
 /// (`witness-state/lease` in a rig run). Pure.
 pub fn read_state(bytes: &[u8]) -> Result<Lease> {
     if bytes.len() != 2 * SLOT {
-        return Err(format!("witness state: {} bytes, want {}", bytes.len(), 2 * SLOT));
+        return Err(format!(
+            "witness state: {} bytes, want {}",
+            bytes.len(),
+            2 * SLOT
+        ));
     }
     let (a, b) = bytes.split_at(SLOT);
     match (read_slot(a), read_slot(b)) {
@@ -519,7 +534,9 @@ impl Shared {
                 self.note(&format!("claim {} {} from {peer}", claim.term, claim.node));
                 let mut lease = lock(&self.lease).clone();
                 let age = self.heard.age(&lease.holder, now_ns());
-                let r = answer(&self.cfg, &mut lease, &claim, age, &mut |l: &str| self.note(l));
+                let r = answer(&self.cfg, &mut lease, &claim, age, &mut |l: &str| {
+                    self.note(l)
+                });
                 *lock(&self.lease) = lease;
                 r
             }
@@ -848,7 +865,13 @@ mod tests {
     #[test]
     fn decides_the_full_table() {
         let ms = Duration::from_millis;
-        let heard = [None, Some(ms(0)), Some(ms(49)), Some(TIMEOUT), Some(ms(10_000))];
+        let heard = [
+            None,
+            Some(ms(0)),
+            Some(ms(49)),
+            Some(TIMEOUT),
+            Some(ms(10_000)),
+        ];
         let l = lease(2, "primary");
         for h in heard {
             let silent = h.is_some_and(|a| a >= TIMEOUT);
@@ -871,15 +894,25 @@ mod tests {
             }
             // The holder asking with its own term: sole, no fence,
             // whatever was heard (PRD decision 15).
-            assert_eq!(decide(&l, &claim(2, "primary"), h, TIMEOUT), Decision::Sole(3));
+            assert_eq!(
+                decide(&l, &claim(2, "primary"), h, TIMEOUT),
+                Decision::Sole(3)
+            );
             // Stale or future terms: refused whatever was heard, and
             // never with an age.
-            for c in [claim(1, "standby"), claim(3, "standby"), claim(3, "primary")] {
+            for c in [
+                claim(1, "standby"),
+                claim(3, "standby"),
+                claim(3, "primary"),
+            ] {
                 let d = decide(&l, &c, h, TIMEOUT);
                 let Decision::Refuse(why) = d else {
                     panic!("{c:?} {h:?}: {d:?}")
                 };
-                assert!(stale_lease_term(&why).is_some() && refused_age(&why).is_none(), "{why}");
+                assert!(
+                    stale_lease_term(&why).is_some() && refused_age(&why).is_none(),
+                    "{why}"
+                );
             }
         }
         // After granting 3 to the standby: its retry carrying 2 gets the
@@ -887,9 +920,15 @@ mod tests {
         // a third node are refused.
         let g = lease(3, "standby");
         for h in heard {
-            assert_eq!(decide(&g, &claim(2, "standby"), h, TIMEOUT), Decision::Regrant(3));
+            assert_eq!(
+                decide(&g, &claim(2, "standby"), h, TIMEOUT),
+                Decision::Regrant(3)
+            );
             for c in [claim(2, "primary"), claim(2, "other")] {
-                assert!(matches!(decide(&g, &c, h, TIMEOUT), Decision::Refuse(_)), "{c:?}");
+                assert!(
+                    matches!(decide(&g, &c, h, TIMEOUT), Decision::Refuse(_)),
+                    "{c:?}"
+                );
             }
         }
         // After the primary went sole at 3: its retry carrying 2 is granted
@@ -897,7 +936,10 @@ mod tests {
         // whatever was heard (it never promotes on its old generation).
         let s = lease(3, "primary");
         for h in heard {
-            assert_eq!(decide(&s, &claim(2, "primary"), h, TIMEOUT), Decision::Regrant(3));
+            assert_eq!(
+                decide(&s, &claim(2, "primary"), h, TIMEOUT),
+                Decision::Regrant(3)
+            );
             let Decision::Refuse(why) = decide(&s, &claim(2, "standby"), h, TIMEOUT) else {
                 panic!("stale standby granted")
             };
@@ -926,7 +968,15 @@ mod tests {
         record(&mut a, beat(20_000).as_bytes(), primary, 320 * ms).unwrap();
         assert_eq!(a["primary"].alive, 310 * ms);
         assert!(record(&mut a, b"hello", primary, 400 * ms).is_err());
-        assert!(record(&mut a, beat(0).as_bytes(), "10.9.9.9".parse().unwrap(), 400 * ms).is_err());
+        assert!(
+            record(
+                &mut a,
+                beat(0).as_bytes(),
+                "10.9.9.9".parse().unwrap(),
+                400 * ms
+            )
+            .is_err()
+        );
         assert_eq!(a.len(), 1);
         let h = Heard(Arc::new(Mutex::new(a)));
         assert_eq!(h.age("primary", 360 * ms), Some(Duration::from_millis(50)));
@@ -952,7 +1002,13 @@ mod tests {
         assert_eq!(a["primary"].alive, 0);
         // A new supervisor on that node, sending later, is heard again.
         record(&mut a, beat(200 * ms, 0).as_bytes(), primary, 201 * ms).unwrap();
-        assert_eq!(a["primary"], Seen { alive: 201 * ms, gone_sent: Some(101 * ms) });
+        assert_eq!(
+            a["primary"],
+            Seen {
+                alive: 201 * ms,
+                gone_sent: Some(101 * ms)
+            }
+        );
     }
 
     #[test]
@@ -970,7 +1026,11 @@ mod tests {
     fn scratch(what: &str) -> PathBuf {
         let d = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/test-tmp")
-            .join(format!("witness-{what}-{}-{}", std::process::id(), now_ns()));
+            .join(format!(
+                "witness-{what}-{}-{}",
+                std::process::id(),
+                now_ns()
+            ));
         fs::create_dir_all(&d).unwrap();
         d
     }
@@ -985,7 +1045,11 @@ mod tests {
         let state = dir.join("state");
         create_state(&state, &lease(1, "primary")).unwrap();
         for t in 2..=5 {
-            store(&state, &lease(t, if t % 2 == 0 { "standby" } else { "primary" })).unwrap();
+            store(
+                &state,
+                &lease(t, if t % 2 == 0 { "standby" } else { "primary" }),
+            )
+            .unwrap();
             assert_eq!(read_state(&fs::read(&state).unwrap()).unwrap().term, t);
         }
         // Term 6 torn mid-record: written through its term, the rest of
@@ -995,13 +1059,20 @@ mod tests {
         let tear = "bennu-witness-state 1\nterm 6".len();
         let at = slot_of(6);
         bytes[at..at + tear].copy_from_slice(&six[..tear]);
-        assert_eq!(read_slot(&bytes[at..at + SLOT]), None, "the tear is a real one");
+        assert_eq!(
+            read_slot(&bytes[at..at + SLOT]),
+            None,
+            "the tear is a real one"
+        );
         assert_eq!(read_state(&bytes).unwrap(), lease(5, "primary"));
         // Both slots torn: refused, not guessed.
         bytes[SLOT..SLOT + 4].copy_from_slice(b"xxxx");
         bytes[..4].copy_from_slice(b"xxxx");
         assert!(read_state(&bytes).is_err());
-        assert!(read_state(&bytes[..SLOT]).is_err(), "a short file is refused");
+        assert!(
+            read_state(&bytes[..SLOT]).is_err(),
+            "a short file is refused"
+        );
     }
 
     /// TASK-0094: a lease write is one data sync of the file in place: the
@@ -1018,7 +1089,10 @@ mod tests {
         store(&state, &lease(2, "standby")).unwrap();
         let after = fs::metadata(&state).unwrap();
         assert_eq!((after.ino(), after.len()), (before.ino(), 2 * SLOT as u64));
-        assert_eq!(fs::read(&state).unwrap()[slot_of(1)..slot_of(1) + SLOT], other[..]);
+        assert_eq!(
+            fs::read(&state).unwrap()[slot_of(1)..slot_of(1) + SLOT],
+            other[..]
+        );
     }
 
     /// The lease write's cost on a real file system (TASK-0094): run with
@@ -1029,7 +1103,8 @@ mod tests {
     #[test]
     #[ignore]
     fn witness_store_cost() {
-        let dir = PathBuf::from(std::env::var("BENNU_STORE_BENCH").expect("BENNU_STORE_BENCH=<dir>"));
+        let dir =
+            PathBuf::from(std::env::var("BENNU_STORE_BENCH").expect("BENNU_STORE_BENCH=<dir>"));
         fs::create_dir_all(&dir).unwrap();
         let state = dir.join(format!("lease-{}", std::process::id()));
         let agent = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1075,7 +1150,10 @@ mod tests {
         fs::remove_file(&state).unwrap();
         let mut sorted = ms.clone();
         sorted.sort_by(f64::total_cmp);
-        println!("fenced -> granted ms: {ms:.1?}; min {:.1} median {:.1} max {:.1}", sorted[0], sorted[4], sorted[9]);
+        println!(
+            "fenced -> granted ms: {ms:.1?}; min {:.1} median {:.1} max {:.1}",
+            sorted[0], sorted[4], sorted[9]
+        );
     }
 
     #[test]
@@ -1091,7 +1169,10 @@ mod tests {
             Reply::Refused(Refusal::parse("fence-failed x"))
         );
         assert!(parse_reply("ok").is_err());
-        assert_eq!(parse_lease_reply("lease 3 primary\n").unwrap(), lease(3, "primary"));
+        assert_eq!(
+            parse_lease_reply("lease 3 primary\n").unwrap(),
+            lease(3, "primary")
+        );
         assert!(parse_lease_reply("lease 3").is_err());
         assert!(parse_lease_reply("granted 3").is_err());
         assert_eq!(
@@ -1139,7 +1220,13 @@ mod tests {
         };
         let silent = Some(Duration::from_secs(1));
         let mut l = load_or_init(&state, &lease(1, "primary")).unwrap().0;
-        let reply = answer(&cfg(silent_at), &mut l, &claim(1, "standby"), silent, &mut |_| ());
+        let reply = answer(
+            &cfg(silent_at),
+            &mut l,
+            &claim(1, "standby"),
+            silent,
+            &mut |_| (),
+        );
         assert!(reply.starts_with("refused fence-failed primary"), "{reply}");
         assert_eq!(l, lease(1, "primary"));
         assert_eq!(load_or_init(&state, &lease(9, "x")).unwrap().0, l);
@@ -1155,23 +1242,50 @@ mod tests {
                 c.write_all(format!("fenced {node}\n").as_bytes()).unwrap();
             }
         });
-        let reply = answer(&cfg(agent_at), &mut l, &claim(1, "standby"), silent, &mut |_| ());
+        let reply = answer(
+            &cfg(agent_at),
+            &mut l,
+            &claim(1, "standby"),
+            silent,
+            &mut |_| (),
+        );
         assert_eq!(reply, "granted 2");
         // Restart: the stored lease, not the initial one.
         let (restored, was) = load_or_init(&state, &lease(1, "primary")).unwrap();
         assert!(was);
         assert_eq!(restored, lease(2, "standby"));
         let mut r = restored;
-        let again = answer(&cfg(agent_at), &mut r, &claim(1, "primary"), silent, &mut |_| ());
+        let again = answer(
+            &cfg(agent_at),
+            &mut r,
+            &claim(1, "primary"),
+            silent,
+            &mut |_| (),
+        );
         assert!(again.starts_with("refused stale-term"), "{again}");
         // The new holder goes sole (term 3, no fence asked: the silent
         // agent would refuse); a restarted witness keeps that lease and
         // refuses the old holder's claim of term 2.
-        let sole = answer(&cfg(silent_at), &mut r, &claim(2, "standby"), None, &mut |_| ());
+        let sole = answer(
+            &cfg(silent_at),
+            &mut r,
+            &claim(2, "standby"),
+            None,
+            &mut |_| (),
+        );
         assert_eq!(sole, "granted 3");
         let (mut r, _) = load_or_init(&state, &lease(1, "primary")).unwrap();
         assert_eq!(r, lease(3, "standby"));
-        let stale = answer(&cfg(agent_at), &mut r, &claim(2, "primary"), silent, &mut |_| ());
-        assert!(stale.starts_with("refused stale-term claim 2 primary"), "{stale}");
+        let stale = answer(
+            &cfg(agent_at),
+            &mut r,
+            &claim(2, "primary"),
+            silent,
+            &mut |_| (),
+        );
+        assert!(
+            stale.starts_with("refused stale-term claim 2 primary"),
+            "{stale}"
+        );
     }
 }

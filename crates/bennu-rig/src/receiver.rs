@@ -53,15 +53,15 @@ use std::time::Duration;
 use bennu_harness::text::now_ns;
 use bennu_wire::crc32c::Crc32c;
 
-use crate::evlog::Sink;
 use crate::checkpoint;
 use crate::crashpoint::{self, CrashPoint};
 use crate::delta;
 use crate::detect;
+use crate::end::End;
+use crate::evlog::Sink;
 use crate::journal;
 use crate::promote;
 use crate::qmp::Qmp;
-use crate::end::End;
 use crate::rig::Result;
 
 /// How one replication stream ended, as the receiver's main loop sees it.
@@ -422,7 +422,11 @@ fn greet(
             log_line!(log, "{} {HELLO_REFUSED} {why}", now_ns()).map_err(|e| e.to_string())?;
             let why = format!("{HELLO_REFUSED} {why}");
             // A sender of a later term: this standby is behind released output.
-            Err(StreamEnd::Refused(if behind { End::Resync(why) } else { End::Fatal(why) }))
+            Err(StreamEnd::Refused(if behind {
+                End::Resync(why)
+            } else {
+                End::Fatal(why)
+            }))
         }
     }
 }
@@ -491,7 +495,8 @@ fn serve(
                     return Err(format!(
                         "seed pass {}: this standby holds generation {held} already",
                         ph.epoch
-                    ).into());
+                    )
+                    .into());
                 }
                 let mut payload = vec![0u8; ph.payload_len()?];
                 input
@@ -516,7 +521,8 @@ fn serve(
                      {staged_for} ({} pages)",
                     ph.epoch,
                     pre.len()
-                ).into());
+                )
+                .into());
             }
             let mut payload = vec![0u8; ph.payload_len()?];
             input
@@ -573,7 +579,8 @@ fn serve(
             return Err(format!(
                 "batch {} with parent {}: this standby holds generation {held}",
                 h.epoch, h.parent
-            ).into());
+            )
+            .into());
         }
         let mut payload = std::mem::take(&mut spare);
         payload.resize(h.payload_len()?, 0);
@@ -607,7 +614,8 @@ fn serve(
                 "batch {}: {} pages staged for epoch {staged_for}",
                 h.epoch,
                 pre.len()
-            ).into());
+            )
+            .into());
         } else {
             delta::merge_staged(&h, &payload, &pre)?
         };
@@ -628,7 +636,8 @@ fn serve(
             return Err(format!(
                 "batch {}: acks stopped by the detector, not committed",
                 h.epoch
-            ).into());
+            )
+            .into());
         }
         if hold == Some(CrashPoint::AckBeforeCommit) {
             // Planted: the ACK leaves before the redo record exists.
@@ -784,9 +793,13 @@ fn rebuild_dev(h: &delta::Header, blob: &[u8], base: &[u8]) -> Result<Vec<u8>> {
 fn fresh_store(dir: &Path) -> Result<()> {
     let rd = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     for e in rd {
-        let name = e.map_err(|e| format!("{}: {e}", dir.display()))?.file_name();
+        let name = e
+            .map_err(|e| format!("{}: {e}", dir.display()))?
+            .file_name();
         let name = name.to_string_lossy();
-        if delta::epoch_of_batch_name(name.trim_end_matches(".staging")).is_some() || name == CURRENT {
+        if delta::epoch_of_batch_name(name.trim_end_matches(".staging")).is_some()
+            || name == CURRENT
+        {
             return Err(format!(
                 "{}: holds '{name}' of an earlier receiver; a standby starts on an empty store",
                 dir.display()
@@ -905,7 +918,15 @@ fn start_detector(
     let (dir, ram, log) = (dir.to_path_buf(), ram.to_path_buf(), log.to_path_buf());
     let rt = crate::rtprio::from_env()?;
     let h = crate::rtprio::spawn("detector", rt, move || {
-        (d.exit)(run_detector(&d, qmp, &dir, &ram, &log, (&apply, &held), ring));
+        (d.exit)(run_detector(
+            &d,
+            qmp,
+            &dir,
+            &ram,
+            &log,
+            (&apply, &held),
+            ring,
+        ));
     })?;
     if let Some(p) = rt {
         eprintln!("bennu-rig receive: detector thread SCHED_FIFO {p}");
@@ -959,7 +980,14 @@ fn run_detector(
             .filter(|_| held.load(Ordering::SeqCst) > 0 && now >= armed.saturating_add(timeout_ns));
         let ask = if let Some(h) = stalled {
             let gone = detect::qemu_gone(&h);
-            Some((h, if gone { detect::Cause::QemuGone } else { detect::Cause::QemuStalled }))
+            Some((
+                h,
+                if gone {
+                    detect::Cause::QemuGone
+                } else {
+                    detect::Cause::QemuStalled
+                },
+            ))
         } else {
             let timed = last.map(|h| detect::Heard {
                 recv_t: h.recv_t.max(armed),
@@ -979,7 +1007,11 @@ fn run_detector(
                         (Some(p), Some(w)) if early.is_none_or(|e| e.window != w) => {
                             probe_seq = probe_seq.wrapping_add(1);
                             let sent = p.send(probe_seq)?;
-                            early = Some(Early { window: w, seq: probe_seq, sent });
+                            early = Some(Early {
+                                window: w,
+                                seq: probe_seq,
+                                sent,
+                            });
                             ns
                         }
                         _ => ns,
@@ -1011,7 +1043,8 @@ fn run_detector(
                                     "no heartbeat since {} ({timeout_ms} ms) and no generation \
                                      held: nothing to promote",
                                     h.recv_t
-                                ).into());
+                                )
+                                .into());
                             }
                             Probed::Suspect(cause) => Some((h, cause)),
                         }
@@ -1065,8 +1098,18 @@ fn run_detector(
             .then(|| s.spawn(|| prepare_reemit(dir, record.as_ref(), &commits, inflight)));
         // Acks stopped after the grant, so the newest committed batch is
         // final. Planted: prepared and continued before any claim.
-        let loaded =
-            promote::prepare_resident(&mut qmp, dir, record.as_ref(), ram, log, true, keep, track, resave, start)?;
+        let loaded = promote::prepare_resident(
+            &mut qmp,
+            dir,
+            record.as_ref(),
+            ram,
+            log,
+            true,
+            keep,
+            track,
+            resave,
+            start,
+        )?;
         let p = promote::cont(&mut qmp, loaded, |_| Ok(now_ns()))?;
         if let (Some(ring), Some(r)) = (&ring, reemit) {
             let r = r.join().map_err(|_| "re-emit preparation panicked")??;
@@ -1226,7 +1269,11 @@ fn drain_heartbeats(sock: &UdpSocket, buf: &mut [u8]) -> Result<Option<detect::H
     let mut newest = None;
     let r = loop {
         match sock.recv(buf) {
-            Ok(n) => newest = heard(&buf[..n]).map(|h| detect::newest(newest, h)).or(newest),
+            Ok(n) => {
+                newest = heard(&buf[..n])
+                    .map(|h| detect::newest(newest, h))
+                    .or(newest)
+            }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => break Ok(newest),
             Err(e) => break Err(format!("heartbeat socket: {e}")),
         }
@@ -1286,7 +1333,8 @@ pub struct Held {
 impl Held {
     /// Bytes of the record as a file commit would write it.
     pub fn bytes(&self) -> u64 {
-        (self.payload.len() + self.dev.len()) as u64 - self.header.blob + self.header.line().len() as u64
+        (self.payload.len() + self.dev.len()) as u64 - self.header.blob
+            + self.header.line().len() as u64
     }
 }
 
@@ -1588,7 +1636,10 @@ fn apply_writes(batch: &delta::Batch, ram: &File, n: usize) -> Result<()> {
     use std::os::unix::fs::FileExt;
     fits(batch, ram)?;
     if batch.header.enc != delta::Encoding::Raw {
-        return Err(format!("batch {}: apply of encoded page data", batch.header.epoch));
+        return Err(format!(
+            "batch {}: apply of encoded page data",
+            batch.header.epoch
+        ));
     }
     let pages = &batch.pages[..n];
     let mut i = 0;
@@ -1940,13 +1991,20 @@ mod tests {
         File::create(&promote_log).unwrap();
         fs::write(&ram_path, vec![0u8; 4 * PAGE]).unwrap();
         activate_held(&rec, &d, &ram_path, &promote_log).unwrap();
-        assert_eq!(page1(&ram_path), vec![0u8; PAGE], "an applied record is not redone");
+        assert_eq!(
+            page1(&ram_path),
+            vec![0u8; PAGE],
+            "an applied record is not redone"
+        );
         rec.applied = false;
         let (e, dev) = activate_held(&rec, &d, &ram_path, &promote_log).unwrap();
         assert_eq!(page1(&ram_path), vec![5u8; PAGE]);
         assert_eq!((e, fs::read(dev).unwrap()), (1, b"dev".to_vec()));
         let logged = fs::read_to_string(&promote_log).unwrap();
-        assert!(logged.contains("activated 1 redo-skipped\n") && logged.ends_with("activated 1\n"), "{logged}");
+        assert!(
+            logged.contains("activated 1 redo-skipped\n") && logged.ends_with("activated 1\n"),
+            "{logged}"
+        );
     }
 
     /// TASK-0143: a receiver of term 2 refuses the old primary's stream
@@ -2036,7 +2094,11 @@ mod tests {
             let (answers, served, held, ram, stored) = run(&format!("hello-{sent}"), sent);
             assert_eq!(answers, format!("refused {want}\n"));
             let why = format!("{HELLO_REFUSED} {want}");
-            let end = if behind { End::Resync(why) } else { End::Fatal(why) };
+            let end = if behind {
+                End::Resync(why)
+            } else {
+                End::Fatal(why)
+            };
             assert_eq!(served.unwrap_err(), StreamEnd::Refused(end));
             assert!(delta::check_hello_reply(&answers, sent).is_err());
             assert_eq!((held, stored.len()), (0, 0), "hello {sent}: a batch got in");

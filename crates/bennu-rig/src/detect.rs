@@ -30,7 +30,6 @@
 //! timing split only. The rig never takes it as evidence that the standby
 //! promoted; that comes from the standby's RARP in the capture.
 
-
 use crate::phase::Phase;
 use crate::promote::Promotion;
 use crate::rig::Result;
@@ -219,7 +218,6 @@ pub fn next(last: Option<Heard>, now: u64, timeout_ns: u64) -> Next {
         },
     }
 }
-
 
 /// The `receiver.log` line of a probe after heartbeat `h` timed out:
 /// answered after `rtt_us` (not put to the witness), or not within the

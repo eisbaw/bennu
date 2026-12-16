@@ -109,7 +109,10 @@ pub fn parse(args: &str) -> Result<Netem, String> {
             "delay" => {
                 n.latency_ns = time_ns(need(i + 1)?)?;
                 i += 2;
-                if let Some(j) = w.get(i).filter(|s| s.starts_with(|c: char| c.is_ascii_digit())) {
+                if let Some(j) = w
+                    .get(i)
+                    .filter(|s| s.starts_with(|c: char| c.is_ascii_digit()))
+                {
                     n.jitter_ns = time_ns(j)?;
                     i += 1;
                 }
@@ -163,7 +166,14 @@ pub fn parse(args: &str) -> Result<Netem, String> {
 
 /// `tc qdisc change dev <ifindex> parent <parent> handle <handle> netem
 /// ... limit <limit>`, with an ack. Pure.
-pub fn change_msg(seq: u32, ifindex: u32, parent: u32, handle: u32, n: &Netem, limit: u32) -> Vec<u8> {
+pub fn change_msg(
+    seq: u32,
+    ifindex: u32,
+    parent: u32,
+    handle: u32,
+    n: &Netem,
+    limit: u32,
+) -> Vec<u8> {
     let le = |v: u32| v.to_ne_bytes();
     // struct tc_netem_qopt { latency, limit, loss, gap, duplicate, jitter }
     let mut opt = Vec::with_capacity(24 + 96);
@@ -230,7 +240,10 @@ mod tests {
         assert_eq!(parse("rate 10mbit").unwrap().rate_bps, 1_250_000);
         assert_eq!(parse("rate 10000mbit").unwrap().rate_bps, 1_250_000_000);
         let w = parse("delay 25ms loss 1%").unwrap();
-        assert_eq!((w.latency_ns, w.jitter_ns, w.loss), (25_000_000, 0, 42_949_673));
+        assert_eq!(
+            (w.latency_ns, w.jitter_ns, w.loss),
+            (25_000_000, 0, 42_949_673)
+        );
         let r = parse("delay 1ms reorder 25% 50% duplicate 1%").unwrap();
         assert_eq!(r.reorder, Some((1_073_741_824, 2_147_483_648)));
         assert_eq!(r.duplicate, 42_949_673);
@@ -239,7 +252,10 @@ mod tests {
         let g = parse("loss gemodel 1% 30% 100% 0%").unwrap();
         assert_eq!(g.gemodel, Some([42_949_673, 1_288_490_189, 0, 0]));
         assert_eq!(g.loss, 0);
-        assert_eq!(parse("loss gemodel 2%").unwrap().gemodel, Some([85_899_346, ALL, 0, 0]));
+        assert_eq!(
+            parse("loss gemodel 2%").unwrap().gemodel,
+            Some([85_899_346, ALL, 0, 0])
+        );
     }
 
     #[test]
@@ -261,10 +277,16 @@ mod tests {
     fn the_message_carries_the_band_and_every_option() {
         let n = parse("delay 1ms reorder 25% 50% loss gemodel 1% 30% 100% 0% rate 10mbit").unwrap();
         let m = change_msg(7, 3, handle(1, 2), handle(0x20, 0), &n, 100_000);
-        assert_eq!(u32::from_ne_bytes(m[0..4].try_into().unwrap()) as usize, m.len());
+        assert_eq!(
+            u32::from_ne_bytes(m[0..4].try_into().unwrap()) as usize,
+            m.len()
+        );
         // tcmsg: ifindex, handle 20: (hex, as tc reads it), parent 1:2.
         let u = |i: usize| u32::from_ne_bytes(m[i..i + 4].try_into().unwrap());
-        assert_eq!((u(16 + 4), u(16 + 8), u(16 + 12)), (3, 0x0020_0000, 0x0001_0002));
+        assert_eq!(
+            (u(16 + 4), u(16 + 8), u(16 + 12)),
+            (3, 0x0020_0000, 0x0001_0002)
+        );
         // TCA_KIND "netem", then TCA_OPTIONS: the qopt first.
         assert_eq!(&m[36 + 4..36 + 10], b"netem\0");
         let opt = 36 + 12 + 4;
@@ -305,16 +327,27 @@ mod live {
     use std::process::Command;
 
     fn tc(args: &str) -> String {
-        let o = Command::new("tc").args(args.split_whitespace()).output().unwrap();
-        assert!(o.status.success(), "tc {args}: {}", String::from_utf8_lossy(&o.stderr));
+        let o = Command::new("tc")
+            .args(args.split_whitespace())
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "tc {args}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
         String::from_utf8_lossy(&o.stdout).into_owned()
     }
 
     #[test]
     #[ignore = "needs a network namespace of its own (just netlink-check)"]
     fn netlink_changes_read_back_as_tc_changes() {
-        let _ = Command::new("ip").args("link add dev nt type dummy".split(' ')).status();
-        tc("qdisc replace dev nt root handle 1: prio bands 2 priomap 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1");
+        let _ = Command::new("ip")
+            .args("link add dev nt type dummy".split(' '))
+            .status();
+        tc(
+            "qdisc replace dev nt root handle 1: prio bands 2 priomap 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1",
+        );
         tc("qdisc replace dev nt parent 1:1 handle 10: netem");
         tc("qdisc replace dev nt parent 1:2 handle 20: netem");
         let mut nl = crate::netlink::Rtnl::open("nt").unwrap();
@@ -333,10 +366,14 @@ mod live {
             // A fresh qdisc: `tc qdisc change` (and `replace` of a netem)
             // keeps an earlier rate when the arguments name none.
             tc("qdisc del dev nt parent 1:2 handle 20:");
-            tc(&format!("qdisc add dev nt parent 1:2 handle 20: netem {args} limit 1000"));
+            tc(&format!(
+                "qdisc add dev nt parent 1:2 handle 20: netem {args} limit 1000"
+            ));
             let by_tc = tc("qdisc show dev nt");
             // From a different state, so a field the message forgot shows.
-            tc("qdisc change dev nt parent 1:2 handle 20: netem delay 7ms loss 3% rate 1mbit limit 9");
+            tc(
+                "qdisc change dev nt parent 1:2 handle 20: netem delay 7ms loss 3% rate 1mbit limit 9",
+            );
             let n = parse(args).unwrap();
             nl.netem(&[(handle(1, 2), handle(0x20, 0), n)], 1000)
                 .unwrap_or_else(|e| panic!("netem {args}: {e}"));

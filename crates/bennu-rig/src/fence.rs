@@ -76,10 +76,9 @@ use crate::capture::Seen;
 use crate::checkpoint::EpochRecord;
 use crate::poc::{
     DETECT_PROMOTE_TIMEOUT, DETECT_TIMEOUT_MS, Emitter, POLL, RAM, SUPERVISOR_TIMEOUT, SupArgs,
-    Supervisor,
-    detected_promotion, epoch_records, heartbeat_addr, install_gate, judge_gate,
-    observe_promotion, probe_addr, read, read_receiver_log, rig_did_not_promote, start_receiver, start_resident,
-    start_supervisor, wait_receiver_line,
+    Supervisor, detected_promotion, epoch_records, heartbeat_addr, install_gate, judge_gate,
+    observe_promotion, probe_addr, read, read_receiver_log, rig_did_not_promote, start_receiver,
+    start_resident, start_supervisor, wait_receiver_line,
 };
 use crate::rig::{Result, Rig, write_new};
 use crate::scenarios::{
@@ -208,9 +207,9 @@ enum Outcome {
 impl Case {
     fn outcome(self) -> Outcome {
         match self {
-            Case::WitnessUnreachable
-            | Case::ClientCut
-            | Case::StaleKilled { .. } => Outcome::Outage,
+            Case::WitnessUnreachable | Case::ClientCut | Case::StaleKilled { .. } => {
+                Outcome::Outage
+            }
             Case::StandbyKilled { .. }
             | Case::ReceiverKilled { .. }
             | Case::SelfCheck { .. }
@@ -519,10 +518,19 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     let mut nodes = NodeOpts::of(case, &opts, weather.as_ref().and_then(|w| w.3));
     if weather.is_some() {
         // The weather report reads the queue's waterlevel (queue.log).
-        nodes.supervise.extend(["--waterlevel".into(), "yes".into()]);
+        nodes
+            .supervise
+            .extend(["--waterlevel".into(), "yes".into()]);
     }
     let started = match opts.rejoin {
-        Some(mode) => start_legacy(&mut rig, out, (&primary_ram, &standby_ram), knobs, mode, &generation)?,
+        Some(mode) => start_legacy(
+            &mut rig,
+            out,
+            (&primary_ram, &standby_ram),
+            knobs,
+            mode,
+            &generation,
+        )?,
         None => nodes.start(&mut rig, out, (&primary_ram, &standby_ram), knobs)?,
     };
     let Started {
@@ -615,7 +623,14 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     let cycles = match opts.reprotect {
         Some(r) => {
             let c = crate::reprotect::run(
-                &mut rig, out, &mut client, &mut sup, &mut recv, &standby_file, r, REPROTECT_FIRST_ACK,
+                &mut rig,
+                out,
+                &mut client,
+                &mut sup,
+                &mut recv,
+                &standby_file,
+                r,
+                REPROTECT_FIRST_ACK,
             )
             .map_err(|e| sup.explain(e))?;
             if r.stale_hello {
@@ -634,8 +649,15 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         Err(e) => return Err(sup.explain(e)),
     };
     // TASK-0142: the operator's view before the standby is lost.
-    let watch_status = matches!(case, Case::StandbyKilled { unprotected: false } | Case::ReceiverKilled { exit: false });
-    let status_before = if watch_status { Some(status_cmd(&rig, out)?) } else { None };
+    let watch_status = matches!(
+        case,
+        Case::StandbyKilled { unprotected: false } | Case::ReceiverKilled { exit: false }
+    );
+    let status_before = if watch_status {
+        Some(status_cmd(&rig, out)?)
+    } else {
+        None
+    };
     // The fault, on ack K.
     let mut delayed_epoch = None;
     let fault_t = match case {
@@ -680,8 +702,10 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         Case::Freeze(what) => {
             let pid = match what {
                 Frozen::Qemu => rig.qemu_pid(PRIMARY)?,
-                Frozen::Supervisor => crate::node::last_pid(&crate::nodes::log(out, PRIMARY)?, "supervisor")
-                    .ok_or("node-primary.log: no supervisor pid")?,
+                Frozen::Supervisor => {
+                    crate::node::last_pid(&crate::nodes::log(out, PRIMARY)?, "supervisor")
+                        .ok_or("node-primary.log: no supervisor pid")?
+                }
             };
             rig.freeze_on_ack(&format!("{PRIMARY}-{}", what.word()), pid, trigger.seq)?
         }
@@ -706,17 +730,27 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         }
         Case::FalseQemuGone => {
             // Stamped first: nothing the plant causes can precede the fault.
-            let t = rig.planted_on_ack(&format!("{PRIMARY}-supervisor"), "false-qemu-gone", trigger.seq)?;
+            let t = rig.planted_on_ack(
+                &format!("{PRIMARY}-supervisor"),
+                "false-qemu-gone",
+                trigger.seq,
+            )?;
             sup.arm("false-qemu-gone")?;
             t
         }
         Case::SelfCheck { .. } => {
             sup.arm("blind-trigger")?;
-            rig.planted_on_ack(&format!("{PRIMARY}-supervisor"), "blind-trigger", trigger.seq)?
+            rig.planted_on_ack(
+                &format!("{PRIMARY}-supervisor"),
+                "blind-trigger",
+                trigger.seq,
+            )?
         }
         Case::ReceiverKilled { .. } => {
             let t = crate::reprotect::kill_receiver(&mut rig, out, &mut recv, Some(trigger.seq))?;
-            say(&format!("{scenario}: the standby's node ended after its receiver"));
+            say(&format!(
+                "{scenario}: the standby's node ended after its receiver"
+            ));
             t
         }
         Case::DelayedAck { .. } | Case::ReturnsLateAck { .. } => {
@@ -750,7 +784,10 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         say(&format!("{scenario}: client {st} before the heal"));
         query_node(&mut rig, &harness, out, STANDBY, None)?;
     }
-    if matches!(case, Case::OldPrimaryReturns { .. } | Case::ReturnsLateAck { .. }) {
+    if matches!(
+        case,
+        Case::OldPrimaryReturns { .. } | Case::ReturnsLateAck { .. }
+    ) {
         // The fenced old primary comes back: every link restored while
         // the client runs on (its port cut by the fence included).
         for l in topo::links_of(PRIMARY) {
@@ -760,7 +797,12 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         if case == (Case::OldPrimaryReturns { open: true }) {
             // Its replication stream ends on the heal (the standby closed it):
             // the planted supervisor opens its gate on that, not on a grant.
-            let l = wait_log_line(out, "supervisor.log", "planted-open-without-grant", PLANT_OPEN_TIMEOUT)?;
+            let l = wait_log_line(
+                out,
+                "supervisor.log",
+                "planted-open-without-grant",
+                PLANT_OPEN_TIMEOUT,
+            )?;
             say(&format!("{scenario}: supervisor {l}"));
             // What it released reaches the switch capture.
             thread::sleep(CAPTURE_SETTLE);
@@ -771,7 +813,10 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
         let l = wait_receiver_line(out, "claim-failed", DETECT_PROMOTE_TIMEOUT)?;
         say(&format!("{scenario}: receiver {l}"));
         ensure(
-            recv.child().try_wait().map_err(|e| e.to_string())?.is_none(),
+            recv.child()
+                .try_wait()
+                .map_err(|e| e.to_string())?
+                .is_none(),
             || "the receiver ended although the witness was unreachable".into(),
         )?;
     }
@@ -789,7 +834,13 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
     if case == (Case::StaleKilled { adopt: true }) {
         // What the stale promoted standby holds, for the rig's own
         // missing-ID count (the manifest declares no serving node).
-        crate::scenarios::query_node_to(&mut rig, &harness, &out.join("stale-query"), STANDBY, None)?;
+        crate::scenarios::query_node_to(
+            &mut rig,
+            &harness,
+            &out.join("stale-query"),
+            STANDBY,
+            None,
+        )?;
     }
     let serving = match case.outcome() {
         Outcome::Promoted => Some(STANDBY),
@@ -930,7 +981,10 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
             ensure(log.contains(" self-check-failed ") && reported, || {
                 format!("not degraded and reported: status:\n{status}")
             })?;
-            say(&format!("{scenario}: degraded and reported: {}", status.trim_end().replace('\n', "; ")));
+            say(&format!(
+                "{scenario}: degraded and reported: {}",
+                status.trim_end().replace('\n', "; ")
+            ));
         }
         Case::SelfCheck { never: true } => {
             let log = read(out, "supervisor.log")?;
@@ -938,7 +992,9 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
                 !log.contains(" self-check-failed ") && !log.contains(" unprotected term "),
                 || "--unprotected-after never: the supervisor degraded".into(),
             )?;
-            say(&format!("{scenario}: ended on the failed self-check, holding"));
+            say(&format!(
+                "{scenario}: ended on the failed self-check, holding"
+            ));
         }
         Case::ReceiverKilled { exit: true } => {
             let log = read(out, "supervisor.log")?;
@@ -946,7 +1002,9 @@ pub fn run_with(out: &Path, seed: u64, scenario: &str, case: Case, opts: Opts) -
                 log.contains(" standby-lost ") && !log.contains(" unprotected term "),
                 || "plant void: the supervisor did not end on the stream error".into(),
             )?;
-            say(&format!("{scenario}: the planted supervisor ended on the stream error, holding"));
+            say(&format!(
+                "{scenario}: the planted supervisor ended on the stream error, holding"
+            ));
         }
         Case::StandbyKilled { unprotected: true } => match sole_check(out, &seen, fault_t) {
             Err(e) if e.contains("output before the grant") => {
@@ -1132,13 +1190,21 @@ fn gone_check(out: &Path, scenario: &str, fault_t: u64) -> Result<()> {
     let cause = line.rsplit(' ').next().unwrap_or_default();
     let ms = t.saturating_sub(fault_t) / 1_000_000;
     let bound = crate::timers::HOLDER_TIMEOUT + FREEZE_SLACK;
-    let text = format!("cause {cause}\nfault-to-suspected-ms {ms}\nbound-ms {}\n", bound.as_millis());
+    let text = format!(
+        "cause {cause}\nfault-to-suspected-ms {ms}\nbound-ms {}\n",
+        bound.as_millis()
+    );
     write_new(&out.join("gone-timing"), &text)?;
     say(&format!("{scenario}: {}", text.replace('\n', "; ")));
     let want = crate::detect::Cause::QemuGone.word();
-    ensure(cause == want, || format!("QEMU died: suspected for cause '{cause}', want '{want}': {line}"))?;
+    ensure(cause == want, || {
+        format!("QEMU died: suspected for cause '{cause}', want '{want}': {line}")
+    })?;
     ensure(t >= fault_t && u128::from(ms) <= bound.as_millis(), || {
-        format!("QEMU died at {fault_t}: suspected at {t} ({ms} ms), bound {} ms", bound.as_millis())
+        format!(
+            "QEMU died at {fault_t}: suspected at {t} ({ms} ms), bound {} ms",
+            bound.as_millis()
+        )
     })
 }
 
@@ -1302,10 +1368,7 @@ pub(crate) fn witness_addr() -> SocketAddr {
     } else {
         topo::addr(WITNESS, topo::Segment::Wit).expect("the witness has an address")
     };
-    SocketAddr::from((
-        ip,
-        WITNESS_PORT,
-    ))
+    SocketAddr::from((ip, WITNESS_PORT))
 }
 
 pub(crate) fn start_witness_for_detector(
@@ -1393,10 +1456,13 @@ fn lost_then_sole(out: &Path) -> Result<()> {
     let mut lines = log.lines().skip_while(|l| !l.contains(" standby-lost "));
     let lost = lines.next().ok_or("no standby-lost in supervisor.log")?;
     let next = lines.next().unwrap_or("");
-    ensure(next.contains(&format!(" unprotected term {} ", FIRST_TERM + 1)), || {
-        format!("after '{lost}' the supervisor logged '{next}', not the sole grant")
-    })?;
-    say(&format!("the stream error, then the grant: '{lost}', '{next}'"));
+    ensure(
+        next.contains(&format!(" unprotected term {} ", FIRST_TERM + 1)),
+        || format!("after '{lost}' the supervisor logged '{next}', not the sole grant"),
+    )?;
+    say(&format!(
+        "the stream error, then the grant: '{lost}', '{next}'"
+    ));
     Ok(())
 }
 
@@ -1411,11 +1477,12 @@ fn lease_lost_check(out: &Path, e: u64, timeout: Duration) -> Result<()> {
         })?;
         thread::sleep(POLL);
     }
-    ensure(
-        !epoch_records(out)?.iter().any(|r| r.epoch == e),
-        || format!("epoch {e} released although the lease was lost"),
-    )?;
-    say(&format!("the old primary read the lease on the late ack of epoch {e}: lost, nothing released"));
+    ensure(!epoch_records(out)?.iter().any(|r| r.epoch == e), || {
+        format!("epoch {e} released although the lease was lost")
+    })?;
+    say(&format!(
+        "the old primary read the lease on the late ack of epoch {e}: lost, nothing released"
+    ));
     Ok(())
 }
 
@@ -1618,9 +1685,15 @@ fn stale_setup(
     *wit = start_witness(rig, out, at, agent, None, "-restart")?;
     let want = format!("term {} holder {PRIMARY} restored", FIRST_TERM + 1);
     ensure(wit.1.ends_with(&want), || {
-        format!("the restarted witness lost the sole lease: '{}', want '{want}'", wit.1)
+        format!(
+            "the restarted witness lost the sole lease: '{}', want '{want}'",
+            wit.1
+        )
     })?;
-    say(&format!("primary went sole ({u}); witness restarted: {}", wit.1));
+    say(&format!(
+        "primary went sole ({u}); witness restarted: {}",
+        wit.1
+    ));
     Ok(())
 }
 
@@ -1676,16 +1749,28 @@ fn status_cmd(rig: &Rig, out: &Path) -> Result<(bool, String)> {
         .arg(&file)
         .output()
         .map_err(|e| format!("{} status: {e}", rig.exe().display()))?;
-    Ok((o.status.success(), String::from_utf8_lossy(&o.stdout).into_owned()))
+    Ok((
+        o.status.success(),
+        String::from_utf8_lossy(&o.stdout).into_owned(),
+    ))
 }
 
 /// TASK-0142: the primary's status said protected (exit 0) before the
 /// standby was lost, says unprotected within [`STATUS_UNPROTECTED_BOUND`]
 /// of the fault (exit 1), and its newest acked epoch is the newest acked
 /// epoch of `supervisor.log`, which poc-report reads. Writes `status-check`.
-fn status_check(rig: &Rig, out: &Path, scenario: &str, before: (bool, String), fault_t: u64) -> Result<()> {
+fn status_check(
+    rig: &Rig,
+    out: &Path,
+    scenario: &str,
+    before: (bool, String),
+    fault_t: u64,
+) -> Result<()> {
     ensure(before.0 && before.1.contains("\nphase protected\n"), || {
-        format!("status before the fault: exit 0 and protected wanted:\n{}", before.1)
+        format!(
+            "status before the fault: exit 0 and protected wanted:\n{}",
+            before.1
+        )
     })?;
     let file = out.join(format!("status-{PRIMARY}"));
     let deadline = Instant::now() + STATUS_UNPROTECTED_BOUND;
@@ -1695,14 +1780,22 @@ fn status_check(rig: &Rig, out: &Path, scenario: &str, before: (bool, String), f
             break bennu_harness::text::now_ns();
         }
         ensure(Instant::now() < deadline, || {
-            format!("status not unprotected within {STATUS_UNPROTECTED_BOUND:?} of the fault:\n{text}")
+            format!(
+                "status not unprotected within {STATUS_UNPROTECTED_BOUND:?} of the fault:\n{text}"
+            )
         })?;
         thread::sleep(Duration::from_millis(5));
     };
     let after = status_cmd(rig, out)?;
-    ensure(!after.0 && after.1.contains("\nphase unprotected\n"), || {
-        format!("status after the fault: exit 1 and unprotected wanted:\n{}", after.1)
-    })?;
+    ensure(
+        !after.0 && after.1.contains("\nphase unprotected\n"),
+        || {
+            format!(
+                "status after the fault: exit 1 and unprotected wanted:\n{}",
+                after.1
+            )
+        },
+    )?;
     let logged = epoch_records(out)?
         .iter()
         .filter(|r| r.acked_t.is_some())
@@ -1720,7 +1813,10 @@ fn status_check(rig: &Rig, out: &Path, scenario: &str, before: (bool, String), f
         shown.unwrap_or(0)
     );
     write_new(&out.join("status-check"), &text)?;
-    say(&format!("{scenario}: status protected before, unprotected {ms:.1} ms after the fault, acked {} as logged", shown.unwrap_or(0)));
+    say(&format!(
+        "{scenario}: status protected before, unprotected {ms:.1} ms after the fault, acked {} as logged",
+        shown.unwrap_or(0)
+    ));
     Ok(())
 }
 
@@ -1734,7 +1830,9 @@ fn sole_check(out: &Path, seen: &[Seen], fault_t: u64) -> Result<()> {
         .filter(|s| s.t >= fault_t + grace && s.t < sole_t)
         .count();
     ensure(early == 0, || {
-        format!("{early} guest frame(s) of {PRIMARY} after the fault and before the witness's sole grant: output before the grant")
+        format!(
+            "{early} guest frame(s) of {PRIMARY} after the fault and before the witness's sole grant: output before the grant"
+        )
     })?;
     let lease = read(out, "witness-state/lease").and_then(|t| witness::read_state(t.as_bytes()))?;
     let want = FIRST_TERM + 1;
@@ -1775,8 +1873,9 @@ fn stale_check(
         ensure(promoted && log.contains(" planted-adopt-term "), || {
             "plant void: the standby did not adopt the term and promote".into()
         })?;
-        let client = bennu_harness::client_log::ClientLog::parse(&read(out, "client.log")?, "client.log")
-            .map_err(|e| e.to_string())?;
+        let client =
+            bennu_harness::client_log::ClientLog::parse(&read(out, "client.log")?, "client.log")
+                .map_err(|e| e.to_string())?;
         let q = bennu_harness::query::QueryResult::parse(&read(out, "stale-query")?, "stale-query")
             .map_err(|e| e.to_string())?;
         let records = match &q.outcome {
@@ -1788,8 +1887,13 @@ fn stale_check(
             .filter(|d| matches!(d, bennu_harness::ids::Difference::Missing(_)))
             .map(|d| d.line())
             .collect();
-        write_new(&out.join("stale-missing"), &format!("{}\n", missing.join("\n")))?;
-        ensure(!missing.is_empty(), || "plant void: the promoted stale standby holds every acknowledged ID".into())?;
+        write_new(
+            &out.join("stale-missing"),
+            &format!("{}\n", missing.join("\n")),
+        )?;
+        ensure(!missing.is_empty(), || {
+            "plant void: the promoted stale standby holds every acknowledged ID".into()
+        })?;
         say(&format!(
             "planted: the stale standby adopted the lease's term and promoted its old generation; \
              {} acknowledged ID(s) missing on it, first: {}",
@@ -1799,7 +1903,9 @@ fn stale_check(
         return Ok(());
     }
     let from_standby = standby_frames_after(seen, fault_t).len();
-    let ok = exit.as_deref().is_some_and(|e| e.contains(&format!("exit status: {}", crate::receiver::RESYNC_EXIT)));
+    let ok = exit
+        .as_deref()
+        .is_some_and(|e| e.contains(&format!("exit status: {}", crate::receiver::RESYNC_EXIT)));
     let ms = refused.map(|t| t.saturating_sub(fault_t) / 1_000_000);
     write_new(
         &out.join("stale-timing"),
@@ -1809,12 +1915,15 @@ fn stale_check(
             exit.clone().unwrap_or_else(|| "running".into())
         ),
     )?;
-    ensure(refused.is_some() && ok && !promoted && from_standby == 0, || {
-        format!(
-            "stale standby: refused stale-term at {refused:?}, exit {exit:?}, self-promoted \
+    ensure(
+        refused.is_some() && ok && !promoted && from_standby == 0,
+        || {
+            format!(
+                "stale standby: refused stale-term at {refused:?}, exit {exit:?}, self-promoted \
              {promoted}, {from_standby} guest frame(s) from {STANDBY}"
-        )
-    })?;
+            )
+        },
+    )?;
     say(&format!(
         "stale standby refused stale-term {} ms after the kill and ended ({}); never promoted",
         ms.unwrap_or(0),
@@ -2014,7 +2123,10 @@ impl NodeOpts {
             Some("false-qemu-gone")
         } else if case == (Case::OldPrimaryReturns { open: true }) {
             Some("open-without-grant")
-        } else if matches!(case, Case::ReturnsLateAck { any: true } | Case::DelayedAck { .. }) {
+        } else if matches!(
+            case,
+            Case::ReturnsLateAck { any: true } | Case::DelayedAck { .. }
+        ) {
             // fence-delayed-ack judges the fence alone: without the lease
             // check (TASK-0158) the late ack releases, and the fence must
             // drop it (or, planted away, two emitters).
@@ -2075,12 +2187,16 @@ impl NodeOpts {
             // Only the stream's end on the heal opens the planted gate, after
             // the client ended: never the bound while cut, whose frames the
             // fence drops.
-            n.extra.push(format!("unprotected-after {}", PLANT_OPEN_TIMEOUT.as_millis() * 2));
+            n.extra.push(format!(
+                "unprotected-after {}",
+                PLANT_OPEN_TIMEOUT.as_millis() * 2
+            ));
         }
         if matches!(case, Case::ReturnsLateAck { .. }) {
             // Past the delayed ack: the old primary's sole claim, refused
             // stale-term, would otherwise end it before the ack arrives.
-            n.extra.push(format!("unprotected-after {}", ACK_DELAY.as_millis() * 4));
+            n.extra
+                .push(format!("unprotected-after {}", ACK_DELAY.as_millis() * 4));
         }
         n
     }
@@ -2088,7 +2204,13 @@ impl NodeOpts {
     /// Write both nodes' configs, power on the standby's node and wait
     /// for its receiver, then the primary's, and wait for its guest and
     /// its supervisor's first stored checkpoint.
-    fn start(&self, rig: &mut Rig, out: &Path, (primary_ram, standby_ram): (&Path, &Path), knobs: crate::qemu::Knobs) -> Result<Started> {
+    fn start(
+        &self,
+        rig: &mut Rig,
+        out: &Path,
+        (primary_ram, standby_ram): (&Path, &Path),
+        knobs: crate::qemu::Knobs,
+    ) -> Result<Started> {
         for (node, role, ram_dir) in [
             (STANDBY, crate::node::Role::Standby, standby_ram),
             (PRIMARY, crate::node::Role::Primary, primary_ram),
@@ -2156,7 +2278,10 @@ fn start_legacy(
     let resident_t = start_resident(rig, out, &standby_file, knobs)?;
     let (hb_at, hb_timeout) = (heartbeat_addr(), DETECT_TIMEOUT_MS.to_string());
     let probe_to = probe_addr();
-    let standby_vm = out.join(format!("vm-{STANDBY}")).to_string_lossy().into_owned();
+    let standby_vm = out
+        .join(format!("vm-{STANDBY}"))
+        .to_string_lossy()
+        .into_owned();
     let (wit_s, term) = (witness_addr().to_string(), FIRST_TERM.to_string());
     let generation = generation.to_string_lossy().into_owned();
     let mut args = vec![
@@ -2230,17 +2355,28 @@ fn protection_report(out: &Path, scenario: &str, fault_t: u64) -> Result<()> {
     let lease = read(out, "witness-state/lease").and_then(|t| witness::read_state(t.as_bytes()))?;
     let sole_t = stamp_of(&read(out, "supervisor.log")?, "unprotected", "term");
     let next = next_ack(out, fault_t)?;
-    let ms = |t: Option<u64>| t.map_or("none".to_string(), |t| format!("{:.1}", t.saturating_sub(fault_t) as f64 / 1e6));
+    let ms = |t: Option<u64>| {
+        t.map_or("none".to_string(), |t| {
+            format!("{:.1}", t.saturating_sub(fault_t) as f64 / 1e6)
+        })
+    };
     let text = format!(
         "lease-term {}\nlease-holder {}\nprotected {}\nfault-to-unprotected-ms {}\nfault-to-next-reply-ms {}\n",
         lease.term,
         lease.holder,
-        if lease.term == FIRST_TERM { "yes" } else { "no" },
+        if lease.term == FIRST_TERM {
+            "yes"
+        } else {
+            "no"
+        },
         ms(sole_t),
         ms(next)
     );
     write_new(&out.join("protection"), &text)?;
-    say(&format!("{scenario}: {}", text.trim_end().replace('\n', "; ")));
+    say(&format!(
+        "{scenario}: {}",
+        text.trim_end().replace('\n', "; ")
+    ));
     Ok(())
 }
 

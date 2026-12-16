@@ -578,11 +578,13 @@ fn parse_event(line: &str, version: u32) -> Result<RigEvent, String> {
             })
         }
         "lease" => match text::tokens(args, 2, false) {
-            Some(p) => only(3).and_then(|()| Ok(RigEvent::Lease {
-                t,
-                term: text::parse_u64(p[0])?,
-                holder: text::parse_name(p[1])?,
-            })),
+            Some(p) => only(3).and_then(|()| {
+                Ok(RigEvent::Lease {
+                    t,
+                    term: text::parse_u64(p[0])?,
+                    holder: text::parse_name(p[1])?,
+                })
+            }),
             None => Err(format!("'lease' takes <term> <holder>, found '{args}'")),
         },
         "promoted" => match text::tokens(args, 3, false) {
@@ -772,9 +774,21 @@ mod tests {
         assert!(e(3, "1 kill\n").msg.contains("takes <node>"));
         assert!(e(3, "1 kill a b\n").msg.contains("takes <node>"));
         assert!(e(3, "1 kill a after-ack x\n").msg.contains("unsigned"));
-        assert!(e(3, "1 weather primary-repl\n").msg.contains("takes <link> <label>"));
-        assert!(e(3, "1 weather primary-repl loss 1%\n").msg.contains("takes <link> <label>"));
-        assert!(e(2, "1 weather primary-repl clear\n").msg.contains("rig log 3 event"));
+        assert!(
+            e(3, "1 weather primary-repl\n")
+                .msg
+                .contains("takes <link> <label>")
+        );
+        assert!(
+            e(3, "1 weather primary-repl loss 1%\n")
+                .msg
+                .contains("takes <link> <label>")
+        );
+        assert!(
+            e(2, "1 weather primary-repl clear\n")
+                .msg
+                .contains("rig log 3 event")
+        );
         assert!(
             e(3, "1 link-down a after-ack\n")
                 .msg

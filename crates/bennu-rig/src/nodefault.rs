@@ -74,11 +74,18 @@ pub fn run(out: &Path, seed: u64, scenario: &str) -> Result<()> {
         "witness-silent-client" | "node-tunnel" => (false, false),
         _ => return Err(format!("{scenario}: not a nodefault journey")),
     };
-    let sched = journey_setup_with(out, seed, scenario, POSITIVE_REPLY_TIMEOUT_MS, HoldAt::None, |s| {
-        s.faults.clear();
-        s.kill_after_ack = KILL_ACK;
-        s.transactions = KILL_ACK + AFTER_KILL;
-    })?;
+    let sched = journey_setup_with(
+        out,
+        seed,
+        scenario,
+        POSITIVE_REPLY_TIMEOUT_MS,
+        HoldAt::None,
+        |s| {
+            s.faults.clear();
+            s.kill_after_ack = KILL_ACK;
+            s.transactions = KILL_ACK + AFTER_KILL;
+        },
+    )?;
     let mut rig = Rig::build(out)?;
     let tunnel = scenario == "node-tunnel";
     if tunnel {
@@ -97,12 +104,20 @@ pub fn run(out: &Path, seed: u64, scenario: &str) -> Result<()> {
         };
         let spec = nodes::Spec {
             node,
-            role: if node == PRIMARY { crate::node::Role::Primary } else { crate::node::Role::Standby },
+            role: if node == PRIMARY {
+                crate::node::Role::Primary
+            } else {
+                crate::node::Role::Standby
+            },
             ram_dir: &ram,
             knobs,
             supervise: Vec::new(),
             receive: Vec::new(),
-            extra: if complete { vec!["logs complete".into()] } else { Vec::new() },
+            extra: if complete {
+                vec!["logs complete".into()]
+            } else {
+                Vec::new()
+            },
             log_dir: dir.as_deref(),
         };
         let conf = nodes::write(&rig, out, &spec)?;
@@ -113,10 +128,13 @@ pub fn run(out: &Path, seed: u64, scenario: &str) -> Result<()> {
     }
     let agent = rig.start_fence_agent(false)?;
     rig.mount_tmpfs("witness-state")?;
-    let _wit = crate::fence::start_witness(&mut rig, out, crate::fence::witness_addr(), agent, None, "")?;
+    let _wit =
+        crate::fence::start_witness(&mut rig, out, crate::fence::witness_addr(), agent, None, "")?;
     crate::fence::log_lease(&mut rig, out)?;
     let mut standby = nodes::start(&mut rig, out, STANDBY)?;
-    standby.wait_line("listening", SUPERVISOR_TIMEOUT).map_err(|e| format!("{STANDBY} node: {e}"))?;
+    standby
+        .wait_line("listening", SUPERVISOR_TIMEOUT)
+        .map_err(|e| format!("{STANDBY} node: {e}"))?;
     let t0 = Instant::now();
     let mut primary = nodes::start(&mut rig, out, PRIMARY)?;
     rig.wait_booted(PRIMARY, GUEST_IP, knobs, t0)?;
@@ -129,18 +147,32 @@ pub fn run(out: &Path, seed: u64, scenario: &str) -> Result<()> {
         min_acks_before_kill: KILL_ACK,
         primary: PRIMARY.into(),
         standbys: vec![STANDBY.into()],
-        links: topo::links_of(PRIMARY).into_iter().map(|l| (l, PRIMARY.to_string())).collect(),
+        links: topo::links_of(PRIMARY)
+            .into_iter()
+            .map(|l| (l, PRIMARY.to_string()))
+            .collect(),
         crash_point: None,
         expect: None,
     };
     write_new(&dir.join("manifest"), &manifest.render())?;
-    let mut client = spawn_journey_client(&mut rig, &harness, &dir, &manifest, &sched, POSITIVE_REPLY_TIMEOUT_MS, None)?;
+    let mut client = spawn_journey_client(
+        &mut rig,
+        &harness,
+        &dir,
+        &manifest,
+        &sched,
+        POSITIVE_REPLY_TIMEOUT_MS,
+        None,
+    )?;
     let mut fill = sched.clone();
     fill.kill_after_ack = FILL_ACK;
     wait_kill_ack(&mut rig, &mut client, &dir, &fill)?;
     for d in &logs {
         let n = fill_up(d)?;
-        say(&format!("{scenario}: filled {} with {n} bytes", d.display()));
+        say(&format!(
+            "{scenario}: filled {} with {n} bytes",
+            d.display()
+        ));
     }
     let trigger = match wait_kill_ack(&mut rig, &mut client, &dir, &sched) {
         Ok(t) => t,
@@ -150,7 +182,9 @@ pub fn run(out: &Path, seed: u64, scenario: &str) -> Result<()> {
             let _ = client.wait();
             let err = node_stderr(out, PRIMARY)?;
             ensure(err.contains(NO_SPACE), || {
-                format!("complete logs: the client stalled ({e}), but {PRIMARY}'s node names no full file system:\n{err}")
+                format!(
+                    "complete logs: the client stalled ({e}), but {PRIMARY}'s node names no full file system:\n{err}"
+                )
             })?;
             say(&format!(
                 "{scenario}: complete logs: the client stalled before ack {KILL_ACK} ({e}); {PRIMARY}'s node ended its role on the full file system"
@@ -162,7 +196,11 @@ pub fn run(out: &Path, seed: u64, scenario: &str) -> Result<()> {
         }
         Err(e) => return Err(e),
     };
-    let silent = if fill_logs || tunnel { None } else { Some(silent_client(&mut rig, out)?) };
+    let silent = if fill_logs || tunnel {
+        None
+    } else {
+        Some(silent_client(&mut rig, out)?)
+    };
     let mut observed = Vec::new();
     observe(&mut rig, STANDBY, &mut observed)?;
     let kill_t = rig.kill_node_frozen(PRIMARY, Some(trigger.seq))?;
@@ -178,9 +216,19 @@ pub fn run(out: &Path, seed: u64, scenario: &str) -> Result<()> {
     // The promoted node serves on as the sole primary (its supervisor
     // writes to the full file system too): its agent must still run.
     std::thread::sleep(Duration::from_secs(1));
-    ensure(standby.child().try_wait().map_err(|e| e.to_string())?.is_none(), || {
-        format!("{STANDBY}'s node ended after the promotion:\n{}", node_stderr(out, STANDBY).unwrap_or_default())
-    })?;
+    ensure(
+        standby
+            .child()
+            .try_wait()
+            .map_err(|e| e.to_string())?
+            .is_none(),
+        || {
+            format!(
+                "{STANDBY}'s node ended after the promotion:\n{}",
+                node_stderr(out, STANDBY).unwrap_or_default()
+            )
+        },
+    )?;
     let seen = rig.stop_captures()?;
     rig.write_guest_frames_window(&seen, &[PRIMARY, STANDBY], &dir, (log_from, None))?;
     let (exit, text) = check(&harness, &dir)?;
@@ -191,34 +239,62 @@ pub fn run(out: &Path, seed: u64, scenario: &str) -> Result<()> {
         let _ = c.kill();
         let _ = c.wait();
         let ms = (promoted_t - kill_t) / 1_000_000;
-        write_new(&out.join("silent-client"), &format!("kill-to-promoted-ms {ms}\nbound-ms {}\n", SILENT_BOUND.as_millis()))?;
-        ensure(exit == Some(0), || format!("silent witness client: not PASS (exit {exit:?}):\n{text}"))?;
+        write_new(
+            &out.join("silent-client"),
+            &format!(
+                "kill-to-promoted-ms {ms}\nbound-ms {}\n",
+                SILENT_BOUND.as_millis()
+            ),
+        )?;
+        ensure(exit == Some(0), || {
+            format!("silent witness client: not PASS (exit {exit:?}):\n{text}")
+        })?;
         ensure(ms <= SILENT_BOUND.as_millis() as u64, || {
             format!("silent witness client: kill -> promoted {ms} ms, over {SILENT_BOUND:?}")
         })?;
-        say(&format!("{scenario}: a silent witness connection open at the kill; kill -> promoted {ms} ms (bound {SILENT_BOUND:?})"));
+        say(&format!(
+            "{scenario}: a silent witness connection open at the kill; kill -> promoted {ms} ms (bound {SILENT_BOUND:?})"
+        ));
         return Ok(());
     }
     if tunnel {
-        ensure(exit == Some(0), || format!("nodes through the tunnel: not PASS (exit {exit:?}):\n{text}"))?;
-        let heard = format!("heard {PRIMARY} first from {}:", crate::tunnel::addr(PRIMARY));
-        ensure(crate::poc::read(out, "witness.log")?.contains(&heard), || {
-            format!("witness.log has no '{heard}': the primary's heartbeats did not reach the witness through the tunnel")
+        ensure(exit == Some(0), || {
+            format!("nodes through the tunnel: not PASS (exit {exit:?}):\n{text}")
         })?;
-        say(&format!("{scenario}: node configs on tunnel addresses, failover PASS, the witness heard {PRIMARY} through the tunnel"));
+        let heard = format!(
+            "heard {PRIMARY} first from {}:",
+            crate::tunnel::addr(PRIMARY)
+        );
+        ensure(
+            crate::poc::read(out, "witness.log")?.contains(&heard),
+            || {
+                format!(
+                    "witness.log has no '{heard}': the primary's heartbeats did not reach the witness through the tunnel"
+                )
+            },
+        )?;
+        say(&format!(
+            "{scenario}: node configs on tunnel addresses, failover PASS, the witness heard {PRIMARY} through the tunnel"
+        ));
         return Ok(());
     }
     if complete {
-        ensure(exit != Some(0), || format!("complete logs on a full file system passed:\n{text}"))?;
+        ensure(exit != Some(0), || {
+            format!("complete logs on a full file system passed:\n{text}")
+        })?;
         return Ok(());
     }
-    ensure(exit == Some(0), || format!("bounded logs on a full file system: not PASS (exit {exit:?}):\n{text}"))?;
+    ensure(exit == Some(0), || {
+        format!("bounded logs on a full file system: not PASS (exit {exit:?}):\n{text}")
+    })?;
     // Not vacuous: both roles' logs failed to write, and said so.
     for (node, role) in [(PRIMARY, "supervisor"), (STANDBY, "receiver")] {
         let err = node_stderr(out, node)?;
-        ensure(err.lines().any(|l| l.contains(&format!("{role}: ")) && l.contains(NO_SPACE)), || {
-            format!("plant void: {node}'s {role} reported no failed log write:\n{err}")
-        })?;
+        ensure(
+            err.lines()
+                .any(|l| l.contains(&format!("{role}: ")) && l.contains(NO_SPACE)),
+            || format!("plant void: {node}'s {role} reported no failed log write:\n{err}"),
+        )?;
     }
     say(&format!(
         "{scenario}: bounded logs: the supervisor and the receiver wrote into a full file system, said so, and served on"
@@ -241,7 +317,9 @@ fn tunnel_config(conf: &Path, node: &str) -> Result<()> {
         format!("witness {}:", t(topo::WITNESS)),
     ];
     for w in &want {
-        ensure(text.contains(w.as_str()), || format!("{}: no '{}'", conf.display(), w.trim_end()))?;
+        ensure(text.contains(w.as_str()), || {
+            format!("{}: no '{}'", conf.display(), w.trim_end())
+        })?;
     }
     Ok(())
 }
@@ -274,14 +352,26 @@ fn fill_up(dir: &Path) -> Result<u64> {
 fn silent_client(rig: &mut Rig, out: &Path) -> Result<std::process::Child> {
     use std::io::BufRead;
     let w = crate::fence::witness_addr();
-    let script = format!("exec 3<>/dev/tcp/{}/{} && echo open && exec sleep 60", w.ip(), w.port());
-    let mut c = rig.spawn_logged(STANDBY, &["bash", "-c", &script], &out.join("silent-client.stderr"))?;
+    let script = format!(
+        "exec 3<>/dev/tcp/{}/{} && echo open && exec sleep 60",
+        w.ip(),
+        w.port()
+    );
+    let mut c = rig.spawn_logged(
+        STANDBY,
+        &["bash", "-c", &script],
+        &out.join("silent-client.stderr"),
+    )?;
     let mut line = String::new();
     std::io::BufReader::new(c.stdout.take().expect("piped"))
         .read_line(&mut line)
         .map_err(|e| format!("silent client: {e}"))?;
     ensure(line.trim() == "open", || {
-        format!("silent client: no connection to {w}: '{}' {}", line.trim(), crate::poc::read(out, "silent-client.stderr").unwrap_or_default())
+        format!(
+            "silent client: no connection to {w}: '{}' {}",
+            line.trim(),
+            crate::poc::read(out, "silent-client.stderr").unwrap_or_default()
+        )
     })?;
     Ok(c)
 }

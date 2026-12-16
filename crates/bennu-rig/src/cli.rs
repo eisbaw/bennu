@@ -170,7 +170,9 @@ fn prog() -> &'static str {
 
 /// `bennu-rig`: every subcommand.
 pub fn main_rig() -> ExitCode {
-    run(Prog::Rig, USAGE, |cmd, rest| shipping(cmd, rest).or_else(|| rig(cmd, rest)))
+    run(Prog::Rig, USAGE, |cmd, rest| {
+        shipping(cmd, rest).or_else(|| rig(cmd, rest))
+    })
 }
 
 /// `bennu`: the shipping subcommands only. A function of its own, so the
@@ -274,7 +276,6 @@ fn exit_with(r: Result<(), End>) -> ! {
     std::process::exit(exit_code(&r).into())
 }
 
-
 /// `--key value` pairs, each key in `allowed`, at most once.
 /// `--crash-point NAME`, if given.
 fn crash_point(
@@ -307,7 +308,11 @@ fn options(args: &[String], allowed: &[&str]) -> Result<HashMap<String, String>,
 /// `--plant NAME`. Without plants `options` refuses it, and this is a
 /// constant `None`, so the plant parsers fold away.
 fn plant_opt(o: &HashMap<String, String>) -> Option<&str> {
-    if crate::PLANTS { o.get("plant").map(String::as_str) } else { None }
+    if crate::PLANTS {
+        o.get("plant").map(String::as_str)
+    } else {
+        None
+    }
 }
 
 fn required(o: &HashMap<String, String>, key: &str) -> Result<String, String> {
@@ -632,21 +637,32 @@ fn cmd_supervise(args: &[String]) -> Result<Result<(), End>, String> {
             }),
             _ => return Err("--term and --node go together, with --witness-heartbeat".into()),
         },
-        unprotected_after: match (o.get("unprotected-after").map(String::as_str), o.get("term")) {
+        unprotected_after: match (
+            o.get("unprotected-after").map(String::as_str),
+            o.get("term"),
+        ) {
             (Some("never"), _) | (None, None) => None,
             (None, Some(_)) => Some(crate::supervisor::UNPROTECTED_AFTER),
-            (Some(ms), Some(_)) => Some(Duration::from_millis(
-                ms.parse().map_err(|e| format!("--unprotected-after {ms}: {e} (want ms or never)"))?,
-            )),
-            (Some(_), None) => return Err("--unprotected-after needs --term (the witness grants it)".into()),
+            (Some(ms), Some(_)) => {
+                Some(Duration::from_millis(ms.parse().map_err(|e| {
+                    format!("--unprotected-after {ms}: {e} (want ms or never)")
+                })?))
+            }
+            (Some(_), None) => {
+                return Err("--unprotected-after needs --term (the witness grants it)".into());
+            }
         },
         reprotect: match (o.get("reprotect-ms").map(String::as_str), o.get("term")) {
             (Some("never"), _) | (None, None) => None,
             (None, Some(_)) => Some(crate::supervisor::REPROTECT_RETRY),
-            (Some(ms), Some(_)) => Some(Duration::from_millis(
-                ms.parse().map_err(|e| format!("--reprotect-ms {ms}: {e} (want ms or never)"))?,
-            )),
-            (Some(_), None) => return Err("--reprotect-ms needs --term (the witness grants it)".into()),
+            (Some(ms), Some(_)) => {
+                Some(Duration::from_millis(ms.parse().map_err(|e| {
+                    format!("--reprotect-ms {ms}: {e} (want ms or never)")
+                })?))
+            }
+            (Some(_), None) => {
+                return Err("--reprotect-ms needs --term (the witness grants it)".into());
+            }
         },
         fuse: match o.get("fuse").map(String::as_str) {
             None | Some("yes") => true,
@@ -663,9 +679,9 @@ fn cmd_supervise(args: &[String]) -> Result<Result<(), End>, String> {
             Some("yes") => true,
             Some(v) => return Err(format!("--frames {v}: want yes or no")),
         },
-        pages: o.get("pages").map_or(Ok(Default::default()), |s| {
-            crate::delta::Encoding::parse(s)
-        })?,
+        pages: o
+            .get("pages")
+            .map_or(Ok(Default::default()), |s| crate::delta::Encoding::parse(s))?,
         inflight: o.get("inflight").map_or(Ok(1), |s| {
             s.parse().map_err(|e| format!("--inflight {s}: {e}"))
         })?,
@@ -736,10 +752,17 @@ fn cmd_receive(args: &[String]) -> Result<Result<(), End>, String> {
                 // current term, which its primary's hello must carry.
                 "lease" => {
                     let l = crate::witness::lease_within(at, Duration::from_secs(10))?;
-                    eprintln!("{} receive: term {} from the witness's lease (holder {})", prog(), l.term, l.holder);
+                    eprintln!(
+                        "{} receive: term {} from the witness's lease (holder {})",
+                        prog(),
+                        l.term,
+                        l.holder
+                    );
                     l.term
                 }
-                t => t.parse().map_err(|e| format!("--term {t}: {e} (want a term or lease)"))?,
+                t => t
+                    .parse()
+                    .map_err(|e| format!("--term {t}: {e} (want a term or lease)"))?,
             };
             Some(crate::receiver::Witness {
                 addr: at,
@@ -999,10 +1022,7 @@ fn cmd_silence_report(args: &[String]) -> Result<(), String> {
 
 /// `--capture` (default: delta with `--ram`, else full); every mode but
 /// full needs `--ram`.
-fn capture(
-    mode: Option<&str>,
-    ram: Option<PathBuf>,
-) -> Result<crate::supervisor::Capture, String> {
+fn capture(mode: Option<&str>, ram: Option<PathBuf>) -> Result<crate::supervisor::Capture, String> {
     use crate::supervisor::Capture;
     match (mode, ram) {
         (None | Some("full"), None) => Ok(Capture::Full),
@@ -1142,7 +1162,11 @@ fn cmd_status(args: &[String]) -> Result<(), End> {
             crate::node::parse(&text)?.status
         }
         (None, Some(f)) => PathBuf::from(f),
-        _ => return Err(End::from("give one of --config FILE and --file STATUS".to_string())),
+        _ => {
+            return Err(End::from(
+                "give one of --config FILE and --file STATUS".to_string(),
+            ));
+        }
     };
     let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let (out, healthy) = crate::status::render(&text, bennu_harness::text::now_ns())

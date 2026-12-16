@@ -158,7 +158,9 @@ pub(crate) fn run(
                 .map_err(|e| format!("cycle {i}: {e}"))?,
         };
         let term: u64 = word_after(&line, "unprotected")?;
-        say(&format!("reprotect cycle {i}: standby lost on ack {ack}; {line}"));
+        say(&format!(
+            "reprotect cycle {i}: standby lost on ack {ack}; {line}"
+        ));
         let protected_at_kill = !in_seed;
         let node_back_t = now_ns();
         // TASK-0142: the primary's status, watched from before the node
@@ -184,19 +186,30 @@ pub(crate) fn run(
                 .wait_line("reprotected", REPROTECTED_BOUND)
                 .map_err(|e| format!("cycle {i}: {e}"))?;
             let seen_t = now_ns();
-            let (t, ms) = (word_after(&line, "reprotected")?, word_after(&line, "unprotected-ms")?);
-            ensure(t == term, || format!("cycle {i}: unprotected under {term}, '{line}'"))?;
-            let seen = phases.join().map_err(|_| "status watcher panicked".to_string())?;
+            let (t, ms) = (
+                word_after(&line, "reprotected")?,
+                word_after(&line, "unprotected-ms")?,
+            );
+            ensure(t == term, || {
+                format!("cycle {i}: unprotected under {term}, '{line}'")
+            })?;
+            let seen = phases
+                .join()
+                .map_err(|_| "status watcher panicked".to_string())?;
             let words: Vec<&str> = seen.iter().map(|(p, _)| p.as_str()).collect();
             ensure(words.ends_with(&["seeding", "protected"]), || {
-                format!("cycle {i}: the primary's status read {words:?} during the rejoin, want seeding then protected")
+                format!(
+                    "cycle {i}: the primary's status read {words:?} during the rejoin, want seeding then protected"
+                )
             })?;
-            say(&format!("reprotect cycle {i}: status read {}", words.join(" -> ")));
+            say(&format!(
+                "reprotect cycle {i}: status read {}",
+                words.join(" -> ")
+            ));
             let status = read(out, &format!("status-{PRIMARY}"))?;
-            ensure(
-                crate::status::protected_primary(&status, term),
-                || format!("cycle {i}: status after '{line}':\n{status}"),
-            )?;
+            ensure(crate::status::protected_primary(&status, term), || {
+                format!("cycle {i}: status after '{line}':\n{status}")
+            })?;
             say(&format!("reprotect cycle {i}: {line}"));
             Some((seen_t, ms))
         };
@@ -247,7 +260,9 @@ pub(crate) fn kill_receiver(
     let deadline = Instant::now() + NODE_END_BOUND;
     while crate::rig::alive(recv.child().id()) {
         ensure(Instant::now() < deadline, || {
-            format!("the {STANDBY} node still runs {NODE_END_BOUND:?} after its receiver was killed")
+            format!(
+                "the {STANDBY} node still runs {NODE_END_BOUND:?} after its receiver was killed"
+            )
         })?;
         thread::sleep(POLL);
     }
@@ -270,9 +285,15 @@ pub(crate) fn kill_receiver(
 fn kill_in_seed(rig: &mut Rig, out: &Path, recv: &mut Supervisor, i: u32) -> Result<u64> {
     let log = latest_logs(out, STANDBY)?.join("receiver.log");
     let deadline = Instant::now() + REPROTECTED_BOUND;
-    while !fs::read_to_string(&log).unwrap_or_default().contains(" hello ") {
+    while !fs::read_to_string(&log)
+        .unwrap_or_default()
+        .contains(" hello ")
+    {
         ensure(Instant::now() < deadline, || {
-            format!("cycle {i}: no hello in {} within {REPROTECTED_BOUND:?}", log.display())
+            format!(
+                "cycle {i}: no hello in {} within {REPROTECTED_BOUND:?}",
+                log.display()
+            )
         })?;
         thread::sleep(Duration::from_millis(1));
     }
@@ -322,7 +343,12 @@ const WITNESS_HEARS_FIRST: Duration = Duration::from_millis(200);
 /// ends with exit 3, resync needed: its node agent starts a fresh
 /// standby, which the replication link, restored now, lets the primary
 /// seed. Returns the cut's stamp and the supervisor's `unprotected` line.
-fn witness_return(rig: &mut Rig, out: &Path, sup: &mut Supervisor, ack: u64) -> Result<(u64, String)> {
+fn witness_return(
+    rig: &mut Rig,
+    out: &Path,
+    sup: &mut Supervisor,
+    ack: u64,
+) -> Result<(u64, String)> {
     rig.cut_all(&["primary-wit".to_string(), "standby-wit".to_string()])?;
     let cut_t = rig.cut_all(&["primary-repl".to_string()])?;
     rig.event(|t| bennu_harness::rig_log::RigEvent::Note {
@@ -346,10 +372,18 @@ fn witness_return(rig: &mut Rig, out: &Path, sup: &mut Supervisor, ack: u64) -> 
             && log.contains(crate::receiver::RESYNC)
             && !log.contains(" granted ")
             && !log.contains(" self-promoted "),
-        || format!("the cut-off standby: '{ended}', want exit {} ({}), never granted:
-{log}", crate::receiver::RESYNC_EXIT, crate::receiver::RESYNC),
+        || {
+            format!(
+                "the cut-off standby: '{ended}', want exit {} ({}), never granted:
+{log}",
+                crate::receiver::RESYNC_EXIT,
+                crate::receiver::RESYNC
+            )
+        },
     )?;
-    say(&format!("witness back: {line}; the cut-off standby's {ended}"));
+    say(&format!(
+        "witness back: {line}; the cut-off standby's {ended}"
+    ));
     rig.restore("primary-repl")?;
     Ok((cut_t, line))
 }
@@ -378,7 +412,10 @@ fn wait_acks(out: &Path, client: &mut Child, n: u64) -> Result<u64> {
             return Ok(a.seq);
         }
         if let Some(end) = p.end {
-            return Err(format!("client ended '{end}' after {} acks, before ack {n}", p.acks.len()));
+            return Err(format!(
+                "client ended '{end}' after {} acks, before ack {n}",
+                p.acks.len()
+            ));
         }
         if client.try_wait().map_err(|e| e.to_string())?.is_some() || Instant::now() > deadline {
             return Err(format!("no ack {n}: {} acks", p.acks.len()));
@@ -423,7 +460,9 @@ fn watch_phases(path: PathBuf) -> thread::JoinHandle<Vec<(String, u64)>> {
         let deadline = Instant::now() + PHASE_WATCH;
         let mut seen: Vec<(String, u64)> = Vec::new();
         while Instant::now() < deadline {
-            if let Some(p) = fs::read_to_string(&path).ok().and_then(|t| crate::status::phase(&t))
+            if let Some(p) = fs::read_to_string(&path)
+                .ok()
+                .and_then(|t| crate::status::phase(&t))
                 && seen.last().is_none_or(|(q, _)| *q != p)
             {
                 let done = p == "protected" && seen.iter().any(|(q, _)| q == "seeding");
@@ -455,17 +494,24 @@ fn stale_hello_check(out: &Path, recv: &mut Supervisor, ram: &Path, term: u64) -
         if let Some(st) = recv.child().try_wait().map_err(|e| e.to_string())? {
             break st;
         }
-        ensure(Instant::now() < deadline, || "the standby did not end on the stale hello".into())?;
+        ensure(Instant::now() < deadline, || {
+            "the standby did not end on the stale hello".into()
+        })?;
         thread::sleep(POLL);
     };
     let log = fs::read_to_string(latest_logs(out, STANDBY)?.join("receiver.log"))
         .map_err(|e| format!("the new standby's receiver.log: {e}"))?;
-    let want = format!("hello-refused stale-term sender {}, receiver {term}", term - 1);
+    let want = format!(
+        "hello-refused stale-term sender {}, receiver {term}",
+        term - 1
+    );
     let mut zero = true;
     let mut f = fs::File::open(ram).map_err(|e| format!("{}: {e}", ram.display()))?;
     let mut buf = vec![0u8; 1 << 20];
     loop {
-        let n = f.read(&mut buf).map_err(|e| format!("{}: {e}", ram.display()))?;
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| format!("{}: {e}", ram.display()))?;
         if n == 0 {
             break;
         }
@@ -477,7 +523,9 @@ fn stale_hello_check(out: &Path, recv: &mut Supervisor, ram: &Path, term: u64) -
              file; exit {st}, RAM all zero {zero}:\n{log}"
         )
     })?;
-    say(&format!("planted stale hello: the new standby (term {term}) refused it: {want}; node {st}; RAM file untouched"));
+    say(&format!(
+        "planted stale hello: the new standby (term {term}) refused it: {want}; node {st}; RAM file untouched"
+    ));
     Ok(())
 }
 
@@ -499,13 +547,21 @@ pub fn report(out: &Path, seen: &[Seen], cycles: &[Cycle], grace: Duration) -> R
             .find_map(|l| {
                 let w: Vec<&str> = l.split(' ').collect();
                 match w[..] {
-                    [t, "sole", node, "term", term] if node == PRIMARY && term == c.term.to_string() => {
+                    [t, "sole", node, "term", term]
+                        if node == PRIMARY && term == c.term.to_string() =>
+                    {
                         t.parse().ok()
                     }
                     _ => None,
                 }
             })
-            .ok_or_else(|| format!("cycle {}: no 'sole {PRIMARY} term {}' in witness.log", i + 1, c.term))?;
+            .ok_or_else(|| {
+                format!(
+                    "cycle {}: no 'sole {PRIMARY} term {}' in witness.log",
+                    i + 1,
+                    c.term
+                )
+            })?;
         // A loss in a re-protection's seed finds the primary unprotected.
         let early = seen
             .iter()
@@ -513,7 +569,10 @@ pub fn report(out: &Path, seen: &[Seen], cycles: &[Cycle], grace: Duration) -> R
             .filter(|s| s.t >= c.kill_t + grace && s.t < sole_t)
             .count();
         ensure(early == 0, || {
-            format!("cycle {}: {early} guest frame(s) of {PRIMARY} after the standby's kill and before the sole grant", i + 1)
+            format!(
+                "cycle {}: {early} guest frame(s) of {PRIMARY} after the standby's kill and before the sole grant",
+                i + 1
+            )
         })?;
         let (back, total, sup_ms) = match c.reprotected {
             Some((seen_t, sup_ms)) => (

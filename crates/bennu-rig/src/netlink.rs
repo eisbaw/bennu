@@ -405,9 +405,10 @@ impl Rtnl {
         }
         // One ack per request; they may come in one datagram or several.
         let mut len = 0;
-        while !seqs.iter().all(|&s| {
-            messages(&self.buf[..len]).is_ok_and(|m| m.iter().any(|(_, q, _)| *q == s))
-        }) {
+        while !seqs
+            .iter()
+            .all(|&s| messages(&self.buf[..len]).is_ok_and(|m| m.iter().any(|(_, q, _)| *q == s)))
+        {
             let room = &mut self.buf[len..];
             if room.is_empty() {
                 return Err("netlink: acks larger than the buffer".into());

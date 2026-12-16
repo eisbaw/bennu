@@ -67,17 +67,29 @@ pub fn node_at(ip: Ipv4Addr) -> Option<&'static str> {
 /// Pure.
 pub fn endpoint(node: &str, peer: &str) -> Ipv4Addr {
     let data = |n: &str| topo::GUEST_NODES.contains(&n);
-    let seg = if data(node) && data(peer) { topo::Segment::Repl } else { topo::Segment::Wit };
+    let seg = if data(node) && data(peer) {
+        topo::Segment::Repl
+    } else {
+        topo::Segment::Wit
+    };
     topo::addr(peer, seg).expect("a mesh node has a clear address on the segment it shares")
 }
 
 /// `wg set` for `node` with `peers` (name, public key), its private key
 /// read from stdin. Pure.
 pub fn set_argv(node: &str, peers: &[(&str, &str)]) -> Vec<String> {
-    let mut a: Vec<String> = ["wg", "set", "wg0", "listen-port", &PORT.to_string(), "private-key", "/dev/stdin"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
+    let mut a: Vec<String> = [
+        "wg",
+        "set",
+        "wg0",
+        "listen-port",
+        &PORT.to_string(),
+        "private-key",
+        "/dev/stdin",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
     for (peer, key) in peers {
         a.extend([
             "peer".into(),
@@ -132,23 +144,34 @@ pub fn up(rig: &mut Rig) -> Result<()> {
         let a = format!("{}/24", addr(node));
         rig.run(node, &["ip", "link", "add", "wg0", "type", "wireguard"])?;
         let set = set_argv(node, &peers);
-        rig.run_stdin(node, &set.iter().map(String::as_str).collect::<Vec<_>>(), private)?;
+        rig.run_stdin(
+            node,
+            &set.iter().map(String::as_str).collect::<Vec<_>>(),
+            private,
+        )?;
         rig.run(node, &["ip", "addr", "add", &a, "dev", "wg0"])?;
-        rig.run(node, &["ip", "link", "set", "wg0", "mtu", &MTU.to_string(), "up"])?;
+        rig.run(
+            node,
+            &["ip", "link", "set", "wg0", "mtu", &MTU.to_string(), "up"],
+        )?;
         rig.run_stdin(node, &["nft", "-f", "-"], &filter_script())?;
     }
     UP.store(true, Ordering::SeqCst);
     let mesh: Vec<String> = MESH.iter().map(|n| format!("{n} {}", addr(n))).collect();
     rig.event(|t| bennu_harness::rig_log::RigEvent::Note {
         t,
-        text: format!("tunnel: wg0 mesh {}, mtu {MTU}, source filter on", mesh.join(", ")),
+        text: format!(
+            "tunnel: wg0 mesh {}, mtu {MTU}, source filter on",
+            mesh.join(", ")
+        ),
     })
     .map(drop)
 }
 
 /// Remove `node`'s source filter: the `forge-*` checks' red half.
 pub fn unfilter(rig: &mut Rig, node: &str) -> Result<()> {
-    rig.run(node, &["nft", "delete", "table", "inet", TABLE]).map(drop)
+    rig.run(node, &["nft", "delete", "table", "inet", TABLE])
+        .map(drop)
 }
 
 /// The packets `node`'s source filter dropped so far.
@@ -168,16 +191,28 @@ mod tests {
         assert_eq!(node_at(Ipv4Addr::new(10, 0, 4, 3)), Some(WITNESS));
         assert_eq!(node_at(Ipv4Addr::new(10, 0, 4, 9)), None);
         let a = set_argv(PRIMARY, &[(STANDBY, "SKEY"), (WITNESS, "WKEY")]).join(" ");
-        assert!(a.contains("peer SKEY allowed-ips 10.0.4.2/32 endpoint 10.0.1.2:51820"), "{a}");
-        assert!(a.contains("peer WKEY allowed-ips 10.0.4.3/32 endpoint 10.0.2.3:51820"), "{a}");
+        assert!(
+            a.contains("peer SKEY allowed-ips 10.0.4.2/32 endpoint 10.0.1.2:51820"),
+            "{a}"
+        );
+        assert!(
+            a.contains("peer WKEY allowed-ips 10.0.4.3/32 endpoint 10.0.2.3:51820"),
+            "{a}"
+        );
         let w = set_argv(WITNESS, &[(PRIMARY, "PKEY")]).join(" ");
-        assert!(w.contains("peer PKEY allowed-ips 10.0.4.1/32 endpoint 10.0.2.1:51820"), "{w}");
+        assert!(
+            w.contains("peer PKEY allowed-ips 10.0.4.1/32 endpoint 10.0.2.1:51820"),
+            "{w}"
+        );
     }
 
     #[test]
     fn filter_drops_tunnel_addresses_off_the_tunnel() {
         let s = filter_script();
-        assert!(s.contains("ip daddr 10.0.4.0/24 iifname != { \"wg0\", \"lo\" } counter drop"), "{s}");
+        assert!(
+            s.contains("ip daddr 10.0.4.0/24 iifname != { \"wg0\", \"lo\" } counter drop"),
+            "{s}"
+        );
         let listing = "table inet bennu-tunnel {\n\tchain input {\n\t\ttype filter hook input priority filter; policy accept;\n\t\tip daddr 10.0.4.0/24 iifname != { \"lo\", \"wg0\" } counter packets 7 bytes 420 drop\n\t}\n}\n";
         assert_eq!(parse_dropped(listing), Ok(7));
         assert!(parse_dropped("table inet bennu-tunnel {}").is_err());

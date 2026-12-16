@@ -87,7 +87,10 @@ impl Manifest {
                 node_or_none(&e.serving)
             ));
             if let Some(p) = e.protected {
-                s.push_str(&format!("expect protected {}\n", if p { "yes" } else { "no" }));
+                s.push_str(&format!(
+                    "expect protected {}\n",
+                    if p { "yes" } else { "no" }
+                ));
             }
         }
         s
@@ -195,7 +198,9 @@ impl Manifest {
             None => None,
             Some((_, "yes")) => Some(true),
             Some((_, "no")) => Some(false),
-            Some((no, v)) => return Err(doc.err(no, format!("expect protected {v}: want yes or no"))),
+            Some((no, v)) => {
+                return Err(doc.err(no, format!("expect protected {v}: want yes or no")));
+            }
         };
         m.expect = match [expect[0], expect[1], expect[2]] {
             [None, None, None] if protected.is_some() => {
@@ -366,7 +371,13 @@ mod tests {
         let pt = p.render();
         assert!(pt.ends_with("expect protected no\n"));
         assert_eq!(Manifest::parse(&pt, "m").unwrap(), p);
-        assert!(Manifest::parse(&pt.replace("expect protected no", "expect protected maybe"), "m").is_err());
+        assert!(
+            Manifest::parse(
+                &pt.replace("expect protected no", "expect protected maybe"),
+                "m"
+            )
+            .is_err()
+        );
         let alone = format!("{}expect protected yes\n", sample().render());
         assert!(Manifest::parse(&alone, "m").is_err());
         // Version 1 is read, without expect lines.

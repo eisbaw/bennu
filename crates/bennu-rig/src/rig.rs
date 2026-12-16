@@ -21,8 +21,8 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::net::Ipv4Addr;
-use std::path::{Path, PathBuf};
 use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -789,8 +789,16 @@ impl Rig {
         };
         let (hb, data) = (crate::netem::parse(&hb)?, crate::netem::parse(&step.netem)?);
         let bands = [
-            (crate::netem::handle(1, 1), crate::netem::handle(0x10, 0), hb),
-            (crate::netem::handle(1, 2), crate::netem::handle(0x20, 0), data),
+            (
+                crate::netem::handle(1, 1),
+                crate::netem::handle(0x10, 0),
+                hb,
+            ),
+            (
+                crate::netem::handle(1, 2),
+                crate::netem::handle(0x20, 0),
+                data,
+            ),
         ];
         let w = self.weather_nl.as_mut().expect("opened above");
         let before = now_ns();
@@ -993,11 +1001,16 @@ impl Rig {
                 signal_group(pgid, "KILL")?;
                 // QEMU and the role's process, orphaned by the agent's death, are
                 // this process's to reap (the agent is the caller's child).
-                let roles = fs::read_to_string(self.out.join(crate::node::log_name(node))).unwrap_or_default();
-                let role = roles.lines().rev().find_map(|l| match l.split(' ').collect::<Vec<_>>()[..] {
-                    [_, "supervisor" | "receiver", "pid", p] => p.parse::<u32>().ok(),
-                    _ => None,
-                });
+                let roles = fs::read_to_string(self.out.join(crate::node::log_name(node)))
+                    .unwrap_or_default();
+                let role =
+                    roles
+                        .lines()
+                        .rev()
+                        .find_map(|l| match l.split(' ').collect::<Vec<_>>()[..] {
+                            [_, "supervisor" | "receiver", "pid", p] => p.parse::<u32>().ok(),
+                            _ => None,
+                        });
                 for (pid, what) in [(qemu, "QEMU"), (role, "role process")] {
                     if let Some(pid) = pid {
                         reap_orphan(pid, &format!("{what} on {node}"))?;
@@ -1159,7 +1172,12 @@ impl Rig {
     /// recording every guest frame before the output gate (the gate
     /// oracle's emitter capture, [`Rig::emit_dump`]). The agent adds the
     /// gate itself.
-    pub fn node_qemu_args(&self, ip: Ipv4Addr, mac: [u8; 6], knobs: qemu::Knobs) -> Result<Vec<String>> {
+    pub fn node_qemu_args(
+        &self,
+        ip: Ipv4Addr,
+        mac: [u8; 6],
+        knobs: qemu::Knobs,
+    ) -> Result<Vec<String>> {
         let bin = vm::qemu_bin()?;
         let bin = fs::canonicalize(&bin).map_err(|e| format!("{}: {e}", bin.display()))?;
         let spec = qemu::Vm {
@@ -1847,8 +1865,19 @@ impl Rig {
             .as_ref()
             .ok_or("write_guest_frames_window before stop_captures")?;
         let until = until.unwrap_or(*stop);
-        let window: Vec<Seen> = seen.iter().filter(|s| s.t >= from && s.t <= until).cloned().collect();
-        let frames = capture::guest_frames(&window, topo::GUEST_MAC, topo::CLIENT_IP, until, links, nodes)?;
+        let window: Vec<Seen> = seen
+            .iter()
+            .filter(|s| s.t >= from && s.t <= until)
+            .cloned()
+            .collect();
+        let frames = capture::guest_frames(
+            &window,
+            topo::GUEST_MAC,
+            topo::CLIENT_IP,
+            until,
+            links,
+            nodes,
+        )?;
         write_new(&dir.join("guest-frames"), &frames.render())
     }
 }
@@ -2061,7 +2090,9 @@ pub(crate) fn stop_tree(child: &mut Child) -> Result<()> {
         let pid = child.id();
         let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
         // Field 5 of stat, the process group, counted after the command name.
-        let pgrp = stat.rsplit_once(')').and_then(|(_, r)| r.split_whitespace().nth(2)?.parse::<u32>().ok());
+        let pgrp = stat
+            .rsplit_once(')')
+            .and_then(|(_, r)| r.split_whitespace().nth(2)?.parse::<u32>().ok());
         if pgrp == Some(pid) {
             if let Err(e) = signal_group(pid, "KILL") {
                 // The group may have died between the check and the signal.

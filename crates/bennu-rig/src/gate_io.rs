@@ -223,10 +223,20 @@ impl Gate {
     /// epoch is adopted from `x-bennu-queue`, as [`Gate::attach`] does.
     pub fn create_queue(node: &str, limit: u64, log: &Path, mut driver: Driver) -> Result<Gate> {
         let Driver::Queue(q) = &mut driver else {
-            return Err(format!("{}: create_queue wants the queue driver", log.display()));
+            return Err(format!(
+                "{}: create_queue wants the queue driver",
+                log.display()
+            ));
         };
-        let plug = Plug::starting_at(QueueState::parse(&q.execute(r#"{"execute": "x-bennu-queue"}"#)?)?.epoch);
-        let mut g = Gate { node: node.to_string(), plug, log: Sink::create_new(log)?, driver };
+        let plug = Plug::starting_at(
+            QueueState::parse(&q.execute(r#"{"execute": "x-bennu-queue"}"#)?)?.epoch,
+        );
+        let mut g = Gate {
+            node: node.to_string(),
+            plug,
+            log: Sink::create_new(log)?,
+            driver,
+        };
         g.log
             .write_all(oracle::log_header(node, limit).as_bytes())
             .map_err(|e| format!("{}: {e}", log.display()))?;

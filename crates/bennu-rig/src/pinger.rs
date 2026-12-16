@@ -129,8 +129,16 @@ mod tests {
         // In flight (ns): 1000..=1000, 3000..=4000, 6000..=6000; seq 2 lost.
         let log = "bennu-pings 1\n1000 1 0\n2000 2 lost\n3000 3 1\n6000 4 0\n7000 5 9";
         assert_eq!(longest_within(log, 3500, 5000).unwrap(), 1);
-        assert_eq!(longest_within(log, 4001, 5999).unwrap(), 0, "answered before, sent after");
-        assert_eq!(longest_within(log, 0, 10_000).unwrap(), 1, "a cut short last line is skipped");
+        assert_eq!(
+            longest_within(log, 4001, 5999).unwrap(),
+            0,
+            "answered before, sent after"
+        );
+        assert_eq!(
+            longest_within(log, 0, 10_000).unwrap(),
+            1,
+            "a cut short last line is skipped"
+        );
         assert!(longest_within("10 1 3\n", 0, 1).is_err());
     }
 }

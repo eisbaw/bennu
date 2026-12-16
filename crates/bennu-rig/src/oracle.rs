@@ -839,7 +839,11 @@ mod tests {
         std::fs::write(&pb, &b).unwrap();
         assert_eq!(ram_diff_files(&pa, &pb).unwrap(), ram_diff(&a, &b).unwrap());
         std::fs::write(&pb, &b[..PAGE]).unwrap();
-        assert!(ram_diff_files(&pa, &pb).unwrap_err().contains("sizes differ"));
+        assert!(
+            ram_diff_files(&pa, &pb)
+                .unwrap_err()
+                .contains("sizes differ")
+        );
         for p in [&pa, &pb] {
             std::fs::remove_file(p).unwrap();
         }

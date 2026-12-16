@@ -210,7 +210,12 @@ pub fn parse_status_tgid(text: &str) -> Option<u64> {
 /// Major page faults (field 12) of `/proc/<tid>/stat`; the command name in
 /// parentheses may hold spaces, so fields count from its closing one.
 pub fn parse_stat_majflt(text: &str) -> Option<u64> {
-    text.rsplit_once(')')?.1.split_whitespace().nth(9)?.parse().ok()
+    text.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(9)?
+        .parse()
+        .ok()
 }
 
 /// Parse `--policy`.
