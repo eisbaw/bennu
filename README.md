@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/bennu-logo.svg" alt="Bennu" width="480"></p>
 
-[![Status: v0.1 experimental](https://img.shields.io/badge/status-v0.1_experimental-orange)](#status) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) [![Rust](https://img.shields.io/badge/built_with-Rust-b7410e?logo=rust)](Cargo.toml) [![QEMU fork](https://img.shields.io/badge/QEMU%2FKVM-fork-ff6600?logo=qemu&logoColor=white)](qemu-patches) [![Nix flake](https://img.shields.io/badge/Nix-flake-5277c3?logo=nixos&logoColor=white)](flake.nix)
+[![Status: v0.2 experimental](https://img.shields.io/badge/status-v0.2_experimental-orange)](#status) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) [![Rust](https://img.shields.io/badge/built_with-Rust-b7410e?logo=rust)](Cargo.toml) [![QEMU fork](https://img.shields.io/badge/QEMU%2FKVM-fork-ff6600?logo=qemu&logoColor=white)](qemu-patches) [![Nix flake](https://img.shields.io/badge/Nix-flake-5277c3?logo=nixos&logoColor=white)](flake.nix)
 
 **Bennu is [Remus](https://www.usenix.org/legacy/event/nsdi08/tech/full_papers/cully/cully.pdf), but for QEMU/KVM.** A protected VM runs on a primary host. A paused copy on a standby host is brought up to date many times a second, and nothing the guest sends leaves the host until the standby holds the checkpoint that produced it. When the primary dies, the standby resumes from that checkpoint. Clients see a pause of tens of milliseconds, not a lost transaction or a broken TCP connection.
 
@@ -17,7 +17,7 @@ Pure Rust around a small QEMU fork. No kernel module, no shared storage, no clus
 
 ## Status
 
-**v0.1, experimental.** Everything runs and is tested on one Linux host, with network namespaces standing in for the three machines. Nothing has run on two physical hosts yet, and guests are RAM-only. See [Known limits](#known-limits).
+**v0.2, experimental.** Everything runs and is tested on one Linux host, with network namespaces standing in for the three machines. Nothing has run on two physical hosts yet, and guests are RAM-only. See [Known limits](#known-limits).
 
 ## Quick start
 
@@ -61,7 +61,7 @@ Everything the run wrote (logs, packet captures, the lease, the verdict) is in `
 
 The decisions and why are in [PRD.md](PRD.md); the measured alternatives that were pruned are in [eval/comparison.md](eval/comparison.md).
 
-## Numbers at v0.1
+## Numbers at v0.2
 
 One shared host, about 3 runs per cell, as min–max ranges. The details are in [eval/comparison.md](eval/comparison.md).
 
